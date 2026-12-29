@@ -3488,6 +3488,13 @@ pub trait ControlRepository: Send + Sync {
         Ok(self.upgrade_rows().await?.claim)
     }
 
+    /// Whether the upgrade to this release's data version or to a later one is finished, as
+    /// [`UpgradeRows::finished`] says. A process running alone needs nothing else of the
+    /// snapshot, which grows with the shards. The migrations must be prepared.
+    async fn upgrade_finished(&self) -> Result<bool> {
+        Ok(self.upgrade_rows().await?.finished)
+    }
+
     /// Record the end of the upgrade to this release's data version once.
     /// A controller must first satisfy [`crate::finish_wait`], its startup
     /// delay, a minute of uninterrupted shard service and its local contact check. A process running alone must hold
@@ -4393,6 +4400,10 @@ where
 
     async fn placement_claim(&self) -> Result<Option<ClaimHolder>> {
         (**self).placement_claim().await
+    }
+
+    async fn upgrade_finished(&self) -> Result<bool> {
+        (**self).upgrade_finished().await
     }
 
     async fn record_upgrade_finished(&self) -> Result<FinishWrite> {

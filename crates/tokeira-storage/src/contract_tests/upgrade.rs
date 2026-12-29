@@ -452,8 +452,10 @@ async fn upgrade_state_is_local_to_the_running_memory_store() -> Result<()> {
 
 pub(crate) async fn finish_once(repo: &impl ControlRepository) -> Result<()> {
     assert!(!repo.upgrade_rows().await?.finished);
+    assert!(!repo.upgrade_finished().await?);
     assert_eq!(repo.record_upgrade_finished().await?, FinishWrite::Recorded);
     assert!(repo.upgrade_rows().await?.finished);
+    assert!(repo.upgrade_finished().await?);
     Ok(())
 }
 

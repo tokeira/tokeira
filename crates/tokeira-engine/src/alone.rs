@@ -43,8 +43,8 @@ use tokeira_runtime::{
     RuntimeShutdownHandle, SHARDS_RECOVERED_AT_ONCE, SweepResult, TokeiraRuntime,
 };
 use tokeira_storage::{
-    BundleLease, ControlRepository, FinishWrite, LeaseRepository, RunRepository, SharedForms,
-    SharedFormsHandle, dsql::ControlLeaseAcquireOutcome,
+    BundleLease, ControlRepository, LeaseRepository, RunRepository, SharedForms, SharedFormsHandle,
+    dsql::ControlLeaseAcquireOutcome,
 };
 use tokeira_types::{ShardEpoch, ShardId};
 use tokio::{sync::watch, task::JoinSet, time::Instant};
@@ -833,19 +833,24 @@ async fn in_time<T>(limit: Instant, answer: impl Future<Output = Result<T>>) -> 
 /// after the claim is released, and what it says is true then as well: nothing
 /// takes a finish back. Nor does a lost answer matter, because the next try
 /// finds the finish recorded.
+///
+/// An operator starts the next upgrade when the log says that this one is finished.
+/// So a process that has seen the finish missing logs it, whoever recorded it.
 async fn finish_upgrade(
     control: &dyn ControlRepository,
     shared_forms: &SharedFormsHandle,
     stop: &CancellationToken,
     background: &CancellationToken,
 ) {
+    let mut missing = false;
     let mut told = BTreeSet::new();
     loop {
         let recording = tokio::time::timeout(FINISH_RETRY_INTERVAL, async {
-            if control.upgrade_rows().await?.finished {
-                return Ok(FinishWrite::AlreadyFinished);
+            if !control.upgrade_finished().await? {
+                missing = true;
+                control.record_upgrade_finished().await?;
             }
-            control.record_upgrade_finished().await
+            Ok(())
         });
         let recorded = tokio::select! {
             biased;
@@ -853,11 +858,10 @@ async fn finish_upgrade(
             recorded = recording => recorded,
         };
         let error = match recorded {
-            // Whoever recorded it, it is.
-            Ok(Ok(written)) => {
+            Ok(Ok(())) => {
                 if shared_forms.finish() {
                     info!("the upgrade is finished; shared data now has its new form");
-                } else if written == FinishWrite::Recorded {
+                } else if missing {
                     info!("the upgrade is finished");
                 }
                 return;

@@ -721,6 +721,16 @@ impl ControlRepository for DsqlRunRepository {
         })
     }
 
+    #[instrument(level = "debug", name = "dsql.upgrade_finished", skip(self))]
+    async fn upgrade_finished(&self) -> Result<bool> {
+        record_scoped_dsql_operation!(self, "upgrade_finished", None, {
+            let mut permit = self.director.acquire(DbClass::Control).await?;
+            retry_serialization!(upgrade::CONFLICT_RETRIES, {
+                upgrade::finished(permit.connection()?).await
+            })
+        })
+    }
+
     async fn record_upgrade_finished(&self) -> Result<FinishWrite> {
         record_dsql_operation!(self, "record_upgrade_finished", None, {
             // A deadline may drop the statement before the reply. Track

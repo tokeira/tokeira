@@ -58,6 +58,16 @@ const FINISH: &str = "INSERT INTO store_upgrade (data_version, finished_at) VALU
 ON CONFLICT (data_version) DO UPDATE SET finished_at = EXCLUDED.finished_at
 WHERE store_upgrade.finished_at IS NULL";
 
+const FINISHED: &str = "SELECT EXISTS (SELECT 1 FROM store_upgrade
+               WHERE data_version >= $1 AND finished_at IS NOT NULL)";
+
+pub(super) async fn finished(db: &mut PgConnection) -> Result<bool> {
+    Ok(sqlx::query_scalar(FINISHED)
+        .bind(sql_version())
+        .fetch_one(db)
+        .await?)
+}
+
 pub(super) async fn finish(db: &mut PgConnection) -> Result<FinishWrite> {
     let changed = sqlx::query(FINISH)
         .bind(sql_version())
@@ -349,13 +359,7 @@ async fn read_reports(
     .filter_map(decode_failure)
     .collect();
     rows.failures.sort_by_key(|f| (f.shard, f.node_id.0));
-    rows.finished = sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM store_upgrade
-                        WHERE data_version >= $1 AND finished_at IS NOT NULL)",
-    )
-    .bind(sql_version())
-    .fetch_one(&mut *db)
-    .await?;
+    rows.finished = finished(&mut *db).await?;
     rows.recorded = migrations_recorded(rows, complete, async {
         // The last migration commits with the entire prepared prefix and
         // both ownership marks. Every data version increase must include

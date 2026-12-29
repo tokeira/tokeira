@@ -78,7 +78,7 @@ The order follows two risks:
     - _Requirements: 5.2, 5.3, 5.4, 5.5, 5.6, 6.1, 6.4, 7.2_
   - [x] 4.4 Write the table of runs in memory (`residents.rs`) with its stages and pins, and 65,536 locks.
     - _Requirements: 8.7_
-  - [ ] 4.5 Write the start (`serving.rs`): read the log rows, check version and number of logs, take over in two steps,
+  - [x] 4.5 Write the start (`serving.rs`): read the log rows, check version and number of logs, take over in two steps,
     read the tails in pages of 8 MiB side by side, rebuild the runs, serve.
     - _Requirements: 5.3, 6.2, 6.3, 7.1, 10.1, 10.2, 15.2, 15.4_
   - [ ] 4.6 Move the workflow component, the backend, children, calls to other runs, callbacks, Nexus and updates from

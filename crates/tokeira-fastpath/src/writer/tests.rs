@@ -16,7 +16,10 @@ use crate::{
     record::{FrameReader, Record, StoredCopy},
     residents::Table,
     serving::Serving,
-    testing::{Script, State as RunState, Step, Turn, World, frames_of, now},
+    testing::{
+        Script, State as RunState, Step, Turn, World, frames_of, never, now, segments_of,
+        states_of, turns,
+    },
 };
 
 const LOG: u8 = 2;
@@ -89,15 +92,7 @@ impl Bench {
     }
 
     async fn segments(&self) -> Vec<Segment> {
-        let mut segments: Vec<Segment> = Vec::new();
-        loop {
-            let from = segments.last().map_or(0, |segment| segment.number + 1);
-            let page = self.store.segments(LOG, from, usize::MAX).await.unwrap();
-            if page.is_empty() {
-                return segments;
-            }
-            segments.extend(page);
-        }
+        segments_of(&self.store, LOG).await
     }
 
     /// The frames that the log has as a whole.
@@ -106,11 +101,7 @@ impl Bench {
     }
 
     fn now(&self, run: RunKey) -> Option<RunState> {
-        let table = self.residents.table(LOG);
-        table.get(run).map(|resident| RunState {
-            version: resident.version(),
-            nodes: resident.nodes().clone(),
-        })
+        states_of(&self.residents.table(LOG)).remove(&run)
     }
 
     /// Memory is what the log says, by the test's own reckoning and by what a restart makes of
@@ -130,11 +121,7 @@ impl Bench {
             }
         }
         let mut table = self.residents.table(LOG).clone();
-        let runs = table.runs().map(|(run, resident)| {
-            let (version, nodes) = (resident.version(), resident.nodes().clone());
-            (run, RunState { version, nodes })
-        });
-        assert_eq!(runs.collect::<std::collections::BTreeMap<_, _>>(), expected);
+        assert_eq!(states_of(&table), expected);
         table.tail = Tail::default();
         assert_eq!(table, rebuilt);
     }
@@ -147,13 +134,6 @@ fn entry(frame: Bytes) -> Entry {
         frame,
         rows: Rows::None,
         guard: None,
-    }
-}
-
-/// Let every task go on as far as it can without time passing.
-async fn turns() {
-    for _ in 0..50 {
-        yield_now().await;
     }
 }
 
@@ -384,7 +364,7 @@ async fn an_attempt_that_arrives_late_changes_nothing() {
                 };
                 clean.append(append).await
             }));
-            Box::pin(std::future::pending())
+            never()
         };
         let faulty = store.with_faults(Arc::new(Script(script)));
         let mut bench = Bench::with(store, faulty).await;
@@ -452,7 +432,7 @@ async fn an_append_that_is_refused_after_an_outage_ends_it_too() {
 #[tokio::test(start_paused = true)]
 async fn a_store_that_does_not_answer_at_all_counts_as_failing_too() {
     let mut bench = Bench::new(|call, _| match call {
-        Call::Append(_) => Box::pin(std::future::pending()),
+        Call::Append(_) => never(),
         _ => now(None),
     })
     .await;

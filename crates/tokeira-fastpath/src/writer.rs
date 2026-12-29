@@ -67,14 +67,14 @@ mod tests;
 pub(crate) const PATIENCE: Duration = Duration::from_secs(5);
 
 /// The pause before the second attempt.
-const FIRST_PAUSE: Duration = Duration::from_millis(50);
+pub(crate) const FIRST_PAUSE: Duration = Duration::from_millis(50);
 
 /// The most rows that one append can have beside its segments.
 const ROWS: usize = APPEND_ROWS - APPEND_BYTES.div_ceil(VALUE_BYTES);
 
-/// After how many changes the writer lets others have its thread. Thousands can be in an append
-/// that an outage has held up.
-const AT_ONCE: usize = 64;
+/// After how many changes that are applied the others get the thread. Thousands can be in an
+/// append that an outage has held up.
+pub(crate) const AT_ONCE: usize = 64;
 
 const APPEND_SECONDS: &str = "tokeira_fastpath_append_seconds";
 const APPEND_CHANGES: &str = "tokeira_fastpath_append_changes";
@@ -145,6 +145,11 @@ impl Rows {
 /// Why a record isn't in the log, or why nobody knows whether it is.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum WriteError {
+    /// The logs aren't open yet, and the caller has waited for long enough.
+    #[error(
+        "the fast path is still taking over its logs and reading them. Try again in a few seconds"
+    )]
+    Opening,
     /// The log can't be written at the moment. The change isn't in it.
     #[error(
         "the store has taken no changes for {seconds} seconds, so new ones are refused until it \
@@ -740,7 +745,8 @@ fn lay_out(first: u64, batch: &[Waiting]) -> (Vec<Vec<Segment>>, Vec<u64>) {
     (appends, vec![first])
 }
 
-fn no_answer() -> String {
+/// What there is to say of a call of the store that took too long.
+pub(crate) fn no_answer() -> String {
     format!("no answer after {PATIENCE:?}")
 }
 

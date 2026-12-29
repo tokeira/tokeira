@@ -19,12 +19,18 @@ use tokeira_chasm::{
 };
 use tokeira_storage::{
     ExpectedVersion, NodeWrite,
-    fast_path::{Begins, Call, Fault, Faults, Segment, Step as At},
+    fast_path::{
+        Begins, Call, FastPathStore, Fault, Faults, InMemoryFastPathStore, Segment, Step as At,
+    },
 };
 use tokeira_types::RunKey;
+use tokio::task::yield_now;
 use uuid::Uuid;
 
-use crate::record::{Change, Create, NodeChange, Nodes, Record, StoredCopy, Whole};
+use crate::{
+    record::{Change, Create, NodeChange, Nodes, Record, StoredCopy, Whole},
+    residents::Table,
+};
 
 /// The namespace of all runs here.
 pub(crate) const NAMESPACE: &str = "0b5a3f0e-6a0c-4f43-9a57-6d0f3d0c1a11";
@@ -287,6 +293,11 @@ pub(crate) fn now(fault: Option<Fault>) -> Turn {
     Box::pin(future::ready(fault))
 }
 
+/// The turn of a call that never ends.
+pub(crate) fn never() -> Turn {
+    Box::pin(future::pending())
+}
+
 /// The whole frames in `segments`, found by putting the segments together and not by the
 /// reader that the crate has.
 pub(crate) fn frames_of(segments: &[Segment]) -> Vec<Bytes> {
@@ -311,4 +322,33 @@ pub(crate) fn frames_of(segments: &[Segment]) -> Vec<Bytes> {
         }
     }
     frames
+}
+
+/// Everything that a log holds.
+pub(crate) async fn segments_of(store: &InMemoryFastPathStore, log: u8) -> Vec<Segment> {
+    let mut segments: Vec<Segment> = Vec::new();
+    loop {
+        let from = segments.last().map_or(0, |segment| segment.number + 1);
+        let page = store.segments(log, from, usize::MAX).await.unwrap();
+        if page.is_empty() {
+            return segments;
+        }
+        segments.extend(page);
+    }
+}
+
+/// The runs of a table as this module sees them.
+pub(crate) fn states_of(table: &Table) -> BTreeMap<RunKey, State> {
+    let runs = table.runs().map(|(run, resident)| {
+        let (version, nodes) = (resident.version(), resident.nodes().clone());
+        (run, State { version, nodes })
+    });
+    runs.collect()
+}
+
+/// Let every task go on as far as it can without time passing.
+pub(crate) async fn turns() {
+    for _ in 0..50 {
+        yield_now().await;
+    }
 }

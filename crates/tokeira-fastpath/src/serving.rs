@@ -1,8 +1,38 @@
-//! Whether this server serves the fast path, and why not.
+//! Whether this server serves the fast path, and the way to its logs.
+//!
+//! [`Logs`] is closed until the first namespace asks for the fast path. Then it takes the logs
+//! over and reads them. Calls wait for that, for at most five seconds. Once it serves, a call
+//! takes the lock of its workflow ID ([`Logs::lock`]), looks at what memory knows
+//! ([`Logs::residents`]), and hands its change over ([`Logs::write`]).
+//!
+//! It ends in one of two ways. The server stops ([`Logs::shut_down`]), or it finds out that it
+//! can't go on ([`StopReason`]). In both cases it ends for all logs, and for good. A new start
+//! reads everything again.
 
-use tokeira_storage::fast_path::{FORMAT, LOGS};
-use tokio::sync::watch;
+use std::{
+    fmt, mem,
+    sync::{Arc, Mutex, OnceLock, PoisonError},
+};
+
+use metrics::gauge;
+use tokeira_storage::fast_path::{FORMAT, FastPathStore, IdHash, LOGS};
+use tokio::{
+    sync::watch,
+    task::JoinHandle,
+    time::{sleep, timeout},
+};
 use uuid::Uuid;
+
+use crate::{
+    residents::{IdGuard, Residents},
+    writer::{Entry, FIRST_PAUSE, PATIENCE, Queue, WriteError, Writer, report_tail},
+};
+
+mod start;
+#[cfg(test)]
+mod tests;
+
+const START_SECONDS: &str = "tokeira_fastpath_start_seconds";
 
 /// How far the fast path is in this process.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -46,7 +76,7 @@ pub enum StopReason {
         /// How many logs the store has.
         logs: u16,
     },
-    /// Memory and the log disagree. Neither can be used to go on.
+    /// Memory and the log disagree, or the log can't be read. Neither can be used to go on.
     #[error(
         "memory and log {log} of the fast path disagree: {why}. A restart reads the log again. \
          Please report this, because it is a defect"
@@ -62,6 +92,197 @@ pub enum StopReason {
     ShuttingDown,
 }
 
+/// Says whether this server still holds the claim of the node.
+type Holds = dyn Fn() -> bool + Send + Sync;
+
+/// The logs of a store and what memory knows of them, for the one server that uses the store.
+pub struct Logs {
+    store: Arc<dyn FastPathStore>,
+    holds: Box<Holds>,
+    state: Arc<State>,
+    residents: Arc<Residents>,
+    /// The ways into the logs, once they are open.
+    queues: OnceLock<Vec<Queue>>,
+    /// The start, and then the writers.
+    tasks: Mutex<Vec<JoinHandle<()>>>,
+}
+
+impl fmt::Debug for Logs {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Logs")
+            .field("serving", &self.serving())
+            .finish_non_exhaustive()
+    }
+}
+
+impl Logs {
+    /// The logs of `store`, closed. `holds` says whether this server still holds the claim of
+    /// the node. A start asks it each time before it takes anything over.
+    #[must_use]
+    pub fn new(
+        store: Arc<dyn FastPathStore>,
+        holds: impl Fn() -> bool + Send + Sync + 'static,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            store,
+            holds: Box::new(holds),
+            state: Arc::new(State::new(Serving::Closed)),
+            residents: Arc::default(),
+            queues: OnceLock::new(),
+            tasks: Mutex::default(),
+        })
+    }
+
+    /// Begin to open the logs, unless that was done before. It goes on in the background until
+    /// the logs are open or the fast path has stopped, whatever the store does meanwhile.
+    pub fn open(self: &Arc<Self>) {
+        if self.state.moves(&Serving::Closed, Serving::Opening) {
+            let start = tokio::spawn(self.clone().start());
+            self.tasks().push(start);
+        }
+    }
+
+    /// How far the fast path is.
+    #[must_use]
+    pub fn serving(&self) -> Serving {
+        self.state.0.borrow().clone()
+    }
+
+    /// What memory knows. It is empty until the logs are open.
+    #[must_use]
+    pub fn residents(&self) -> &Arc<Residents> {
+        &self.residents
+    }
+
+    /// Wait until the fast path serves, for at most five seconds.
+    ///
+    /// # Errors
+    ///
+    /// If it doesn't serve by then, or not any more.
+    pub async fn ready(&self) -> Result<(), WriteError> {
+        let mut serving = self.state.0.subscribe();
+        let settled =
+            serving.wait_for(|serving| matches!(serving, Serving::Serving | Serving::Stopped(_)));
+        if timeout(PATIENCE, settled).await.is_err() {
+            return Err(WriteError::Opening);
+        }
+        self.state
+            .stopped()
+            .map_or(Ok(()), |reason| Err(reason.into()))
+    }
+
+    /// Wait until nobody else has any of `ids`, and take them. `log` is the log that their runs
+    /// belong to.
+    ///
+    /// # Errors
+    ///
+    /// If the fast path doesn't serve. Also if the store has taken no change of this log for
+    /// five seconds and one of the IDs isn't free, because then its owner may never let it go.
+    pub async fn lock(&self, log: u8, ids: &[IdHash]) -> Result<IdGuard, WriteError> {
+        let queue = self.queue(log).await?;
+        tokio::select! {
+            biased;
+            guard = self.residents.lock(ids) => Ok(guard),
+            error = queue.refusing() => Err(error),
+        }
+    }
+
+    /// Make `entry` durable in `log` and bring it into memory. Dropping this call changes
+    /// nothing about what becomes of the entry.
+    ///
+    /// # Errors
+    ///
+    /// If the fast path doesn't serve, or as [`Queue::write`] says.
+    pub async fn write(&self, log: u8, entry: Entry) -> Result<(), WriteError> {
+        self.queue(log).await?.write(entry).await
+    }
+
+    /// Take no more calls, and come back once the appends under way have ended and everybody is
+    /// answered. After that this server can give up its claim. If it was still taking the logs
+    /// over, what it has sent for that may arrive later. The next server gets over that.
+    pub async fn shut_down(&self) {
+        self.state.stop(StopReason::ShuttingDown);
+        // The start can still add the writers while this waits for it.
+        loop {
+            let tasks = mem::take(&mut *self.tasks());
+            if tasks.is_empty() {
+                return;
+            }
+            for task in tasks {
+                if let Err(error) = task.await {
+                    tracing::error!(%error, "a task of the fast path has failed");
+                }
+            }
+        }
+    }
+
+    async fn queue(&self, log: u8) -> Result<&Queue, WriteError> {
+        self.ready().await?;
+        let queues = self.queues.get().expect("they are there before it serves");
+        Ok(&queues[usize::from(log)])
+    }
+
+    fn tasks(&self) -> std::sync::MutexGuard<'_, Vec<JoinHandle<()>>> {
+        self.tasks.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    async fn start(self: Arc<Self>) {
+        tokio::select! {
+            biased;
+            _ = self.state.until_stopped() => {}
+            opened = self.opened() => self.serve(opened),
+        }
+    }
+
+    /// Take the logs over and read them, as often as it takes. If that will never work, this
+    /// stops the fast path and never comes back.
+    async fn opened(&self) -> start::Opened {
+        let mut pause = FIRST_PAUSE;
+        loop {
+            match start::open(&self.store, &*self.holds).await {
+                Ok(opened) => return opened,
+                Err(start::Failed::Stop(reason)) => {
+                    self.state.stop(reason);
+                    return std::future::pending().await;
+                }
+                Err(start::Failed::Again(why)) => {
+                    tracing::warn!(why, "the logs of the fast path aren't open yet");
+                }
+            }
+            sleep(pause).await;
+            pause = (2 * pause).min(PATIENCE);
+        }
+    }
+
+    fn serve(&self, opened: start::Opened) {
+        for (phase, took) in opened.phases {
+            gauge!(START_SECONDS, "phase" => phase).set(took.as_secs_f64());
+        }
+        let mut queues = Vec::with_capacity(opened.logs.len());
+        for (log, read) in (0..).zip(opened.logs) {
+            report_tail(&log.to_string(), read.table.tail);
+            *self.residents.table(log) = read.table;
+            let writer = Writer {
+                store: self.store.clone(),
+                residents: self.residents.clone(),
+                state: self.state.clone(),
+                log,
+                owner: opened.owner,
+                next: read.next,
+            };
+            let (queue, task) = writer.start();
+            queues.push(queue);
+            self.tasks().push(task);
+        }
+        self.queues
+            .set(queues)
+            .expect("the logs are opened only once");
+        if self.state.moves(&Serving::Opening, Serving::Serving) {
+            tracing::info!(owner = %opened.owner, "the fast path serves");
+        }
+    }
+}
+
 /// The one place that says how far the fast path is. All logs share it, so the first one that
 /// has to stop stops the others.
 #[derive(Debug)]
@@ -70,6 +291,17 @@ pub(crate) struct State(watch::Sender<Serving>);
 impl State {
     pub(crate) fn new(serving: Serving) -> Self {
         Self(watch::Sender::new(serving))
+    }
+
+    /// Go on from `from` to `to`, and say whether it was there.
+    fn moves(&self, from: &Serving, to: Serving) -> bool {
+        self.0.send_if_modified(|serving| {
+            let moves = serving == from;
+            if moves {
+                *serving = to;
+            }
+            moves
+        })
     }
 
     /// Stop for `reason`, unless it has stopped before. Gives the reason that counts.

@@ -417,14 +417,15 @@ impl<R: RunRepository + 'static> TokeiraRuntime<R> {
                 let result = repo
                     .publish_prepared_run(token.clone(), attempt.fence.clone())
                     .await;
+                let timer_due = crate::scanner::published_timer(timer_due, &result);
                 {
                     let mut owner = owner.write().expect("shard owner lock poisoned");
                     owner.invalidate_published_states();
                     // The scanner can list the run's timers from now on, so it hears of
                     // them before anything below can fail or take long.
-                    owner
-                        .timer_wake
-                        .publication_answered(token.home, timer_due, &result);
+                    if let Some(due) = timer_due {
+                        owner.timer_wake.changed(token.home, due);
+                    }
                 }
                 let result = result.map_err(|error| crate::errors::lease_loss(error, &owner));
                 let (participants, state) = match result? {

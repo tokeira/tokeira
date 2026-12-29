@@ -161,14 +161,15 @@ impl<R: RunRepository + 'static> Executor for Recovery<R> {
                 let result = repo
                     .publish_prepared_run(token.clone(), attempt.fence.clone())
                     .await;
+                let timer_due = crate::scanner::published_timer(timer_due, &result);
                 {
                     let mut owner = owner.write().expect("shard owner lock poisoned");
                     owner.invalidate_published_states();
                     // The scanner can list the run's timers from now on, so it hears of
                     // them before anything below can fail or take long.
-                    owner
-                        .timer_wake
-                        .publication_answered(intent.source_home, timer_due, &result);
+                    if let Some(due) = timer_due {
+                        owner.timer_wake.changed(intent.source_home, due);
+                    }
                 }
                 let state = match result? {
                     PublicationResult::Applied { new_run, .. }
@@ -210,11 +211,17 @@ impl<R: RunRepository + 'static> Recovery<R> {
         let exclusive = crate::serving_gate::quiesce(&self.owner, &attempt.acquisition).await?;
         attempt.validate(&self.owner)?;
         let loaded = self.repo.load_run(token.target_run).await?;
+        let timer_due = match &loaded {
+            LoadedRun::Existing(state) => crate::scanner::earliest_timer(state),
+            LoadedRun::Absent => None,
+        };
         {
             let mut owner = self.owner.write().expect("shard owner lock poisoned");
             owner.invalidate_published_states();
-            if let LoadedRun::Existing(state) = &loaded {
-                owner.timer_wake.recovered(token.home, state);
+            // The publication can have been committed after the error that hid it, and
+            // after the look at the store that the error led to.
+            if let Some(due) = timer_due {
+                owner.timer_wake.changed(token.home, due);
             }
         }
         if let LoadedRun::Existing(state) = &loaded {

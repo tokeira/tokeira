@@ -34,6 +34,8 @@ pub(crate) enum Point {
     Commit,
     Committed,
     Delete,
+    /// Before a prepared run is staged.
+    Prepare,
     Prepared,
     /// Before a publication.
     Publish,
@@ -81,8 +83,12 @@ pub(crate) struct Repo {
     pub(crate) observed_loads: Mutex<Option<Vec<RunKey>>>,
     pub(crate) fail_run_load: Mutex<Option<RunKey>>,
     pub(crate) fail_outbound_reads: AtomicBool,
+    /// While this is set, recovery can't list the published runs that wait for it.
+    pub(crate) hold_recovery: AtomicBool,
     pub(crate) outbound_reads: Mutex<Vec<OutboundRead>>,
     pub(crate) timer_reads: Mutex<Vec<ShardId>>,
+    /// Gets the number of timers that each listing of a shard found, once it is read.
+    pub(crate) timers_found: Mutex<Option<tokio::sync::mpsc::UnboundedSender<usize>>>,
     pub(crate) timer_fixture: Mutex<Option<BTreeMap<ShardId, Vec<DueTimer>>>>,
     pub(crate) timer_deletes: Mutex<Vec<DueTimer>>,
     pub(crate) outbound_read: tokio::sync::Notify,
@@ -714,6 +720,10 @@ impl RunRepository for Repo {
             .unwrap()
             .push(OutboundRead::Publication);
         self.outbound_read.notify_one();
+        anyhow::ensure!(
+            !self.hold_recovery.load(Ordering::SeqCst),
+            "injected failure to list the published runs"
+        );
         self.inner
             .read_published_preparations(home, bound, after, limit)
             .await
@@ -753,6 +763,7 @@ impl RunRepository for Repo {
         preparation: Box<tokeira_storage::RunPreparation>,
         fence: tokeira_storage::WriteFence,
     ) -> anyhow::Result<tokeira_storage::PreparationToken> {
+        self.hit(Point::Prepare).await?;
         let token = self
             .inner
             .prepare_run_publication(preparation, fence)
@@ -1436,9 +1447,15 @@ impl RunRepository for Repo {
             rows.truncate(limit);
             return Ok(rows);
         }
-        self.inner
+        let found = self
+            .inner
             .list_due_timers_for_shard(shard_id, now, after, limit)
-            .await
+            .await?;
+        if let Some(looks) = self.timers_found.lock().unwrap().as_ref() {
+            // The test that listens may be over.
+            let _ = looks.send(found.len());
+        }
+        Ok(found)
     }
 
     async fn delete_due_timer_if_matches(

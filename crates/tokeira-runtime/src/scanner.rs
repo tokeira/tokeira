@@ -31,7 +31,7 @@ use time::OffsetDateTime;
 use tokeira_clock::Clock;
 use tokeira_kernel::{
     Command, Reject, TimerDueRequest, WORKFLOW_START_DELAY_TIMER_ID,
-    WorkflowStartDelayElapsedRequest,
+    WorkflowStartDelayElapsedRequest, WorkflowState,
 };
 use tokeira_storage::{DueTimer, PublicationResult, RunRepository, StaleTimer};
 use tokeira_types::{RunKey, ShardId, dsql_spread_uuid};
@@ -402,30 +402,31 @@ impl TimerWake {
     pub(crate) fn take_changed(&self) -> BTreeMap<ShardId, OffsetDateTime> {
         std::mem::take(&mut *self.changed.lock().expect("timer wake lock poisoned"))
     }
+}
 
-    /// Announce `due`, the earliest timer of a prepared run, unless the answer to its
-    /// publication says that the run wasn't published.
-    pub(crate) fn publication_answered(
-        &self,
-        shard: ShardId,
-        due: Option<OffsetDateTime>,
-        answer: &Result<PublicationResult>,
-    ) {
-        if let Some(due) = due
-            && crate::errors::may_be_written(answer)
-            && !matches!(answer, Ok(PublicationResult::Conflict { .. }))
-        {
-            self.changed(shard, due);
-        }
-    }
+/// When the first timer of a stored run is due. This looks at all of the run's timers,
+/// so ask before you take a lock that other runs wait for.
+pub(crate) fn earliest_timer(state: &WorkflowState) -> Option<OffsetDateTime> {
+    state.timers.values().map(|timer| timer.fire_at).min()
+}
 
-    /// Announce the timers of a published run that recovery has found. Its publication
-    /// can have been committed after the error that hid it, and after the look that the
-    /// error led to.
-    pub(crate) fn recovered(&self, shard: ShardId, state: &tokeira_kernel::WorkflowState) {
-        if let Some(due) = state.timers.values().map(|timer| timer.fire_at).min() {
-            self.changed(shard, due);
-        }
+/// What to announce once the publication of a prepared run is answered, if anything.
+///
+/// The store keeps one run for each request, the first that was prepared. The answer has
+/// that run, and `proposed`, the first timer of the run that this call prepared, can
+/// belong to another. After an error `proposed` is all that the call knows. If another
+/// run was published then, recovery finds it and announces its timers.
+pub(crate) fn published_timer(
+    proposed: Option<OffsetDateTime>,
+    answer: &Result<PublicationResult>,
+) -> Option<OffsetDateTime> {
+    match answer {
+        Ok(
+            PublicationResult::Applied { new_run, .. }
+            | PublicationResult::AlreadyPublished { new_run },
+        ) => earliest_timer(new_run),
+        Ok(PublicationResult::Conflict { .. }) => None,
+        Err(_) => proposed.filter(|_| crate::errors::may_be_written(answer)),
     }
 }
 

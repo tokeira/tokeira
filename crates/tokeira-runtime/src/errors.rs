@@ -104,9 +104,10 @@ pub(crate) fn lease_loss(error: anyhow::Error, owner: &RwLock<ShardOwner>) -> an
 
 /// Whether the store may hold what one transaction with this answer wrote. It certainly
 /// holds nothing if the fence was lost, the run is over a growth limit, or no connection
-/// was to be had: the store checks each of these before the first write. Any other error
-/// can come after the commit, for example because the connection broke before the answer
-/// arrived. An `Ok` counts as written.
+/// was to be had: a transaction that ends with one of these is never committed, even if
+/// it had written something by then. Any other error can come after the commit, for
+/// example because the connection broke before the answer arrived. An `Ok` counts as
+/// written.
 pub(crate) fn may_be_written<T>(answer: &anyhow::Result<T>) -> bool {
     let Err(error) = answer else {
         return true;

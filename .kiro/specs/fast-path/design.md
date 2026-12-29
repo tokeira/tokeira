@@ -1,0 +1,1142 @@
+# Design Document: Fast path for short-lived workflows
+
+## Overview
+
+The fast path runs the workflows of the namespaces that opt in. It keeps running workflows in memory and makes every
+change durable with an append to one of four logs on DSQL. The prototype in `spikes/tokeira-fastpath` proves that part.
+This design makes it a crate that every Tokeira server carries, and adds what the prototype lacks: finished workflows
+leave memory, the log is trimmed, a start takes a fixed time, and what isn't served is refused clearly.
+
+The design in six sentences:
+
+1. **The log is the truth, and the tables hold copies of runs that have left it.** A stored run is a copy of a run as of
+   one of its changes. Once a run has a copy that is new enough, the log no longer needs that run's changes and can be
+   trimmed.
+2. **One statement does everything.** An append carries new changes, stored runs, trimming and deletions in one DSQL
+   statement, so they become durable together or not at all.
+3. **One check protects everything.** That statement writes only if the log still names this server as its owner and the
+   segment number is free.
+4. **A run key says which path its run is on.** The router reads one bit pattern and never has to ask memory or the
+   store.
+5. **A start reads only the tails.** Runs that aren't in a tail are loaded when somebody asks for them, and otherwise in
+   the background.
+6. **Nothing runs on a clock.** Work starts because a call arrived, a deadline fell due, a tail grew or a deletion is
+   due.
+
+Sources. The wire shape comes from `proto/upstream/` (API v1.63.5). The behaviour comes from Temporal server v1.32.0,
+cited where it decides something. The workflow semantics come from `tokeira-kernel`, which this design doesn't change.
+
+## Dependencies and Non-Goals
+
+### Owning relationships
+
+- [durable-deadlines-immediate-serving](../durable-deadlines-immediate-serving/requirements.md) owns the server's claim
+  on the store. This design reads from it how long the last confirmed claim lasts.
+- [load-driven-admission](../load-driven-admission/requirements.md) owns the start limit and its error. This design asks
+  it before each client start and gives it the fast path's measurements.
+- [run-growth-limits](../run-growth-limits/bugfix.md) owns the growth limits. This design applies the same limits with
+  the same code.
+- [online-upgrades](../online-upgrades/requirements.md) owns migrations. This design adds tables only.
+- [quiet-scanners](../quiet-scanners/requirements.md) owns the idle cost of the normal engine.
+- The normal engine owns standalone activities, Nexus endpoints and Nexus tasks, batch operations, workers' heartbeats,
+  namespaces and search attributes, in a fast-path namespace too.
+
+### Non-goals
+
+- More than one server on one store.
+- Moving a run between the two paths, or a namespace after its registration.
+- Reading data written by the prototype. No release ever carried it.
+- Any change to `tokeira-kernel` or `tokeira-chasm`.
+
+## Architecture
+
+### Where a call goes
+
+The edge talks to one runtime interface, as today. The router implements it. It sends each call to the fast path or to
+the normal engine by what the call names:
+
+| The call names | The router decides by |
+|---|---|
+| A namespace and a workflow ID | The namespace's mark |
+| A run key (every task token, every call after a run was resolved) | The run key itself |
+| A task queue | The queue's namespace |
+
+```mermaid
+flowchart LR
+    Client --> Edge --> Router
+    Router -->|other namespaces| Normal[Normal engine]
+    Router -->|fast-path namespaces| Fast[Fast path]
+    Fast --> Residents[(Runs in memory)]
+    Fast --> Writer[Writer, one for each log]
+    Keeper[Keeper] --> Writer
+    Writer -->|one statement for each batch| Tables[(Segments, stored runs, last runs)]
+    Fast -.->|a run or ID that isn't in memory| Tables
+    Writer --> Residents
+    Residents --> Matching[Matching in memory]
+    Residents --> Vis[Visibility writer]
+    Vis --> VisTables[(Visibility tables)]
+```
+
+### The path of a change
+
+1. The fast path takes the run's lock, computes the change with the kernel, and hands it to the writer of the run's log.
+2. The writer has one append in flight. When that one is durable it takes everything that is waiting, up to 8 MiB, as
+   the next batch. It never waits for company.
+3. When the batch is durable, its changes are applied to memory in log order. Only then are callers answered, tasks
+   handed out, timers set and other services called.
+
+This is the prototype's path, unchanged.
+
+### The path of a finished run
+
+1. The run closes. The change that closes it is in the log like any other, and carries the time at which the run must be
+   deleted.
+2. The fast path carries out what the run owes: its next run, its parent, its children, its callbacks, its visibility
+   record.
+3. When the log's tail passes its bound, the *keeper* stores the oldest runs. Each goes into an append as a row,
+   together with a record in the log that says so.
+4. As soon as every run of the oldest segments is stored, the next append deletes those segments.
+5. The stored run stays in memory as a cache entry until its space is needed.
+6. When its retention has passed, an append deletes its rows.
+
+### Start
+
+```mermaid
+sequenceDiagram
+    participant S as Server
+    participant D as DSQL
+    S->>D: Read the four log rows
+    Note over S: Unknown version or number of logs: change nothing, don't serve
+    S->>D: Make itself the owner of each log
+    S->>D: Write a claim segment to each log
+    S->>D: Read each log's tail
+    Note over S: Rebuild the runs of the tails
+    Note over S: Serve
+    S->>D: Load runs that were cut by the tail's start
+    S->>D: Load the other running workflows, earliest due first
+```
+
+Everything above "Serve" depends on the size of the tails only, and those have a bound. The four logs are read side by
+side.
+
+### The two halves of the fence
+
+Trimming makes the prototype's fence too weak. The prototype relies on a segment number being taken. If a server sleeps
+for an hour, is replaced, and the new owner then trims, the number is free again, and the sleeper's append would
+succeed.
+
+So an append checks two things in one statement:
+
+- **The log row names this owner.** This stops a server that was replaced before the statement began, however long ago.
+- **The segment number is free.** This stops one that was replaced while the statement ran. The new owner writes a claim
+  segment at the very number that the previous owner would use next, and DSQL refuses the later of two transactions that
+  write the same key.
+
+Taking over is two transactions. The first names the new owner in the log row. From then on the previous owner can't
+begin an append. The second writes the claim after the newest segment. At most the one append that was already under way
+can take that number first, and then the claim goes after it. In one transaction the claim could lose its number again
+and again to a busy owner.
+
+Neither is enough alone. Together they cover stored runs, last-run rows, trimming and deletion as well, because all of
+them are part of that statement. Both were tried on DSQL: with another owner in the log row the statement wrote nothing,
+and a server that was replaced after it had read the log row was refused at its commit. The check adds 0.0009 DPU and
+about 0.3 ms to an append. The new owner serves only when it has taken all four logs, so a check of one log row is
+enough where a write concerns no log, as in the visibility tables.
+
+### Availability
+
+| Event | What the design does | What stops answering |
+|---|---|---|
+| First fast-path namespace registered | The registration is answered when the namespace's record is durable. The logs open after that, and calls for the namespace wait for it. | Nothing else. The new namespace answers in under a second. |
+| Storing and trimming | Rides on appends, in small portions | Nothing |
+| Restart or upgrade | Takes over, reads the tails, serves | Fast-path namespaces, for at most 5 seconds after the process holds its claim. Doesn't grow with data. |
+| Storing can't keep up with the changes | A tail over one and a half times its bound slows its log down to what its copies cover | Nothing. Changes of that log wait longer, and new workflows are refused with an error that says why. |
+| A change over 8 MiB | Its log takes nothing else until its last part is durable | Changes of that log, for as long as two or three large appends take. The other three logs go on. |
+| DSQL not answering | New changes are refused after 5 seconds. Answers from memory end when the claim runs out. | Fast-path namespaces, as long as the outage. No restart is needed. |
+| Much less memory than before | Loads running workflows only when a call names them or they fall due | Workflows for which no memory is left, until others finish |
+| Stored run that can't be read | The run is set aside | Calls for that workflow |
+
+## Components and Interfaces
+
+### Where the pieces live
+
+| Piece | Place |
+|---|---|
+| Router, runs in memory, writer, keeper, loader, deletion, matching, updates, visibility writer, metrics | New crate `crates/tokeira-fastpath`, from `spikes/tokeira-fastpath` |
+| Tables, statements, and the same store in memory | `crates/tokeira-storage`: `src/fast_path.rs`, `src/dsql/fast_path.rs`, `migrations/` |
+| The mark in a run key | `crates/tokeira-types` |
+| Mark at registration, refusal under a controller | `crates/tokeira-edge` |
+| Opening, order of stopping, how long the claim lasts | `crates/tokeira-engine` |
+| Close and next run in one step | `crates/tokeira-runtime/src/chasm/engine.rs`, `crates/tokeira-storage/src/chasm.rs` |
+| Shared rules made public for the new crate: task order, rate limits, circuit breaker, growth limits | `crates/tokeira-runtime` |
+
+The crate is always built. The prototype's cargo feature and its environment variables go, and so does the prototype
+itself. `tokeira-engine` depends on the new crate, so the crate joins those that a release publishes. No third-party
+dependency is added; `rustix`, which `tokeira-storage` already uses, gets one more feature, `time`. `tokeira-fastpath`
+holds no SQL, and `tokeira-storage` knows nothing about workflows on the fast path beyond rows and bytes.
+
+### The mark in a run key (`tokeira-types`)
+
+A run key is a UUID that `dsql_spread_uuid` derives, and its version digit is always 8. A run on the fast path gets the
+digit 15 instead. No run key of the normal engine has it.
+
+```rust
+impl RunKey {
+    /// The key of the same run on the fast path.
+    pub fn on_fast_path(self) -> Self;
+    /// Whether the run is on the fast path. Holds for a run that isn't loaded, that is
+    /// gone, or that belongs to a server that doesn't serve the fast path.
+    pub fn is_on_fast_path(self) -> bool;
+}
+```
+
+The router marks the key of a start when the namespace is a fast-path one, and the fast path marks every key it derives
+itself: children, next runs, targets of signals and cancels. That includes the keys that `tokeira-runtime`'s builders of
+next runs return (`successor.rs`, `workflow_task.rs`). The prototype asks its memory instead (`owns_run` in `route.rs`).
+That gives a wrong answer for a run that isn't loaded, and then a worker's result would be looked for on the normal
+engine and lost.
+
+### Opting in (`tokeira-edge`, `tokeira-storage`)
+
+- `RegisterNamespace` reads `data["tokeira.fast_path"]`. `true` sets `StoredNamespace::fast_path`, in the write that
+  registers the namespace. Any other value is refused.
+- `UpdateNamespace` compares the key with the stored data before it merges.
+- The flag is a new field of the namespace's record, separate from the data. An older release accepts any key in the
+  data, so the key alone doesn't prove that the fast path was chosen. A namespace with the key and without the flag
+  stays on the normal engine, and the server says so once at start.
+- The record of a fast-path namespace has version 3. All others keep version 2. A release without the fast path fails to
+  read version 3 and so doesn't start on such a store. That is wanted: it would otherwise run the namespace's workflows
+  on the normal engine, beside those on the fast path.
+- The server learns at start whether it needs the fast path from the listing of namespaces that it reads anyway. Without
+  a flagged namespace it reads none of the new tables and starts no task.
+- Under a controller, registration with the key is refused. Calls for a flagged namespace that is already there are
+  refused too.
+
+### Serving state (`tokeira-fastpath/src/serving.rs`)
+
+```rust
+pub enum Serving {
+    /// No fast-path namespace so far.
+    Closed,
+    /// Taking over and reading the tails. Calls wait, at most 5 seconds.
+    Opening,
+    Serving,
+    /// Ended for good in this process, with the reason that calls and the log output give.
+    Stopped(StopReason),
+}
+
+pub enum StopReason { Replaced { log: u8, by: Uuid }, UnknownFormat { … }, Diverged { … }, ShuttingDown }
+```
+
+`FastPath::open` is called at start and by the first registration. A failed attempt to open, such as DSQL not answering,
+is repeated with growing pauses and leaves the state at `Opening`.
+
+### The claim's remaining time (`tokeira-engine/src/node_claim.rs`)
+
+```rust
+/// Until when nobody else can hold the store.
+pub struct ConfirmedClaim { /* an atomic instant */ }
+
+impl ConfirmedClaim {
+    /// Called when a renewal succeeds, with the moment before it was sent.
+    fn confirmed(&self, sent_at: BootInstant, lease: Duration);
+    pub fn holds(&self) -> bool;
+}
+```
+
+- The claim's end is measured on DSQL's clock from a moment after `sent_at`. So nobody else can take the store before
+  `sent_at + lease`. The margin is a tenth of the lease, for clocks that run at different speeds.
+- The clock counts the time a machine sleeps (`CLOCK_BOOTTIME` on Linux). The usual monotonic clock stands still while a
+  machine sleeps, and such a server would wake up believing that its claim still holds. `rustix` reads it. If the host
+  of a virtual machine stops it without its kernel noticing, no clock inside shows that. Appends stay safe even then,
+  because DSQL checks the owner. An answer from memory in the first moment after such a stop could be old.
+- Every answer that rests on memory alone is formed first and then checked with `holds()`, right before it leaves. If
+  the claim has run out, the answer is dropped and the call gets `UNAVAILABLE`. An answer to a change needs no check,
+  because its append proved the ownership.
+- A task that reaches a worker without an append, such as a query or a speculative workflow task, passes the same check.
+- With today's claim of 60 seconds, answers from memory end 54 seconds after the last renewal that worked. With a claim
+  of 6 seconds they end after 5.4.
+
+On shutdown the fast path refuses new calls first, waits for the append in flight, and stops. Only then does the server
+give up its claim.
+
+### The store (`tokeira-storage/src/fast_path.rs`)
+
+```rust
+#[async_trait]
+pub trait FastPathStore: Send + Sync + Debug {
+    /// The rows of all logs. Empty for a store that has none yet.
+    async fn logs(&self) -> Result<Vec<LogRow>>;
+    /// Make `owner` the owner of `log`. The previous owner can begin no append after this.
+    async fn take_over(&self, log: u8, owner: Uuid) -> Result<LogRow>;
+    /// Write the claim segment after the newest one, if the log still names `owner`.
+    async fn claim(&self, log: u8, owner: Uuid, claim: &[u8]) -> Result<u64, AppendError>;
+    /// The next segments from `from` on, as many as fit into `bytes`, at least one.
+    async fn segments(&self, log: u8, from: u64, bytes: usize) -> Result<Vec<Segment>>;
+    async fn append(&self, append: Append<'_>) -> Result<(), AppendError>;
+
+    /// What the last run of each workflow ID was, in the order asked.
+    async fn last_runs(&self, ids: &[IdHash]) -> Result<Vec<Option<LastRunRow>>>;
+    async fn run(&self, run: RunKey) -> Result<Option<StoredRunRow>>;
+    async fn active_runs(&self, log: u8, after: Option<ActiveCursor>, limit: usize) -> Result<Vec<StoredRunRow>>;
+    async fn runs_to_delete(&self, log: u8, until: OffsetDateTime, limit: usize) -> Result<Vec<FinishedRow>>;
+    async fn runs_of(&self, namespace: NamespaceId, limit: usize) -> Result<Vec<FinishedRow>>;
+    async fn next_deletion(&self) -> Result<Option<OffsetDateTime>>;
+}
+
+/// Everything one append makes durable, or none of it.
+pub struct Append<'a> {
+    pub log: u8,
+    pub owner: Uuid,
+    pub first: u64,
+    pub segments: &'a [Segment],
+    pub stored: &'a [StoreRun],
+    pub parts: &'a [RunPart],
+    pub deleted: &'a [DeleteRun],
+    /// Delete the segments below this number, at most 1,000, and record what the log now starts with.
+    pub trim: Option<Trim>,
+}
+
+pub enum AppendError {
+    /// The log names another owner.
+    NotOwner,
+    /// The segment number is written already, perhaps by an earlier attempt of this server.
+    Taken,
+    /// A stored run, a part or a last-run row that was taken for new exists already.
+    RowExists,
+    /// DSQL won't take these bytes, whoever sends them and whenever.
+    Refused(String),
+    /// It may or may not have become durable.
+    Unknown(String),
+}
+```
+
+There are two implementations, on DSQL and in memory. A server with its store in memory uses the second one with the
+same writer, keeper and loader. The tests use it too.
+
+On DSQL an append is one statement. It has as many parts as there is something to do. With nothing but changes it has
+two:
+
+```sql
+WITH own AS (SELECT 1 FROM fast_path_log WHERE log = $1 AND owner = $2)
+INSERT INTO fast_path_segment (log, segment, begins, body)
+SELECT $1, s.segment, s.begins, s.body
+FROM (VALUES ($3::bigint, $4::smallint, $5::bytea)) AS s(segment, begins, body)
+WHERE EXISTS (SELECT 1 FROM own)
+```
+
+Stored runs, last-run rows, deletions, the trimmed range and the log row's update are further parts of the `WITH`. A
+statement that inserted no segment, although none was in the way, means `NotOwner`. How the parts are written decides
+how long an append takes, because DSQL otherwise fetches each row by itself. These rules come from measurements on DSQL,
+and a test keeps them:
+
+- **New rows are plain inserts.** The writer knows whether a workflow ID has a row already, so it never uses `ON
+  CONFLICT`, which takes about 0.4 ms for each row.
+- **Rows are updated and deleted by an array of keys, and the owner check is inside the array.** `run_key = ANY((SELECT
+  $6::uuid[] FROM own))` finds nothing for a server that isn't the owner. 55 rows take 3 to 4 ms together. With a
+  separate `EXISTS (SELECT 1 FROM own)`, or with `RETURNING`, a delete takes 14 to 16 ms.
+- **Segments are trimmed by range**, `segment < (SELECT $7::bigint FROM own)`. 100 small ones take 4 ms.
+- **Look-ups go by an array of keys too.** 100 workflow IDs take 1.3 ms.
+- **An append touches at most 2,500 rows**, those it deletes included. DSQL allows 3,000 in a transaction, and a refusal
+  would come back each time.
+- **An append names each row once.** PostgreSQL applies only one change if two parts of a statement touch the same row.
+  So the writer merges what an append has for one run or one workflow ID: a deletion beats a copy, and of a chain only
+  the newest run writes the last-run row.
+- **A unique violation is told apart by its constraint.** On the segments' key it means `Taken`, on any other
+  `RowExists`.
+
+55 stored runs add about 2 ms to the statement if their workflow IDs are new. They add about 9 ms if every ID was used
+before and every run had been stored while it ran. Both are without what sending and committing the bytes adds. The
+store in memory fails on an update or deletion that finds no row, and on an insert that finds one. On DSQL the first
+would go unnoticed, so the property tests are where a wrong guess of the writer shows.
+
+Connections come from the server's one pool: appends as `DbClass::Commit`, lookups as `Read`, everything else as
+`Maintenance`.
+
+### Records of the log (`tokeira-fastpath/src/record.rs`)
+
+A log is a sequence of frames, each a length and a record. A frame may run on into the next segment and into the next
+append. Each segment's row says how its body begins: with a new frame, with the rest of the frame before, or as a claim.
+A reader never has to guess from the bytes, which a workflow's payload could imitate.
+
+| Record | Holds | New |
+|---|---|---|
+| `Claim` | Owner, format version, number of logs | Extended |
+| `Change` | The run, its new version, and what each of its nodes became, as the part it shares with the node before and the new bytes | |
+| `Create` | The same for a run's first change, and whether its workflow ID had a last-run row | Extended |
+| `CloseAndStart` | A `Change` that closes a run and the `Create` of the next one | Yes |
+| `StoredPart` | The run, a version, and which parts of its copy this append carries | Yes |
+| `Stored` | The run, the version of the copy, the table it is in, its number of parts, whether its last-run row was written, and whether its visibility record is still owed | Yes |
+| `Whole` | A run's whole state, in place of a row that DSQL refused | Yes |
+| `Deleted` | The run's key only, so that the log keeps nothing of the workflow | Changed |
+
+`Stored` is what lets a start skip work. It tells from the log alone that a run has a copy and how new that is, without
+a look into the tables.
+
+A record names its execution. That is a workflow run or a run's callback deliveries, which are an execution of their own
+(`callback.rs`). Both are stored, loaded and deleted alike, and "run" below means either.
+
+### The writer (`tokeira-fastpath/src/writer.rs`)
+
+The writer keeps the prototype's rules: one append in flight for each log, changes applied in log order, nobody answered
+before. It gains the following.
+
+- **Changes over 8 MiB.** A frame that doesn't fit goes on in the next append. Until its last byte is durable nothing of
+  it is applied, and nothing else goes into that log. If the server dies in between, the next owner's claim follows the
+  cut frame. A reader that meets a segment marked as a claim, or as a new frame, drops the frame that it cuts off. The
+  growth limits allow a change of about 12 MiB, so this takes two appends.
+- **Failures.** After `Unknown` or `Taken` the writer reads the log from the append's first number. The same bytes there
+  mean that it is durable. Other bytes mean that the server was replaced. If there is nothing, it sends the append
+  again, after 50 ms and then twice as long each time, up to 5 seconds. Each attempt is logged with the error and
+  counted.
+- **Answers during a failure.** When a failure has lasted 5 seconds, new changes are answered `UNAVAILABLE` at once, and
+  so are those that wait but aren't part of the append in doubt. Those in it wait for the outcome or for their caller's
+  deadline. The first append that works ends this.
+- **Content that DSQL refuses.** After `Refused` the writer sends the append without its copies. If that is refused too,
+  it sends the changes one by one. The one that is refused again gets an error and nothing of it is applied. All columns
+  are numbers, times, UUIDs and bytes, so no text of a workflow can cause this. It is the safety net for a limit that
+  nobody has thought of.
+- **A row that exists already.** After `RowExists` the writer sends the append again without its copies, so changes
+  don't wait. The keeper reports the error, looks the rows up by their keys, and stores those runs again as updates.
+- **Being replaced.** `NotOwner`, or other bytes under this server's number, stops all four writers.
+
+### Runs in memory (`tokeira-fastpath/src/residents.rs`)
+
+One table for each log holds what is known about each run that memory knows.
+
+```rust
+struct Resident {
+    key: ExecutionKey,
+    version: u64,
+    /// Where the oldest append begins that the log still needs for this run: its oldest
+    /// change that no copy covers, or its `Stored` record while visibility is owed.
+    needed_from: Option<u64>,
+    /// The bytes of its changes that no copy covers.
+    uncovered: u32,
+    /// The copy in the store: version, table, parts.
+    copy: Option<Copy>,
+    stage: Stage,
+    bytes: u32,
+    pins: u32,
+}
+
+enum Stage {
+    Running,
+    /// Finished, and something is still owed.
+    Owing,
+    /// Finished and owing nothing.
+    Settled { delete_at: OffsetDateTime },
+    /// Created before the tail and changed in it, copy not loaded yet. Holds the raw changes.
+    Cut { changes: Vec<Bytes> },
+    /// Its copy can't be read. Holds the reason.
+    Aside(Arc<str>),
+}
+```
+
+- **Dropping.** A run may leave memory when it is `Settled`, the log needs nothing of it, its copy is in the table of
+  finished runs, and nobody has it pinned. Dropping also clears it from the CHASM engine's timers and from the run
+  index. The least recently used go first, when the cache of settled runs passes its bound.
+- **Owing.** A finished run that owes something stays in memory, and counts with the running workflows towards their
+  share. So a visibility store that falls behind leads to refused starts and not to full memory.
+- **Looking up.** Every read of a run goes through one place. If the run isn't there, that place reads the store, once
+  for all who ask at the same time, and keeps the run pinned while they use it.
+- **Unknown isn't absent.** If memory doesn't know a workflow ID, the answer is "unknown" until the store has been
+  asked. The start's lock on the workflow ID is held from the lookup until the new run is durable. Nobody else can own
+  the logs meanwhile, so what the start decided by is still true then. The prototype shares 4,096 locks among all runs.
+  That becomes 65,536, because at high rates some 1,800 are held at any moment and lookups hold theirs longer.
+- **Lookups travel together.** Each log has at most one lookup of workflow IDs in flight. IDs that arrive meanwhile go
+  with the next one, up to 500 at a time. At 3,000 starts a second that is a handful of IDs in about a millisecond.
+
+A run that is loaded forgets what v1.32.0 also keeps only in memory, such as a speculative workflow task. Its timers are
+set and its waiting tasks are handed to matching again. This is what the prototype does after a replay (`reset_volatile`
+in `workflow.rs`).
+
+### The keeper (`tokeira-fastpath/src/keeper.rs`)
+
+One keeper for each log decides what to store and what to trim. It has no clock. It works while an append would leave
+the tail over its bound, and when the deletion pass asks it to. Memory holds for each run where its oldest change is
+that no copy covers, and how many bytes such changes take.
+
+1. It takes the run with the lowest `needed_from`.
+2. It copies the run as of its last durable change, version *v*, and gives the writer the row together with a `Stored`
+   record that names *v*. It takes no lock, so the run goes on meanwhile. Changes after *v* stay needed. If the run is
+   deleted before the append is put together, the writer leaves the copy out.
+3. It repeats that until the copies of this append cover one and a quarter times as many bytes of changes as the append
+   adds, or until the tail is back within its bound.
+
+Every append also trims what has become free since the one before: all segments below the lowest `needed_from`, at most
+1,000 of them, with an update of the log row. That number is always where an append begins, so the tail never starts in
+the middle of a frame.
+
+**How much at once.** The keeper counts what its copies cover, not what they free. A single run can hold the start of
+the tail for a moment. If the keeper went on until something is freed, it would store everything behind that run, down
+to young workflows that must be stored again soon. The tail stays at its bound and isn't emptied further. So a workflow
+has the longest possible time to finish before it is stored, and the work is spread evenly. While a tail is over its
+bound, an append carries at least 16 runs or 64 KiB of them, even if its own changes are few. If traffic stops, the
+keeper sends its own appends until the tail is within its bound. Then it is quiet.
+
+**The brake.** Two kinds of work can outrun this. One is many running workflows with a large state that each change
+about once in every turn of the tail, because then each small change needs a whole copy. The other is appends of nearly
+8 MiB, which leave no room for copies. Refusing starts doesn't help there, because the load comes from workflows that
+run already. So once a tail is over one and a half times its bound, an append takes no more bytes of changes than its
+copies cover, and leaves room for them. A change over 8 MiB is taken only while the tail is under one and a quarter
+times its bound. Changes keep their order: none overtakes one that waits for room, and the keeper brings the tail down
+with appends of its own until that one fits. So changes wait longer, but nothing fails, none waits for ever, and the
+tail stays under twice its bound.
+
+**What storing costs at high rates.** At 3,000 workflows a second on one log, a tail of 32 MiB is replaced about every
+two seconds. A workflow that is done by then is stored once, as a new row. One that lives longer is stored again after
+each wait that outlasts a turn of the tail, and its older copy is replaced. The time of an append, calculated from
+single statements and from the prototype's append times:
+
+| Work on one log | An append takes |
+|---|---|
+| 3,000 a second, without storing | 12 ms |
+| 3,000 a second, short workflows with new IDs | about 17 ms |
+| The same, every ID used before | about 26 ms |
+| 1,500 a second, each outlives one turn of the tail | about 18 ms |
+| 2,000 a second, each outlives one turn of the tail | about 29 ms |
+
+Beyond the last row the time climbs steeply, the tail grows and starts are refused. So workflows that last longer than a
+few seconds reach about 6,000 a second on four logs with ease, and 8,000 at the most. A change of a run with 100 KiB of
+state that needs a copy each time is possible about 700 times a second on one log. The test on DSQL measures the full
+append with its commit.
+
+**Large runs.** A run over 960 KiB is stored in parts, over several appends. The row holds the run's state and the list
+of its parts. The parts hold its history in order, each as much as fits. History only grows, so a full part never
+changes, and a new copy writes only the last part and what came after it. Otherwise a running workflow of 50 MiB would
+be written whole at each turn of the tail. The final `Stored` record makes the parts count, and parts that the new list
+doesn't name are deleted after that. If the server dies before the final record, the `StoredPart` records tell the next
+owner which parts to delete. An append that is already close to 8 MiB or to 2,500 rows carries no stored runs.
+
+**A finished run whose visibility record isn't written yet** is stored in the table of finished runs all the same,
+because the record is nearly always written within a second or two. The run's `Stored` record says that it is owed. That
+record is all that the log still needs of the run. When the tail's start reaches it and the visibility record is still
+missing, the keeper writes the `Stored` record anew at the end of the log. So a slow visibility store never holds the
+log back and causes no second copy. The run stays in memory until its visibility record is written.
+
+In a long outage of the visibility store such records would fill the tail, because memory allows more of them than the
+tail does on a large machine. So they get at most a quarter of the tail's bound, together with the `Deleted` records
+that wait for the same reason. Beyond that, a run whose `Stored` record the tail's start reaches moves to the table of
+active runs, like one that owes something else.
+
+**A finished run that owes something else**, to its parent, to a child or to a callback, is stored with that fact in the
+table of active runs. Once the debt is paid, the keeper moves the copy with one of the next appends, or in the next
+deletion pass if there is none. The run stays in memory until then. After a restart the run is found among the active
+ones, pays or sees that it has paid, and is moved in the same way. So each finished run ends up where the end of its
+retention finds it.
+
+**If DSQL refuses the rows of one run**, the keeper reports it and puts the run's whole state at the end of the log, as
+a `Whole` record. That record covers all changes before it, so one run can't hold the tail for ever. The keeper tries to
+store the run again when that record has become the oldest. If a copy fails for any other reason, the whole append has
+failed, and is repeated like any other.
+
+### Loading in the background (`tokeira-fastpath/src/loader.rs`)
+
+After the server serves, the loader takes the cut runs first, with those whose `Stored` record says that visibility is
+owed, then the table of active runs in pages of 100 runs or 8 MiB, for each log one page at a time. The table's index is
+ordered by `due_at`, the earliest moment at which the run needs something. For a finished run that owes something that
+is the epoch. For a run with a waiting task it is the time at which the task was added, and otherwise its earliest
+timer. So the runs that need a worker or whose timer is overdue come first, and tasks get back into their queues in the
+order in which they were added. A run that a call has loaded meanwhile is skipped.
+
+Overdue deadlines are carried out side by side, up to 32 at once, through the CHASM engine's timer sweeper. Each is a
+change, so many of them share an append.
+
+**When memory is smaller than before.** The bound on running workflows is half the memory. A server that comes back with
+much less stops loading ahead when three quarters of its memory is used, and says how much memory the running workflows
+need. From then on it loads a run when a call names it or when it falls due: for each log it keeps the earliest `due_at`
+among the runs that aren't loaded, and one timer for it. The last quarter of the memory is for those. If that fills up
+as well, a call for a further one is answered `UNAVAILABLE`, and timers wait, until runs finish and leave.
+
+### Starts, and what a start decides by
+
+A start resolves its workflow ID in this order: runs in memory, then the last-run row. The last-run row holds what
+v1.32.0 compares: run ID, status, the first run of the chain, and the request IDs by which a repeated start is
+recognised, which are those of the start, of the starts that joined the run and of its updates (`AttachRequestID`,
+`mutable_state_impl.go @ v1.32.0`). In two cases the row isn't enough, and the start reads the run as well: the run was
+cut by the tail and isn't loaded yet, or its request IDs take more than 64 KiB, which the row then says instead of
+holding them. The decision itself is the prototype's `resolve`, which follows `startworkflow/api.go @ v1.32.0`.
+
+`SignalWithStartWorkflowExecution` uses the same resolution. A running workflow gets the signal as a change. Otherwise
+the kernel's `SignalWithStart` command writes start and signal as one `Create`. A repeated signal is recognised in the
+state of the running workflow. Once that workflow has finished, v1.32.0 lets the reuse policy alone decide, so the
+last-run row holds no signal's ID (`signal_with_start_workflow.go:33-130 @ v1.32.0`).
+
+Only when a client's call is about to create a run does it ask `StartLimit::admit`, as in `runtime/lifecycle.rs`. A
+signal-with-start that signals a running workflow doesn't ask, and children and next runs never do.
+
+### A chain's close and next run (`tokeira-runtime`, `tokeira-storage`)
+
+The prototype starts the next run after the close is durable. That dates it too late, and a crash can part the two. The
+CHASM engine gets one method that updates an execution and creates another:
+
+```rust
+impl ChasmEngine {
+    /// Commit `close` on one execution and create `next` in the same durable step.
+    pub async fn update_and_start(&self, close: Update<'_>, next: NewExecution<'_>) -> Result<…>;
+}
+
+#[async_trait]
+pub trait ChasmNodeRepository {
+    /// Default: unsupported. The fast path's store writes one `CloseAndStart` record.
+    async fn persist_continuation(&self, close: …, next: …) -> Result<…>;
+}
+```
+
+Both runs share a workflow ID, so they share a log. Every close goes through `FastPath::transition`, a worker's
+completion and a timer's timeout alike, and that is where the next run is planned (`successor.rs`). The next run's times
+are those of the close, as in v1.32.0. If the next run turns out too large for the growth limits, the close is refused
+as v1.32.0 refuses it.
+
+### Refusals
+
+**Calls.** The router holds the table of the Contract Policy as code: for each method of the runtime interface, served
+or refused, with the feature's name. Refused fields are checked in the same place: a versioning override, the policies
+that terminate a running workflow for its ID, and a worker's deployment options on a poll or a completion. A match over
+all methods without a default arm keeps the table complete, so that a method added later doesn't compile until somebody
+decides.
+
+The message is always: `<feature> isn't available in namespace "<name>", which runs on Tokeira's fast path`.
+
+**Commands.** `refuse_completion` runs before any command is applied. A refused command goes the way that a command with
+bad attributes goes in v1.32.0: the workflow task fails with the cause `WORKFLOW_TASK_FAILED_CAUSE_FEATURE_DISABLED`,
+the failure is recorded, updates sent with the task are aborted, the task is scheduled again, and the worker is answered
+`INVALID_ARGUMENT` (`respondworkflowtaskcompleted/api.go:487-515,776-779 @ v1.32.0`). The prototype's `fail_completion`
+does this for other causes already. The kernel takes the cause by its number.
+
+### Growth limits
+
+`transition` applies `run_growth_limits()` of `tokeira-runtime` before a change is handed over: history size, event
+count and state size with their terminations, and the size of one change's history with its error. The change that
+terminates a run is always let through. The log takes it whatever its size.
+
+### Matching (`tokeira-fastpath/src/matching.rs`)
+
+Matching stays in memory and stays the fast path's own, because its tasks are never rows. Three rules are the normal
+engine's, used from `tokeira-runtime`:
+
+- **Order.** `effective_priority` and the ordered ready queue behind it: five levels, first in first out within a level.
+- **Rate limits.** `DispatchRateLimits`, with the limits of `UpdateTaskQueueConfig` before those of the worker. The
+  settings come from the server's cache of them, which the update call fills. The fast path never reads them itself.
+- **Circuit breaker.** `circuit_breaker.rs`, for each destination of Nexus calls and callbacks.
+
+`DescribeTaskQueue` reads the backlog, its age, the add and dispatch rates and the limits from the same structures.
+
+### Overload
+
+The fast path has a `StartLimit` of its own, with the same rule and the same error as the normal engine's. So trouble on
+one path doesn't refuse starts on the other. It is fed with the fast path's appends, their waits for a connection and
+their failures, and with one measurement that the normal engine doesn't have: the time from the arrival of a request to
+the moment its change is handed to the writer. Appends alone don't show overload here. At 13,000 workflows a second,
+past what the prototype's machine could do, an append took 12.6 ms and a change was durable after 22.5, while a workflow
+took 3.6 seconds. The new measurement gets the limits of the wait for a connection: it counts as overload when it is
+more than twice what is usual for this server, where that limit is at least 300 and at most 400 ms.
+
+In addition the fast path refuses a client's start, with the same error, while one of these is true:
+
+- running workflows, loaded or not, and finished ones that still owe something take more than their share of memory;
+- a tail is over one and a half times its bound.
+
+Both are checked in memory at each start. Nothing else is refused for load.
+
+**Counting runs that aren't loaded.** The log row holds the number and the bytes of the running workflows as of the last
+trimmed segment. The tail holds what changed since. A `Create` adds a run, a close takes it away, and each change says
+how long its nodes were and are. So the count is right before a single run has been loaded. Memory keeps the difference
+that each segment of the tail makes, so that a trim can write the count that belongs to the new start of the tail.
+
+### Deletion (`tokeira-fastpath/src/deletion.rs`)
+
+**On request.** A finished run is deleted with one `Deleted` record, and the same append deletes its rows: the copy and
+its parts, its callback deliveries, and the last-run row if it still names this run. The call is answered when that is
+durable. A running workflow is first terminated, with v1.32.0's reason and identity (`deleteworkflow/api.go @ v1.32.0`).
+The same change marks it for deletion, and the call is answered then. It is deleted once it has reported to its parent
+and applied its parent-close policy. A finished run that hasn't done so yet is marked in the same way. v1.32.0 waits for
+the same two things and not for callbacks (`transfer_queue_task_executor_base.go @ v1.32.0`). A crash in between loses
+nothing, because the mark is in the run.
+
+**At the end of retention.** The time to delete a run is computed when it closes, from the retention that its namespace
+has at that moment, as v1.32.0 does (`task_generator.go:339-355 @ v1.32.0`). The fast path keeps one time in memory:
+when the next deletion is due. It sets a timer for it and reads it from the store after a start and after each pass.
+
+**The pass.** One pass does two things:
+
+1. It deletes the runs whose retention has ended, up to 200 or 2,500 rows at a time, parts included: those in memory,
+   and those found by the index on that time.
+2. It has the keeper store and trim until nothing of a deleted run is left in the logs, whether it was deleted now or on
+   request.
+
+A pass runs 50 minutes after the first thing that needs one, and at least 50 minutes after the pass before. So a run is
+deleted at most 50 minutes and the length of one pass after its retention, and an otherwise idle server makes at most
+one pass in 50 minutes. A busy log is trimmed long before that.
+
+**Visibility.** The visibility writer removes a deleted run's record with its attributes, and takes it off the counters.
+That is a new method of the visibility store, and its transactions get an optional check of the logs' owner. Two rules
+keep a late image from bringing the record back:
+
+- Each write of the fast path to the visibility tables checks in its own transaction that the logs still name this
+  server. So a server that was replaced starts no such write.
+- A write that a replaced server had already started may still be under way. So the record of a run that was deleted on
+  request is first marked as deleted and then removed. The mark is a write to the same row, and DSQL then refuses the
+  older transaction, also when the row has been removed since. The visibility store can write such a mark already
+  (`apply_deletion`). A run whose retention has ended closed at least an hour ago, and a DSQL transaction lasts 5
+  minutes at most. So once this server has owned the logs for 5 minutes, such a record is removed in one step. Before
+  that it takes both steps too, because a removal that finds no row would conflict with nothing.
+
+Until the record is removed, the `Deleted` record stays in the log, and a restart removes it again. If the visibility
+store fails for long, the keeper writes the `Deleted` record anew at the end of the log, so that it holds no segment
+back. Such records share the quarter of the tail's bound with the finished runs that wait for their visibility record
+(see The keeper). While that quarter is full, no further run is deleted: a pass stops, and a deletion on request or of a
+namespace only marks its runs. They are deleted once the visibility store works again. A marked run counts as one that
+owes something, so it is found again after a restart.
+
+**A namespace.** The fast path implements `NamespaceDeletionApi` for its namespaces. It deletes runs in memory and runs
+found by the index on the namespace, as many at a time as a pass does, and lets other work in between. Running workflows
+are terminated first, as above. When none is left it trims the logs past them and removes the visibility records of the
+namespace. Only then is the namespace's own record removed, so a crash at any point leaves the namespace there and the
+next start goes on.
+
+### Visibility (`tokeira-fastpath/src/visibility.rs`)
+
+As in the prototype, a run is noted when it changes, and a writer writes the latest image of each noted run once a
+second while there are any. It is bounded to 8 connections at a time.
+
+This writer sets how many workflows a second the fast path can take for long. In the prototype one connection wrote 28
+records in about 64 ms, so eight write about 3,000 a second in all, while the logs take 12,000. Its batch
+(`dsql_batch.rs` in `tokeira-projection`) already shares a transaction among many records and reads by arrays of keys.
+But every row it writes goes through `ON CONFLICT`, which DSQL works off row by row. So it gets the rules of the append:
+it inserts plainly what its read didn't find, and updates the rest by arrays. If another transaction writes one of those
+rows meanwhile, DSQL refuses one of the two, and the batch is repeated. What that gains is measured with the other
+statements on DSQL. If workflows still finish faster than their records are written, the finished runs that wait for
+theirs fill the running workflows' share of memory, and starts are refused.
+
+New here besides:
+
+- The `Stored` record of a finished run says whether its visibility record still has to be written (see The keeper).
+- After a start, the runs of the tails are noted once more, because the log doesn't say which records were written. They
+  come after runs that change now, so lists stay current. A record that is already there costs a read.
+- A record is written only while the log row still names this server, in the same transaction (see Deletion).
+
+### Metrics and log output
+
+| Metric | Labels |
+|---|---|
+| `tokeira_fastpath_tail_bytes`, `_tail_segments`, `_tail_bound_bytes`, `_tail_bound_segments` | `log` |
+| `tokeira_fastpath_append_seconds`, `_append_connection_wait_seconds`, `_append_changes`, `_append_bytes` | `log` |
+| `tokeira_fastpath_append_failures_total` | `log`, `kind` |
+| `tokeira_fastpath_hand_over_seconds`, from a request's arrival to the writer | |
+| `tokeira_fastpath_running_workflows`, `_running_bytes`, `_running_bound_bytes`, `_unloaded_workflows` | |
+| `tokeira_fastpath_finished_bytes`, `_finished_bound_bytes` | |
+| `tokeira_fastpath_stored_runs_total`, `_dropped_runs_total`, `_loaded_runs_total`, `_deleted_runs_total`, `_runs_set_aside` | |
+| `tokeira_fastpath_start_seconds` | `phase` |
+| `tokeira_fastpath_visibility_*` | As in the prototype |
+
+Workflows started and finished are counted with the counters of the normal engine and their labels. When the fast path
+stops, one line at level error gives the reason of `StopReason` and what to do about it.
+
+## Data Models
+
+### Tables
+
+All are new, so an older release ignores them. There is one migration file for each statement, from V156 on.
+
+```sql
+CREATE TABLE fast_path_log (
+    log             SMALLINT PRIMARY KEY,
+    logs            SMALLINT NOT NULL,   -- how many logs the store has
+    format          SMALLINT NOT NULL,   -- the newest version any row or record has
+    owner           UUID     NOT NULL,
+    first_segment   BIGINT   NOT NULL,   -- where the tail begins
+    running         BIGINT   NOT NULL,   -- running workflows as of the segment before it
+    running_bytes   BIGINT   NOT NULL
+);
+
+CREATE TABLE fast_path_segment (
+    log      SMALLINT NOT NULL,
+    segment  BIGINT   NOT NULL,
+    begins   SMALLINT NOT NULL,          -- a new frame, the rest of one, or a claim
+    body     BYTEA    NOT NULL,          -- up to 960 KiB
+    PRIMARY KEY (log, segment)
+);
+
+CREATE TABLE fast_path_active_run (      -- running, or finished and owing something
+    run_key       UUID        PRIMARY KEY,
+    log           SMALLINT    NOT NULL,
+    namespace_id  UUID        NOT NULL,
+    due_at        TIMESTAMPTZ NOT NULL,  -- when it next needs something: the epoch if it owes,
+                                         -- when its oldest waiting task was added, or its
+                                         -- earliest timer; the year 9999 if there is nothing
+    version       BIGINT      NOT NULL,
+    parts         SMALLINT    NOT NULL,
+    body          BYTEA       NOT NULL
+);
+-- index (log, due_at, run_key); index (namespace_id, run_key)
+
+CREATE TABLE fast_path_finished_run (    -- finished and owing nothing
+    run_key       UUID        PRIMARY KEY,
+    log           SMALLINT    NOT NULL,
+    namespace_id  UUID        NOT NULL,
+    delete_at     TIMESTAMPTZ NOT NULL,
+    version       BIGINT      NOT NULL,
+    parts         SMALLINT    NOT NULL,
+    body          BYTEA       NOT NULL
+);
+-- index (log, delete_at, run_key); index (namespace_id, run_key)
+
+CREATE TABLE fast_path_run_part (        -- a copy over 960 KiB: its history, in order
+    run_key  UUID     NOT NULL,
+    part     SMALLINT NOT NULL,
+    version  BIGINT   NOT NULL,          -- of the copy that wrote it
+    body     BYTEA    NOT NULL,
+    PRIMARY KEY (run_key, part, version)
+);
+
+CREATE TABLE fast_path_last_run (
+    id_hash  UUID     PRIMARY KEY,       -- of namespace, archetype and workflow ID
+    run_key  UUID     NOT NULL,
+    body     BYTEA    NOT NULL
+);
+```
+
+Why two tables for runs: a restart must find the active ones without reading past the finished ones, and a deletion pass
+must find the finished ones without reading the active ones. In one table each index would grow with both.
+
+Why a last-run table: finding the newest of a workflow ID's runs by an index reads a whole page of them, however many
+are asked for. A row of its own costs a point read.
+
+`fast_path_last_run.body` repeats the workflow ID in full. A start compares it, so two IDs with one hash would be
+noticed.
+
+### A stored run
+
+```rust
+struct StoredRun {
+    key: ExecutionKey,
+    archetype: u32,
+    version: u64,
+    /// Every node with its metadata, which carries the tasks that still wait. The history of
+    /// a run in parts isn't here.
+    nodes: Vec<StoredNode>,
+    /// The parts that hold its history, each with the version that wrote it. Empty for a
+    /// run that fits into its row.
+    parts: Vec<PartRef>,
+
+    delete_at: Option<OffsetDateTime>,
+}
+```
+
+It is written as one format byte and the bytes of the nodes, not compressed. It is about 2 KB for a one-activity
+workflow. It is the same data that the log's records build up, so a run is rebuilt by one piece of code however it comes
+back.
+
+`WorkflowRun` gains two fields: `delete_at`, set by the change that closes it, and `delete_requested`, set by a deletion
+of a running workflow.
+
+### Versions
+
+The format version is one number for records, copies and last-run rows together. A server that takes over reads the four
+log rows first. If one has a higher version than the server knows, or another number of logs, it changes nothing, stops
+with `UnknownFormat`, and names the release that wrote the store. Otherwise it takes over, and its claim raises the
+version if it writes a newer one. A release reads all earlier versions.
+
+### Bounds
+
+| Bound | Value | Reason |
+|---|---|---|
+| Tail of a log, bytes | 1/256 of memory, at least 16 and at most 32 MiB | A start reads twice this for four logs in under 5 seconds. A larger tail means that fewer running workflows are stored. |
+| Page of a tail at a start | 8 MiB | 256 full segments would be 240 MiB |
+| Tail of a log, segments | 4,096 | At a low rate each change is a segment of its own |
+| Memory for running workflows and those that owe | Half of the memory, or 1 GiB where it can't be read | About 280,000 small waiting workflows on 4 GiB |
+| Settled runs kept in memory once stored | 1/32 of the memory, at least 16 MiB | They are a cache only |
+| Append | 8 MiB in segments of 960 KiB | DSQL's limits are 10 MiB and 1 MiB |
+| Stored runs in one append | 16 or 64 KiB, or as many as cover one and a quarter times what it adds | Stays small and keeps pace |
+| Records in a tail that wait for the visibility store | A quarter of the tail's bound | A long outage of it must not fill the tail |
+| Tail at which changes are slowed down | One and a half times its bound | An append of 8 MiB then stays under twice the smallest bound |
+| Page of the loader | 100 runs or 8 MiB | |
+| Page of a deletion | 200 runs or 2,500 rows | DSQL's limit is 3,000 rows in a transaction |
+| Segments trimmed by one append | 1,000 | The same limit |
+| Connections of the visibility writer | 8 | Appends don't wait behind it |
+
+Finished runs that aren't stored yet are in memory too. Their changes are all in the tail, so the bound of the tail
+bounds them.
+
+**Expected cost.** A one-activity workflow at a low rate should cost 0.74 to 0.77 DPU in all, its deletion included.
+That is an estimate from the prices in the requirements. The limit is 0.8, so the test on DSQL comes early in the plan.
+
+The tail's bounds are starting values, and the measured start decides them before the release. In the prototype a start
+took 15 to 17 µs for each record on one core, DSQL's reads included. Four tails of 32 MiB, all at twice their bound,
+hold about 295,000 small records. That is 5 seconds on one core and 2.5 on two. A server with one core usually has 4 GiB
+or less, and then the bound is 16 MiB and the start takes half as long. Small segments matter less: 300 of them took 24
+ms. How fast DSQL reads tens of MiB of segments hasn't been measured yet.
+
+## Feature Interactions
+
+- **Workflow pause:** `PauseWorkflowExecution` is refused, so no run on the fast path is ever paused.
+- **Activity pause:** `PauseActivity`, `UnpauseActivity`, `ResetActivity` and `UpdateActivityOptions` are refused, and
+  v1.32.0 refuses workflow rules by default. So no activity is ever paused.
+- **Sticky queues:** A run's sticky queue is part of its state and survives storing and a restart. After a restart its
+  task is offered on the sticky queue first and goes to the normal queue when its time there runs out, as in v1.32.0. A
+  worker that has lost its cache gets the full history.
+- **Transient and speculative workflow tasks:** The attempt count of a transient task is state, so it survives. A
+  speculative task lives in memory only, as in v1.32.0. A restart forgets it and writes nothing, and the update's caller
+  tries again. A run with one is running and is never dropped from memory. Storing it leaves the speculative task out.
+- **Buffered events:** They are part of the state. A run can be stored while a workflow task is started, and has its
+  buffered events when it is loaded.
+- **Reset:** `ResetWorkflowExecution` is refused, and so is a batch that resets.
+- **Continue-as-new:** The close and the next run are one record. Both are in one log. The last-run row, when it is
+  written, names the newest run of the chain. An older run of the chain is found by its run ID until its retention ends.
+- **Closed runs:** A finished run answers describe, history, queries and polls for updates from memory or from its copy.
+  A signal, a cancel or an update gets v1.32.0's error for a closed run. A task that comes back after the close gets
+  `NOT_FOUND`, whether the run is in memory or not. A run that closes while the keeper stores it is stored again later,
+  because the close is a newer change.
+
+## Correctness Properties
+
+*A property is a statement that holds across all valid executions — the bridge between a human-readable spec and a
+machine-checkable guarantee.*
+
+In the properties, a *workload* is any sequence of starts, signals, updates, completions, timers, children, chains,
+callbacks and deletions over several namespaces. A *fault* is a stop at any point of an append, of storing, of trimming
+or of a deletion, a lost answer, or a refused append.
+
+### Property 1: The run key names the path
+
+*For any* namespace and any run, the run key is marked exactly when the namespace is on the fast path, whichever code
+derived it. The router's decision for a key is the same before, during and after loading, after the run is gone, and
+while the fast path doesn't serve.
+
+**Validates: Requirements 1.9, 10.3**
+
+### Property 2: A restart changes nothing
+
+*For any* workload and any faults with restarts between them, each run is after the restart exactly what its last
+durable change made it. Every change that was answered is there. A change that was cut off is there as a whole or not at
+all.
+
+**Validates: Requirements 5.2, 5.3, 6.2, 6.3, 6.4, 9.4**
+
+### Property 3: Trimming changes nothing
+
+*For any* workload, any choice of runs to store and any points of trimming, opening the store gives the same runs, the
+same last runs and the same count of running workflows as opening a store whose log was never trimmed. No segment is
+deleted while a run without a new enough copy has a change in it. No append names a row twice, and it finds every row
+that it updates or deletes.
+
+**Validates: Requirements 9.2, 9.3, 9.4, 10.2, 13.2**
+
+### Property 4: Only the owner writes
+
+*For any* two servers on one store and any interleaving of their steps, where either may pause for any time at any step,
+and the other may trim and delete meanwhile: once the second has taken over a log, nothing that the first sends changes
+a segment, a stored run, a last-run row or a log row, or leaves a visibility record that the second has removed. The
+first server's next append fails and stops it on every log.
+
+**Validates: Requirements 7.1, 7.2, 7.3**
+
+### Property 5: Nothing is seen before it is durable
+
+*For any* workload and any faults, each answer, task, outgoing call and visibility record rests only on changes that are
+in the store at that moment. Speculative workflow tasks are the exception.
+
+**Validates: Requirements 6.1**
+
+### Property 6: Answers end with the claim
+
+*For any* sequence of renewals, delays, failures and sleeps of the machine, no answer from memory leaves after another
+server could have taken the store. On an orderly stop, none leaves after the claim was given up.
+
+**Validates: Requirements 7.4, 7.5**
+
+### Property 7: Memory and tails stay within bounds
+
+*For any* workload whose running workflows fit, any lag of the visibility store, and with a store that works: each tail
+stays under twice its bound, whatever running workflows do and also while one run's rows are refused, no append touches
+more than 2,500 rows, the settled runs in memory stay under theirs, and a running workflow is stored at most once for
+each turn of the tail. When a bound is passed, client starts are refused, nothing else is, and starts are taken again
+once it isn't.
+
+**Validates: Requirements 8.1, 8.2, 8.7, 9.1, 9.5, 9.8, 13.2, 13.3**
+
+### Property 8: Where a run is makes no difference
+
+*For any* run and any served call that names it, the answer is the same whether the run is in memory, was dropped and
+read back, or was loaded after a restart. Calls that ask at the same time cause one read. A call for a run in memory
+causes none.
+
+**Validates: Requirements 2.1, 8.3, 8.5, 10.3**
+
+### Property 9: Starts decide by the last run
+
+*For any* sequence of starts, signal-with-starts, closes and deletions with any request IDs and policies, with drops
+from memory and restarts anywhere between them, each call has the result of a model that follows v1.32.0's rules and
+remembers everything. A signal that starts a run is in the run's first change. The start limit is asked exactly when a
+client's call is about to create a run. A call reads the store at most once to decide, and only if memory doesn't know
+the ID, but for the two cases in which it reads the last run as well.
+
+**Validates: Requirements 4.1, 4.2, 4.3, 4.4, 4.5, 8.4, 8.5, 13.1**
+
+### Property 10: A close and its next run are one
+
+*For any* chain by continue-as-new, retry or cron, and any fault at the close, both the close and the next run are
+durable or neither is. The next run's times are those that v1.32.0 gives it.
+
+**Validates: Requirements 6.5**
+
+### Property 11: Size and content harm only their own change
+
+*For any* mix of changes, some up to the largest that the growth limits allow and some that the store refuses for their
+content, every change that isn't refused becomes durable once, in order, and only the refused ones get an error.
+
+**Validates: Requirements 5.2, 5.5**
+
+### Property 12: The fast path outlives an outage
+
+*For any* pattern of failing appends, pauses between attempts grow and never exceed 5 seconds, a change that arrives
+after 5 seconds of failure is refused at once, no change is applied twice, and the first append that works restores
+service without a restart.
+
+**Validates: Requirements 5.4, 5.6, 6.4**
+
+### Property 13: A refused command fails its task only
+
+*For any* completion with a refused command among any others, the history gains the task's failure and nothing else,
+none of the commands has an effect, and a later completion without a refused command continues the run as if the first
+had never come.
+
+**Validates: Requirements 3.1, 3.2, 3.3, 3.4**
+
+### Property 14: Growth limits are the normal engine's
+
+*For any* run and any change near a limit, the fast path and the normal engine give the same error or termination.
+
+**Validates: Requirements 5.1**
+
+### Property 15: Quiet means silent
+
+*For any* state of the fast path in which no tail is over its bound, no deadline and no deletion is due and no
+visibility record is owed, any number of polls, heartbeats and any passage of time cause no operation on the store.
+
+**Validates: Requirements 9.6, 11.1, 11.2, 11.3, 11.5**
+
+### Property 16: What is deleted is gone
+
+*For any* workload with deletions of runs and namespaces, retention times and faults: a run is never deleted before its
+time, and is deleted at most an hour after it, or once the visibility store works again if that is later. A deletion
+that was answered is carried out whatever fails, and a deleted run never answers again. An hour after it no row of any
+table and no segment holds anything of it, and its workflow ID's last-run row is gone unless a newer run took it. Two
+passes are at least 50 minutes apart. A namespace's deletion ends.
+
+**Validates: Requirements 11.4, 14.1, 14.2, 14.3, 14.4, 14.5, 14.6, 14.8, 14.9**
+
+### Property 17: Tasks come in order and within limits
+
+*For any* tasks with any priorities, any pollers and any changes of the limits, tasks are handed out in the order of a
+model with five levels, and never faster than the limit allows.
+
+**Validates: Requirements 12.1, 12.2**
+
+### Property 18: Owed work is done once
+
+*For any* faults, each parent learns once that its child has finished, each parent-close policy is applied once, each
+target of a signal or cancel gets it once, and each callback is delivered at least once and recorded once.
+
+**Validates: Requirements 6.6, 8.6**
+
+### Property 19: One bad copy harms one run
+
+*For any* store in which some stored runs can't be read, the fast path serves, calls for those runs get an error that
+names them, and every other run answers as if they weren't there.
+
+**Validates: Requirements 10.6**
+
+### Property 20: Deadlines that fell due during the outage
+
+*For any* set of deadlines that passed while the server was down, each run gets the events that they would have caused
+on time, in the same order, dated when they were carried out. Changes to different runs share appends. That also holds
+when not all runs fit into memory, as long as those that are due do.
+
+**Validates: Requirements 10.4, 10.5**
+
+### Property 21: Versions
+
+*For any* version and number of logs in a store, the fast path serves it and reads all of it, or changes nothing in it.
+
+**Validates: Requirements 15.2, 15.3, 15.4**
+
+### Property 22: The mark
+
+*For any* sequence of registrations and updates with any data, a namespace is on the fast path exactly when it was
+registered with the value `true` by a release that has the fast path. No update changes that, and a refused call stores
+nothing.
+
+**Validates: Requirements 1.1, 1.2, 1.3, 1.4, 1.10**
+
+## Error Handling
+
+| Condition | Internal error | External status |
+|---|---|---|
+| `tokeira.fast_path` with another value than `true` at registration | `FastPathMark::Invalid` | `INVALID_ARGUMENT` |
+| The key added or changed by an update | `FastPathMark::Fixed` | `INVALID_ARGUMENT` |
+| Registration with the key, or a call for a fast-path namespace, under a controller | `FastPathMark::NeedsLoneServer` | `FAILED_PRECONDITION` |
+| A refused call or field | `NotOnFastPath { feature }` | `UNIMPLEMENTED` |
+| A refused command | `RefusedCommand`, recorded with the cause `FEATURE_DISABLED` | `INVALID_ARGUMENT` to the worker |
+| The logs are being opened, for more than 5 seconds | `Serving::Opening` | `UNAVAILABLE` |
+| The server was replaced, is stopping, or memory and log disagree | `StopReason` | `UNAVAILABLE` |
+| Unknown format or number of logs | `StopReason::UnknownFormat` | `FAILED_PRECONDITION` naming the release that can read it |
+| The claim has run out | `ClaimLapsed` | `UNAVAILABLE` |
+| Appends have failed for 5 seconds | `AppendsFailing` | `UNAVAILABLE` |
+| DSQL refuses one change for its content | `ChangeRefused` | `INVALID_ARGUMENT` with DSQL's message. An internal change is logged and tried again by what caused it. |
+| A growth limit | As in `run-growth-limits` | As in `run-growth-limits` |
+| Overload, memory or tail over its bound | `StartRefusedForLoad` | As in `load-driven-admission` |
+| No memory left to load a further running workflow | `NoRoomToLoad` | `UNAVAILABLE` |
+| A stored run that can't be read | `RunSetAside { run, reason }` | `DATA_LOSS` naming the run |
+| The store can't be read for a lookup | `StoreUnavailable` | `UNAVAILABLE` |
+| A run that is neither in memory nor stored | `RunNotFound` | `NOT_FOUND`, as v1.32.0 |
+
+## Testing Strategy
+
+**Property tests (required).** Properties 1 to 22 with `proptest`, at least 100 cases each. Properties 2 to 13, 15, 16
+and 18 to 21 run the real writer, keeper, loader and deletion over the store in memory. That store takes faults: lose an
+answer, fail before or after the write, refuse content, stop at a named point, and let another owner in between any two
+steps. Time is Tokio's paused clock, so an hour takes no time. Property 4 also checks each step of a statement against a
+small model of DSQL's snapshots, because a test in memory alone would make every statement atomic and hide the race. The
+start limit's new measurement is tested with the log in memory and more work than the test's one core can do
+(Requirement 13.1).
+
+**Unit tests.** The frames and copies of each version, byte for byte, as recorded files that later releases must read.
+The refusal table, one case for each call and field, with its message (Requirements 2.2, 2.3). The arithmetic of the
+bounds for machines of 1, 4, 16 and 64 GiB and for unreadable memory (Requirement 13.4). `DescribeTaskQueue`
+(Requirement 12.3). The circuit breaker's use (Requirement 12.4). The new migrations, which may only add tables and
+indexes (Requirement 15.1).
+
+**Integration tests.** Through the real gRPC edge with the store in memory:
+
+- opening on the first registration, and a server without a fast-path namespace that touches no table and starts no task
+  (Requirements 1.5, 1.6, 1.8);
+- a fleet that refuses it (Requirement 1.7);
+- every refused call and field, and the poll of a versioned worker (Requirements 2.2, 2.3, 2.4);
+- the metrics, the counters shared with the normal engine, and the line that a stop writes (Requirements 16.1, 16.2,
+  16.3, 16.4);
+- one connection pool of the same size with and without a fast-path namespace (Requirement 13.5);
+- a start on 1,000,000 finished and 10,000 running workflows, timed, with its rows counted (Requirements 10.1, 17.7);
+- the CPU that storing and trimming add, and what they add to the mean wait of a change (Requirements 9.7, 17.6);
+- a namespace on the normal engine that keeps answering while every append of the fast path fails (Requirement 5.7);
+- a deletion pass that reads no run but those that are due (Requirement 14.7).
+
+**Temporal's functional tests** with every namespace on the fast path (Requirement 17.8).
+
+**On DSQL**, a few hundred workflows at a low rate, on a cluster of its own that is deleted afterwards (Requirement
+17.9):
+
+- the statements against the real tables, each with its cost and time from `EXPLAIN (ANALYZE, VERBOSE)`, added up for a
+  one-activity workflow (Requirement 17.4). The test also reads each plan and fails if rows are fetched one by one;
+- a full append of the keeper and a full batch of visibility records, each with its commit, a few times each;
+- stops at every point with four logs, over a mixed workload (Requirement 17.1);
+- two servers on one store (Requirement 17.2);
+- ten idle minutes with a count of statements (Requirement 17.3);
+- one start with tails at their bound, filled by a few large appends (Requirement 17.7);
+- CPU and median latency beside the normal engine on one machine (Requirement 17.5).
+
+**Placement.** Properties 1 and 22 live in `tokeira-types` and `tokeira-edge`, where their code is. Property 14 lives in
+`crates/tokeira-fastpath/tests/`, where both engines can be started. The others live beside the module they test. The
+tests of the statements live in `crates/tokeira-storage` with the other DSQL tests, behind the same switch.

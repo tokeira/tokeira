@@ -451,7 +451,11 @@ impl Fixture {
         add("the next segment", 1, bound!(NEXT_SEGMENT, log, small));
         add("no next segment", 1, bound!(NEXT_SEGMENT, log, i64::MAX));
         // What an append asks that met a row which exists.
-        add("a segment is there", 1, bound!(SEGMENT_EXISTS, log, small));
+        add(
+            "a segment and its owner",
+            2,
+            bound!(SEGMENT_AND_OWNER, log, small, self.owner),
+        );
 
         // A start.
         add("the logs", LOGS.into(), QueryBuilder::new(LOG_ROWS));

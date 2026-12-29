@@ -98,12 +98,13 @@ const SEGMENTS: &str = "\
     WHERE log = $1 AND segment >= $2 AND segment <= $3
     ORDER BY segment";
 
-/// Whether a segment is there.
-const SEGMENT_EXISTS: &str = "\
-    SELECT EXISTS (SELECT 1 FROM fast_path_segment WHERE log = $1 AND segment = $2)";
+/// Whether a segment is there, and whether the log is one that it can still be appended to.
+const SEGMENT_AND_OWNER: &str = "\
+    SELECT EXISTS (SELECT 1 FROM fast_path_segment WHERE log = $1 AND segment = $2),
+           EXISTS (SELECT 1 FROM fast_path_log
+                   WHERE log = $1 AND owner = $3 AND first_segment <= $2)";
 
-/// Where the log goes on, for a caller that asks from before its beginning. Whoever reads a log
-/// in order never needs it.
+/// Where the log goes on, for a caller that asks from before its beginning.
 const NEXT_SEGMENT: &str = "\
     SELECT min(segment) FROM fast_path_segment WHERE log = $1 AND segment >= $2";
 
@@ -360,6 +361,37 @@ async fn read_parts(tx: &mut PgConnection, run: RunKey, parts: u16) -> Result<Ve
     Ok(found)
 }
 
+/// Where the parts of runs are read. That is a connection, except in a test.
+trait PartReads {
+    /// The parts of `run` with numbers below `parts`, in every version.
+    async fn parts(&mut self, run: RunKey, parts: u16) -> Result<Vec<RunPart>>;
+}
+
+impl PartReads for PgConnection {
+    async fn parts(&mut self, run: RunKey, parts: u16) -> Result<Vec<RunPart>> {
+        read_parts(self, run, parts).await
+    }
+}
+
+/// `copies`, each with its parts, up to the one that fills the page.
+///
+/// The rows of the runs don't say how large their parts are, or how many have a second version.
+/// So this counts what was read.
+async fn with_parts(reads: &mut impl PartReads, copies: Vec<CopyRow>) -> Result<Vec<StoredRunRow>> {
+    let mut runs = Vec::with_capacity(copies.len());
+    let mut taken = 0;
+    for copy in copies {
+        let parts = reads.parts(copy.run, copy.parts).await?;
+        taken += copy.body.len();
+        taken += parts.iter().map(|part| part.body.len()).sum::<usize>();
+        runs.push(copy.with_parts(parts));
+        if taken >= PAGE_BYTES {
+            break;
+        }
+    }
+    Ok(runs)
+}
+
 /// The next rows of `table` in the order of `keys`, as many as `room` has room for, and none
 /// once it is full. What they take is `bytes` of each.
 async fn read_copies(
@@ -435,7 +467,7 @@ async fn with_part_keys(tx: &mut PgConnection, copies: Vec<CopyRow>) -> Result<V
 /// owner. So the caller has to look, as after an answer that never came.
 ///
 /// [`AppendError::RowExists`] isn't the last word. It also stands for a violation whose
-/// constraint isn't known, and the segment can be there as well ([`which_exists`]).
+/// constraint isn't known, and the segment can be there as well ([`failed_append`]).
 fn append_error(error: &anyhow::Error) -> AppendError {
     let said = || format!("{error:#}");
     match error.chain().find_map(|cause| cause.downcast_ref()) {
@@ -460,12 +492,27 @@ fn append_error(error: &anyhow::Error) -> AppendError {
     }
 }
 
-/// What a write failed for that met a row which exists. `there` is whether its first segment is
-/// there. If that is so, its other rows can be its own.
-fn which_exists(there: Result<bool>) -> AppendError {
-    match there {
-        Ok(true) => AppendError::Taken,
-        Ok(false) => AppendError::RowExists,
+/// What an append failed for.
+///
+/// PostgreSQL doesn't promise which of several violations it reports. If the append is durable
+/// already, its copies are there as well as its segment. So a row that exists needs `look`, which
+/// says whether the first segment is there, and whether the log would still take it. After any
+/// other error it isn't asked.
+async fn failed_append(
+    error: &anyhow::Error,
+    look: impl Future<Output = Result<(bool, bool)>>,
+) -> AppendError {
+    let error = append_error(error);
+    if error != AppendError::RowExists {
+        return error;
+    }
+    match look.await {
+        Ok((true, _)) => AppendError::Taken,
+        Ok((false, true)) => AppendError::RowExists,
+        // The segment can have been there and be trimmed.
+        Ok((false, false)) => AppendError::Unknown(
+            "a row of it exists, and the log has another owner or begins after it by now".into(),
+        ),
         Err(error) => AppendError::Unknown(format!("{error:#}")),
     }
 }
@@ -474,6 +521,78 @@ fn which_exists(there: Result<bool>) -> AppendError {
 fn last_asked(from: i64, ask: usize) -> i64 {
     let further = ask.saturating_sub(1);
     from.saturating_add(i64::try_from(further).unwrap_or(i64::MAX))
+}
+
+/// Where the segments of a log are read. That is a connection, except in a test. Each read sees
+/// the log as it is at that moment.
+trait SegmentReads {
+    /// The segments of `log` with these numbers, both ends included, in their order.
+    async fn range(&mut self, log: i16, from: i64, to: i64) -> Result<Vec<Segment>>;
+
+    /// The first number of `log` from `from` on that is written.
+    async fn next(&mut self, log: i16, from: i64) -> Result<Option<i64>>;
+}
+
+impl SegmentReads for PgConnection {
+    async fn range(&mut self, log: i16, from: i64, to: i64) -> Result<Vec<Segment>> {
+        let rows = sqlx::query(SEGMENTS)
+            .bind(log)
+            .bind(from)
+            .bind(to)
+            .fetch_all(self)
+            .await?;
+        rows.iter().map(segment).collect()
+    }
+
+    async fn next(&mut self, log: i16, from: i64) -> Result<Option<i64>> {
+        let next = sqlx::query_scalar(NEXT_SEGMENT)
+            .bind(log)
+            .bind(from)
+            .fetch_one(self)
+            .await?;
+        Ok(next)
+    }
+}
+
+/// A page of the segments of `log` from `from` on, of about `bytes`.
+async fn read_segments(
+    reads: &mut impl SegmentReads,
+    log: i16,
+    mut from: i64,
+    bytes: usize,
+) -> Result<Vec<Segment>> {
+    let mut room = Room::new(bytes);
+    let mut page = Vec::new();
+    loop {
+        let ask = room.ask();
+        let to = last_asked(from, ask);
+        let segments = reads.range(log, from, to).await?;
+        let found = segments.len();
+        for segment in segments {
+            if !room.take(segment.body.len()) {
+                return Ok(page);
+            }
+            page.push(segment);
+        }
+        if page.is_empty() {
+            // The range is looked at again. An append can have filled it meanwhile and gone on
+            // behind it, and a page that began behind it would hide the append's beginning.
+            let Some(next) = reads.next(log, from).await? else {
+                return Ok(page);
+            };
+            from = next;
+            continue;
+        }
+        // The numbers have no gap, so the log ends where one is missing.
+        if found < ask || room.ask() == 0 {
+            return Ok(page);
+        }
+        // After the largest number there is nothing.
+        let Some(after) = to.checked_add(1) else {
+            return Ok(page);
+        };
+        from = after;
+    }
 }
 
 /// `limit` for a statement. No table has as many rows as the largest number.
@@ -591,47 +710,7 @@ impl FastPathStore for DsqlFastPathStore {
             tracing::debug_span!("dsql.fast_path.segments"),
             async move {
                 repeat_read!(self.director, DbClass::Maintenance, |permit| {
-                    let mut room = Room::new(bytes);
-                    let mut from = from;
-                    let mut found = Vec::new();
-                    loop {
-                        let ask = room.ask();
-                        let to = last_asked(from, ask);
-                        let rows = sqlx::query(SEGMENTS)
-                            .bind(i16::from(log))
-                            .bind(from)
-                            .bind(to)
-                            .fetch_all(permit.connection()?)
-                            .await?;
-                        for row in &rows {
-                            let segment = segment(row)?;
-                            if !room.take(segment.body.len()) {
-                                return Ok(found);
-                            }
-                            found.push(segment);
-                        }
-                        // After the largest number there is nothing.
-                        let Some(after) = to.checked_add(1) else {
-                            return Ok(found);
-                        };
-                        if found.is_empty() {
-                            let next = sqlx::query_scalar(NEXT_SEGMENT)
-                                .bind(i16::from(log))
-                                .bind(after)
-                                .fetch_one(permit.connection()?)
-                                .await?;
-                            let Some(next) = next else {
-                                return Ok(found);
-                            };
-                            from = next;
-                            continue;
-                        }
-                        // The numbers have no gap, so the log ends where one is missing.
-                        if rows.len() < ask || room.ask() == 0 {
-                            return Ok(found);
-                        }
-                        from = after;
-                    }
+                    read_segments(permit.connection()?, log.into(), from, bytes).await
                 })
             },
         )
@@ -658,29 +737,28 @@ impl FastPathStore for DsqlFastPathStore {
         let error = match written {
             Ok(0) => return Err(AppendError::NotOwner),
             Ok(_) => return Ok(()),
-            Err(error) => append_error(&error),
+            Err(error) => error,
         };
-        if error != AppendError::RowExists {
-            return Err(error);
-        }
-        // PostgreSQL doesn't promise which of several violations it reports. If the append is
-        // durable already, its copies are there as well as its segment.
         let first = large(append.first, SEGMENT_NUMBER)?;
-        let there = in_operation(
-            tracing::debug_span!("dsql.fast_path.append_look"),
-            async move {
-                repeat_read!(self.director, DbClass::Commit, |permit| {
-                    let there: bool = sqlx::query_scalar(SEGMENT_EXISTS)
-                        .bind(i16::from(append.log))
-                        .bind(first)
-                        .fetch_one(permit.connection()?)
-                        .await?;
-                    Ok(there)
-                })
-            },
-        )
-        .await;
-        Err(which_exists(there))
+        // Most failures need no look, and then there is no operation either.
+        let look = async {
+            in_operation(
+                tracing::debug_span!("dsql.fast_path.append_look"),
+                async move {
+                    repeat_read!(self.director, DbClass::Commit, |permit| {
+                        let found: (bool, bool) = sqlx::query_as(SEGMENT_AND_OWNER)
+                            .bind(i16::from(append.log))
+                            .bind(first)
+                            .bind(append.owner)
+                            .fetch_one(permit.connection()?)
+                            .await?;
+                        Ok(found)
+                    })
+                },
+            )
+            .await
+        };
+        Err(failed_append(&error, look).await)
     }
 
     async fn last_runs(&self, ids: &[IdHash]) -> Result<Vec<Option<LastRunRow>>> {
@@ -768,19 +846,7 @@ impl FastPathStore for DsqlFastPathStore {
                         |copy: &CopyRow| copy.body.len() + usize::from(copy.parts) * VALUE_BYTES;
                     let copies =
                         read_copies(&mut tx, RunTable::Active, &keys, &mut room, bytes).await?;
-                    let mut runs = Vec::with_capacity(copies.len());
-                    let mut taken = 0;
-                    for copy in copies {
-                        let parts = read_parts(&mut tx, copy.run, copy.parts).await?;
-                        taken += copy.body.len();
-                        taken += parts.iter().map(|part| part.body.len()).sum::<usize>();
-                        runs.push(copy.with_parts(parts));
-                        // The rows of the runs don't say how many of their parts have a second
-                        // version.
-                        if taken >= PAGE_BYTES {
-                            break;
-                        }
-                    }
+                    let runs = with_parts(&mut *tx, copies).await?;
                     tx.commit().await?;
                     Ok(runs)
                 })

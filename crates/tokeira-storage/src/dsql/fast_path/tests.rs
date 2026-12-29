@@ -251,6 +251,158 @@ fn a_read_of_the_log_ends_with_the_largest_number() {
     assert_eq!(at_most(usize::MAX), i64::MAX);
 }
 
+/// A log that an append reaches while a page of it is read.
+struct Growing {
+    there: Vec<Segment>,
+    appended: Vec<Segment>,
+    /// How many reads see the log without the append.
+    before: usize,
+    reads: usize,
+}
+
+impl Growing {
+    fn read(&mut self) -> &[Segment] {
+        if self.reads == self.before {
+            self.there.append(&mut self.appended);
+        }
+        self.reads += 1;
+        assert!(self.reads < 100, "the page never ends");
+        &self.there
+    }
+}
+
+impl SegmentReads for Growing {
+    async fn range(&mut self, _: i16, from: i64, to: i64) -> Result<Vec<Segment>> {
+        let range = from.cast_unsigned()..=to.cast_unsigned();
+        let there = self.read().iter();
+        let there = there.filter(|segment| range.contains(&segment.number));
+        Ok(there.cloned().collect())
+    }
+
+    async fn next(&mut self, _: i16, from: i64) -> Result<Option<i64>> {
+        let mut numbers = self.read().iter().map(|segment| segment.number);
+        let next = numbers.find(|number| *number >= from.cast_unsigned());
+        Ok(next.map(u64::cast_signed))
+    }
+}
+
+fn numbered(numbers: impl IntoIterator<Item = u64>) -> Vec<Segment> {
+    let segment = |number| Segment {
+        number,
+        begins: Begins::Frame,
+        body: b"changes".to_vec(),
+    };
+    numbers.into_iter().map(segment).collect()
+}
+
+/// The page from `from` on of a log with the segments `there`, if `appended` comes after
+/// `before` reads.
+async fn read_growing(
+    there: &[Segment],
+    appended: &[Segment],
+    before: usize,
+    from: i64,
+    bytes: usize,
+) -> Vec<Segment> {
+    let mut log = Growing {
+        there: there.to_vec(),
+        appended: appended.to_vec(),
+        before,
+        reads: 0,
+    };
+    read_segments(&mut log, 0, from, bytes).await.unwrap()
+}
+
+// To the owner, a log that goes on with another number than the next is one that somebody else
+// has written to, and it stops for good.
+#[tokio::test]
+async fn a_page_never_begins_in_the_middle_of_an_append() {
+    let ends = |page: &[Segment]| page.last().map(|last| last.number);
+    for segments in [1, 8, 9, 64, 65, 100] {
+        for bytes in [1, 8 * VALUE_BYTES, usize::MAX] {
+            for before in 0..5 {
+                let case = format!("{segments} segments, {bytes} bytes, after {before} reads");
+                // The caller has read up to 1, and the append comes meanwhile.
+                let there = numbered([1]);
+                let appended = numbered(2..2 + segments);
+                let page = read_growing(&there, &appended, before, 2, bytes).await;
+                let last = ends(&page).unwrap_or(1);
+                assert_eq!(page, numbered(2..=last), "{case}");
+                assert!(before > 0 || last > 1, "nothing: {case}");
+
+                // It asks from before the log's beginning.
+                let there = numbered([100]);
+                let appended = numbered(101..101 + segments);
+                let page = read_growing(&there, &appended, before, 2, bytes).await;
+                let last = ends(&page).unwrap_or_else(|| panic!("nothing: {case}"));
+                assert_eq!(page, numbered(100..=last), "{case}");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_page_ends_at_the_largest_number() {
+    let largest = i64::MAX.cast_unsigned();
+    let there = numbered([largest - 1, largest]);
+    for bytes in [1, VALUE_BYTES, 8 * VALUE_BYTES, usize::MAX] {
+        let from = async |from| read_growing(&there, &[], 0, from, bytes).await;
+        assert_eq!(from(i64::MAX).await, there[1..], "{bytes}");
+        let all = from(i64::MAX - 1).await;
+        let expected = if bytes == 1 { &there[..1] } else { &there[..] };
+        assert_eq!(all, expected, "{bytes}");
+        let nothing = read_growing(&there[..1], &[], 0, i64::MAX, bytes).await;
+        assert_eq!(nothing, [], "{bytes}");
+    }
+}
+
+/// Parts that are as large as can be, in every version up to this one.
+struct FullParts {
+    versions: u64,
+    read: usize,
+}
+
+impl PartReads for FullParts {
+    async fn parts(&mut self, run: RunKey, parts: u16) -> Result<Vec<RunPart>> {
+        self.read += 1;
+        let part = |part, version| RunPart {
+            run,
+            part,
+            version,
+            body: vec![0; VALUE_BYTES],
+        };
+        let versions = 1..=self.versions;
+        let numbers = (0..parts).flat_map(|number| versions.clone().map(move |of| (number, of)));
+        Ok(numbers
+            .map(|(number, version)| part(number, version))
+            .collect())
+    }
+}
+
+// The row of a run says how many parts it has, and a part can have two versions. By that number
+// both runs would fit into one page.
+#[tokio::test]
+async fn a_page_ends_with_the_run_whose_parts_fill_it() {
+    let copy = |run, parts| CopyRow {
+        run: RunKey(Uuid::from_u128(run)),
+        log: 0,
+        namespace: NamespaceId(Uuid::nil()),
+        version: 2,
+        place: Place::Active {
+            due_at: OffsetDateTime::UNIX_EPOCH,
+        },
+        parts,
+        body: b"copy".to_vec(),
+    };
+    for (versions, parts, expected) in [(1, 5, 2), (2, 10, 1)] {
+        let mut full = FullParts { versions, read: 0 };
+        let copies = vec![copy(1, 5), copy(2, 0)];
+        let runs = with_parts(&mut full, copies).await.unwrap();
+        assert_eq!(runs[0].parts.len(), parts);
+        assert_eq!((runs.len(), full.read), (expected, expected), "{versions}");
+    }
+}
+
 /// What DSQL answers with.
 #[derive(Debug)]
 struct Answer {
@@ -340,14 +492,46 @@ fn an_error_says_only_what_is_certain() {
     assert_eq!(kind(&anyhow::anyhow!("no connection")), "unknown");
 }
 
+/// What a failed append says after an answer of DSQL, if a look finds `found`.
+async fn failed(
+    code: &'static str,
+    constraint: Option<&'static str>,
+    found: Result<(bool, bool)>,
+) -> AppendError {
+    let error = sqlx::Error::from(Answer { code, constraint });
+    failed_append(&error.into(), async { found }).await
+}
+
 // An append that is sent again meets its own rows as well as its own segment, and DSQL may name
 // either. If the caller took the first for the reason, it would send the rest once more.
-#[test]
-fn a_row_that_exists_is_the_reason_only_if_the_segment_is_not_there() {
-    assert_eq!(which_exists(Ok(true)), AppendError::Taken);
-    assert_eq!(which_exists(Ok(false)), AppendError::RowExists);
-    let error = which_exists(Err(anyhow::anyhow!("no connection")));
-    assert_eq!(error, AppendError::Unknown("no connection".into()));
+#[tokio::test]
+async fn a_row_that_exists_is_the_reason_only_if_the_append_is_not_durable() {
+    // DSQL names a copy first, or nothing.
+    for constraint in [Some("fast_path_active_run_pkey"), None] {
+        let of = async |found| failed("23505", constraint, found).await;
+        for owns in [true, false] {
+            assert_eq!(of(Ok((true, owns))).await, AppendError::Taken);
+        }
+        assert_eq!(of(Ok((false, true))).await, AppendError::RowExists);
+        // Another server can have trimmed the segment.
+        let error = of(Ok((false, false))).await;
+        assert!(matches!(error, AppendError::Unknown(_)), "{error}");
+        let error = of(Err(anyhow::anyhow!("no connection"))).await;
+        assert_eq!(error, AppendError::Unknown("no connection".into()));
+    }
+}
+
+#[tokio::test]
+async fn an_append_that_fails_for_another_reason_needs_no_look() {
+    for (code, constraint) in [
+        ("23505", Some("fast_path_segment_pkey")),
+        ("40001", None),
+        ("54000", None),
+    ] {
+        let error = sqlx::Error::from(Answer { code, constraint }).into();
+        let look = async { panic!("a look after {code}") };
+        assert_eq!(failed_append(&error, look).await, append_error(&error));
+    }
 }
 
 #[test]

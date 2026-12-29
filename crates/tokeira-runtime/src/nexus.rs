@@ -1649,6 +1649,10 @@ struct NexusBrokerState {
     /// A response atomically removes its entry so duplicate and late responses
     /// cannot resolve a different delivery.
     outstanding: HashMap<String, NexusTaskCorrelation>,
+    /// When the time of a call of [`NexusTaskBroker::publish_call`] is over, by its task
+    /// ID. Removed with its route. The queued task has the time too, but a call that a
+    /// worker holds is no longer queued.
+    call_ends: HashMap<String, tokio::time::Instant>,
     /// The carriers of the routes whose tasks can go to other nodes.
     carried: HashMap<String, dispatch::Carried>,
     // Both indexes change under the same mutex as the route. Only queued
@@ -1704,6 +1708,7 @@ impl Default for NexusBrokerState {
             ready: HashMap::new(),
             watching: HashMap::new(),
             outstanding: HashMap::new(),
+            call_ends: HashMap::new(),
             carried: HashMap::new(),
             queued: HashMap::new(),
             deliveries: BTreeMap::new(),
@@ -1780,8 +1785,14 @@ impl NexusBrokerState {
         Some(key)
     }
 
+    fn call_is_over(&self, id: &str) -> bool {
+        let ends = self.call_ends.get(id);
+        ends.is_some_and(|ends| tokio::time::Instant::now() >= *ends)
+    }
+
     fn take_route(&mut self, id: &str) -> Option<NexusTaskCorrelation> {
         let route = self.outstanding.remove(id)?;
+        self.call_ends.remove(id);
         self.carried.remove(id);
         if let NexusTaskCorrelation::Workflow {
             authority: Some(authority),
@@ -2401,11 +2412,16 @@ impl NexusTaskBroker {
     /// Give this node's workers a call of a run whose operations the outbound driver
     /// doesn't keep, and return the task's ID.
     ///
+    /// `request` must be the start or the cancellation of an operation that a workflow
+    /// asks for. The answer to any other request doesn't go to a run, so it is refused
+    /// here, before anything is queued.
+    ///
     /// The workers get `budget` for their answer, less the second that matching keeps for
-    /// its own ([`NexusDeliveryAuthority`]). The headers say what is left of that. The
-    /// broker doesn't end the call: when the time is over, at the instant that comes with
-    /// the ID, the caller takes the task back ([`Self::withdraw_call`]) and records the
-    /// failure.
+    /// its own ([`NexusDeliveryAuthority`]). The headers say what is left of that. At the
+    /// instant that comes with the ID the time is over: no poll gets the task from then
+    /// on, and an answer finds nothing ([`Self::consume`]). The broker keeps the task
+    /// until the caller takes it back ([`Self::withdraw_call`]). What that returns says
+    /// whether the caller records the failure.
     pub async fn publish_call(
         &self,
         namespace_id: NamespaceId,
@@ -2419,13 +2435,17 @@ impl NexusTaskBroker {
         budget: std::time::Duration,
     ) -> Result<(String, tokio::time::Instant)> {
         let task_kind = match &request {
+            NexusTaskRequest::StartOperation { .. } => NexusWorkflowTaskKind::StartOperation,
             NexusTaskRequest::CancelOperation { .. } => NexusWorkflowTaskKind::CancelOperation,
-            _ => NexusWorkflowTaskKind::StartOperation,
+            NexusTaskRequest::Http(_) | NexusTaskRequest::Relayed { .. } => {
+                bail!("the answer to a relayed Nexus request doesn't go to a run")
+            }
         };
         let window = dispatch::Window::of_call(budget);
         let NexusDispatch { key, snapshot, .. } = self.own_queue(namespace_id, task_queue).await?;
         let mut inner = self.inner.lock().await;
         let task_id = self.identities.next_uuid().to_string();
+        inner.call_ends.insert(task_id.clone(), window.ends);
         inner.outstanding.insert(
             task_id.clone(),
             NexusTaskCorrelation::Workflow {
@@ -2461,9 +2481,17 @@ impl NexusTaskBroker {
 
     /// Take back a task of [`Self::publish_call`], whether or not a worker has it. An
     /// answer that comes later is refused like one to an unknown task.
-    pub async fn withdraw_call(&self, task_id: &str) {
+    ///
+    /// Returns whether the task was still there. If it wasn't, an answer was first, and
+    /// may still be on its way to the run. The attempt is that answer's to decide then,
+    /// so the caller must record nothing. An answer and a withdrawal take the task under
+    /// one lock, so exactly one of them gets it.
+    #[must_use = "an answer may have decided the attempt already"]
+    pub async fn withdraw_call(&self, task_id: &str) -> bool {
         let mut inner = self.inner.lock().await;
+        let was_there = inner.outstanding.contains_key(task_id);
         self.remove_routes(&mut inner, &HashSet::from([task_id.to_owned()]));
+        was_there
     }
 
     // A handout removes the queue entry, but the incarnation continues
@@ -2923,6 +2951,7 @@ impl NexusTaskBroker {
         if matches!(inner.outstanding.get(task_id), Some(NexusTaskCorrelation::Workflow {
             authority: Some(authority), ..
         }) if !authority.active())
+            || inner.call_is_over(task_id)
         {
             return None;
         }
@@ -3386,6 +3415,11 @@ impl NexusTaskBroker {
                     self.record_removal(key);
                     continue;
                 }
+            }
+            if inner.call_is_over(&task.token.task_id) {
+                // The caller comes to take it back, and has to find it for that.
+                self.record_removal(key);
+                continue;
             }
             if let Some(window) = window {
                 window.write_headers(&mut task);
@@ -4888,41 +4922,62 @@ mod tests {
         );
     }
 
-    // The worker gets what is left of the caller's budget less matching's second,
-    // and neither a waiting nor a taken call can be answered once it is withdrawn.
-    #[tokio::test(start_paused = true)]
-    async fn a_published_call_has_the_caller_s_budget_and_can_be_withdrawn() {
-        let namespace_id = NamespaceId::new();
-        let task_queue = TaskQueueName("nexus".to_owned());
-        let broker = NexusTaskBroker::default();
-        let publish = async || {
-            broker
+    /// A broker, and the queue on which it publishes calls with a budget of ten seconds.
+    #[derive(Default)]
+    struct Calls {
+        broker: NexusTaskBroker,
+        namespace_id: NamespaceId,
+    }
+
+    impl Calls {
+        fn task_queue() -> TaskQueueName {
+            TaskQueueName("nexus".to_owned())
+        }
+
+        async fn publish(
+            &self,
+            request: NexusTaskRequest,
+        ) -> Result<(String, tokio::time::Instant)> {
+            self.broker
                 .publish_call(
-                    namespace_id,
-                    task_queue.clone(),
+                    self.namespace_id,
+                    Self::task_queue(),
                     RunKey::new(),
                     "operation".to_owned(),
                     7,
                     Default::default(),
-                    cancel_request("operation"),
+                    request,
                     BTreeMap::from([("tenant".to_owned(), "acme".to_owned())]),
                     std::time::Duration::from_secs(10),
                 )
                 .await
-                .expect("published")
-        };
-        let poll = || {
-            broker.poll(
-                namespace_id,
-                task_queue.clone(),
-                tokio::time::Duration::ZERO,
-            )
-        };
+        }
+
+        async fn publish_cancel(&self) -> (String, tokio::time::Instant) {
+            let published = self.publish(cancel_request("operation")).await;
+            published.expect("published")
+        }
+
+        async fn poll(&self) -> Option<NexusTask> {
+            let no_wait = tokio::time::Duration::ZERO;
+            let poll = self
+                .broker
+                .poll(self.namespace_id, Self::task_queue(), no_wait);
+            poll.await
+        }
+    }
+
+    // The worker gets what is left of the caller's budget less matching's second,
+    // and neither a waiting nor a taken call can be answered once it is withdrawn.
+    #[tokio::test(start_paused = true)]
+    async fn a_published_call_has_the_caller_s_budget_and_can_be_withdrawn() {
+        let calls = Calls::default();
+        let broker = &calls.broker;
         let began = tokio::time::Instant::now();
-        let (taken, ends) = publish().await;
+        let (taken, ends) = calls.publish_cancel().await;
         assert_eq!(ends - began, std::time::Duration::from_secs(9));
         tokio::time::advance(std::time::Duration::from_secs(2)).await;
-        let task = poll().await.expect("the call waits for a worker");
+        let task = calls.poll().await.expect("the call waits for a worker");
         assert_eq!(task.token.task_id, taken);
         assert_eq!(task.header["tenant"], "acme");
         assert_eq!(task.header["request-timeout"], "7s");
@@ -4934,12 +4989,78 @@ mod tests {
                 ..
             })
         ));
-        broker.withdraw_call(&taken).await;
+        assert!(broker.withdraw_call(&taken).await);
         assert!(broker.correlation(&taken).await.is_none());
 
-        let (waiting, _) = publish().await;
-        broker.withdraw_call(&waiting).await;
-        assert!(poll().await.is_none());
+        let (waiting, _) = calls.publish_cancel().await;
+        assert!(broker.withdraw_call(&waiting).await);
+        assert!(calls.poll().await.is_none());
+        assert_eq!(broker.route_counts().await, (0, 0));
+        assert!(broker.inner.lock().await.call_ends.is_empty());
+    }
+
+    // The caller may come late to take the call back. Until then nobody else may get it.
+    #[tokio::test(start_paused = true)]
+    async fn a_call_past_its_time_is_neither_handed_out_nor_answered() {
+        let calls = Calls::default();
+        let broker = &calls.broker;
+        let (waiting, ends) = calls.publish_cancel().await;
+        tokio::time::advance(ends - tokio::time::Instant::now()).await;
+        assert!(calls.poll().await.is_none());
+        assert!(broker.withdraw_call(&waiting).await);
+
+        let (taken, ends) = calls.publish_cancel().await;
+        assert!(calls.poll().await.is_some());
+        tokio::time::advance(ends - tokio::time::Instant::now()).await;
+        assert!(broker.consume(&taken).await.is_none());
+        assert!(broker.withdraw_call(&taken).await);
+        assert_eq!(broker.route_counts().await, (0, 0));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn either_the_answer_or_the_withdrawal_decides_a_call() {
+        let calls = Calls::default();
+        let broker = &calls.broker;
+        for answer_first in [true, false] {
+            let (task_id, ends) = calls.publish_cancel().await;
+            assert!(calls.poll().await.is_some());
+            let last_moment = ends - std::time::Duration::from_millis(1);
+            tokio::time::advance(last_moment - tokio::time::Instant::now()).await;
+            if answer_first {
+                assert!(broker.consume(&task_id).await.is_some());
+                assert!(!broker.withdraw_call(&task_id).await);
+            } else {
+                assert!(broker.withdraw_call(&task_id).await);
+                assert!(broker.consume(&task_id).await.is_none());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_relayed_request_is_not_published_as_a_call() {
+        let calls = Calls::default();
+        let at = OffsetDateTime::UNIX_EPOCH;
+        let http = NexusTaskRequest::Http(NexusHttpTaskRequest {
+            header: BTreeMap::new(),
+            scheduled_time: at,
+            temporal_failure_responses: false,
+            endpoint: String::new(),
+            dispatch_deadline: at,
+            variant: NexusHttpTaskRequestVariant::CancelOperation {
+                service: "service".to_owned(),
+                operation: "cancel".to_owned(),
+                operation_id: "operation".to_owned(),
+                operation_token: "operation-token".to_owned(),
+            },
+        });
+        let from_another_node = NexusTaskRequest::Relayed {
+            request: Default::default(),
+            deadline: at,
+        };
+        for request in [http, from_another_node] {
+            assert!(calls.publish(request).await.is_err());
+            assert_eq!(calls.broker.route_counts().await, (0, 0));
+        }
     }
 
     #[tokio::test]

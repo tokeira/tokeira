@@ -13,7 +13,7 @@ use std::{
 use bytes::Bytes;
 use proptest::prelude::*;
 use tokeira_storage::fast_path::{
-    APPEND_BYTES, Call, Fault, InMemoryFastPathStore, LOGS, Step as At,
+    APPEND_BYTES, Call, FastPathStore, Fault, InMemoryFastPathStore, LOGS, Step as At,
 };
 use tokio::{
     task::JoinHandle,
@@ -135,8 +135,8 @@ impl History {
         let (troubles, seen_early) = (self.troubles.clone(), self.seen_early.clone());
         let down_until = self.down_until.clone();
         let script = Script(move |call: Call<'_>, at| {
-            let log = match call {
-                Call::Append(append) => Some(append.log),
+            let place = match call {
+                Call::Append(append) => Some((append.log, append.first)),
                 _ => None,
             };
             let trouble = if Instant::now() < *down_until.lock().unwrap() {
@@ -148,17 +148,28 @@ impl History {
             let (store, world) = (store.clone(), world.clone());
             let seen_early = seen_early.clone();
             Box::pin(async move {
-                if let Some((log, logs)) = log.zip(logs)
+                if let Some(((log, _), logs)) = place.zip(logs)
                     && !is_durable(&logs, log, &store, &world).await
                 {
                     let seen = format!("log {log} while an append is at {at:?}");
                     seen_early.lock().unwrap().push(seen);
                 }
                 match trouble.unwrap_or(Trouble::None) {
-                    Trouble::Hangs => never().await,
+                    Trouble::None => None,
                     Trouble::NoAnswer => Some(Fault::NoAnswer),
-                    Trouble::Refused if at != At::Written => Some(Fault::Refused),
-                    Trouble::Refused | Trouble::None => None,
+                    Trouble::Hangs => never().await,
+                    Trouble::Refused => {
+                        // A refusal is about the bytes. The store never refuses what it has
+                        // written, however often that is sent.
+                        let written = match place {
+                            Some((log, first)) => {
+                                let there = store.segments(log, first, 1).await.unwrap();
+                                there.first().is_some_and(|there| there.number == first)
+                            }
+                            None => at == At::Written,
+                        };
+                        (!written).then_some(Fault::Refused)
+                    }
                 }
             }) as Turn
         });
@@ -280,8 +291,8 @@ proptest! {
                 }
             }
             history.answers().await;
-            history.opened(&logs).await;
             history.told_the_truth().await;
+            history.opened(&logs).await;
             logs.shut_down().await;
 
             let last = served(history.store.clone());

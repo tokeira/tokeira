@@ -15,7 +15,10 @@
 #[cfg(any(test, feature = "test-support"))]
 use tokeira_storage::test_hooks::{HintGate, Rediscovery, ResourceKey};
 
-use std::{collections::BTreeMap, sync::Arc};
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, Mutex, MutexGuard},
+};
 
 use async_trait::async_trait;
 use dashmap::{DashMap, mapref::entry::Entry};
@@ -340,6 +343,10 @@ pub struct RepositoryBackedTaskQueueConfigStore {
     repository: Arc<dyn TaskQueueConfigRepository>,
     entries: DashMap<TaskQueueConfigKey, CachedTaskQueueConfig>,
     changes: DashMap<TaskQueueConfigKey, Arc<Notify>>,
+    /// Raised with each entry that a write of this process puts into the cache. A
+    /// refresh that began before may not have read that write, so it must not replace
+    /// the cache. The lock keeps the two apart and is never held over an await.
+    generation: Mutex<u64>,
 }
 
 impl std::fmt::Debug for RepositoryBackedTaskQueueConfigStore {
@@ -367,6 +374,7 @@ impl RepositoryBackedTaskQueueConfigStore {
             repository,
             entries: DashMap::new(),
             changes: DashMap::new(),
+            generation: Mutex::new(0),
         }
     }
 
@@ -375,12 +383,26 @@ impl RepositoryBackedTaskQueueConfigStore {
     /// The error is the repository's own: a start decides by it whether to try
     /// again.
     pub async fn hydrate(&self) -> anyhow::Result<()> {
+        let began = *self.generation();
         let records = self.repository.list_all_task_queue_configs().await?;
-        self.replace_cache(records);
+        let generation = self.generation();
+        // What a write of this process stored meanwhile may be missing in the listing.
+        // Replacing the cache would bring the old settings back, so this listing is
+        // thrown away. The next refresh reads again.
+        if *generation == began {
+            self.replace_cache(records);
+        }
         Ok(())
     }
 
-    /// Refresh the cache once from the durable source.
+    fn generation(&self) -> MutexGuard<'_, u64> {
+        self.generation
+            .lock()
+            .expect("task-queue configuration generation lock poisoned")
+    }
+
+    /// Refresh the cache once from the durable source. A write of this process that
+    /// overtakes the refresh wins, and the cache keeps what it has until the next one.
     pub async fn refresh_once(&self) -> Result<(), TaskQueueConfigStoreError> {
         self.hydrate().await.map_err(storage_error)
     }
@@ -495,6 +517,8 @@ impl RepositoryBackedTaskQueueConfigStore {
                 .map_err(storage_error)?
             {
                 TaskQueueConfigCasResult::Applied { revision } => {
+                    let mut generation = self.generation();
+                    *generation = generation.wrapping_add(1);
                     self.entries.insert(
                         key.clone(),
                         CachedTaskQueueConfig {
@@ -502,6 +526,7 @@ impl RepositoryBackedTaskQueueConfigStore {
                             entry: candidate.clone(),
                         },
                     );
+                    drop(generation);
                     tokeira_storage::notify_hint!(
                         self.hint_gate.as_ref(),
                         self.changed(&key),
@@ -983,6 +1008,101 @@ mod tests {
             .await
             .expect("the parked listing gives way to cancellation")
             .unwrap();
+    }
+
+    /// A repository whose listing waits after it has read, so that a write can
+    /// overtake it.
+    #[derive(Default)]
+    struct SlowListing {
+        store: tokeira_storage::InMemoryStore,
+        read: Notify,
+        answer: Notify,
+    }
+
+    #[async_trait]
+    impl TaskQueueConfigRepository for SlowListing {
+        async fn load_task_queue_config(
+            &self,
+            key: &StoredTaskQueueConfigKey,
+        ) -> anyhow::Result<Option<StoredTaskQueueConfig>> {
+            self.store.load_task_queue_config(key).await
+        }
+
+        async fn compare_and_swap_task_queue_config(
+            &self,
+            entry: StoredTaskQueueConfig,
+            expected_revision: Option<u64>,
+        ) -> anyhow::Result<TaskQueueConfigCasResult> {
+            self.store
+                .compare_and_swap_task_queue_config(entry, expected_revision)
+                .await
+        }
+
+        async fn list_all_task_queue_configs(&self) -> anyhow::Result<Vec<StoredTaskQueueConfig>> {
+            let records = self.store.list_all_task_queue_configs().await;
+            self.read.notify_one();
+            self.answer.notified().await;
+            records
+        }
+    }
+
+    fn weights(set: &[(&str, f32)], unset: &[&str]) -> TaskQueueConfigPatch {
+        TaskQueueConfigPatch {
+            set_fairness_weight_overrides: set
+                .iter()
+                .map(|(key, weight)| ((*key).to_owned(), *weight))
+                .collect(),
+            unset_fairness_weight_overrides: unset.iter().map(|key| (*key).to_owned()).collect(),
+            ..TaskQueueConfigPatch::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn a_refresh_that_a_local_write_overtakes_is_thrown_away() {
+        let key = |name: &str| TaskQueueConfigKey {
+            namespace_id: NamespaceId(uuid::Uuid::from_u128(5)),
+            task_queue: TaskQueueName(name.to_owned()),
+            kind: TaskQueueConfigKind::Activity,
+        };
+        let queue = key("queue");
+        let writes = [
+            ("the first setting", None, weights(&[("a", 2.0)], &[])),
+            (
+                "a changed setting",
+                Some(weights(&[("a", 2.0)], &[])),
+                weights(&[("a", 3.0)], &[]),
+            ),
+            (
+                "a removed setting",
+                Some(weights(&[("a", 2.0)], &[])),
+                weights(&[], &["a"]),
+            ),
+        ];
+        for (what, before, write) in writes {
+            let repository = Arc::new(SlowListing::default());
+            let store = RepositoryBackedTaskQueueConfigStore::new(repository.clone());
+            if let Some(before) = before {
+                store.apply(queue.clone(), before, 10).await.unwrap();
+            }
+            let overtaken = async {
+                repository.read.notified().await;
+                let written = store.apply(queue.clone(), write, 10).await;
+                repository.answer.notify_one();
+                written.unwrap()
+            };
+            let (refreshed, written) = tokio::join!(store.refresh_once(), overtaken);
+            refreshed.unwrap();
+            assert_eq!(store.get(&queue).await.unwrap(), Some(written), "{what}");
+
+            // The next one is taken, with what another server wrote.
+            let other = RepositoryBackedTaskQueueConfigStore::new(repository.clone());
+            let remote = other.apply(key("other"), weights(&[("b", 4.0)], &[]), 10);
+            let remote = remote.await.unwrap();
+            repository.answer.notify_one();
+            store.refresh_once().await.unwrap();
+            let found = store.get(&key("other")).await.unwrap();
+            assert_eq!(found, Some(remote), "{what}");
+        }
     }
 
     proptest! {

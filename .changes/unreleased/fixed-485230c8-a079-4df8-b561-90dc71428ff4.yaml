@@ -1,0 +1,5 @@
+kind: fixed
+body: A task queue's new rate limit or fairness weight no longer goes back to its old value for up to a second when the server refreshes its settings at the same moment.
+time: 2026-12-29T09:20:00+00:00
+custom:
+    Slice: 485230c8-a079-4df8-b561-90dc71428ff4

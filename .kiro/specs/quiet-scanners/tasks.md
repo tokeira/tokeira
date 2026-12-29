@@ -23,7 +23,7 @@ The order follows the risk:
   - [x] 1.2 Read a page of workflow tasks with one plain statement: `do_list_workflow_dispatch_page` in
     `run_repository/workflow_dispatch.rs`.
     - _Requirements: 1.6_
-  - [ ] 1.3 Give the copy of the task-queue settings a number that each local write raises
+  - [x] 1.3 Give the copy of the task-queue settings a number that each local write raises
     (`crates/tokeira-runtime/src/task_queue_config.rs`). A refresh that finds it raised is thrown away. Test a refresh
     that overlaps a local write, a removal included.
     - _Requirements: 2.1_

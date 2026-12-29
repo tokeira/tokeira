@@ -1,7 +1,9 @@
-//! Two servers on one store, where the second takes the log over from the first.
+//! Two servers on one store, where the second takes the log over from the first, and the first
+//! comes back and takes it over again. For that it starts anew, with a UUID that no log has
+//! seen. So it counts as a third server here.
 //!
-//! The futures of the two are polled by hand. Each waits once at every step of every call, and
-//! the case says who goes on. A server that isn't polled for a while is one that sleeps, at
+//! The futures of the servers are polled by hand. Each waits once at every step of every call,
+//! and the case says who goes on. A server that isn't polled for a while is one that sleeps, at
 //! whatever step it had come to. The store in memory gives each write a snapshot and a commit,
 //! with DSQL's rule for conflicts, so everything between the two can happen here too.
 //!
@@ -23,6 +25,9 @@ use super::*;
 
 const LOG: u8 = 0;
 const NAMESPACE: NamespaceId = NamespaceId(Uuid::from_u128(7));
+
+/// How many times the log gets a new owner, one after the other.
+const SERVERS: usize = 3;
 
 /// The servers meet on a few runs of fewer workflow IDs.
 const RUNS: u8 = 6;
@@ -120,7 +125,7 @@ impl Server {
     /// A handle of the store for one attempt.
     fn attempt(&self) -> InMemoryFastPathStore {
         let steps = Steps {
-            sees_the_other: Mutex::new(false),
+            is_replaced: Mutex::new(false),
             ..self.steps.clone()
         };
         self.store.with_faults(Arc::new(steps))
@@ -145,7 +150,7 @@ impl Server {
 
     /// Whether the server still holds the claim of the node.
     fn holds_the_node(&self) -> bool {
-        self.steps.second || !self.steps.history.lock().unwrap().second_has_come
+        self.steps.server == self.steps.history.lock().unwrap().holder
     }
 
     async fn segments(&self, mut from: u64) -> Vec<Segment> {
@@ -489,40 +494,41 @@ impl Model {
     }
 }
 
-/// What both servers have done to the store so far.
+/// What the servers have done to the store so far. They are numbered in the order in which they
+/// come, from 0 on.
 #[derive(Debug, Default)]
 struct History {
     model: Model,
-    /// The second server has the claim of the node.
-    second_has_come: bool,
-    /// Its name is in the log's row.
-    taken_over: bool,
-    /// Its claim is in the log.
-    claimed: bool,
-    /// How many writes of the first server to the log became durable after that name.
-    late: usize,
+    /// The server that has the claim of the node.
+    holder: usize,
+    /// The latest whose name has come into the log's row.
+    named: usize,
+    /// The latest whose claim is in the log.
+    claimed: usize,
+    /// How many writes of each server to the log became durable after a later one's name.
+    late: [usize; SERVERS],
 }
 
 /// One server's part of the case: when its answers are lost, and what it does to the store.
 #[derive(Debug)]
 struct Steps {
-    second: bool,
+    server: usize,
     lost: Arc<Mutex<IntoIter<bool>>>,
     /// How many rows its pages have.
     pages: Arc<Mutex<IntoIter<usize>>>,
     history: Arc<Mutex<History>>,
-    /// Whether this attempt has seen the second server's name in the log's row.
-    sees_the_other: Mutex<bool>,
+    /// Whether this attempt has seen the name of a later server in the log's row.
+    is_replaced: Mutex<bool>,
 }
 
 impl Clone for Steps {
     fn clone(&self) -> Self {
         Self {
-            second: self.second,
+            server: self.server,
             lost: Arc::clone(&self.lost),
             pages: Arc::clone(&self.pages),
             history: Arc::clone(&self.history),
-            sees_the_other: Mutex::new(*self.sees_the_other.lock().unwrap()),
+            is_replaced: Mutex::new(*self.is_replaced.lock().unwrap()),
         }
     }
 }
@@ -530,22 +536,22 @@ impl Clone for Steps {
 impl Steps {
     fn note(&self, call: Call<'_>, step: Step) {
         let mut history = self.history.lock().unwrap();
-        let mut sees_the_other = self.sees_the_other.lock().unwrap();
+        let mut is_replaced = self.is_replaced.lock().unwrap();
         match (call, step) {
             (Call::TakeOver { .. }, Step::Written) => {
-                assert!(self.second || !history.taken_over, "it took the log back");
-                history.taken_over |= self.second;
+                assert!(history.named <= self.server, "it took the log back");
+                history.named = self.server;
             }
             (Call::Append(_) | Call::Claim { .. }, Step::Read) => {
-                *sees_the_other = !self.second && history.taken_over;
+                *is_replaced = history.named > self.server;
             }
             (Call::Append(_) | Call::Claim { .. }, Step::Written) => {
-                assert!(!*sees_the_other, "it began after the log had a new owner");
-                history.late += usize::from(!self.second && history.taken_over);
+                assert!(!*is_replaced, "it began after the log had a new owner");
+                history.late[self.server] += usize::from(history.named > self.server);
                 match call {
                     Call::Append(append) => history.model.append(append),
                     Call::Claim { number, owner, .. } => {
-                        history.claimed |= self.second;
+                        history.claimed = history.claimed.max(self.server);
                         history.model.segment(claim(number, owner));
                     }
                     _ => unreachable!("only these two write segments"),
@@ -610,16 +616,17 @@ fn trouble() -> impl Strategy<Value = Trouble> {
 /// Who goes on.
 #[derive(Clone, Copy, Debug)]
 enum Turn {
-    First,
-    Second,
+    /// This server, or the next one that comes if that is an earlier one.
+    Server(usize),
     /// One of the attempts that nobody waits for.
     Late(prop::sample::Index),
 }
 
 fn turn() -> impl Strategy<Value = (Turn, usize)> {
     let who = prop_oneof![
-        3 => Just(Turn::First),
-        2 => Just(Turn::Second),
+        3 => Just(Turn::Server(0)),
+        2 => Just(Turn::Server(1)),
+        1 => Just(Turn::Server(2)),
         2 => any::<prop::sample::Index>().prop_map(Turn::Late),
     ];
     (who, 1usize..25)
@@ -628,18 +635,16 @@ fn turn() -> impl Strategy<Value = (Turn, usize)> {
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(2_000))]
 
-    // Feature: fast-path, Property 4: once a second server has claimed a log, neither writes of
-    // the first nor further attempts at an append that is durable change a row, whoever sent
-    // them, and however late they arrive.
+    // Feature: fast-path, Property 4: once another server has claimed a log, neither writes of
+    // the owner before nor further attempts at an append that is durable change a row, whoever
+    // sent them, however late they arrive, and also if the owner before has come back.
     #[test]
     fn a_replaced_server_changes_nothing(
         log_exists: bool,
-        first_work in prop::collection::vec(work(), 1..10),
-        second_work in prop::collection::vec(work(), 1..10),
-        first_trouble in trouble(),
-        second_trouble in trouble(),
-        turns in prop::collection::vec(turn(), 0..50),
-        first_ends_first: bool,
+        works in prop::array::uniform3(prop::collection::vec(work(), 1..10)),
+        troubles in prop::array::uniform3(trouble()),
+        turns in prop::collection::vec(turn(), 0..75),
+        rest in Just([0, 1, 2]).prop_shuffle(),
     ) {
         let store = InMemoryFastPathStore::default();
         let history = Arc::new(Mutex::new(History::default()));
@@ -652,51 +657,55 @@ proptest! {
         }
 
         let late = Rc::new(RefCell::new(Vec::new()));
-        let server = |second: bool, trouble: Trouble| Server {
-            store: store.clone(),
-            owner: Uuid::from_u128(1 + u128::from(second)),
-            steps: Steps {
-                second,
-                lost: Arc::new(Mutex::new(trouble.lost.into_iter())),
-                pages: Arc::new(Mutex::new(trouble.pages.into_iter())),
-                history: Arc::clone(&history),
-                sees_the_other: Mutex::new(false),
-            },
-            gives_up: RefCell::new(trouble.gives_up.into_iter()),
-            late: Rc::clone(&late),
-            view: View::default(),
-        };
-        let (mut first, mut second) = (server(false, first_trouble), server(true, second_trouble));
-        let (first_owner, second_owner) = (first.owner, second.owner);
+        let mut number = 0;
+        let mut servers = troubles.map(|trouble| {
+            let server = number;
+            number += 1;
+            Server {
+                store: store.clone(),
+                // Also the first has a new one when it comes back. Under its old one, a takeover of
+                // the second that arrives late would find the owner that it wants to replace.
+                owner: Uuid::from_u128(1 + server as u128),
+                steps: Steps {
+                    server,
+                    lost: Arc::new(Mutex::new(trouble.lost.into_iter())),
+                    pages: Arc::new(Mutex::new(trouble.pages.into_iter())),
+                    history: Arc::clone(&history),
+                    is_replaced: Mutex::new(false),
+                },
+                gives_up: RefCell::new(trouble.gives_up.into_iter()),
+                late: Rc::clone(&late),
+                view: View::default(),
+            }
+        });
 
         let mut context = Context::from_waker(Waker::noop());
-        let mut first_end = None;
-        let mut second_end = None;
+        let mut ends = [const { None }; SERVERS];
         {
-            let mut first = pin!(first.run(&first_work));
-            let mut second = pin!(second.run(&second_work));
-            let mut rest = [(Turn::First, 10_000), (Turn::Second, 10_000)];
-            if !first_ends_first {
-                rest.reverse();
-            }
+            let runs = servers.iter_mut().zip(&works);
+            let mut runs: Vec<_> = runs.map(|(server, work)| Box::pin(server.run(work))).collect();
+            let rest = rest.map(|server| (Turn::Server(server), 10_000));
             for (turn, steps) in turns.into_iter().chain(rest) {
                 for _ in 0..steps {
                     match turn {
-                        Turn::First if first_end.is_none() => {
-                            let before = history.lock().unwrap().claimed.then(|| store.rows());
-                            if let Poll::Ready(end) = first.as_mut().poll(&mut context) {
-                                let second_has_come = history.lock().unwrap().second_has_come;
-                                prop_assert!(end == End::Done || second_has_come, "it has the log");
-                                first_end = Some(end);
+                        Turn::Server(server) => {
+                            let (server, is_past) = {
+                                let mut history = history.lock().unwrap();
+                                let server = server.min(history.holder + 1);
+                                history.holder = history.holder.max(server);
+                                (server, history.claimed > server)
+                            };
+                            if ends[server].is_some() {
+                                continue;
+                            }
+                            let before = is_past.then(|| store.rows());
+                            if let Poll::Ready(end) = runs[server].as_mut().poll(&mut context) {
+                                let is_replaced = history.lock().unwrap().holder > server;
+                                prop_assert!(end == End::Done || is_replaced, "it has the log");
+                                ends[server] = Some(end);
                             }
                             if let Some(before) = before {
                                 prop_assert_eq!(before, store.rows());
-                            }
-                        }
-                        Turn::Second if second_end.is_none() => {
-                            history.lock().unwrap().second_has_come = true;
-                            if let Poll::Ready(end) = second.as_mut().poll(&mut context) {
-                                second_end = Some(end);
                             }
                         }
                         Turn::Late(which) if !late.borrow().is_empty() => {
@@ -711,10 +720,11 @@ proptest! {
                 }
             }
         }
-        prop_assert!(first_end.is_some(), "the first server never ends");
-        prop_assert_eq!(second_end, Some(End::Done));
-        history.lock().unwrap().model.check(&store, second_owner)?;
-        history.lock().unwrap().model.check_view(&second.view)?;
+        let [first, second, last] = &servers;
+        prop_assert!(ends.iter().all(Option::is_some), "a server never ends: {ends:?}");
+        prop_assert_eq!(&ends[2], &Some(End::Done));
+        history.lock().unwrap().model.check(&store, last.owner)?;
+        history.lock().unwrap().model.check_view(&last.view)?;
 
         // Nothing that is still under way changes anything, however late it is.
         let before = store.rows();
@@ -723,15 +733,17 @@ proptest! {
         }
         prop_assert_eq!(before, store.rows());
         let history = history.lock().unwrap();
-        prop_assert!(history.late <= 1, "{} writes came late", history.late);
+        prop_assert!(history.late.iter().all(|writes| *writes <= 1), "{:?}", history.late);
 
-        // Whatever the first server sends next fails, with a number that is free too.
-        for number in [first.view.next, history.model.next] {
-            prop_assert_eq!(
-                now(store.append(Sent::at(number).append(LOG, first_owner))),
-                Err(AppendError::NotOwner)
-            );
+        // Whatever a replaced server sends next fails, with a number that is free too.
+        for server in [first, second] {
+            for number in [server.view.next, history.model.next] {
+                prop_assert_eq!(
+                    now(store.append(Sent::at(number).append(LOG, server.owner))),
+                    Err(AppendError::NotOwner)
+                );
+            }
         }
-        history.model.check(&store, second_owner)?;
+        history.model.check(&store, last.owner)?;
     }
 }

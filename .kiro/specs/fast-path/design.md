@@ -125,6 +125,10 @@ A server takes a log over only from the owner that it read. If it finds another 
 and starts over, as long as it still holds the claim of the node. It looks at that claim after each read of the rows and
 before it uses them. Then no owner that it read can have come after it, however long it sleeps at any step.
 
+An owner's UUID stands for one period of ownership. Each start makes a new one, also a later start of the same process,
+and uses it again only to repeat its own takeovers, claims and appends. If a UUID came back, a takeover that arrives
+late could still take the log, because the log would name the very owner that it was to replace.
+
 ### The three conditions of the fence
 
 Trimming makes the prototype's fence too weak. The prototype relies on a segment number being taken. If a server sleeps
@@ -286,7 +290,8 @@ pub trait FastPathStore: Send + Sync + Debug {
     async fn logs(&self) -> Result<Vec<LogRow>>;
     /// Make `owner` the owner of `log` if the log still names `previous`, or doesn't exist if that is `None`, and
     /// if its format isn't newer than this release's. Gives the row as it then is, whose owner says who has the
-    /// log, and the number after the newest segment. A previous owner can begin no append after this.
+    /// log, and the number after the newest segment. A previous owner can begin no append after this. Each start
+    /// has an `owner` of its own.
     async fn take_over(&self, log: u8, owner: Uuid, previous: Option<Uuid>) -> Result<(LogRow, u64)>;
     /// Write the claim segment at `number`, under the conditions of an append.
     async fn claim(&self, log: u8, owner: Uuid, number: u64, claim: &[u8]) -> Result<(), AppendError>;
@@ -952,10 +957,10 @@ that it updates or deletes.
 ### Property 4: Only the owner writes
 
 *For any* two servers on one store and any interleaving of their steps, where either may pause for any time at any step,
-and the other may trim and delete meanwhile: once the second has taken over a log, neither writes of the first nor
-further attempts at an append that is durable change a segment, a stored run, a last-run row or a log row, or leave a
-visibility record that the second has removed, whoever sent them, and however late they arrive. The first server's next
-append fails and stops it on every log.
+the other may trim and delete meanwhile, and the one that lost the logs may come back with a new UUID: once a server has
+taken over a log, neither writes of the owner before nor further attempts at an append that is durable change a segment,
+a stored run, a last-run row or a log row, or leave a visibility record that the new owner has removed, whoever sent
+them, and however late they arrive. The next append of the owner before fails and stops it on every log.
 
 **Validates: Requirements 7.1, 7.2, 7.3**
 

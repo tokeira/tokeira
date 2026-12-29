@@ -132,6 +132,10 @@ pub trait FastPathStore: Send + Sync + Debug {
     /// number after the newest segment. If that is `owner`, the previous one can begin no append
     /// any more.
     ///
+    /// `owner` stands for one period of ownership. Each start makes a new one, and uses it again
+    /// only to repeat its own calls. If one came back, a call that arrives late could still take
+    /// the log, because the log would name the very owner that the call was to replace.
+    ///
     /// `previous` comes from [`Self::logs`], and only a server that still holds the claim of the
     /// node after that read may use it. One that slept before the read could find a server there
     /// that came after it.
@@ -171,7 +175,9 @@ pub trait FastPathStore: Send + Sync + Debug {
     ///
     /// An append that is durable already and is sent again fails as [`AppendError::Taken`]. So
     /// after that error, as after [`AppendError::Unknown`], the caller reads the log to learn
-    /// whose bytes are there.
+    /// whose bytes are there. This holds as long as the caller is the owner and the log still
+    /// has the segment. After that the answer is [`AppendError::NotOwner`] or
+    /// [`AppendError::Unknown`], and neither says that the append never became durable.
     ///
     /// A caller can give up on this call and send the same append again. If the first one
     /// arrives later, it finds its number taken or trimmed, and changes nothing.
@@ -224,7 +230,7 @@ pub struct LogRow {
     pub logs: u16,
     /// The newest form that any record or row of the log has.
     pub format: u16,
-    /// The only server that may write.
+    /// Who may write. Each start of a server has another one.
     pub owner: Uuid,
     /// Where the log begins. What was below is deleted.
     pub first_segment: u64,
@@ -504,7 +510,8 @@ pub enum AppendError {
     /// The segment number is written already, perhaps by an earlier attempt of this server.
     #[error("the number of the segment is taken")]
     Taken,
-    /// A stored run, a part or a last-run row that was taken for new exists already.
+    /// A stored run, a part or a last-run row that was taken for new exists already, and the
+    /// append isn't durable.
     #[error("a row that was taken for new exists already")]
     RowExists,
     /// DSQL won't take these bytes, whoever sends them and whenever.

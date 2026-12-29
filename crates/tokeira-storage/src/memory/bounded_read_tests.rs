@@ -2,7 +2,8 @@
 //! those of an execution home, its sticky ones, a shard's due timers, and its
 //! runs that need recovery. Each answers as a walk over every row would. It
 //! looks only at the rows it returns, the timer read also at the first one that
-//! isn't due, and the recovery read also at the runs it passes over.
+//! isn't due, whose time it returns, and the recovery read also at the runs it
+//! passes over.
 //!
 //! The reads of waiting activities still walk every row.
 
@@ -396,7 +397,8 @@ proptest! {
         })?;
     }
 
-    // The timer read returns the timers a walk over all of them finds due.
+    // The timer read returns the timers a walk over all of them finds due, and the time of the
+    // first one that it finds later.
     #[test]
     fn due_timers_are_those_a_walk_over_every_timer_finds(
         timers in prop::collection::vec((0u32..3, 0u128..4, "[ab]", 0i64..5), 0..40),
@@ -422,6 +424,12 @@ proptest! {
         expected.sort_by_key(key);
         expected.dedup();
         expected.truncate(limit);
+        let later = timers.iter().filter(|(home, _, _, fire_at)| *home == shard && *fire_at > now);
+        let next = later.map(|(_, _, _, fire_at)| at(*fire_at)).min();
+        let expected = DueTimers {
+            found: expected,
+            next: next.filter(|_| after.is_none() && limit > 0),
+        };
         tokio::runtime::Runtime::new().unwrap().block_on(async {
             let store = InMemoryStore::with_shard_count(3);
             for (home, run, id, fire_at) in &timers {
@@ -570,14 +578,28 @@ async fn a_timer_page_costs_what_it_returns() {
     for count in [FEW, MANY] {
         let (store, _) = store_with(count).await;
         read_work::take();
-        let now = OffsetDateTime::UNIX_EPOCH + Duration::hours(1);
+        let now = OffsetDateTime::UNIX_EPOCH + Duration::seconds(3);
+        let page = PAGE.get() as usize;
         let due = store
-            .list_due_timers_for_shard(ShardId(0), now, None, PAGE.get() as usize)
+            .list_due_timers_for_shard(ShardId(0), now, None, page)
             .await
             .unwrap();
-        assert_eq!(due.len(), 4);
+        assert_eq!(due.found.len(), 4);
+        assert_eq!(due.next, Some(now + Duration::SECOND));
+        // Those of the page, and the first that isn't due.
         let expected = ReadWork {
-            rows: 4,
+            rows: 5,
+            digests: 0,
+        };
+        assert_eq!(read_work::take(), expected, "{count} timers wait");
+        let after = due.found.last();
+        let due = store
+            .list_due_timers_for_shard(ShardId(0), now, after, page - 2)
+            .await
+            .unwrap();
+        assert_eq!((due.found.len(), due.next), (2, None));
+        let expected = ReadWork {
+            rows: 2,
             digests: 0,
         };
         assert_eq!(read_work::take(), expected, "{count} timers wait");
@@ -623,9 +645,14 @@ async fn a_timer_scan_stops_at_the_first_timer_that_is_not_due() {
             .list_due_timers_for_shard(ShardId(0), now, None, PAGE.get() as usize)
             .await
             .unwrap();
-        assert_eq!(due, vec![]);
+        let nothing = DueTimers {
+            found: vec![],
+            next: Some(OffsetDateTime::UNIX_EPOCH),
+        };
+        assert_eq!(due, nothing);
+        // It is looked at once for the end of the due ones, and once for its time.
         let expected = ReadWork {
-            rows: 1,
+            rows: 2,
             digests: 0,
         };
         assert_eq!(read_work::take(), expected, "{count} timers wait");

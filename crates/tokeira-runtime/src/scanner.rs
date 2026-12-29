@@ -338,7 +338,7 @@ pub(crate) async fn scan_due_timers_once_for_shard<R, F, Fut>(
         .list_due_timers_for_shard(shard_id, fired_at, None, config.max_timers_per_scan)
         .await
     {
-        Ok(due_timers) => due_timers,
+        Ok(due_timers) => due_timers.found,
         Err(error) => {
             tracing::warn!(
                 ?error,
@@ -684,7 +684,7 @@ impl TimerPass {
                 ) => read,
             };
             let rows = match read {
-                Ok(rows) => rows,
+                Ok(look) => look.found,
                 Err(error) => {
                     tracing::warn!(?error, "timer look-ahead failed");
                     continue;

@@ -19,13 +19,14 @@ use crate::{
     InMemoryStore,
     record_lease::{LeaseClaim, RecordWrite},
     schedule::{
-        AcceptedChange, Decision, DueSchedule, FoundSchedule, ListedSchedule, NewSchedule, RowRead,
-        RowWrite, SCHEDULE_ASKED_LIMIT, SCHEDULE_DUE_PER_BUCKET, SCHEDULE_LIST_LIMIT,
-        SCHEDULE_WAKE_BUCKETS, ScheduleColumns, ScheduleCreate, ScheduleDocuments,
-        ScheduleHandover, ScheduleHead, ScheduleLoad, ScheduleName, ScheduleRepository,
-        ScheduleRow, ScheduleVersion, StoredSchedule, ValueParts, decide_accept, decide_claim,
-        decide_commit, decide_create, decide_delete, decide_release, decide_renew, decode_listing,
-        fill_values, node_number, order_due, read_schedule, wake_bucket,
+        AcceptedChange, Decision, DueSchedule, DueSchedules, FoundSchedule, ListedSchedule,
+        NewSchedule, RowRead, RowWrite, SCHEDULE_ASKED_LIMIT, SCHEDULE_DUE_PER_BUCKET,
+        SCHEDULE_LIST_LIMIT, SCHEDULE_WAKE_BUCKETS, ScheduleColumns, ScheduleCreate,
+        ScheduleDocuments, ScheduleHandover, ScheduleHead, ScheduleLoad, ScheduleName,
+        ScheduleRepository, ScheduleRow, ScheduleVersion, StoredSchedule, ValueParts,
+        decide_accept, decide_claim, decide_commit, decide_create, decide_delete, decide_release,
+        decide_renew, decode_listing, fill_values, node_number, order_due, read_schedule,
+        wake_bucket,
     },
     value_parts::numbered_parts,
     wakes::Written,
@@ -239,10 +240,15 @@ impl ScheduleRepository for InMemoryStore {
         .await
     }
 
-    async fn due_schedules(&self, owner: &str) -> Result<Vec<FoundSchedule>> {
+    async fn due_schedules(&self, owner: &str) -> Result<DueSchedules> {
         let store = self.inner.lock().await;
         let now = self.clock.now();
         let node = Some(node_number(owner));
+        let times = store
+            .schedules
+            .values()
+            .filter_map(|row| row.columns.wake_at);
+        let next = times.filter(|wake_at| *wake_at > now).min();
         let (mut asked, mut due) = (Vec::new(), Vec::new());
         for (name, row) in &store.schedules {
             let columns = &row.columns;
@@ -275,7 +281,10 @@ impl ScheduleRepository for InMemoryStore {
             *room -= usize::from(fits);
             fits
         });
-        Ok(order_due(owner, asked, due))
+        Ok(DueSchedules {
+            found: order_due(owner, asked, due),
+            next_in: next.map(|next| (next - now).unsigned_abs()),
+        })
     }
 
     async fn claim_schedule(

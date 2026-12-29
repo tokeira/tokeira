@@ -5134,8 +5134,9 @@ pub(crate) mod tests {
             _now: OffsetDateTime,
             _after: Option<&DueTimer>,
             limit: usize,
-        ) -> Result<Vec<DueTimer>> {
-            self.list_due_timers(_now, limit).await
+        ) -> Result<tokeira_storage::DueTimers> {
+            let found = self.list_due_timers(_now, limit).await?;
+            Ok(tokeira_storage::DueTimers { found, next: None })
         }
 
         async fn delete_due_timer_if_matches(

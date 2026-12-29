@@ -1683,7 +1683,7 @@ impl<R: RunRepository + 'static> RunRepository for HookedRepository<R> {
         now: OffsetDateTime,
         after: Option<&DueTimer>,
         limit: usize,
-    ) -> Result<Vec<DueTimer>> {
+    ) -> Result<DueTimers> {
         let call = self.call(
             "RunRepository",
             "list_due_timers_for_shard",

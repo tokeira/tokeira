@@ -38,7 +38,7 @@ use crate::lease::{
 };
 use anyhow::Result;
 use async_trait::async_trait;
-use time::{OffsetDateTime, PrimitiveDateTime};
+use time::{Duration, OffsetDateTime, PrimitiveDateTime};
 use tokeira_kernel::{BasicKernel, LoadedRun, ReplayContext, TimerOp, Transition, WorkflowState};
 use tokeira_types::{
     ExecutionRef, GenerationCounter, IncarnationId, NamespaceId, QueueKey, RequestId, RunId,
@@ -96,16 +96,16 @@ use crate::{
         ControlRepository, CurrentExecutionConflictPolicy, DbClass, DbPermit, DeleteRunRequest,
         DeleteRunResult, DeploymentCasResult, DeploymentKey, DeploymentName,
         DispatchableActivityTask, DispatchableWorkflowTask, DueActivityDispatch, DueTimer,
-        GenerationAdvanceResult, LeaseFenceLost, LeaseOutcome, LeaseRepository, ProjectionImageKey,
-        ProjectionLog, ProjectionPage, ProjectionRecord, ProvenancePut, RequestRecord,
-        RunBulkWrite, RunHistoryStats, RunLookup, RunRepository, StaleTimer, StoredTaskQueueConfig,
-        StoredTaskQueueConfigKey, StoredWorkerDeployment, TaskQueueConfigCasResult,
-        TaskQueueConfigRepository, TransitionAuditRecord, WorkerDeploymentRepository,
-        WorkerDeploymentVersionKey, WorkerTaskProvenance, WorkerTaskProvenanceError,
-        WorkerTaskProvenanceStore, WorkflowRuleCreateResult, WorkflowRuleDeleteResult, WriteFence,
-        deleted_workflow_projection_context, dispatchable_workflow_task,
-        prepare_workflow_projection, seed_workflow_projection_accumulator,
-        workflow_is_open_and_pinned_to_version,
+        DueTimers, GenerationAdvanceResult, LeaseFenceLost, LeaseOutcome, LeaseRepository,
+        ProjectionImageKey, ProjectionLog, ProjectionPage, ProjectionRecord, ProvenancePut,
+        RequestRecord, RunBulkWrite, RunHistoryStats, RunLookup, RunRepository, StaleTimer,
+        StoredTaskQueueConfig, StoredTaskQueueConfigKey, StoredWorkerDeployment,
+        TaskQueueConfigCasResult, TaskQueueConfigRepository, TransitionAuditRecord,
+        WorkerDeploymentRepository, WorkerDeploymentVersionKey, WorkerTaskProvenance,
+        WorkerTaskProvenanceError, WorkerTaskProvenanceStore, WorkflowRuleCreateResult,
+        WorkflowRuleDeleteResult, WriteFence, deleted_workflow_projection_context,
+        dispatchable_workflow_task, prepare_workflow_projection,
+        seed_workflow_projection_accumulator, workflow_is_open_and_pinned_to_version,
     },
     codec::{
         ExtensionSection, apply_state_extension, decode_exact, decode_extension, encode_extension,
@@ -3726,19 +3726,26 @@ impl RunRepository for InMemoryStore {
         let store = self.inner.lock().await;
         let digest = range.lookup_key();
         let limit = limit.get().min(crate::ACTIVITY_DISPATCH_PAGE_LIMIT) as usize;
+        let mut next_due = None;
         let mut entries: Vec<_> = store
             .activity_dispatch
             .values()
+            .filter(|entry| {
+                entry.task.queue.namespace_id == range.namespace_id
+                    && entry.queue_key.as_ref() == Some(&digest)
+            })
             .filter_map(|entry| {
                 let position = crate::ActivityDispatchPosition {
                     dispatch_at: entry.dispatch_at,
                     key: entry.key,
                 };
-                (entry.task.queue.namespace_id == range.namespace_id
-                    && entry.queue_key.as_ref() == Some(&digest)
-                    && entry.dispatch_at <= cutoff
-                    && after.is_none_or(|after| position > after))
-                .then_some((position, entry))
+                if entry.dispatch_at > cutoff {
+                    let first = next_due.get_or_insert(entry.dispatch_at);
+                    *first = entry.dispatch_at.min(*first);
+                    return None;
+                }
+                let behind = after.is_none_or(|after| position > after);
+                behind.then_some((position, entry))
             })
             .collect();
         entries.sort_unstable_by_key(|(position, _)| *position);
@@ -3748,6 +3755,7 @@ impl RunRepository for InMemoryStore {
         Ok(crate::ActivityDispatchPage {
             last_examined: entries.last().map(|(position, _)| *position),
             exhausted: entries.len() < limit,
+            next_due: next_due.filter(|_| after.is_none()),
             candidates: entries
                 .into_iter()
                 .map(|(position, entry)| crate::ActivityDispatchCandidate {
@@ -4271,18 +4279,23 @@ impl RunRepository for InMemoryStore {
         now: OffsetDateTime,
         after: Option<&DueTimer>,
         limit: usize,
-    ) -> Result<Vec<DueTimer>> {
+    ) -> Result<DueTimers> {
+        if limit == 0 {
+            return Ok(DueTimers::default());
+        }
         let store = self.inner.lock().await;
         let shard = shard_uuid(shard_id);
+        // The first place that a timer of this time can have.
+        let at = |fire_at| {
+            Bound::Included(TimerPosition {
+                shard,
+                fire_at,
+                run_key: RunKey(uuid::Uuid::nil()),
+                timer_id: String::new(),
+            })
+        };
         let from = after.map_or_else(
-            || {
-                Bound::Included(TimerPosition {
-                    shard,
-                    fire_at: PrimitiveDateTime::MIN.assume_utc(),
-                    run_key: RunKey(uuid::Uuid::nil()),
-                    timer_id: String::new(),
-                })
-            },
+            || at(PrimitiveDateTime::MIN.assume_utc()),
             |after| {
                 Bound::Excluded(TimerPosition {
                     shard,
@@ -4296,11 +4309,13 @@ impl RunRepository for InMemoryStore {
         // key), so a cursor resumes the same way in both stores. The timer
         // scanner reads this at least five times a second under the store's one
         // lock, so it stops at the first timer that isn't due, however many wait.
-        let due = store
-            .timer_bucket
-            .range((from, Bound::Unbounded))
-            .inspect(|_| dispatch_rows::look_at_row())
-            .take_while(|(position, _)| position.shard == shard && position.fire_at <= now)
+        let rows = |from| {
+            let rows = store.timer_bucket.range((from, Bound::Unbounded));
+            rows.inspect(|_| dispatch_rows::look_at_row())
+                .take_while(|(position, _)| position.shard == shard)
+        };
+        let found = rows(from)
+            .take_while(|(position, _)| position.fire_at <= now)
             .take(limit)
             .map(|(position, timer)| DueTimer {
                 run_key: position.run_key,
@@ -4308,9 +4323,14 @@ impl RunRepository for InMemoryStore {
                 fire_at: timer.fire_at,
             })
             .collect::<Vec<_>>();
+        // A search of its own, because the walk above can end before it gets there.
+        let later = now.checked_add(Duration::NANOSECOND);
+        let later = later.filter(|_| after.is_none());
+        let next = later.and_then(|later| rows(at(later)).next());
+        let next = next.map(|(position, _)| position.fire_at);
         #[cfg(feature = "test-support")]
-        store.observe_runs(due.iter().map(|timer| timer.run_key));
-        Ok(due)
+        store.observe_runs(found.iter().map(|timer| timer.run_key));
+        Ok(DueTimers { found, next })
     }
 
     async fn delete_due_timer_if_matches(
@@ -6728,7 +6748,8 @@ mod tests {
         let all = store
             .list_due_timers_for_shard(ShardId(0), due_at, None, 10)
             .await
-            .unwrap();
+            .unwrap()
+            .found;
         let key = |timer: &DueTimer| (timer.fire_at, timer.run_key, timer.timer_id.clone());
         assert_eq!(all.len(), 3);
         assert!(all.windows(2).all(|pair| key(&pair[0]) < key(&pair[1])));
@@ -6740,7 +6761,7 @@ mod tests {
                 .list_due_timers_for_shard(ShardId(0), due_at, after.as_ref(), 1)
                 .await
                 .unwrap();
-            let Some(row) = page.into_iter().next() else {
+            let Some(row) = page.found.into_iter().next() else {
                 break;
             };
             paged.push(row.clone());
@@ -6758,7 +6779,7 @@ mod tests {
             .list_due_timers_for_shard(ShardId(0), due_at, Some(&all[0]), 10)
             .await
             .unwrap();
-        assert_eq!(rest, all[1..]);
+        assert_eq!(rest.found, all[1..]);
     }
 
     /// A cursor resumes the due activity-dispatch listing strictly after the
@@ -9129,7 +9150,8 @@ mod tests {
                             usize::MAX,
                         )
                         .await
-                        .unwrap();
+                        .unwrap()
+                        .found;
                     assert_eq!(
                         timers.len(),
                         expected_runs.len(),

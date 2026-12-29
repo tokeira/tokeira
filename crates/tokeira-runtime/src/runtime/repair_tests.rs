@@ -1431,12 +1431,14 @@ impl RunRepository for Repo {
         now: OffsetDateTime,
         after: Option<&DueTimer>,
         limit: usize,
-    ) -> Result<Vec<DueTimer>> {
+    ) -> Result<tokeira_storage::DueTimers> {
         self.timer_reads.lock().unwrap().push(shard_id);
         self.hit(Point::TimerPage).await?;
         if let Some(fixture) = self.timer_fixture.lock().unwrap().as_ref() {
             let mut rows = fixture.get(&shard_id).cloned().unwrap_or_default();
             rows.sort_by_key(|row| (row.fire_at, row.run_key, row.timer_id.clone()));
+            let mut times = rows.iter().map(|row| row.fire_at);
+            let next = times.find(|time| *time > now && after.is_none());
             rows.retain(|row| {
                 row.fire_at <= now
                     && after.is_none_or(|after| {
@@ -1445,17 +1447,17 @@ impl RunRepository for Repo {
                     })
             });
             rows.truncate(limit);
-            return Ok(rows);
+            return Ok(tokeira_storage::DueTimers { found: rows, next });
         }
-        let found = self
+        let look = self
             .inner
             .list_due_timers_for_shard(shard_id, now, after, limit)
             .await?;
         if let Some(looks) = self.timers_found.lock().unwrap().as_ref() {
             // The test that listens may be over.
-            let _ = looks.send(found.len());
+            let _ = looks.send(look.found.len());
         }
-        Ok(found)
+        Ok(look)
     }
 
     async fn delete_due_timer_if_matches(

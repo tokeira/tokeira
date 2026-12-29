@@ -158,7 +158,8 @@ async fn snapshot_accepts_reset_timers_without_placement_progress() {
     let due = restored
         .list_due_timers_for_shard(home, timer.fire_at, None, 1)
         .await
-        .unwrap();
+        .unwrap()
+        .found;
     assert_eq!(due.len(), 1);
     assert_eq!(due[0].run_key, key);
     assert!(
@@ -177,6 +178,7 @@ async fn snapshot_accepts_reset_timers_without_placement_progress() {
             .list_due_timers_for_shard(home, timer.fire_at, None, 1)
             .await
             .unwrap()
+            .found
             .is_empty()
     );
 }

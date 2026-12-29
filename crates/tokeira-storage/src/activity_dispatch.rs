@@ -255,6 +255,9 @@ pub struct ActivityDispatchPage {
     pub last_examined: Option<ActivityDispatchPosition>,
     /// True when fewer than the effective limit were observed.
     pub exhausted: bool,
+    /// When the first task after the cutoff is due, if there is one. Only the first page
+    /// asks for it.
+    pub next_due: Option<OffsetDateTime>,
 }
 
 /// Read-only home slice with no requirement that row payloads decode.

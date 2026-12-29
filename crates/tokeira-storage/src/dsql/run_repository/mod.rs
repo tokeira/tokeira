@@ -29,7 +29,7 @@ use uuid::Uuid;
 use crate::{
     ActivityDispatchIdentity, AttributedHistoryEvent, BacklogEntry, BacklogPayload, CommitResult,
     CurrentExecutionConflictPolicy, DbClass, DeleteRunRequest, DeleteRunResult, DeliveryOrder,
-    DispatchableActivityTask, DispatchableWorkflowTask, DueActivityDispatch, DueTimer,
+    DispatchableActivityTask, DispatchableWorkflowTask, DueActivityDispatch, DueTimer, DueTimers,
     LeaseFenceLost, ProjectionRecord, RequestRecord, RunHistoryStats, RunLookup, RunRepository,
     TransitionAuditRecord, WorkerDeploymentVersionKey, WorkflowRuleCreateResult,
     WorkflowRuleDeleteResult, WriteFence,
@@ -1757,7 +1757,7 @@ impl RunRepository for DsqlRunRepository {
         now: OffsetDateTime,
         after: Option<&DueTimer>,
         limit: usize,
-    ) -> Result<Vec<DueTimer>> {
+    ) -> Result<DueTimers> {
         in_operation(
             tracing::debug_span!("dsql.list_due_timers_for_shard"),
             async move {
@@ -1903,8 +1903,8 @@ pub(super) mod tests {
         partition_for,
     };
     use crate::{
-        BacklogPayload, CurrentExecutionConflictPolicy, DbClass, LeaseOutcome, LeaseRepository,
-        ProjectionContext, RunRepository,
+        BacklogPayload, CurrentExecutionConflictPolicy, DbClass, DueTimers, LeaseOutcome,
+        LeaseRepository, ProjectionContext, RunRepository,
         dsql::{DsqlPermit, codec},
     };
 
@@ -2782,11 +2782,11 @@ pub(super) mod tests {
                 .unwrap()
                 .is_empty()
         );
-        assert!(
+        assert_eq!(
             repo.list_due_timers_for_shard(shard_id, fixed_now(), None, 0)
                 .await
-                .unwrap()
-                .is_empty()
+                .unwrap(),
+            DueTimers::default()
         );
         assert!(recorder.classes().is_empty());
     }

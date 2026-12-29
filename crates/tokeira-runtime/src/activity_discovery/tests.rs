@@ -90,6 +90,7 @@ impl ActivityDiscoverySource for Source {
             last_examined: candidates.last().map(|c| c.position),
             exhausted: candidates.len() < limit.get() as usize,
             candidates,
+            next_due: None,
         })
     }
 

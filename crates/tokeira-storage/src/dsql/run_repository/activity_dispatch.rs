@@ -209,6 +209,8 @@ async fn reconcile_existing(
     }
 }
 
+/// A page of the tasks of `range` that are due at `cutoff`. The first page has one more row if
+/// a task is due later: the earliest such time, with every other column null.
 pub(super) fn due_query(
     range: &ActivityDiscoveryRange,
     cutoff: OffsetDateTime,
@@ -216,12 +218,13 @@ pub(super) fn due_query(
     limit: NonZeroU32,
 ) -> sqlx::QueryBuilder<sqlx::Postgres> {
     let limit = i64::from(limit.get().min(ACTIVITY_DISPATCH_PAGE_LIMIT));
-    let projection = COLUMNS
-        .split(',')
-        .map(|column| format!("d.{}", column.trim()))
-        .collect::<Vec<_>>()
-        .join(",");
-    let mut query = sqlx::QueryBuilder::new(format!("SELECT {projection} FROM ("));
+    let columns = |form: &dyn Fn(&str) -> String| {
+        let columns = COLUMNS.split(',').map(|column| form(column.trim()));
+        columns.collect::<Vec<_>>().join(",")
+    };
+    let projection = columns(&|column| format!("d.{column}"));
+    let opening = if after.is_none() { "(" } else { "" };
+    let mut query = sqlx::QueryBuilder::new(format!("{opening}SELECT {projection} FROM ("));
     if let Some(after) = after {
         // Each disjoint branch is an index-covered seek; bounding both avoids
         // scanning an old timestamp tie as a residual primary-key filter.
@@ -260,13 +263,39 @@ pub(super) fn due_query(
             .push(" ORDER BY dispatch_at,key LIMIT ")
             .push_bind(limit);
     }
-    query.push(") p JOIN activity_dispatch d ON d.key=p.key ORDER BY p.dispatch_at,p.key");
+    query.push(") p JOIN activity_dispatch d ON d.key=p.key");
+    if after.is_some() {
+        query.push(" ORDER BY p.dispatch_at,p.key");
+        return query;
+    }
+    // The next time is a range of its own that ends after one entry of the same index. It
+    // isn't joined, so it reads no task's row.
+    query.push(") UNION ALL (");
+    let time_alone = columns(&|column| match column {
+        "dispatch_at" => column.to_owned(),
+        _ => "NULL".to_owned(),
+    });
+    queue_prefix(&mut query, &time_alone, range);
+    query
+        .push(" AND dispatch_at>")
+        .push_bind(cutoff)
+        .push(" ORDER BY dispatch_at LIMIT 1) ORDER BY dispatch_at,key");
     query
 }
 
 fn due_prefix(query: &mut sqlx::QueryBuilder<sqlx::Postgres>, range: &ActivityDiscoveryRange) {
+    queue_prefix(query, "key,dispatch_at", range);
+}
+
+fn queue_prefix(
+    query: &mut sqlx::QueryBuilder<sqlx::Postgres>,
+    columns: &str,
+    range: &ActivityDiscoveryRange,
+) {
     query
-        .push("SELECT key,dispatch_at FROM activity_dispatch WHERE queue_namespace=")
+        .push("SELECT ")
+        .push(columns)
+        .push(" FROM activity_dispatch WHERE queue_namespace=")
         .push_bind(range.namespace_id.0)
         .push(" AND queue_key=")
         .push_bind(range.lookup_key());
@@ -329,22 +358,26 @@ impl DsqlRunRepository {
             Ok(query.build().fetch_all(permit.connection()?).await?)
         })?;
         metrics::record_dsql_rows_read("list_activity_dispatch_page", rows.len());
-        let exhausted = rows.len() < limit.get().min(ACTIVITY_DISPATCH_PAGE_LIMIT) as usize;
+        let mut next_due = None;
         let mut candidates = Vec::with_capacity(rows.len());
         for physical in rows {
-            // Without a valid key there is no safe continuation. Payload errors
-            // instead remain visible to the caller alongside a valid position.
-            let position = ActivityDispatchPosition {
-                dispatch_at: physical.try_get("dispatch_at")?,
-                key: physical.try_get("key")?,
+            let dispatch_at = physical.try_get("dispatch_at")?;
+            // The key is the table's primary key, so only the row of the next time is
+            // without one. Payload errors remain visible to the caller alongside a valid
+            // position.
+            let Some(key) = physical.try_get("key")? else {
+                next_due = Some(dispatch_at);
+                continue;
             };
+            let position = ActivityDispatchPosition { dispatch_at, key };
             let row = decode(&physical);
             candidates.push(ActivityDispatchCandidate { position, row });
         }
         Ok(ActivityDispatchPage {
             last_examined: candidates.last().map(|c| c.position),
+            exhausted: candidates.len() < limit.get().min(ACTIVITY_DISPATCH_PAGE_LIMIT) as usize,
             candidates,
-            exhausted,
+            next_due,
         })
     }
 

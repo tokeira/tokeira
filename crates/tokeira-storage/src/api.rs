@@ -2150,13 +2150,15 @@ pub trait RunRepository: Send + Sync {
     /// `after`, a timer an earlier call returned, resumes the listing strictly
     /// after it, so a caller can page through every due timer even while some
     /// of them are fired or deleted.
+    ///
+    /// How much this reads depends on `limit`, and not on how many timers wait.
     async fn list_due_timers_for_shard(
         &self,
         shard_id: ShardId,
         now: OffsetDateTime,
         after: Option<&DueTimer>,
         limit: usize,
-    ) -> Result<Vec<DueTimer>>;
+    ) -> Result<DueTimers>;
 
     /// Delete one due timer row, but only if the durable row is still the one
     /// `timer` was read as: the same run, timer id and fire time.
@@ -2558,6 +2560,19 @@ pub struct DueTimer {
     /// The fire time the row was read with; with the run and timer id it
     /// names the exact row, so a conditional delete spares a replacement.
     pub fire_at: OffsetDateTime,
+}
+
+/// A look at a shard's timers.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct DueTimers {
+    /// Those that are due, or a page of them.
+    pub found: Vec<DueTimer>,
+    /// When the first timer that isn't due yet comes due, if there is one. Only a look that
+    /// begins at the first timer asks for it.
+    ///
+    /// It can belong to a run that is still being written in parts. The look at that time
+    /// then doesn't find it, because such a run's timers are left out until it is published.
+    pub next: Option<OffsetDateTime>,
 }
 
 /// Sweep entry for reconstructing workflow timeout tracking
@@ -4252,7 +4267,7 @@ where
         now: OffsetDateTime,
         after: Option<&DueTimer>,
         limit: usize,
-    ) -> Result<Vec<DueTimer>> {
+    ) -> Result<DueTimers> {
         (**self)
             .list_due_timers_for_shard(shard_id, now, after, limit)
             .await

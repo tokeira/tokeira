@@ -3,10 +3,39 @@
 
 use super::*;
 
+#[cfg(all(test, feature = "dsql-integration"))]
+mod plan_live_tests;
+
 /// The run and materialization checks must share a snapshot across publication.
 pub(super) const KEEP_TIMER: &str =
     "SELECT (SELECT transition_seq FROM workflow_hot WHERE run_key = $1) IS NOT NULL
          OR EXISTS (SELECT 1 FROM run_bulk_write WHERE run_key = $1 AND phase = $2)";
+
+/// The first page of a shard's due timers, and as a row without a run the time of the first
+/// timer after them. Its parameters are the shard, the time and the limit.
+///
+/// The last row has a range of its own that ends after one entry. It asks for nothing but the
+/// time, which `idx_timer_bucket_shard_fire` has as well as the primary key. It doesn't leave
+/// out the timers of a run that is still being written in parts, as the page does. To find
+/// the first of another run, it might have to read thousands of them.
+pub(super) const FIRST_DUE_TIMERS: &str = "SELECT run_key, timer_id, fire_at FROM (
+         (SELECT run_key, timer_id, fire_at
+          FROM timer_bucket
+          WHERE shard_id = $1 AND fire_at <= $2
+            AND NOT EXISTS (SELECT 1 FROM run_preparation WHERE target_run_key = timer_bucket.run_key AND phase < 4)
+          ORDER BY fire_at ASC, run_key ASC, timer_id ASC
+          LIMIT $3)
+         UNION ALL
+         (SELECT NULL, NULL, fire_at
+          FROM timer_bucket
+          WHERE shard_id = $1 AND fire_at > $2
+          ORDER BY fire_at ASC
+          LIMIT 1)
+     ) AS timers
+     ORDER BY fire_at ASC, run_key ASC, timer_id ASC";
+
+/// A timer, or a time without one.
+type TimerRow = (Option<Uuid>, Option<String>, OffsetDateTime);
 
 impl DsqlRunRepository {
     #[instrument(name = "dsql.list_due_timers", skip(self), fields(limit))]
@@ -27,10 +56,9 @@ impl DsqlRunRepository {
                 if remaining == 0 {
                     break;
                 }
-                due.extend(
-                    self.do_list_due_timers_for_shard(ShardId(shard_index), now, None, remaining)
-                        .await?,
-                );
+                let shard = ShardId(shard_index);
+                let timers = self.do_list_due_timers_for_shard(shard, now, None, remaining);
+                due.extend(timers.await?.found);
             }
             due.truncate(limit);
             metrics::record_dsql_rows_read("list_due_timers", due.len());
@@ -45,11 +73,11 @@ impl DsqlRunRepository {
         now: OffsetDateTime,
         after: Option<&DueTimer>,
         limit: usize,
-    ) -> Result<Vec<DueTimer>> {
+    ) -> Result<DueTimers> {
         record_dsql_operation!(self, "list_due_timers_for_shard", Some(shard_id), {
             if limit == 0 {
                 metrics::record_dsql_rows_read("list_due_timers_for_shard", 0);
-                return Ok(Vec::new());
+                return Ok(DueTimers::default());
             }
 
             let mut permit = self.director.acquire(DbClass::Read).await?;
@@ -57,22 +85,15 @@ impl DsqlRunRepository {
             // keyset resume below is an index range scan.
             let rows = match after {
                 None => {
-                    sqlx::query_as::<_, (Uuid, String, OffsetDateTime)>(
-                        "SELECT run_key, timer_id, fire_at
-                 FROM timer_bucket
-                 WHERE shard_id = $1 AND fire_at <= $2
-                   AND NOT EXISTS (SELECT 1 FROM run_preparation WHERE target_run_key = timer_bucket.run_key AND phase < 4)
-                 ORDER BY fire_at ASC, run_key ASC, timer_id ASC
-                 LIMIT $3",
-                    )
-                    .bind(Self::shard_id_to_uuid(shard_id))
-                    .bind(now)
-                    .bind(i64::try_from(limit)?)
-                    .fetch_all(permit.connection()?)
-                    .await?
+                    sqlx::query_as::<_, TimerRow>(FIRST_DUE_TIMERS)
+                        .bind(Self::shard_id_to_uuid(shard_id))
+                        .bind(now)
+                        .bind(i64::try_from(limit)?)
+                        .fetch_all(permit.connection()?)
+                        .await?
                 }
                 Some(after) => {
-                    sqlx::query_as::<_, (Uuid, String, OffsetDateTime)>(
+                    sqlx::query_as::<_, TimerRow>(
                         "SELECT run_key, timer_id, fire_at
                  FROM timer_bucket
                  WHERE shard_id = $1 AND fire_at <= $2
@@ -95,14 +116,18 @@ impl DsqlRunRepository {
             };
             metrics::record_dsql_rows_read("list_due_timers_for_shard", rows.len());
 
-            Ok(rows
-                .into_iter()
-                .map(|(run_key, timer_id, fire_at)| DueTimer {
-                    run_key: RunKey(run_key),
-                    timer_id,
-                    fire_at,
-                })
-                .collect())
+            let mut timers = DueTimers::default();
+            for (run_key, timer_id, fire_at) in rows {
+                match run_key.zip(timer_id) {
+                    Some((run_key, timer_id)) => timers.found.push(DueTimer {
+                        run_key: RunKey(run_key),
+                        timer_id,
+                        fire_at,
+                    }),
+                    None => timers.next = Some(fire_at),
+                }
+            }
+            Ok(timers)
         })
     }
 

@@ -113,6 +113,19 @@ pub struct FoundSchedule {
     pub due_since: Option<OffsetDateTime>,
 }
 
+/// A look at the schedules.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DueSchedules {
+    /// Those that the node should turn to, in this order.
+    pub found: Vec<FoundSchedule>,
+    /// How long until the next one is due, by the store's clock. `None` if none has a time
+    /// that is still to come. A node that holds a schedule renews its lease before that
+    /// lapses, so one that is held can have a later time by then.
+    ///
+    /// It is a distance and not a time, because the node's clock can differ from the store's.
+    pub next_in: Option<std::time::Duration>,
+}
+
 /// What a schedule's row holds beside its documents.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ScheduleHead {
@@ -309,7 +322,9 @@ pub trait ScheduleRepository: std::fmt::Debug + Send + Sync + 'static {
     ///   rows. Among them is what is left of deleted schedules when its time has come. A claim
     ///   takes each out of the way of the ones behind it, whether it succeeds, removes such a
     ///   rest or finds that the schedule can't be read.
-    async fn due_schedules(&self, owner: &str) -> Result<Vec<FoundSchedule>>;
+    ///
+    /// Beside them it says how long it is until the next one is due.
+    async fn due_schedules(&self, owner: &str) -> Result<DueSchedules>;
 
     /// Take the lease if it is free, has lapsed or is `owner`'s, and read the schedule. One
     /// that can't be read is not claimed: this fails, and the schedule is due again after

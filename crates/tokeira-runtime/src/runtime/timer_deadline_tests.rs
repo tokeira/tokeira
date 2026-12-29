@@ -948,6 +948,7 @@ async fn captured_timer_listing_cannot_fire_replacement_early() {
         .list_due_timers_for_shard(ShardId(0), fired_at, None, 100)
         .await
         .unwrap()
+        .found
         .pop()
         .unwrap();
     let replacement_at = fired_at + Duration::seconds(1);
@@ -998,7 +999,8 @@ async fn captured_timer_listing_cannot_fire_replacement_early() {
     let rows = store
         .list_due_timers_for_shard(ShardId(0), replacement_at, None, 100)
         .await
-        .unwrap();
+        .unwrap()
+        .found;
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].fire_at, replacement_at);
     tokio::time::advance(std::time::Duration::from_secs(1)).await;
@@ -1037,6 +1039,7 @@ async fn captured_timer_listing_cannot_fire_replacement_early() {
             .list_due_timers_for_shard(ShardId(0), replacement_at, None, 100)
             .await
             .unwrap()
+            .found
             .is_empty()
     );
     discovery_tests::stop(&runtime).await;
@@ -1077,6 +1080,7 @@ async fn microsecond_timer_row_fires_current_timer_once() {
         .list_due_timers_for_shard(ShardId(0), fire_at, None, 100)
         .await
         .unwrap()
+        .found
         .pop()
         .unwrap();
     assert_eq!(row.fire_at, fire_at);
@@ -1116,6 +1120,7 @@ async fn microsecond_timer_row_fires_current_timer_once() {
             .list_due_timers_for_shard(ShardId(0), fire_at, None, 100)
             .await
             .unwrap()
+            .found
             .is_empty()
     );
     let duplicate = runtime

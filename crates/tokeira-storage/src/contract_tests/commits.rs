@@ -214,19 +214,30 @@ async fn verify(
             && dedupe.outbound_origin.is_none(),
         "dedupe differs from authored transition"
     );
+    let fire_at = now() + Duration::seconds(i64::from(marker));
     let timers = backend
         .repo()
         .list_due_timers_for_shard(HOMES[0], now() + Duration::days(1), None, 100)
         .await?;
-    equal(
-        &timers,
-        &vec![crate::DueTimer {
+    let due = crate::DueTimers {
+        found: vec![crate::DueTimer {
             run_key: state.run_key,
             timer_id: "contract-timer".into(),
-            fire_at: now() + Duration::seconds(i64::from(marker)),
+            fire_at,
         }],
-        "winner's timer",
-    )?;
+        next: None,
+    };
+    equal(&timers, &due, "winner's timer")?;
+    // A microsecond is the smallest step that both stores keep.
+    let timers = backend
+        .repo()
+        .list_due_timers_for_shard(HOMES[0], fire_at - Duration::MICROSECOND, None, 100)
+        .await?;
+    let not_due = crate::DueTimers {
+        found: vec![],
+        next: Some(fire_at),
+    };
+    equal(&timers, &not_due, "winner's timer before it is due")?;
     let activities = backend
         .repo()
         .list_due_dispatchable_activity_tasks_for_shard(HOMES[0], now(), None, 100)

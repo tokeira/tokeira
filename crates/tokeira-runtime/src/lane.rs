@@ -5138,8 +5138,8 @@ mod tests {
             _now: OffsetDateTime,
             _after: Option<&DueTimer>,
             _limit: usize,
-        ) -> Result<Vec<DueTimer>> {
-            Ok(Vec::new())
+        ) -> Result<tokeira_storage::DueTimers> {
+            Ok(Default::default())
         }
 
         async fn delete_due_timer_if_matches(

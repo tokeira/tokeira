@@ -394,12 +394,15 @@ impl RepositoryBackedTaskQueueConfigStore {
     pub async fn hydrate(&self) -> anyhow::Result<()> {
         let listing = self.listings.fetch_add(1, Ordering::SeqCst) + 1;
         let records = self.repository.list_all_task_queue_configs().await?;
+        // Read after the store's answer, as for a local write. A listing that began
+        // while this one ran can have read before a row that this one found was stored.
+        let begun = self.listings.load(Ordering::SeqCst);
         let mut listed = HashSet::with_capacity(records.len());
         for record in records {
             let key = from_stored_key(&record.key());
             let cached = CachedTaskQueueConfig {
                 revision: record.revision,
-                listing,
+                listing: begun,
                 entry: from_stored_entry(record),
             };
             self.put_newer(&key, cached);
@@ -411,7 +414,8 @@ impl RepositoryBackedTaskQueueConfigStore {
             .filter_map(|held| (!listed.contains(held.key())).then(|| held.key().clone()))
             .collect::<Vec<_>>();
         for key in missing {
-            // One that was put in since this listing began was stored after it read.
+            // One that was found or written since this listing began may have been stored
+            // after it read.
             let gone = self
                 .entries
                 .remove_if(&key, |_, held| held.listing < listing);
@@ -1020,6 +1024,14 @@ mod tests {
         written: Notify,
         write_answer: Notify,
         emptied: std::sync::atomic::AtomicBool,
+        next_listing: std::sync::Mutex<Option<Arc<SlowStart>>>,
+    }
+
+    /// For a listing that waits before it reads, and answers as soon as it has read.
+    #[derive(Default)]
+    struct SlowStart {
+        begun: Notify,
+        read: Notify,
     }
 
     #[async_trait]
@@ -1053,6 +1065,12 @@ mod tests {
         }
 
         async fn list_all_task_queue_configs(&self) -> anyhow::Result<Vec<StoredTaskQueueConfig>> {
+            let slow_start = self.next_listing.lock().unwrap().take();
+            if let Some(start) = slow_start {
+                start.begun.notify_one();
+                start.read.notified().await;
+                return self.store.list_all_task_queue_configs().await;
+            }
             let mut records = self.store.list_all_task_queue_configs().await?;
             if self.emptied.load(std::sync::atomic::Ordering::Relaxed) {
                 records.clear();
@@ -1189,6 +1207,61 @@ mod tests {
         assert_eq!(store.get(&gone).await.unwrap(), None);
         assert_eq!(store.get(&new).await.unwrap(), Some(written));
         assert!(told.enable());
+    }
+
+    // Of two listings, the first to begin is the last to read. The second read an empty
+    // table, and is answered when a setting has been written and the first has found it.
+    // It must not take away what was stored after it read.
+    #[tokio::test]
+    async fn a_setting_found_by_one_listing_outlives_another_that_read_before_it_was_stored() {
+        for changed_elsewhere in [false, true] {
+            let repository = Arc::new(SlowAnswers::default());
+            let new = || RepositoryBackedTaskQueueConfigStore::new(repository.clone());
+            let (store, other_server) = (Arc::new(new()), new());
+            let queue = named("queue");
+            let refresh = || {
+                let store = store.clone();
+                tokio::spawn(async move { store.refresh_once().await })
+            };
+
+            let start = Arc::new(SlowStart::default());
+            *repository.next_listing.lock().unwrap() = Some(start.clone());
+            let first = refresh();
+            start.begun.notified().await;
+            let second = refresh();
+            repository.read.notified().await;
+
+            *repository.next_write.lock().unwrap() = Answer::Held;
+            let local = tokio::spawn({
+                let (store, queue) = (store.clone(), queue.clone());
+                async move { store.apply(queue, weights(&[("a", 1.0)], &[]), 10).await }
+            });
+            repository.written.notified().await;
+            let last = if changed_elsewhere {
+                // The writer knows of its own setting before the first listing finds the
+                // other server's.
+                repository.write_answer.notify_one();
+                local.await.unwrap().unwrap();
+                let change = other_server.apply(queue.clone(), weights(&[("a", 2.0)], &[]), 10);
+                let changed = change.await.unwrap();
+                start.read.notify_one();
+                first.await.unwrap().unwrap();
+                changed
+            } else {
+                start.read.notify_one();
+                first.await.unwrap().unwrap();
+                repository.write_answer.notify_one();
+                local.await.unwrap().unwrap()
+            };
+            assert_eq!(store.get(&queue).await.unwrap(), Some(last.clone()));
+            repository.answer.notify_one();
+            second.await.unwrap().unwrap();
+            assert_eq!(
+                store.get(&queue).await.unwrap(),
+                Some(last),
+                "changed elsewhere: {changed_elsewhere}"
+            );
+        }
     }
 
     proptest! {

@@ -306,6 +306,35 @@ async fn a_release_cannot_mark_an_unrecorded_store() -> Result<()> {
     Ok(())
 }
 
+/// The lease has a mark, and the release still raises it.
+#[tokio::test(start_paused = true)]
+async fn a_release_raises_a_mark_only_in_a_recorded_store() -> Result<()> {
+    let before = DataVersion(DATA_VERSION.0 - 1);
+    let store = InMemoryStore::default().with_clock(tokio_store_clock());
+    store.make_store_of(before).await;
+    let shard = ShardId(0);
+    let epoch = tokeira_types::ShardEpoch(1);
+    store
+        .seed_lease(BundleLease {
+            bundle_id: shard,
+            owner_node_id: Some("old".into()),
+            epoch,
+            node_endpoint: None,
+            data_version: before,
+            lease_until: FREE_SINCE + time::Duration::days(1),
+        })
+        .await;
+    let release = || store.relinquish_bundle(shard, "old".into(), epoch);
+    assert!(release().await.is_err());
+    assert_eq!(store.upgrade_rows().await?.leases[0].data_version, before);
+
+    store.prepare_to_take().await?;
+    assert!(matches!(release().await?, LeaseOutcome::Acquired { .. }));
+    let lease = store.upgrade_rows().await?.leases.remove(0);
+    assert_eq!((lease.data_version, lease.is_free()), (DATA_VERSION, true));
+    Ok(())
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_seeded_mark_implies_recording() -> Result<()> {
     let store = InMemoryStore::default().with_clock(tokio_store_clock());

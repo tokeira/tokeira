@@ -302,22 +302,35 @@ async fn dsql_controller_lists_leases_through_preparation() -> Result<()> {
     })
     .await?;
     // Different pooled sessions can each need a catalog refresh after DDL.
-    for failure in [
-        retry_serialization!(3, {
-            repo.try_acquire_bundle(HOME, "next".into(), "ep".into())
+    for mark in [None, Some(i32::try_from(DATA_VERSION.0)? - 1)] {
+        fixture_statement(&pool, async |db| {
+            sqlx::query("UPDATE shard_lease SET data_version = $2 WHERE shard_id = $1")
+                .bind(key())
+                .bind(mark)
+                .execute(db)
                 .await
         })
-        .unwrap_err(),
-        retry_serialization!(3, {
-            repo.relinquish_bundle(HOME, "earlier".into(), tokeira_types::ShardEpoch(1))
-                .await
-        })
-        .unwrap_err(),
-    ] {
-        assert!(matches!(
-            failure.downcast_ref::<crate::dsql::SchemaCompatibilityError>(),
-            Some(crate::dsql::SchemaCompatibilityError::MigrationRequired { .. })
-        ));
+        .await?;
+        for failure in [
+            retry_serialization!(3, {
+                repo.try_acquire_bundle(HOME, "next".into(), "ep".into())
+                    .await
+            })
+            .unwrap_err(),
+            retry_serialization!(3, {
+                repo.relinquish_bundle(HOME, "earlier".into(), tokeira_types::ShardEpoch(1))
+                    .await
+            })
+            .unwrap_err(),
+        ] {
+            assert!(
+                matches!(
+                    failure.downcast_ref::<crate::dsql::SchemaCompatibilityError>(),
+                    Some(crate::dsql::SchemaCompatibilityError::MigrationRequired { .. })
+                ),
+                "marked {mark:?}: {failure}"
+            );
+        }
     }
     let version =
         i32::try_from(crate::dsql::MigrationRunner::compatibility_contract().target_version)?;
@@ -334,7 +347,7 @@ async fn dsql_controller_lists_leases_through_preparation() -> Result<()> {
     for _ in 0..2 {
         let rows = repo.list_bundle_leases().await?;
         assert!(rows.iter().any(|r| r.bundle_id == HOME
-            && r.is_marked()
+            && r.data_version == DATA_VERSION
             && r.is_free()
             && r.lease_until == FREE_SINCE));
     }

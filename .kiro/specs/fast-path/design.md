@@ -902,12 +902,14 @@ The visibility record is in these sums with the 0.12 DPU of the prototype. Its r
 them. A run that is deleted alone costs more for two reasons:
 
 - **It pays for the whole pass.** The pass makes an append of its own, and it looks for the next deletion in each of the
-  four logs. Each of these looks reads a page of 100 index entries to find one time, for 0.019 DPU.
-- **It usually pays for reading the statistics.** After `ANALYZE`, the first statement on a connection that needs the
-  statistics of a table reads them: 0.16 DPU for the segments, 0.18 for the parts of runs and 0.04 for the finished
-  runs. That happens once for each connection and table. A connection lives 50 minutes and there is at most one pass in
-  50 minutes, so a pass usually meets connections that haven't read them. Large bodies don't add to it, because
-  `ANALYZE` keeps no sample over 1 KiB.
+  four logs. In a log with many finished runs such a look reads a page of 100 index entries to find one time, for 0.019
+  DPU. The sum charges that for all four logs. A log with fewer finished runs costs less.
+- **It usually pays for reading the statistics.** After `ANALYZE` a few statements read more than before: 0.16 DPU more
+  for a trim of segments, 0.18 for the look for a run's parts, and up to 0.04 where finished runs are moved or deleted.
+  Each table had this exactly twice in the test, and later statements on it read as much as before. So it is most likely
+  a connection that reads a table's statistics once. The test doesn't record which connection ran what. A connection
+  lives 50 minutes and there is at most one pass in 50 minutes, so a pass usually meets connections that haven't read
+  them. Larger bodies didn't make it dearer.
 
 From one machine far from the database, a change took 23 ms with its commit, a segment of 230 KiB took 39 ms, and one
 that also moved 55 stored runs took 75 ms.

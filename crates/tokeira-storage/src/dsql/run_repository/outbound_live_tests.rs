@@ -4,7 +4,7 @@
 
 use super::{bulk_write_tests::Fixture, *};
 use crate::{
-    DefinitiveOutcome, DeliveryGuard, ExecutionHomeFence, IntentKind, IntentRetirement,
+    DefinitiveOutcome, DeliveryGuard, ExecutionHomeFence, IntentKey, IntentKind, IntentRetirement,
     PublicationResult, RecoveryError, RunPreparation, ScanBound,
     bulk_write_tests::{Backend, OwnedRows},
     dsql::{schema_state_for_tests::fixture_statement, value_parts},
@@ -46,6 +46,78 @@ async fn delete_and_purge(repo: &dyn RunRepository, state: &WorkflowState) -> Re
     .await?;
     repo.purge_run(state.run_key).await?;
     assert_eq!(repo.load_run(state.run_key).await?, LoadedRun::Absent);
+    Ok(())
+}
+
+/// The scripted server of `look_statement_tests` knows no snapshots and no indexes. On
+/// DSQL, the same looks cost the same, and rows that are written during a scan are found.
+#[tokio::test]
+#[ignore = "requires an ephemeral DSQL cluster selected by TOKEIRA_DSQL_TEST_DATABASE_URL"]
+async fn outbound_live_looks_are_one_statement_and_miss_nothing() -> Result<()> {
+    /// A shard that no other live test uses.
+    const HOME: ShardId = ShardId(700_003);
+    let fixture = Fixture::connect().await?;
+    let fixture = fixture.context("TOKEIRA_DSQL_TEST_DATABASE_URL selects no cluster")?;
+    let repo = fixture.store.run_repository();
+    let home = DsqlRunRepository::shard_id_to_uuid(HOME);
+    let clear = async || {
+        fixture_statement(&fixture.pool, async |db| {
+            sqlx::query("DELETE FROM run_intent WHERE source_home = $1")
+                .bind(home)
+                .execute(db)
+                .await
+        })
+        .await
+    };
+    clear().await?;
+    for (look, round_trips) in look_statement_tests::empty_looks(repo, HOME).await {
+        assert_eq!(round_trips, look_statement_tests::one_statement(), "{look}");
+    }
+
+    let runs: std::collections::BTreeSet<_> = (0..4).map(|_| RunKey::new()).collect();
+    let keys: Vec<_> = runs
+        .into_iter()
+        .map(|source_run| IntentKey {
+            source_run,
+            close_seq: TransitionSeq(1),
+            kind: IntentKind::ParentClose,
+            ordinal: 0,
+        })
+        .collect();
+    let write = async |key: IntentKey| {
+        fixture_statement(&fixture.pool, async |db| {
+            sqlx::query(
+                "INSERT INTO run_intent (source_run_key, intent_id, source_home, close_seq, \
+                 kind, created_at, payload, payload_parts) \
+                 VALUES ($1, $2, $3, 1, $4, now(), $5, 1)",
+            )
+            .bind(key.source_run.0)
+            .bind(key.storage_id())
+            .bind(home)
+            .bind(key.kind as i16)
+            .bind(&[] as &[u8])
+            .execute(db)
+            .await
+        })
+        .await
+    };
+    let read = async |bound, after, limit| {
+        let page = repo.read_intent_page(HOME, bound, after, limit).await?;
+        let found: Vec<_> = page.rows.iter().map(|row| row.key).collect();
+        anyhow::Ok((page.through, found))
+    };
+    write(keys[0]).await?;
+    write(keys[2]).await?;
+    let first = read(ScanBound::Capture, None, 1).await?;
+    assert_eq!(first, (Some(keys[2]), vec![keys[0]]));
+    write(keys[1]).await?;
+    write(keys[3]).await?;
+    let rest = read(ScanBound::Through(keys[2]), Some(keys[0]), 10).await?;
+    assert_eq!(rest, (Some(keys[2]), vec![keys[1], keys[2]]));
+    let next = read(ScanBound::Capture, None, 10).await?;
+    assert_eq!(next, (Some(keys[3]), keys));
+    clear().await?;
+    fixture.store.shutdown().await?;
     Ok(())
 }
 

@@ -16,11 +16,11 @@ The order follows the risk:
 ## Tasks
 
 - [ ] 1. Cheaper looks and two repairs
-  - [ ] 1.1 Read the last row of a stream of outgoing work with one plain statement, and open a transaction only if
+  - [x] 1.1 Read the last row of a stream of outgoing work with one plain statement, and open a transaction only if
     there is a row: `do_read_operation_page` and `do_read_intent_page` in `run_repository/outbound.rs`,
     `do_published_preparations` in `run_repository/preparation/reconcile.rs`.
     - _Requirements: 1.6_
-  - [ ] 1.2 Read a page of workflow tasks with one plain statement: `do_list_workflow_dispatch_page` in
+  - [x] 1.2 Read a page of workflow tasks with one plain statement: `do_list_workflow_dispatch_page` in
     `run_repository/workflow_dispatch.rs`.
     - _Requirements: 1.6_
   - [ ] 1.3 Give the copy of the task-queue settings a number that each local write raises

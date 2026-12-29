@@ -587,13 +587,16 @@ impl DsqlRunRepository {
     ) -> Result<OutboundPage<OperationKey, OperationRow>> {
         crate::outbound::validate_page_limit(limit)?;
         let mut permit = self.director.acquire(DbClass::Read).await?;
-        let mut tx = permit.begin_read_only().await?;
+        // The last row only says where the scan ends, so it needs no snapshot with the
+        // page, and most looks end here after one statement. A row that is written before
+        // the page is read is either up to that end and in the page, or behind it and in
+        // the next scan.
         let through = match bound {
             ScanBound::Through(key) => Some(key),
             ScanBound::Capture => sqlx::query_as::<_, (Uuid, i64)>(OPERATION_BOUND)
                 .bind(Self::shard_id_to_uuid(home))
                 .bind(kind as i16)
-                .fetch_optional(&mut *tx)
+                .fetch_optional(permit.connection()?)
                 .await?
                 .map(|(source, initiating_event)| OperationKey {
                     source_run: RunKey(source),
@@ -602,12 +605,12 @@ impl DsqlRunRepository {
                 }),
         };
         let Some(end) = through else {
-            tx.commit().await?;
             return Ok(OutboundPage {
                 through,
                 rows: Vec::new(),
             });
         };
+        let mut tx = permit.begin_read_only().await?;
         let query = |after, limit| operation_page_query(home, kind, after, end, limit);
         let page = self.filled_page(&mut tx, &OPERATIONS, after, limit, query);
         let rows = page.await?;
@@ -624,11 +627,11 @@ impl DsqlRunRepository {
     ) -> Result<OutboundPage<IntentKey, IntentDescriptor>> {
         crate::outbound::validate_page_limit(limit)?;
         let mut permit = self.director.acquire(DbClass::Read).await?;
-        let mut tx = permit.begin_read_only().await?;
+        // Outside the page's transaction, as for a page of operations.
         let through = match bound {
             ScanBound::Through(key) => Some(key),
             ScanBound::Capture => sqlx::query("SELECT source_run_key,intent_id,source_home,close_seq,kind,created_at FROM run_intent WHERE source_home=$1 ORDER BY source_run_key DESC,intent_id DESC LIMIT 1")
-                .bind(Self::shard_id_to_uuid(home)).fetch_optional(&mut *tx).await?
+                .bind(Self::shard_id_to_uuid(home)).fetch_optional(permit.connection()?).await?
                 .map(|last| {
                     let (source_run, _) = (INTENTS.place)(&last)?;
                     let last = self.readable_rows(&INTENTS, vec![last])?;
@@ -638,12 +641,12 @@ impl DsqlRunRepository {
                 .transpose()?,
         };
         let Some(end) = through else {
-            tx.commit().await?;
             return Ok(OutboundPage {
                 through,
                 rows: Vec::new(),
             });
         };
+        let mut tx = permit.begin_read_only().await?;
         let after = after.map(|key| (key.source_run, key.storage_id()));
         let query = |after, limit| intent_page_query(home, after, end, limit);
         let page = self.filled_page(&mut tx, &INTENTS, after, limit, query);

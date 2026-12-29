@@ -1519,3 +1519,12 @@ cargo nextest run -p tokeira-storage --features dsql-integration --locked --prof
 
 Select an ephemeral cluster with `TOKEIRA_DSQL_TEST_DATABASE_URL`. The damaged rows stay
 there. Missing configuration fails an explicitly selected run.
+
+A fourth entry counts statements. A look at a shard without outbound work, and one at a
+queue without workflow tasks, must each be one statement outside a transaction. The entry
+then writes four close intents during a scan, removes them again, and checks that this scan
+or the next one finds each of them.
+
+```bash
+cargo nextest run -p tokeira-storage --features dsql-integration --locked --profile dsql-live --run-ignored all --no-tests fail -E 'test(outbound_live_looks_are_one_statement_and_miss_nothing)'
+```

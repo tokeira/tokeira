@@ -243,6 +243,8 @@ pub(super) use leases::{LeaseUpgrade, check_prefix};
 #[cfg(any(test, feature = "dsql-integration"))]
 pub(super) use leases::{has_lease_columns, read_leases};
 mod load;
+#[cfg(test)]
+mod look_statement_tests;
 mod outbound;
 #[cfg(all(test, feature = "dsql-integration"))]
 mod outbound_live_tests;

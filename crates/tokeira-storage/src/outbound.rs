@@ -208,7 +208,8 @@ impl From<&IntentRow> for IntentDescriptor {
 /// A finite keyset scan. A round's upper bound never grows under new insertions.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ScanBound<K> {
-    /// Capture the greatest key in this read's snapshot.
+    /// Capture the greatest key as this read begins. The page can be read in a later
+    /// snapshot: it then also has the rows that were written meanwhile up to that key.
     Capture,
     /// Continue the same finite round, including its greatest key.
     Through(K),
@@ -219,7 +220,8 @@ pub enum ScanBound<K> {
 pub struct OutboundPage<K, V> {
     /// Greatest key at round start; absent when the round contains no rows.
     pub through: Option<K>,
-    /// Ordered descriptors, at most the requested limit.
+    /// Ordered descriptors, at most the requested limit. Empty behind the last row,
+    /// also if the rows up to `through` were retired since the round began.
     pub rows: Vec<V>,
 }
 

@@ -171,8 +171,8 @@ mod successor;
 /// Decisions about a workflow run that don't depend on where the run is stored.
 ///
 /// What they go by is passed to them: the run's state, its events and the time.
-/// [`poll_stamp`] is the exception. It also reads what the current request's worker
-/// reported.
+/// [`decisions::poll_stamp`] is the exception. It also reads what the current request's
+/// worker reported.
 ///
 /// An engine that keeps its runs in a store of its own asks here, so that a rule of the
 /// public API is written once and both engines answer alike.

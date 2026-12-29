@@ -26,6 +26,7 @@ use tracing_subscriber::{Layer, prelude::*};
 mod bootstrap;
 mod builds;
 mod claims;
+mod creation;
 
 use super::*;
 use crate::dsql::{
@@ -153,12 +154,19 @@ fn old_decision(model: &Model) -> SchemaDecision {
 /// What a process of the release with `contract`, which knows only its own migrations,
 /// decides at its start.
 fn decision_of(contract: &SchemaCompatibilityContract, model: &Model) -> SchemaDecision {
+    decision_on(contract, &model.borrow().observed)
+}
+
+fn decision_on(
+    contract: &SchemaCompatibilityContract,
+    observed: &SchemaObservation,
+) -> SchemaDecision {
     let mut identities = MigrationRunner::embedded().recognized_identities().unwrap();
     identities.truncate(contract.maximum_readable_version as usize);
     assess_schema_compatibility(
         contract,
         &identities,
-        &model.borrow().observed,
+        observed,
         SchemaMigrationPolicy::ValidateOnly,
     )
 }

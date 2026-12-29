@@ -107,7 +107,10 @@ take or release before the schema reaches the release target.
 
 Creating a store records the release target, the finished data upgrade and
 the completed marker of every conversion in one transaction, and leaves
-ownership claims unmarked. A new conversion adds its marker to
+ownership claims unmarked. The records of all migrations above V136 go into
+that transaction too. Otherwise a creation that stops at an earlier release's
+target would leave a store that this release serves without the markers, and
+that no release could open afterwards. A new conversion adds its marker to
 `complete_markers` (`src/dsql/migration/creation.rs`). No later start
 completes a marker: only the conversion itself does, when it has reached
 its end. Any shard row in `shard_lease` counts as served, even after

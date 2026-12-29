@@ -11,8 +11,8 @@ use super::{
 };
 use crate::{
     dsql::{
-        AppliedMigration, DdlValidator, SchemaCompatibilityRecord, SchemaDecision,
-        SchemaMigrationPolicy, SchemaObservation, assess_schema_compatibility,
+        AppliedMigration, DdlValidator, MINIMUM_SERVED_VERSION, SchemaCompatibilityRecord,
+        SchemaDecision, SchemaMigrationPolicy, SchemaObservation, assess_schema_compatibility,
     },
     schema_contract::{MigrationIdentity, migration_set_digest},
 };
@@ -21,10 +21,19 @@ use crate::{
 enum ModelOperation {
     AcquireFence,
     CheckFence,
-    Bootstrap { migration_version: u32 },
-    Execute { migration_version: u32 },
-    Record { migration_version: u32 },
-    PersistCompatibility { schema_version: u32 },
+    Bootstrap {
+        migration_version: u32,
+    },
+    Execute {
+        migration_version: u32,
+    },
+    /// Every version up to this one that isn't recorded yet, in one transaction.
+    Record {
+        migration_version: u32,
+    },
+    PersistCompatibility {
+        schema_version: u32,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -69,6 +78,9 @@ fn automatic_application_plan(applied_prefix: u32, target: u32) -> Vec<ModelOper
     for migration_version in (applied_prefix + 1)..=target {
         operations.push(ModelOperation::CheckFence);
         operations.push(ModelOperation::Execute { migration_version });
+        if migration_version > MINIMUM_SERVED_VERSION && migration_version < target {
+            continue;
+        }
         operations.push(ModelOperation::CheckFence);
         operations.push(ModelOperation::Record { migration_version });
         operations.push(ModelOperation::CheckFence);
@@ -156,8 +168,9 @@ fn apply_operation(
             if !state.fence_owned {
                 return Err(ModelFailure::Fenced);
             }
-            if migration_version != state.applied_prefix + 1
-                || !state.physically_completed.contains(&migration_version)
+            let mut recorded = state.applied_prefix + 1..=migration_version;
+            if recorded.is_empty()
+                || !recorded.all(|version| state.physically_completed.contains(&version))
             {
                 return Err(ModelFailure::InvalidOrdering);
             }
@@ -462,6 +475,11 @@ proptest! {
             Ok(())
         );
         prop_assert_eq!(state.finished_upgrade, state.applied_prefix == contract.target_version);
+        prop_assert!(
+            state.applied_prefix == applied_prefix
+                || state.applied_prefix <= MINIMUM_SERVED_VERSION
+                || state.finished_upgrade
+        );
         let recovery = recovery_plan(&state, contract.target_version);
         prop_assert_eq!(apply_operations(&mut state, &recovery), Ok(()));
         prop_assert_eq!(state.applied_prefix, contract.target_version);

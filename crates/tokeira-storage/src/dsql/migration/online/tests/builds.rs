@@ -4,8 +4,8 @@
 use super::*;
 use crate::dsql::{
     migration::{
-        AsyncIndexSpec, BatchSession, IndexJob, IndexSession, MigrationAttemptError,
-        MigrationReport, MigrationSession, parse_async_index_spec,
+        AsyncIndexSpec, BatchSession, CreationSession, IndexJob, IndexSession,
+        MigrationAttemptError, MigrationReport, MigrationSession, parse_async_index_spec,
     },
     run_repository::tests::TestDatabaseError,
 };
@@ -302,14 +302,20 @@ async fn each_wait_gets_a_fresh_lease_and_expiry_fences_the_notes() {
     }
 }
 
+impl CreationSession for Catalog {
+    async fn record_alone(&mut self, migration: &MigrationFile) -> Result<(), Error> {
+        assert!(self.active.is_empty());
+        self.events.push(format!("record {}", migration.name));
+        Ok(())
+    }
+    async fn attempt(&mut self, _: &[&MigrationFile], _: u32) -> Result<bool, Error> {
+        unreachable!()
+    }
+}
+
 impl BatchSession for Catalog {
     async fn applied(&mut self, _: &MigrationFile) -> anyhow::Result<bool> {
         Ok(false)
-    }
-    async fn record(&mut self, migration: &MigrationFile, _: u32) -> Result<bool, Error> {
-        assert!(self.active.is_empty());
-        self.events.push(format!("record {}", migration.name));
-        Ok(true)
     }
     async fn prepare_remaining(&mut self, _: &MigrationRunner) -> Result<Option<u32>, Error> {
         unreachable!()
@@ -318,16 +324,22 @@ impl BatchSession for Catalog {
 
 #[tokio::test]
 async fn the_plain_runner_records_only_a_validated_batch() {
-    let (_, _, files) = fixture();
+    let (_, _, mut files) = fixture();
+    let above = files.len() as u32;
+    for file in &mut files {
+        file.version -= above;
+    }
     for fail in [None, Some("c".to_string())] {
         let mut catalog = Catalog {
             fail: fail.clone(),
             ..Default::default()
         };
         let mut report = MigrationReport::default();
+        let mut later = Vec::new();
         let result = MigrationRunner::embedded()
-            .apply_batch(&mut catalog, &files, 1, &mut report)
+            .apply_batch(&mut catalog, &files, 1, &mut later, &mut report)
             .await;
+        assert!(later.is_empty());
         assert_eq!(
             &catalog.events[..7],
             ["a", "extra", "b", "c", "wait a", "wait b", "wait c"]

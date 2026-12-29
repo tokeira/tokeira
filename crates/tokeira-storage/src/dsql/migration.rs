@@ -5,7 +5,11 @@
 //! one SQL statement per file, and version gaps must be rejected so every
 //! environment converges through the same ordered schema path.
 
-use std::{fs, path::PathBuf, time::Instant};
+use std::{
+    fs,
+    path::PathBuf,
+    time::{Duration, Instant},
+};
 
 use anyhow::{Context, Result, anyhow, bail};
 use sqlx::{AssertSqlSafe, Connection, PgConnection, PgPool};
@@ -49,7 +53,7 @@ mod online;
 mod online_ddl_tests;
 #[cfg(any(test, feature = "dsql-integration"))]
 pub(super) use creation::complete_markers;
-use creation::finish_creation;
+use creation::{CreationSession, record_built, waits_for_the_last};
 pub use creation::{VISIBILITY_ATTR_COPY, VISIBILITY_ORDERED_WORDS};
 pub use online::{Prepared, PreparedStatement, Recorded};
 
@@ -442,15 +446,22 @@ impl MigrationRunner {
         self.ensure_schema_version(pool).await?;
         let mut report = MigrationReport::default();
         let migrations = self.discover()?;
+        let mut built = Vec::new();
         for batch in plain_batches(&migrations) {
             // A batch needs only one connection, even while several jobs run.
             let mut connection = pool.acquire().await?;
-            self.apply_batch(&mut *connection, batch, shard_count, &mut report)
-                .await?;
-            if report.prepared_at.is_some() {
-                break;
-            }
+            self.apply_batch(
+                &mut *connection,
+                batch,
+                shard_count,
+                &mut built,
+                &mut report,
+            )
+            .await?;
         }
+        let mut connection = pool.acquire().await?;
+        self.record_batch(&mut *connection, &built, shard_count, &mut report)
+            .await?;
         Ok(report)
     }
 
@@ -464,23 +475,34 @@ impl MigrationRunner {
         shard_count: u32,
     ) -> Result<MigrationReport> {
         self.ensure_schema_version_connection(connection).await?;
+        self.create(connection, shard_count).await
+    }
+
+    async fn create(
+        &self,
+        connection: &mut impl BatchSession,
+        shard_count: u32,
+    ) -> Result<MigrationReport> {
         let mut report = MigrationReport::default();
         let migrations = self.discover()?;
+        let mut built = Vec::new();
         for batch in plain_batches(&migrations) {
-            self.apply_batch(connection, batch, shard_count, &mut report)
+            self.apply_batch(connection, batch, shard_count, &mut built, &mut report)
                 .await?;
-            if report.prepared_at.is_some() {
-                break;
-            }
         }
+        self.record_batch(connection, &built, shard_count, &mut report)
+            .await?;
         Ok(report)
     }
 
-    async fn apply_batch(
+    /// Build a batch and record it, except for what [`waits_for_the_last`]. That
+    /// joins `built`.
+    async fn apply_batch<'a>(
         &self,
         connection: &mut impl BatchSession,
-        batch: &[MigrationFile],
+        batch: &'a [MigrationFile],
         shard_count: u32,
+        built: &mut Vec<BuiltMigration<'a>>,
         report: &mut MigrationReport,
     ) -> Result<()> {
         let mut builds = IndexBuilds::default();
@@ -507,26 +529,48 @@ impl MigrationRunner {
         // building index nor a higher one may appear before validation.
         builds.finish(connection).await?;
         for (migration, started_at) in pending {
-            match connection.record(migration, shard_count).await {
-                Ok(true) => {
-                    record_migration_success(migration, started_at.elapsed());
-                    report.applied += 1;
+            let one = (migration, started_at.elapsed());
+            if waits_for_the_last(migration) {
+                built.push(one);
+            } else {
+                self.record_batch(connection, &[one], shard_count, report)
+                    .await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Record what is built. The release target takes effect together with all that
+    /// waited for it, or not at all.
+    async fn record_batch(
+        &self,
+        connection: &mut impl BatchSession,
+        built: &[BuiltMigration<'_>],
+        shard_count: u32,
+        report: &mut MigrationReport,
+    ) -> Result<()> {
+        let Some(&(last, took)) = built.last() else {
+            return Ok(());
+        };
+        let migrations: Vec<_> = built.iter().map(|(migration, _)| *migration).collect();
+        match record_built(connection, &migrations, shard_count).await {
+            Ok(true) => {
+                for (migration, took) in built {
+                    record_migration_success(migration, *took);
                 }
-                Ok(false) => {
-                    report.prepared_at = connection.prepare_remaining(self).await?;
-                    break;
+                report.applied += built.len();
+            }
+            Ok(false) => report.prepared_at = connection.prepare_remaining(self).await?,
+            Err(error) => {
+                if let SchemaCompatibilityError::Database(source) = &error {
+                    record_migration_failure(last, took, source);
                 }
-                Err(error) => {
-                    if let SchemaCompatibilityError::Database(source) = &error {
-                        record_migration_failure(migration, started_at.elapsed(), source);
-                    }
-                    return Err(error).with_context(|| {
-                        format!(
-                            "failed to record migration V{:03}__{}",
-                            migration.version, migration.name
-                        )
-                    });
-                }
+                return Err(error).with_context(|| {
+                    format!(
+                        "failed to record migration V{:03}__{}",
+                        last.version, last.name
+                    )
+                });
             }
         }
         Ok(())
@@ -549,9 +593,12 @@ impl MigrationRunner {
     /// Apply an approved automatic decision under the schema-migration fence.
     ///
     /// Every migration statement, ledger record, and compatibility record uses
-    /// a separate transaction. The fence and complete applied ledger are
+    /// a separate transaction. Only the versions above [`MINIMUM_SERVED_VERSION`]
+    /// are recorded in one, at the end. The fence and complete applied ledger are
     /// revalidated before each new migration statement, so a crash or takeover
     /// can replay only idempotent work and never advance metadata speculatively.
+    ///
+    /// [`MINIMUM_SERVED_VERSION`]: super::MINIMUM_SERVED_VERSION
     /// `shard_count` is as for [`Self::apply`].
     pub async fn apply_decision(
         &self,
@@ -633,6 +680,7 @@ impl MigrationRunner {
             .iter()
             .map(MigrationFile::identity)
             .collect::<Vec<_>>();
+        let mut built = Vec::new();
         let mut applied = 0;
         for migration in migrations
             .iter()
@@ -655,8 +703,8 @@ impl MigrationRunner {
             if migration.version == ENVELOPE_MIGRATION_VERSION {
                 retry_schema!(ensure_no_pre_envelope_hot_state(connection))?;
             }
-            // This path rechecks a published prefix under the migration
-            // fence before each statement, so it cannot defer that prefix.
+            // This path checks its fence before each statement, so no build may
+            // still run when the next one begins.
             let mut builds = IndexBuilds::default();
             execute_migration_step(connection, migration, &mut builds, &mut ()).await?;
             if builds.pending() {
@@ -664,8 +712,12 @@ impl MigrationRunner {
             }
             builds.finish(connection).await?;
 
+            built.push(migration);
+            if waits_for_the_last(migration) && migration.version < target {
+                continue;
+            }
             renew_migration_lease(connection, leases, migration_lease, migration_gate).await?;
-            if !record_creation_step(connection, migration, shard_count).await? {
+            if !record_built(connection, &built, shard_count).await? {
                 return Ok(MigrationReport {
                     applied,
                     prepared_at: self.prepare_after_all(connection).await?,
@@ -674,8 +726,10 @@ impl MigrationRunner {
             retry_schema!(ensure_migration_fence(connection, migration_lease))?;
             self.persist_compatibility(connection, migration.version, migration_lease)
                 .await?;
-            record_migration_success(migration, std::time::Duration::ZERO);
-            applied += 1;
+            applied += built.len();
+            for migration in built.drain(..) {
+                record_migration_success(migration, Duration::ZERO);
+            }
         }
         Ok(MigrationReport {
             applied,
@@ -818,28 +872,18 @@ impl MigrationRunner {
 
 // Keep the real batch ordering testable without a database. The connection
 // that submits the builds also checks the prefix and records validated work.
-trait BatchSession: MigrationSession<Error = sqlx::Error> + IndexSession {
+trait BatchSession: MigrationSession<Error = sqlx::Error> + IndexSession + CreationSession {
     async fn applied(&mut self, migration: &MigrationFile) -> Result<bool>;
-    async fn record(
-        &mut self,
-        migration: &MigrationFile,
-        shard_count: u32,
-    ) -> Result<bool, SchemaCompatibilityError>;
     async fn prepare_remaining(
         &mut self,
         runner: &MigrationRunner,
     ) -> Result<Option<u32>, SchemaCompatibilityError>;
 }
 
-impl BatchSession for PgConnection {
-    async fn record(
-        &mut self,
-        migration: &MigrationFile,
-        shard_count: u32,
-    ) -> Result<bool, SchemaCompatibilityError> {
-        record_creation_step(self, migration, shard_count).await
-    }
+/// A migration whose index, if it is one, is valid, and how long that took.
+type BuiltMigration<'a> = (&'a MigrationFile, Duration);
 
+impl BatchSession for PgConnection {
     async fn prepare_remaining(
         &mut self,
         runner: &MigrationRunner,
@@ -1197,22 +1241,6 @@ async fn write_compatibility(
         ));
     }
     Ok(())
-}
-
-/// Record one migration of a store under creation. `false` means that a node serves
-/// the store by now and nothing was written: see [`finish_creation`]. Only the last
-/// migration asks, because only it completes what a served store has yet to do. A
-/// directory runner that stops at an earlier version has no `store_upgrade` table yet.
-async fn record_creation_step(
-    connection: &mut PgConnection,
-    migration: &MigrationFile,
-    shard_count: u32,
-) -> Result<bool, SchemaCompatibilityError> {
-    if migration.version == EMBEDDED_SCHEMA_CONTRACT.target_version {
-        return finish_creation(connection, migration, shard_count).await;
-    }
-    retry_schema!(record_applied_migration(connection, migration))?;
-    Ok(true)
 }
 
 async fn record_applied_migration(

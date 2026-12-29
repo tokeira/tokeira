@@ -1,18 +1,23 @@
 //! The last step of creating a store.
 //!
 //! It publishes the release target together with everything that a new store has
-//! already finished, because it has no earlier data to convert. A crash can then never
-//! leave a new store that looks like an unfinished upgrade. Creation can finish on
-//! an empty store that an earlier release set up. The autoscaler's lease covers no
-//! runs. A single shard row, even a released one, rules out completing markers here.
+//! already finished, because it has no earlier data to convert. The versions that a
+//! release since 0.10.0 could take for its own target are published with it. A crash can
+//! then never leave a new store that looks like an unfinished upgrade, to this release or
+//! to an earlier one. Creation can finish on an empty store that an earlier release set
+//! up. The autoscaler's lease covers no runs. A single shard row, even a released one,
+//! rules out completing markers here.
 
 use sqlx::{Connection, PgConnection, Postgres, Transaction};
 use tokeira_types::data_version::DATA_VERSION;
 
-use super::{MigrationFile, SchemaCompatibilityError as Error, record_applied_migration};
+use super::{
+    EMBEDDED_SCHEMA_CONTRACT, MigrationFile, SchemaCompatibilityError as Error,
+    record_applied_migration,
+};
 use crate::{
     CHASM_CURRENT_EXECUTION_BACKFILL_MARKER, PLACEMENT_UPGRADE, PlacementPhase, PlacementProgress,
-    dsql::store_upgrade::ReadStore as _,
+    dsql::{MINIMUM_SERVED_VERSION, store_upgrade::ReadStore as _},
     outbound_upgrade::{OUTBOUND_UPGRADE, OutboundUpgradeProgress},
 };
 
@@ -24,9 +29,41 @@ pub const VISIBILITY_ATTR_COPY: &str = "visibility_attr_cell_copy";
 /// words. Text matches in order only once it is complete.
 pub const VISIBILITY_ORDERED_WORDS: &str = "visibility_text_unicode61_d2_v1";
 
-/// Publish `migration`, the release target, and complete every marker of a store that
-/// no node has served. `shard_count` must be the count the server routes by, because
-/// the store keeps it and refuses a start with another.
+/// Whether the record of `migration` waits for the last one of the creation.
+///
+/// A release serves a store as soon as it finds its own target recorded, and it asks for
+/// the markers that only the end of the creation completes. If one served the store without
+/// them, neither that release nor this one would open it again. 0.9.1, whose target is
+/// [`MINIMUM_SERVED_VERSION`], is the last that completes them at its own start.
+///
+/// The next try builds an unrecorded migration again, which changes nothing.
+pub(super) fn waits_for_the_last(migration: &MigrationFile) -> bool {
+    migration.version > MINIMUM_SERVED_VERSION
+}
+
+/// Record what a creation has built, in the order of the versions. `false` means that a
+/// node serves the store by now and nothing was written: see [`finish_creation`].
+///
+/// Only the release target completes what a served store has yet to do. A directory runner
+/// can stop at an earlier version, which may have no `store_upgrade` table yet.
+pub(super) async fn record_built(
+    session: &mut impl CreationSession,
+    built: &[&MigrationFile],
+    shard_count: u32,
+) -> Result<bool, Error> {
+    let target = EMBEDDED_SCHEMA_CONTRACT.target_version;
+    if built.last().is_some_and(|last| last.version == target) {
+        return finish_creation(session, built, shard_count).await;
+    }
+    for migration in built {
+        retry_schema!(session.record_alone(migration))?;
+    }
+    Ok(true)
+}
+
+/// Publish `built`, which ends with the release target, and complete every marker of a
+/// store that no node has served. `shard_count` must be the count the server routes by,
+/// because the store keeps it and refuses a start with another.
 ///
 /// Returns `false`, having written nothing, when a shard row shows that a node served the
 /// store after all. Such a store must be prepared like any other served one.
@@ -35,31 +72,34 @@ pub const VISIBILITY_ORDERED_WORDS: &str = "visibility_text_unicode61_d2_v1";
 /// this transaction's snapshot and its commit is missed, and it could then publish a
 /// run without ordered words behind the completed marker. Nothing here can close that
 /// gap of one transaction, since an absent row can't be locked.
-pub(super) async fn finish_creation(
+async fn finish_creation(
     session: &mut impl CreationSession,
-    migration: &MigrationFile,
+    built: &[&MigrationFile],
     shard_count: u32,
 ) -> Result<bool, Error> {
     // The session has just changed the catalog, so its first transaction can be refused
     // for that alone. Repeating it is safe: it replaces whole rows.
-    retry_schema!(session.attempt(migration, shard_count))
+    retry_schema!(session.attempt(built, shard_count))
 }
 
-/// One transaction of [`finish_creation`].
+/// The writes of [`record_built`].
 pub(super) trait CreationSession {
-    async fn attempt(&mut self, migration: &MigrationFile, shard_count: u32)
-    -> Result<bool, Error>;
+    /// Record a migration that no marker depends on.
+    async fn record_alone(&mut self, migration: &MigrationFile) -> Result<(), Error>;
+
+    /// One transaction of [`finish_creation`].
+    async fn attempt(&mut self, built: &[&MigrationFile], shard_count: u32) -> Result<bool, Error>;
 }
 
 impl CreationSession for PgConnection {
+    async fn record_alone(&mut self, migration: &MigrationFile) -> Result<(), Error> {
+        record_applied_migration(self, migration).await
+    }
+
     #[allow(clippy::disallowed_methods)] // The migration caller owns this connection across all OCC retries.
-    async fn attempt(
-        &mut self,
-        migration: &MigrationFile,
-        shard_count: u32,
-    ) -> Result<bool, Error> {
+    async fn attempt(&mut self, built: &[&MigrationFile], shard_count: u32) -> Result<bool, Error> {
         let mut tx = self.begin().await?;
-        match record(&mut tx, migration, shard_count).await {
+        match record(&mut tx, built, shard_count).await {
             Ok(true) => {
                 tx.commit().await?;
                 Ok(true)
@@ -74,7 +114,7 @@ impl CreationSession for PgConnection {
 
 async fn record(
     tx: &mut Transaction<'_, Postgres>,
-    migration: &MigrationFile,
+    built: &[&MigrationFile],
     shard_count: u32,
 ) -> Result<bool, Error> {
     // An earlier release can start as soon as the schema reaches its own version, while
@@ -82,7 +122,9 @@ async fn record(
     if tx.served().await? {
         return Ok(false);
     }
-    record_applied_migration(&mut *tx, migration).await?;
+    for migration in built {
+        record_applied_migration(&mut *tx, migration).await?;
+    }
     sqlx::query(
         "INSERT INTO store_upgrade (data_version, finished_at) VALUES ($1, now())
          ON CONFLICT (data_version) DO NOTHING",
@@ -193,11 +235,16 @@ mod tests {
     }
 
     impl CreationSession for Scripted {
+        async fn record_alone(&mut self, migration: &MigrationFile) -> Result<(), Error> {
+            unreachable!("V{} comes with the target", migration.version)
+        }
+
         async fn attempt(
             &mut self,
-            _migration: &MigrationFile,
+            built: &[&MigrationFile],
             shard_count: u32,
         ) -> Result<bool, Error> {
+            assert_eq!(built.len(), 2);
             self.shard_counts.push(shard_count);
             self.answers.pop_front().expect("an attempt too many")
         }
@@ -242,12 +289,11 @@ mod tests {
             answers: answers.into(),
             shard_counts: Vec::new(),
         };
-        let migration = super::super::MigrationRunner::embedded()
+        let migrations = super::super::MigrationRunner::embedded()
             .discover()
-            .unwrap()
-            .pop()
             .unwrap();
-        let result = finish_creation(&mut session, &migration, 8).await;
+        let built: Vec<_> = migrations.iter().rev().take(2).rev().collect();
+        let result = record_built(&mut session, &built, 8).await;
         (result, session.shard_counts)
     }
 

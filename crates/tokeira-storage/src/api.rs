@@ -2961,7 +2961,10 @@ pub(crate) enum ProjectionAccumulatorError {
 /// (`used-deployment-versions` criterion 2.5). No client can set the attribute, so
 /// a run's own search attributes never hold it. An unseeded run is refused before
 /// anything is written.
-pub(crate) fn prepare_workflow_projection(
+///
+/// A store outside this crate that applies its images through the projection sink
+/// itself builds them here too, so that the same state gives the same record.
+pub fn prepare_workflow_projection(
     state: &WorkflowState,
     history_size_bytes: i64,
 ) -> Result<ProjectionContext> {

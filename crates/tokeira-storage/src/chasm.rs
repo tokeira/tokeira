@@ -275,6 +275,28 @@ pub trait ChasmNodeRepository: Send + Sync {
         expected_current: Option<CurrentRun>,
     ) -> Result<NodePersistOutcome>;
 
+    /// Persist the close of a run and the run that follows it, in one atomic unit.
+    ///
+    /// `key`, `batch` and `current` are the next run's, as for
+    /// [`persist_new_execution`](Self::persist_new_execution). `close` is the batch of
+    /// the run that `closing` names, which has the same namespace and business ID.
+    /// `closing` is the pointer that the caller has read. If any fence of either batch
+    /// fails, or the pointer isn't `closing` any more, nothing is written.
+    ///
+    /// A store that can't write the two together keeps this default, which writes
+    /// nothing. That is an error and not a conflict, because no repetition helps.
+    async fn persist_continuation(
+        &self,
+        _key: &ExecutionKey,
+        _archetype_id: u32,
+        _close: Vec<NodeWrite>,
+        _batch: Vec<NodeWrite>,
+        _current: CurrentRun,
+        _closing: CurrentRun,
+    ) -> Result<NodePersistOutcome> {
+        anyhow::bail!("this store can't write a run's close and its next run together")
+    }
+
     /// Resolve the current run for `(namespace_id, archetype_id, business_id)` — the run a bare-id
     /// (empty `run_id`) request addresses (Req 1). `None` when the id has never had a
     /// run or its run was deleted. Authoritative; never derived from the visibility
@@ -379,7 +401,7 @@ pub struct InMemoryChasmNodeStore {
     // `ExecutionKey` is `Hash`/`Eq` but not `Ord`, so the outer map is a `HashMap`;
     // the inner per-execution map is a `BTreeMap` so encoded-path range scans are
     // contiguous and ordered.
-    executions: Mutex<HashMap<ExecutionKey, std::collections::BTreeMap<Vec<u8>, ChasmNode>>>,
+    executions: Mutex<HashMap<ExecutionKey, BTreeMap<Vec<u8>, ChasmNode>>>,
     // Every path needing both locks acquires executions before pointers. Acquire
     // both before changing either so a failed lock/fence cannot partially commit.
     pointers: Mutex<InMemoryPointers>,
@@ -418,10 +440,19 @@ impl InMemoryChasmNodeStore {
 /// `None` once the whole batch is applied. Shared by `persist_dirty` and
 /// `persist_new_execution` so both have one fence-then-apply implementation.
 fn check_and_apply_node_batch(
-    tree: &mut std::collections::BTreeMap<Vec<u8>, ChasmNode>,
+    tree: &mut BTreeMap<Vec<u8>, ChasmNode>,
     batch: Vec<NodeWrite>,
 ) -> Option<String> {
-    for write in &batch {
+    let failed = failed_fence(tree, &batch);
+    if failed.is_none() {
+        apply_node_batch(tree, batch);
+    }
+    failed
+}
+
+/// The first fence of `batch` that `tree` doesn't meet.
+fn failed_fence(tree: &BTreeMap<Vec<u8>, ChasmNode>, batch: &[NodeWrite]) -> Option<String> {
+    for write in batch {
         match write.expected {
             ExpectedVersion::Absent => {
                 if tree.contains_key(&write.encoded_path) {
@@ -448,10 +479,15 @@ fn check_and_apply_node_batch(
             },
         }
     }
-    for write in batch {
-        tree.insert(write.encoded_path, write.node);
-    }
     None
+}
+
+fn apply_node_batch(tree: &mut BTreeMap<Vec<u8>, ChasmNode>, batch: Vec<NodeWrite>) {
+    tree.extend(
+        batch
+            .into_iter()
+            .map(|write| (write.encoded_path, write.node)),
+    );
 }
 
 #[async_trait]
@@ -510,6 +546,57 @@ impl ChasmNodeRepository for InMemoryChasmNodeStore {
             return Ok(NodePersistOutcome::Conflict { reason });
         }
         pointers.current.extend(replaced);
+        let place = CurrentExecutionCursor::of_current(key, archetype_id);
+        pointers.current.insert(place, current);
+        Ok(NodePersistOutcome::Applied)
+    }
+
+    async fn persist_continuation(
+        &self,
+        key: &ExecutionKey,
+        archetype_id: u32,
+        close: Vec<NodeWrite>,
+        batch: Vec<NodeWrite>,
+        current: CurrentRun,
+        closing: CurrentRun,
+    ) -> Result<NodePersistOutcome> {
+        let mut executions = self
+            .executions
+            .lock()
+            .map_err(|_| anyhow::anyhow!("chasm node store mutex poisoned"))?;
+        let mut pointers = self
+            .pointers
+            .lock()
+            .map_err(|_| anyhow::anyhow!("chasm pointer store mutex poisoned"))?;
+        let closed = ExecutionKey::new(&key.namespace_id, &key.business_id, &closing.run_id);
+        anyhow::ensure!(closed != *key, "a run can't follow itself");
+        if pointers.resolve(&key.namespace_id, archetype_id, &key.business_id) != Some(&closing) {
+            return Ok(NodePersistOutcome::Conflict {
+                reason: "current-run pointer changed before the close".into(),
+            });
+        }
+        // Both batches are checked before either is applied, so a conflict on one
+        // leaves the other's run as it was.
+        let missing = BTreeMap::new();
+        for (key, batch) in [(&closed, &close), (key, &batch)] {
+            let tree = executions.get(key).unwrap_or(&missing);
+            if let Some(reason) = failed_fence(tree, batch) {
+                return Ok(NodePersistOutcome::Conflict { reason });
+            }
+        }
+        let tree = executions.entry(closed.clone()).or_default();
+        apply_node_batch(tree, close);
+        // A closed run can still owe work to others, and then its lifecycle says that
+        // it runs. The scan has to find it although it has lost its pointer.
+        if tree
+            .get(b"".as_slice())
+            .is_some_and(|root| has_work(&root.metadata))
+        {
+            let place = CurrentExecutionCursor::of_replaced(&closed, archetype_id);
+            let row = replaced_row(&closing, &key.business_id);
+            pointers.current.insert(place, row);
+        }
+        apply_node_batch(executions.entry(key.clone()).or_default(), batch);
         let place = CurrentExecutionCursor::of_current(key, archetype_id);
         pointers.current.insert(place, current);
         Ok(NodePersistOutcome::Applied)
@@ -1823,6 +1910,96 @@ pub(crate) mod pointer_tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    /// The keys of a run and of the one that follows it. The first one is stored.
+    async fn a_run_and_its_next(store: &InMemoryChasmNodeStore) -> [ExecutionKey; 2] {
+        let [first, next] = ["first", "next"].map(|run| ExecutionKey::new("ns", "chain", run));
+        let pointer = current("first".into(), "request", LifecycleState::Running);
+        let nodes = vec![root(7, LifecycleState::Running, 1)];
+        store
+            .persist_new_execution(&first, 7, nodes, pointer, None)
+            .await
+            .unwrap();
+        [first, next]
+    }
+
+    /// The last write of a run whose root was at `at`.
+    fn close(status: LifecycleState, at: i64) -> Vec<NodeWrite> {
+        vec![NodeWrite {
+            expected: ExpectedVersion::Vt(VersionedTransition::new(1, at)),
+            ..root(7, status, 2)
+        }]
+    }
+
+    #[tokio::test]
+    async fn a_close_and_its_next_run_are_written_together_or_not_at_all() {
+        let store = InMemoryChasmNodeStore::new();
+        let [first, next] = a_run_and_its_next(&store).await;
+        let started = store.current_run("ns", 7, "chain").await.unwrap().unwrap();
+        let follows = current("next".into(), "", LifecycleState::Running);
+        let start = vec![root(7, LifecycleState::Running, 1)];
+        let before = store.load_execution(&first).await.unwrap();
+
+        let changed = close(LifecycleState::Completed, 9);
+        let closes = close(LifecycleState::Completed, 1);
+        let not_new = close(LifecycleState::Running, 1);
+        let other = current("other".into(), "request", LifecycleState::Running);
+        for (close, start, closing) in [
+            (&changed, &start, &started),
+            (&closes, &not_new, &started),
+            (&closes, &start, &other),
+        ] {
+            let outcome = store
+                .persist_continuation(
+                    &next,
+                    7,
+                    close.clone(),
+                    start.clone(),
+                    follows.clone(),
+                    closing.clone(),
+                )
+                .await
+                .unwrap();
+            assert!(matches!(outcome, NodePersistOutcome::Conflict { .. }));
+            assert_eq!(store.load_execution(&first).await.unwrap(), before);
+            assert!(store.load_execution(&next).await.unwrap().is_empty());
+            let pointer = store.current_run("ns", 7, "chain").await.unwrap();
+            assert_eq!(pointer.as_ref(), Some(&started));
+        }
+
+        let outcome = store
+            .persist_continuation(&next, 7, closes, start, follows.clone(), started)
+            .await
+            .unwrap();
+        assert_eq!(outcome, NodePersistOutcome::Applied);
+        let closed = store.load_execution(&first).await.unwrap();
+        assert_eq!(
+            closed[0].1.metadata.lifecycle_state,
+            Some(LifecycleState::Completed)
+        );
+        assert_eq!(store.load_execution(&next).await.unwrap().len(), 1);
+        let pointer = store.current_run("ns", 7, "chain").await.unwrap();
+        assert_eq!(pointer, Some(follows));
+        let listed = listed(&store, "ns").await.unwrap();
+        assert_eq!(listed, [("chain".to_owned(), "next".to_owned(), false)]);
+    }
+
+    #[tokio::test]
+    async fn a_closed_run_that_owes_work_stays_in_the_scan_behind_its_next_run() {
+        let store = InMemoryChasmNodeStore::new();
+        let [_, next] = a_run_and_its_next(&store).await;
+        let started = store.current_run("ns", 7, "chain").await.unwrap().unwrap();
+        let follows = current("next".into(), "", LifecycleState::Running);
+        let close = close(LifecycleState::Running, 1);
+        let start = vec![root(7, LifecycleState::Running, 1)];
+        store
+            .persist_continuation(&next, 7, close, start, follows, started)
+            .await
+            .unwrap();
+        let listed = listed(&store, "ns").await.unwrap();
+        let row = |run: &str, replaced| ("chain".to_owned(), run.to_owned(), replaced);
+        assert_eq!(listed, [row("next", false), row("first", true)]);
     }
 
     #[tokio::test]

@@ -79,10 +79,13 @@ fn request_timeout(
     Ok(left.min(NEXUS_REQUEST_TIMEOUT).unsigned_abs())
 }
 
+/// How long the call that starts the operation may take, or the timeout that has
+/// already ended the operation.
+///
 /// A positive schedule-to-start takes precedence even for an untrimmed
 /// event. HTTP and history both resolve the returned type without calling
 /// the handler (components/nexusoperations/executors.go:220-230,271-276,555-557 @ v1.32.0).
-pub(super) fn start_request_timeout(
+pub fn start_request_timeout(
     pending: &PendingNexusOperation,
     now: OffsetDateTime,
 ) -> Result<std::time::Duration, NexusTimeoutType> {
@@ -97,7 +100,9 @@ pub(super) fn start_request_timeout(
     )
 }
 
-fn set_operation_timeout(
+/// Tell the handler how long the operation may take, unless the workflow already set
+/// that header.
+pub fn set_operation_timeout(
     pending: &PendingNexusOperation,
     now: OffsetDateTime,
     headers: &mut BTreeMap<String, String>,
@@ -128,7 +133,8 @@ fn set_operation_timeout(
     }
 }
 
-fn cancel_request_timeout(
+/// [`start_request_timeout`] for the call that cancels the operation.
+pub fn cancel_request_timeout(
     pending: &PendingNexusOperation,
     now: OffsetDateTime,
 ) -> Result<std::time::Duration, NexusTimeoutType> {
@@ -150,7 +156,8 @@ fn cancel_request_timeout(
     request_timeout(limit)
 }
 
-fn transport_outcome(error: &anyhow::Error) -> &'static str {
+/// The metric's outcome for a call that got no answer.
+pub fn transport_outcome(error: &anyhow::Error) -> &'static str {
     // The deadline belongs to the call, not the operation timer
     // (components/nexusoperations/executors.go:975-977,1007-1009 @ v1.32.0).
     match error.downcast_ref::<NexusTransportError>() {
@@ -159,10 +166,12 @@ fn transport_outcome(error: &anyhow::Error) -> &'static str {
     }
 }
 
+/// Whether this start counts against its endpoint in the circuit breaker
+/// ([`crate::circuit_breaker::Permit::finish`]).
 // Classify the call itself, before translating the reply or committing
 // history. Operation results, size and token errors speak for a reachable
 // handler (components/nexusoperations/executors.go:339-343,797-801,1023-1047 @ v1.32.0).
-fn start_down(result: &Result<NexusStartResult>) -> bool {
+pub fn start_down(result: &Result<NexusStartResult>) -> bool {
     match result {
         Err(error) => !error.is::<NexusResponseError>(),
         Ok(NexusStartResult::HandlerError { retryable, .. }) => *retryable,
@@ -170,7 +179,8 @@ fn start_down(result: &Result<NexusStartResult>) -> bool {
     }
 }
 
-fn cancel_down(result: &Result<NexusCancelResult>) -> bool {
+/// [`start_down`] for the call that cancels an operation.
+pub fn cancel_down(result: &Result<NexusCancelResult>) -> bool {
     match result {
         Err(error) => !error.is::<NexusResponseError>(),
         Ok(NexusCancelResult::HandlerError { retryable, .. }) => *retryable,
@@ -179,9 +189,10 @@ fn cancel_down(result: &Result<NexusCancelResult>) -> bool {
     }
 }
 
+/// The metric's outcome for a start call.
 // The retry decision and metric must agree about what kind of request
 // failed (components/nexusoperations/executors.go:529-576,962-995 @ v1.32.0).
-fn start_outcome(result: &Result<NexusStartResult>) -> Cow<'static, str> {
+pub fn start_outcome(result: &Result<NexusStartResult>) -> Cow<'static, str> {
     match result {
         Ok(NexusStartResult::SyncCompleted { .. }) => "successful",
         Ok(NexusStartResult::AsyncAccepted { .. }) => "pending",
@@ -203,7 +214,9 @@ fn start_outcome(result: &Result<NexusStartResult>) -> Cow<'static, str> {
     .into()
 }
 
-fn start_resolution(
+/// What an external handler's answer to a start means for the operation. An error means
+/// that the answer can't be written to history, so the attempt has no outcome.
+pub fn start_resolution(
     identities: &dyn tokeira_types::IdentitySource,
     pending: &PendingNexusOperation,
     result: Result<NexusStartResult>,
@@ -1414,7 +1427,9 @@ impl<R: RunRepository + 'static> RuntimeDispatchPublisher<R> {
     }
 }
 
-fn callback_template(configured: Option<&str>) -> Option<Cow<'_, str>> {
+/// The template for the callback address that an external handler gets. `None` if there
+/// is none, and then a start has to wait.
+pub fn callback_template(configured: Option<&str>) -> Option<Cow<'_, str>> {
     // The harness can explicitly disable a configured address. Both executors
     // treat "unset" as absent (chasm/lib/nexusoperation/config.go:161-173 and
     // components/nexusoperations/executors.go:143-146 @ v1.32.0).
@@ -1432,10 +1447,11 @@ fn callback_template(configured: Option<&str>) -> Option<Cow<'_, str>> {
         .map(Cow::Borrowed)
 }
 
+/// The callback address for the caller's namespace.
 // Expand only the two namespace fields in the original template. A namespace
 // containing template syntax must never be interpreted as another expression
 // (components/nexusoperations/executors.go:143-159 @ v1.32.0).
-fn render_callback(mut template: &str, name: &str, id: &str) -> Result<String> {
+pub fn render_callback(mut template: &str, name: &str, id: &str) -> Result<String> {
     let mut url = String::new();
     while let Some((prefix, expression)) = template.split_once("{{") {
         url.push_str(prefix);

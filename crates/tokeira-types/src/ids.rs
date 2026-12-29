@@ -140,7 +140,31 @@ impl RunKey {
             run_id.0.as_bytes(),
         ]))
     }
+
+    /// The key of the same run on the fast path.
+    ///
+    /// [`derive`](Self::derive) makes a UUID whose version digit is always 8. The run's
+    /// key on the fast path has 15 there, which no UUID version uses, and is otherwise
+    /// the same. Marking a marked key changes nothing.
+    #[must_use]
+    pub fn on_fast_path(self) -> Self {
+        let mut bytes = self.0.into_bytes();
+        bytes[VERSION_BYTE] |= FAST_PATH_MARK;
+        Self(Uuid::from_bytes(bytes))
+    }
+
+    /// Whether the run is on the fast path. Holds for a run that isn't loaded, that is
+    /// gone, or that belongs to a server that doesn't serve the fast path, because the
+    /// key alone says it.
+    pub fn is_on_fast_path(self) -> bool {
+        self.0.as_bytes()[VERSION_BYTE] & FAST_PATH_MARK == FAST_PATH_MARK
+    }
 }
+
+/// The byte of a UUID whose upper half is its version digit.
+const VERSION_BYTE: usize = 6;
+/// The version digit of a run key on the fast path.
+const FAST_PATH_MARK: u8 = 0xf0;
 
 #[cfg(test)]
 mod tests {
@@ -229,6 +253,28 @@ mod tests {
                 RunKey::derive(namespace_id, &workflow_id, run_id),
                 RunKey::derive(namespace_id, &workflow_id, run_id)
             );
+        }
+
+        // Feature: fast-path, Property 1: no derived key carries the mark, and marking a key changes nothing else
+        #[test]
+        fn only_a_marked_run_key_is_on_the_fast_path(
+            namespace in any::<u128>(),
+            workflow_id in ".{0,64}",
+            run_id in any::<u128>(),
+        ) {
+            let derived = RunKey::derive(
+                NamespaceId(Uuid::from_u128(namespace)),
+                &WorkflowId(workflow_id),
+                RunId(Uuid::from_u128(run_id)),
+            );
+            prop_assert!(!derived.is_on_fast_path());
+
+            let marked = derived.on_fast_path();
+            prop_assert!(marked.is_on_fast_path());
+            prop_assert_eq!(marked.on_fast_path(), marked);
+            prop_assert_eq!(marked.0.get_version_num(), 15);
+            let version_digit = 0xf_u128 << 76;
+            prop_assert_eq!(derived.0.as_u128() | version_digit, marked.0.as_u128());
         }
     }
 }

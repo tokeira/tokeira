@@ -4,6 +4,8 @@
 //! Each store measures what it stores and calls [`check_commit`] before its
 //! first write, so a refused commit writes nothing. The runtime puts the limits
 //! on the transitions it commits; a transition without them isn't checked.
+//! A store outside this crate calls it in the same way, so that the limits are the
+//! same wherever a run is kept.
 
 use std::{
     sync::atomic::{AtomicU64, Ordering},
@@ -18,7 +20,7 @@ use tokeira_types::{RunKey, TransitionSeq};
 
 /// What a store measured for one commit.
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct CommitMeasures {
+pub struct CommitMeasures {
     /// The run's History Size before this commit.
     pub prior_history_size: i64,
     /// The run's encoded state after this commit, less each activity's encoded
@@ -33,7 +35,7 @@ pub(crate) struct CommitMeasures {
 /// existing run open (`context.go:666-723 @ v1.32.0`), then the history batch
 /// for any commit (`common/persistence/history_manager.go:362-373 @
 /// v1.32.0`). Returns the first breach.
-pub(crate) fn check_commit(
+pub fn check_commit(
     run_key: RunKey,
     transition: &Transition,
     measures: CommitMeasures,

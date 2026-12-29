@@ -177,7 +177,8 @@ mod ready;
 #[cfg(test)]
 mod scaling_tests;
 
-use ready::{OrderedReady, Ready, ReadyQueues};
+use ready::ReadyQueues;
+pub use ready::{OrderedReady, Ready};
 
 struct AdmissionOutcome(Option<OfferSource>);
 

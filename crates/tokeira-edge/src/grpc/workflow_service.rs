@@ -815,6 +815,7 @@ fn schedule_error_status(error: ScheduleError) -> Status {
         ScheduleError::StaleConflictToken => Status::failed_precondition(error.to_string()),
         ScheduleError::InvalidArgument(message) => Status::invalid_argument(message),
         ScheduleError::Unavailable(message) => Status::unavailable(message),
+        ScheduleError::Unimplemented(message) => Status::unimplemented(message),
     }
 }
 
@@ -3315,6 +3316,11 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
                 .broker()
                 .deny_worker(namespace_id, queue.clone(), worker.clone())
                 .await;
+            // A runtime that matches a namespace's tasks past the broker above
+            // unloads the queue there.
+            self.inner
+                .unload_sticky_task_queue(namespace_id, queue.clone())
+                .await;
             match &self.inner.poll_records {
                 Some(homes) => {
                     homes
@@ -5787,6 +5793,14 @@ mod tests {
     };
 
     #[test]
+    fn a_schedule_that_cannot_run_in_its_namespace_is_unimplemented() {
+        let message = "no schedule starts workflows of this namespace";
+        let status = schedule_error_status(ScheduleError::Unimplemented(message.to_owned()));
+        assert_eq!(status.code(), tonic::Code::Unimplemented);
+        assert_eq!(status.message(), message);
+    }
+
+    #[test]
     fn chasm_activity_outcome_terminated_carries_terminated_failure_info() {
         // TransitionTerminated yields a Failure with TerminatedFailureInfo
         // (statemachine.go:355 @ v1.32.0); the describe outcome must carry non-nil
@@ -5962,9 +5976,11 @@ mod tests {
         }
     }
 
+    #[derive(Default)]
     struct BlockingPollRuntime {
         ready: Arc<Notify>,
         release: Arc<Notify>,
+        unloaded: Mutex<Vec<(NamespaceId, TaskQueueName)>>,
     }
 
     struct NexusRecordingRuntime {
@@ -6273,6 +6289,14 @@ mod tests {
                 return true;
             }
             false
+        }
+
+        async fn unload_sticky_task_queue(
+            &self,
+            namespace: tokeira_types::NamespaceId,
+            queue: TaskQueueName,
+        ) {
+            self.unloaded.lock().unwrap().push((namespace, queue));
         }
 
         async fn complete_workflow_task(
@@ -8746,6 +8770,39 @@ mod tests {
         assert!(allowed.is_some());
     }
 
+    // A runtime that matches tasks itself hears of the stopping worker's sticky
+    // queue, and of nothing when the worker names none
+    // (service/frontend/workflow_handler.go:3051-3061 @ v1.32.0).
+    #[tokio::test]
+    async fn shutdown_worker_unloads_the_sticky_queue_in_the_runtime() {
+        let runtime = Arc::new(BlockingPollRuntime::default());
+        let (grpc, _broker) = worker_service_with_parts(
+            None,
+            Arc::new(LocalOnlyRouter),
+            runtime.clone(),
+            PollerRegistry::default(),
+        )
+        .await;
+        for sticky_task_queue in ["", "sticky-queue"] {
+            grpc.shutdown_worker(Request::new(workflowservice::ShutdownWorkerRequest {
+                namespace: "default".to_owned(),
+                sticky_task_queue: sticky_task_queue.to_owned(),
+                identity: "worker-a".to_owned(),
+                task_queue: "queue".to_owned(),
+                ..Default::default()
+            }))
+            .await
+            .expect("a stopping worker is answered");
+        }
+        assert_eq!(
+            *runtime.unloaded.lock().unwrap(),
+            [(
+                tokeira_types::DEFAULT_NAMESPACE_ID,
+                TaskQueueName("sticky-queue".to_owned())
+            )]
+        );
+    }
+
     #[tokio::test]
     async fn record_worker_heartbeat_stores_lossless_heartbeat() {
         let (grpc, _broker) = worker_heartbeat_test_service().await;
@@ -9262,10 +9319,7 @@ mod tests {
         long_polls: LongPollGate,
     ) -> WorkflowServiceGrpc {
         let service = WorkflowService::new(
-            Arc::new(BlockingPollRuntime {
-                ready: Arc::new(Notify::new()),
-                release: Arc::new(Notify::new()),
-            }),
+            Arc::new(BlockingPollRuntime::default()),
             Arc::new(NoopResolver),
             Arc::new(EmptyVisibilityApi),
             Arc::new(tokeira_storage::InMemoryStore::default()),
@@ -10294,6 +10348,7 @@ mod tests {
             Arc::new(BlockingPollRuntime {
                 ready: ready.clone(),
                 release: release.clone(),
+                ..Default::default()
             }),
             Arc::new(NoopResolver),
             Arc::new(EmptyVisibilityApi),

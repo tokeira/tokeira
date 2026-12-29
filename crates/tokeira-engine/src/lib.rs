@@ -2920,6 +2920,7 @@ async fn acquire_embedded_ownership(
     let mut permit =
         startup_connection(&director, deadline, EmbeddedStartupPhase::Ownership).await?;
     repository.bootstrap(permit.connection()?).await?;
+    let sent_at = node_claim::BootInstant::now();
     let guard = repository
         .acquire(
             permit.connection()?,
@@ -2944,7 +2945,9 @@ async fn acquire_embedded_ownership(
         // skip the previous holder's outstanding transactions.
         check_owner_quiescence(until, deadline)?;
     }
-    Ok(node_claim::AcquiredClaim::for_guard(repository, guard))
+    Ok(node_claim::AcquiredClaim::for_guard(
+        repository, guard, sent_at,
+    ))
 }
 
 fn schema_migration_acquire_error(error: ControlLeaseError) -> anyhow::Error {

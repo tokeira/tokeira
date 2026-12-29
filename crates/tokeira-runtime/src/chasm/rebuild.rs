@@ -50,7 +50,8 @@ impl std::fmt::Display for RebuildFailure {
 pub struct RebuildStats {
     /// Current executions visited in storage's deterministic order.
     pub scanned: usize,
-    /// Roots with a pending pure deadline installed in the armed map.
+    /// Roots with a pending pure deadline installed in the armed map. A deadline that gave
+    /// way to a newer state's isn't counted.
     pub timers_armed: usize,
     /// Valid pending effects handed to the sink, including idempotent repeats.
     pub effects_dispatched: usize,
@@ -126,10 +127,13 @@ impl OutboxRebuildScanner {
                 let key = execution.key;
                 let nodes = self.nodes.load_execution(&key).await?;
                 let Some((_, root)) = nodes.into_iter().find(|(path, _)| path == ROOT_PATH) else {
-                    self.engine.set_armed_timer(&key, None);
+                    // No version can be newer than the end of the run.
+                    self.engine.drop_timer(&key);
                     self.forget(&key, replaced).await;
                     continue;
                 };
+                // A commit since this read has the newer timer.
+                let version = root.metadata.versioned_transition;
                 // The live root is authoritative even if a pointer became stale
                 // between the page read and this load.
                 if root
@@ -137,13 +141,13 @@ impl OutboxRebuildScanner {
                     .lifecycle_state
                     .is_some_and(LifecycleState::is_closed)
                 {
-                    self.engine.set_armed_timer(&key, None);
+                    self.engine.arm_timer(&key, version, None);
                     self.forget(&key, replaced).await;
                     continue;
                 }
                 let archetype_id = root.metadata.component_type_id;
                 let Some(data) = root.data.as_deref() else {
-                    self.engine.set_armed_timer(&key, None);
+                    self.engine.arm_timer(&key, version, None);
                     stats.unserviceable += 1;
                     stats
                         .first_unserviceable
@@ -155,8 +159,7 @@ impl OutboxRebuildScanner {
                     );
                     continue;
                 };
-                let ctx =
-                    TransitionContext::new(key.clone(), root.metadata.versioned_transition, now);
+                let ctx = TransitionContext::new(key.clone(), version, now);
                 let mut tasks = Vec::new();
                 let mut failure = None;
                 // Validate future and pure tasks too: startup must not silently
@@ -203,7 +206,7 @@ impl OutboxRebuildScanner {
                     }
                 }
                 if let Some((cause, error)) = failure {
-                    self.engine.set_armed_timer(&key, None);
+                    self.engine.arm_timer(&key, version, None);
                     stats.unserviceable += 1;
                     stats
                         .first_unserviceable
@@ -212,8 +215,8 @@ impl OutboxRebuildScanner {
                     continue;
                 }
                 let deadline = root.metadata.outbox.earliest_pure_deadline();
-                self.engine.set_armed_timer(&key, deadline);
-                stats.timers_armed += usize::from(deadline.is_some());
+                let armed = self.engine.arm_timer(&key, version, deadline);
+                stats.timers_armed += usize::from(armed && deadline.is_some());
                 stats.effects_dispatched += tasks.len();
                 if !tasks.is_empty()
                     && let Err(error) = self.sink.dispatch(&key, tasks).await

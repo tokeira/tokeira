@@ -16,15 +16,22 @@
 //! them to the repository and the director's admission gate. The embedded
 //! engine renews its `embedded-owner` claim through the same hold and task,
 //! from [`AcquiredClaim::for_guard`] (`.kiro/specs/managed-embedded-dsql`).
+//!
+//! Beside the gate the task keeps [`ConfirmedClaim`]: until when no other
+//! process can have taken the store. Answers from memory go by it.
 
 use std::{
     collections::BTreeSet,
     fmt,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration as StdDuration, Instant},
 };
 
 use anyhow::{Context, Result, anyhow};
+use rustix::time::{ClockId, clock_gettime};
 use time::OffsetDateTime;
 use tokeira_storage::dsql::{
     ClaimsLook, ConnectionControlLeaseRepository, ControlLeaseAcquireOutcome,
@@ -496,12 +503,107 @@ impl Hold {
     }
 }
 
+/// A moment on the clock that also counts the time the machine sleeps, as the time since
+/// that clock's start.
+///
+/// [`Instant`] stands still during a sleep. A server that slept past the end of its claim
+/// would wake up believing that the claim still holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct BootInstant(StdDuration);
+
+impl BootInstant {
+    pub(crate) fn now() -> Self {
+        // `CLOCK_MONOTONIC` leaves the sleep out on Linux only. On macOS it counts it.
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        const CLOCK: ClockId = ClockId::Boottime;
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        const CLOCK: ClockId = ClockId::Monotonic;
+        let since_start = StdDuration::try_from(clock_gettime(CLOCK));
+        Self(since_start.expect("a clock that starts at zero is never negative"))
+    }
+}
+
+/// Until when nobody else can hold the store.
+///
+/// What this process has in memory is the store's state only while no other process can
+/// have taken the store. An answer that rests on memory alone is therefore formed first
+/// and checked with [`holds`](Self::holds) right before it leaves.
+///
+/// The admission gate can't say this. Its deadline counts from a renewal's answer, on a
+/// clock that stands still while the machine sleeps.
+#[derive(Debug, Default)]
+pub(crate) struct ConfirmedClaim {
+    /// In nanoseconds since the start of [`BootInstant`]'s clock. Zero while no claim is
+    /// confirmed, and [`GIVEN_UP`](Self::GIVEN_UP) for good once this process gave it up.
+    /// One value says all of it, so no check can put together two that never were true at
+    /// the same time. Nothing else is published with it, so its accesses are relaxed.
+    until: AtomicU64,
+}
+
+impl ConfirmedClaim {
+    /// A nanosecond after the clock's start, which is always past.
+    const GIVEN_UP: u64 = 1;
+
+    /// The claim of an acquisition that succeeded and was sent after `sent_at`. It counts
+    /// like a renewal. Otherwise memory would answer nothing until the first of those.
+    fn acquired(sent_at: BootInstant) -> Arc<Self> {
+        let claim = Arc::<Self>::default();
+        claim.confirmed(sent_at, OWNER_LEASE_DURATION.unsigned_abs());
+        claim
+    }
+
+    /// Called when a request that sets the claim's expiry succeeds, with the moment before
+    /// it was sent.
+    ///
+    /// The database counts `lease` from when it carried the request out, which is after
+    /// `sent_at`. So nobody else can take the store before `sent_at + lease`. A tenth is
+    /// left out, for clocks that run at different speeds.
+    fn confirmed(&self, sent_at: BootInstant, lease: StdDuration) {
+        self.change(nanos(sent_at.0 + (lease - lease / 10)));
+    }
+
+    /// The claim is about to be given up, or is lost.
+    fn ended(&self) {
+        self.change(0);
+    }
+
+    /// This process has given the claim up without a release. Unlike after
+    /// [`ended`](Self::ended), no renewal confirms the claim again.
+    fn given_up(&self) {
+        self.until.store(Self::GIVEN_UP, Ordering::Relaxed);
+    }
+
+    /// Set `until`, unless the claim was given up. The claim's task can still be in the
+    /// middle of a renewal then.
+    fn change(&self, until: u64) {
+        let _ = self
+            .until
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |now| {
+                (now != Self::GIVEN_UP).then_some(until)
+            });
+    }
+
+    /// Whether the store is still this process's alone.
+    pub(crate) fn holds(&self) -> bool {
+        self.holds_at(BootInstant::now())
+    }
+
+    fn holds_at(&self, now: BootInstant) -> bool {
+        nanos(now.0) < self.until.load(Ordering::Relaxed)
+    }
+}
+
+fn nanos(since_start: StdDuration) -> u64 {
+    u64::try_from(since_start.as_nanos()).expect("no machine runs for five hundred years")
+}
+
 /// A claim this node acquired, before its renewals start.
 pub(crate) struct AcquiredClaim {
     repository: ConnectionControlLeaseRepository,
     guard: ControlLeaseGuard,
     gate: OwnershipAdmissionGate,
     hold: Hold,
+    confirmed: Arc<ConfirmedClaim>,
 }
 
 impl std::fmt::Debug for AcquiredClaim {
@@ -778,6 +880,7 @@ async fn attempt_to_acquire(
         admission_margin: OWNER_ADMISSION_MARGIN,
         acquire_deadline: attempted_at + ATTEMPT_DEADLINE,
     };
+    let sent_at = BootInstant::now();
     let attempt = repository.acquire_past_gate(director, &claim);
     let result = tokio::time::timeout(ATTEMPT_DEADLINE, attempt)
         .await
@@ -795,7 +898,7 @@ async fn attempt_to_acquire(
                 Attempt::Acquired {
                     quiescence_deadline: guard.quiescence_deadline(),
                 },
-                Some(AcquiredClaim::for_guard(repository.clone(), guard)),
+                Some(AcquiredClaim::for_guard(repository.clone(), guard, sent_at)),
             ))
         }
         Err(ControlLeaseError::Busy {
@@ -823,9 +926,12 @@ async fn attempt_to_acquire(
 impl AcquiredClaim {
     /// The claim `guard` confirms, before its renewals start: its gate is
     /// closed while an expired takeover's quiescence runs, open otherwise.
+    /// `sent_at` is a moment before the acquisition was sent, which was for
+    /// [`OWNER_LEASE_DURATION`].
     pub(crate) fn for_guard(
         repository: ConnectionControlLeaseRepository,
         guard: ControlLeaseGuard,
+        sent_at: BootInstant,
     ) -> Self {
         let gate = OwnershipAdmissionGate::for_guard(&guard);
         let hold = Hold::acquired(
@@ -837,6 +943,7 @@ impl AcquiredClaim {
             guard,
             gate,
             hold,
+            confirmed: ConfirmedClaim::acquired(sent_at),
         }
     }
 
@@ -893,6 +1000,7 @@ impl AcquiredClaim {
         let stop = CancellationToken::new();
         let drain_on_loss = Arc::new(Mutex::new(None::<CancellationToken>));
         let gate = self.gate.clone();
+        let confirmed = Arc::clone(&self.confirmed);
         let task = tokio::spawn(run_claim(
             ClaimTask {
                 row: StoredClaim {
@@ -902,6 +1010,7 @@ impl AcquiredClaim {
                 },
                 gate: self.gate,
                 hold: self.hold,
+                confirmed: self.confirmed,
                 stop: stop.clone(),
                 phase: phase_tx,
                 handover: handover_tx,
@@ -911,6 +1020,7 @@ impl AcquiredClaim {
         ));
         NodeClaim {
             gate,
+            confirmed,
             phase: phase_rx,
             handover,
             stop,
@@ -928,6 +1038,7 @@ impl AcquiredClaim {
 /// [`NodeClaim::drain_on_loss`], which starts the node's drain.
 pub(crate) struct NodeClaim {
     gate: OwnershipAdmissionGate,
+    confirmed: Arc<ConfirmedClaim>,
     phase: watch::Receiver<Phase>,
     // A listener publishes only requests eligible at renewal. A request
     // alone never closes the gate or stops the task.
@@ -944,6 +1055,7 @@ impl std::fmt::Debug for NodeClaim {
             .field("phase", &*self.phase.borrow())
             .field("handover_requested", &self.handover.borrow().is_some())
             .field("gate", &self.gate)
+            .field("confirmed", &self.confirmed.holds())
             .finish_non_exhaustive()
     }
 }
@@ -1052,6 +1164,9 @@ impl NodeClaim {
     /// Stop renewal without releasing. Embedded drop is a crash, including
     /// when startup or shutdown is cancelled before cleanup finishes.
     pub(crate) fn abandon(&mut self) {
+        // First of all, because aborting the task doesn't wait for it: a renewal that is
+        // succeeding right now still confirms the claim afterwards.
+        self.confirmed.given_up();
         if let Some(task) = self.task.take() {
             task.abort();
         }
@@ -1077,6 +1192,7 @@ impl NodeClaim {
     ) -> Self {
         Self {
             gate,
+            confirmed: Arc::default(),
             phase,
             handover: watch::channel(None).1,
             stop,
@@ -1199,6 +1315,7 @@ struct ClaimTask<Row> {
     row: Row,
     gate: OwnershipAdmissionGate,
     hold: Hold,
+    confirmed: Arc<ConfirmedClaim>,
     stop: CancellationToken,
     phase: watch::Sender<Phase>,
     handover: watch::Sender<Option<String>>,
@@ -1224,7 +1341,12 @@ impl<Row: ClaimRow> ClaimTask<Row> {
         self.publish();
     }
 
+    /// Tell the phase that the hold is in. However the hold ended, nothing may be answered
+    /// from memory any more, and whoever hears of the end must find it so.
     fn publish(&self) {
+        if !self.hold.renewing() {
+            self.confirmed.ended();
+        }
         self.phase.send_replace(self.hold.phase());
     }
 
@@ -1236,15 +1358,25 @@ impl<Row: ClaimRow> ClaimTask<Row> {
             .release_deadline()
             .unwrap_or(self.hold.admission_deadline())
             .min(now() + REQUEST_TIMEOUT);
-        tokio::time::timeout_at(limit.into(), self.row.renew(&self.gate, limit))
+        let sent_at = BootInstant::now();
+        let answer = tokio::time::timeout_at(limit.into(), self.row.renew(&self.gate, limit))
             .await
-            .unwrap_or_else(|_| Err(RequestFailure::Other(anyhow!("the renewal timed out"))))
+            .unwrap_or_else(|_| Err(RequestFailure::Other(anyhow!("the renewal timed out"))));
+        // An attempt to release whose answer was lost can still go through after this
+        // renewal, so the renewal says nothing about who has the store next.
+        if answer.is_ok() && self.hold.next_release().is_none() {
+            self.confirmed
+                .confirmed(sent_at, OWNER_LEASE_DURATION.unsigned_abs());
+        }
+        answer
     }
 
     /// Try once to release the claim, giving up at `give_up_at` or after
     /// [`REQUEST_TIMEOUT`], the wait for the connection included, and let the
     /// hold decide what follows.
     async fn release(&mut self, give_up_at: Instant) {
+        // The next process may take the store before this one has the answer.
+        self.confirmed.ended();
         let limit = give_up_at.min(now() + REQUEST_TIMEOUT);
         let answer = tokio::time::timeout_at(limit.into(), self.row.release(&self.gate, limit))
             .await
@@ -1445,6 +1577,9 @@ async fn run_claim(
 }
 
 #[cfg(test)]
+mod confirmed_tests;
+
+#[cfg(test)]
 pub(crate) mod deadline_tests;
 
 #[cfg(test)]
@@ -1478,8 +1613,13 @@ pub(crate) mod test_row {
         expired: bool,
         attempts: Vec<Instant>,
         renewals: Vec<Instant>,
+        /// When each of those reached the row, on the clock of [`ConfirmedClaim`].
+        renewals_sent: Vec<BootInstant>,
+        renewals_lost: bool,
         requested_by: Option<String>,
         events: Vec<&'static str>,
+        confirmed: Option<Arc<ConfirmedClaim>>,
+        held_at_release: Vec<bool>,
     }
 
     #[derive(Clone, Debug, Default)]
@@ -1515,6 +1655,25 @@ pub(crate) mod test_row {
             self.state().expired = true;
         }
 
+        /// No renewal gets an answer from now on.
+        pub(super) fn lose_renewals(&self) {
+            self.state().renewals_lost = true;
+        }
+
+        pub(super) fn renewals_sent(&self) -> Vec<BootInstant> {
+            self.state().renewals_sent.clone()
+        }
+
+        /// Look at `confirmed` whenever a release is tried.
+        pub(super) fn watch(&self, confirmed: &Arc<ConfirmedClaim>) {
+            self.state().confirmed = Some(Arc::clone(confirmed));
+        }
+
+        /// Whether the watched claim held at each attempt to release it.
+        pub(super) fn held_at_release(&self) -> Vec<bool> {
+            self.state().held_at_release.clone()
+        }
+
         fn state(&self) -> std::sync::MutexGuard<'_, State> {
             self.0.lock().expect("no test panics with the lock")
         }
@@ -1532,6 +1691,7 @@ pub(crate) mod test_row {
             quiescence: Option<Instant>,
         ) -> NodeClaim {
             let hold = Hold::acquired(now() + Self::admission(), quiescence);
+            let confirmed = ConfirmedClaim::acquired(BootInstant::now());
             let (phase_tx, phase) = watch::channel(hold.phase());
             let (handover_tx, handover) = watch::channel(None);
             let stop = CancellationToken::new();
@@ -1541,6 +1701,7 @@ pub(crate) mod test_row {
                     row: self.clone(),
                     gate: gate.clone(),
                     hold,
+                    confirmed: Arc::clone(&confirmed),
                     stop: stop.clone(),
                     phase: phase_tx,
                     handover: handover_tx,
@@ -1550,6 +1711,7 @@ pub(crate) mod test_row {
             ));
             NodeClaim {
                 gate: gate.clone(),
+                confirmed,
                 phase,
                 handover,
                 stop,
@@ -1608,6 +1770,10 @@ pub(crate) mod test_row {
         ) -> Result<(Instant, Option<String>), RequestFailure> {
             let mut state = self.state();
             state.renewals.push(now());
+            state.renewals_sent.push(BootInstant::now());
+            if state.renewals_lost {
+                return Err(RequestFailure::Other(anyhow!("the connection was reset")));
+            }
             if state.gone || state.expired {
                 return Err(RequestFailure::Fenced);
             }
@@ -1621,6 +1787,8 @@ pub(crate) mod test_row {
         ) -> Result<(), RequestFailure> {
             let mut state = self.state();
             state.attempts.push(now());
+            let held = state.confirmed.as_ref().map(|claim| claim.holds());
+            state.held_at_release.extend(held);
             let failure = if state.unreachable {
                 Some(Failure::Unreachable)
             } else {

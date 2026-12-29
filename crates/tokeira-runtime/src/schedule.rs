@@ -680,6 +680,10 @@ pub enum ScheduleError {
     /// the caller may repeat it.
     #[error("{0}")]
     Unavailable(String),
+    /// The namespace's workflows run where no schedule can start them. Nothing
+    /// was stored.
+    #[error("{0}")]
+    Unimplemented(String),
 }
 
 /// v1.32.0's per-namespace schedule-start default

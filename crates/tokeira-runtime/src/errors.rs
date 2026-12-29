@@ -31,7 +31,7 @@ pub struct WorkflowTaskHeartbeatTimedOut;
 
 /// What a start answers, as `UNAVAILABLE`, once it has lost the workflow's current
 /// run in every round it may take. It has started nothing.
-pub(crate) const START_LOST: &str =
+pub const START_LOST: &str =
     "another call changed the workflow's current run each time this start was tried";
 
 /// The current run moved or its reservation awaits publication. Only an

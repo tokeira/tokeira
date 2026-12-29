@@ -52,7 +52,7 @@ const FRAGMENT: &AsciiSet = &PATH
 /// apart from Go's escaping and password masking. Start and cancel first join
 /// their route to the endpoint (common/nexus/nexusrpc/client.go:258-265,
 /// common/nexus/nexusrpc/handle.go:25-26 and common/nexus/nexusrpc/completion.go:56 @ v1.32.0).
-pub(crate) fn post_error(
+pub fn post_error(
     address: &str,
     segments: &[&str],
     callback: Option<&str>,

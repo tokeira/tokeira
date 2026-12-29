@@ -9597,6 +9597,7 @@ dependencies = [
  "proptest",
  "prost",
  "prost-types",
+ "rustix",
  "serde",
  "serde_json",
  "socket2",

@@ -13,7 +13,7 @@ use tokio_util::sync::CancellationToken;
 use super::*;
 use crate::{
     membership_stop::MembershipStop,
-    node_claim::{AcquiredClaim, cluster_identity, deadline_tests::connection},
+    node_claim::{AcquiredClaim, BootInstant, cluster_identity, deadline_tests::connection},
     server_stop::{ServerStop, Stopped},
 };
 
@@ -29,7 +29,8 @@ async fn soon<T>(future: impl Future<Output = T>) -> T {
 /// The claim of a node that may admit work until `holds_until`.
 fn claim(holds_until: Instant) -> AcquiredClaim {
     let guard = ControlLeaseGuard::for_tests(cluster_identity(), holds_until);
-    AcquiredClaim::for_guard(ConnectionControlLeaseRepository::new(), guard)
+    let repository = ConnectionControlLeaseRepository::new();
+    AcquiredClaim::for_guard(repository, guard, BootInstant::now())
 }
 
 /// An operation that may wait for a connection for ten times as long as a

@@ -19,6 +19,7 @@ use tokeira_storage::{
     ChasmNodeRepository, CurrentExecution, CurrentExecutionCursor, CurrentRun,
     InMemoryChasmNodeStore, NodePersistOutcome, NodeWrite, PersistenceCapacityExhausted,
 };
+use tokio::sync::oneshot;
 
 use super::{
     ChasmEngine, CollectingDispatchSink, CollectingVisibilitySink, DispatchSink, Engine,
@@ -254,6 +255,10 @@ pub(super) async fn stage<const E: bool>(
         .await
         .unwrap();
 }
+/// Arm a timer for a run that has had no transition since its start.
+pub(super) fn arm(engine: &ChasmEngine, key: &ExecutionKey, deadline: i64) {
+    engine.arm_timer(key, VersionedTransition::new(0, 1), Some(deadline));
+}
 pub(super) async fn data(engine: &ChasmEngine, key: &ExecutionKey) -> Data {
     let bytes = engine.read_component(key).await.unwrap().data.unwrap();
     Data::decode(bytes.as_slice()).unwrap()
@@ -300,6 +305,31 @@ pub(super) struct ConflictingStore {
     /// that knows no rows of replaced runs.
     pub gone: Mutex<Option<ExecutionKey>>,
     pub reads: Mutex<Reads>,
+    /// For the next update of a run, or pair of runs, that is written.
+    pub held_write: HeldAnswer,
+    /// For the next read of an execution.
+    pub held_read: HeldAnswer,
+}
+
+/// Keeps an answer of the store back once the store has done what was asked.
+#[derive(Default)]
+pub(super) struct HeldAnswer(Mutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>);
+impl HeldAnswer {
+    /// Keep the next answer back. The first of these tells when the store is done, and
+    /// the second lets the answer go.
+    pub(super) fn hold(&self) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        let (done, is_done) = oneshot::channel();
+        let (let_go, go) = oneshot::channel();
+        *self.0.lock().unwrap() = Some((done, go));
+        (is_done, let_go)
+    }
+    async fn wait(&self) {
+        let held = self.0.lock().unwrap().take();
+        if let Some((done, go)) = held {
+            done.send(()).unwrap();
+            go.await.unwrap();
+        }
+    }
 }
 
 /// What [`ConflictingStore`] does with a read of an execution.
@@ -329,7 +359,9 @@ impl ChasmNodeRepository for ConflictingStore {
                 reason: "injected contention".into(),
             });
         }
-        self.inner.persist_dirty(key, batch).await
+        let answer = self.inner.persist_dirty(key, batch).await;
+        self.held_write.wait().await;
+        answer
     }
     async fn persist_new_execution(
         &self,
@@ -353,6 +385,33 @@ impl ChasmNodeRepository for ConflictingStore {
         self.inner
             .persist_new_execution(key, archetype_id, batch, current, expected_current)
             .await
+    }
+    async fn persist_continuation(
+        &self,
+        key: &ExecutionKey,
+        archetype_id: u32,
+        close: Vec<NodeWrite>,
+        batch: Vec<NodeWrite>,
+        current: CurrentRun,
+        closing: CurrentRun,
+    ) -> anyhow::Result<NodePersistOutcome> {
+        if self
+            .conflicts
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |count| {
+                count.checked_sub(1)
+            })
+            .is_ok()
+        {
+            return Ok(NodePersistOutcome::Conflict {
+                reason: "injected contention".into(),
+            });
+        }
+        let answer = self
+            .inner
+            .persist_continuation(key, archetype_id, close, batch, current, closing)
+            .await;
+        self.held_write.wait().await;
+        answer
     }
     async fn current_run(
         &self,
@@ -399,7 +458,9 @@ impl ChasmNodeRepository for ConflictingStore {
             Reads::Refused => return Err(PersistenceCapacityExhausted.into()),
             Reads::Unanswered => std::future::pending().await,
         }
-        self.inner.load_execution(key).await
+        let nodes = self.inner.load_execution(key).await;
+        self.held_read.wait().await;
+        nodes
     }
     async fn load_subtree(
         &self,

@@ -22,12 +22,15 @@ use crate::{
 
 /// What the counts need from a ready task. A task doesn't change any of these
 /// while it waits.
-pub(super) trait Ready {
+pub trait Ready {
     /// A moment on the clock that the task's creation was read from.
     type Time: Copy + Ord + Debug;
 
+    /// Which queue's statistics the task counts in.
     fn source(&self) -> TaskSource;
+    /// The task's priority. One outside the bands counts in the nearest.
     fn priority_key(&self) -> i16;
+    /// When the task was created, which gives its age in the backlog.
     fn created(&self) -> Self::Time;
 }
 
@@ -90,7 +93,7 @@ impl<T: Copy + Ord> Counts<T> {
 /// after independent process loss: equal disposable order values must never
 /// cause one logical task to overwrite another.
 #[derive(Debug)]
-pub(super) struct OrderedReady<T: Ready> {
+pub struct OrderedReady<T: Ready> {
     entries: BTreeMap<DeliveryOrder, VecDeque<T>>,
     len: usize,
     counts: Counts<T::Time>,
@@ -107,32 +110,38 @@ impl<T: Ready> Default for OrderedReady<T> {
 }
 
 impl<T: Ready> OrderedReady<T> {
-    pub(super) fn len(&self) -> usize {
+    /// How many tasks wait.
+    pub fn len(&self) -> usize {
         self.len
     }
 
-    pub(super) fn is_empty(&self) -> bool {
+    /// Whether no task waits.
+    pub fn is_empty(&self) -> bool {
         self.len == 0
     }
 
-    pub(super) fn insert(&mut self, order: DeliveryOrder, value: T) {
+    /// Add a task. Of two with the same order, the one added first is delivered first.
+    pub fn insert(&mut self, order: DeliveryOrder, value: T) {
         self.counts.add(&value);
         self.entries.entry(order).or_default().push_back(value);
         self.len += 1;
     }
 
-    pub(super) fn front(&self) -> Option<&T> {
+    /// The task that is delivered next.
+    pub fn front(&self) -> Option<&T> {
         self.entries
             .first_key_value()
             .and_then(|(_, bucket)| bucket.front())
     }
 
-    pub(super) fn pop_front(&mut self) -> Option<T> {
+    /// Take the task that is delivered next.
+    pub fn pop_front(&mut self) -> Option<T> {
         let order = *self.entries.first_key_value()?.0;
-        self.take_from(order, |_| 0)
+        self.take_from(order, 0)
     }
 
-    pub(super) fn iter(&self) -> impl DoubleEndedIterator<Item = &T> {
+    /// All waiting tasks in delivery order.
+    pub fn iter(&self) -> impl DoubleEndedIterator<Item = &T> {
         self.entries.values().flat_map(VecDeque::iter)
     }
 
@@ -142,30 +151,23 @@ impl<T: Ready> OrderedReady<T> {
         self.entries.values_mut().flat_map(VecDeque::iter_mut)
     }
 
-    pub(super) fn remove_where(&mut self, predicate: impl Fn(&T) -> bool) -> Option<T> {
-        let order = self
+    /// Take the first task in delivery order that `predicate` picks. It is asked once about
+    /// that task and about each before it.
+    pub fn remove_where(&mut self, predicate: impl Fn(&T) -> bool) -> Option<T> {
+        let (order, position) = self
             .entries
             .iter()
-            .find_map(|(order, bucket)| bucket.iter().any(&predicate).then_some(*order))?;
-        self.take_from(order, |bucket| {
-            bucket
-                .iter()
-                .position(predicate)
-                .expect("selected bucket contains matching task")
-        })
+            .find_map(|(order, bucket)| Some((*order, bucket.iter().position(&predicate)?)))?;
+        self.take_from(order, position)
     }
 
-    /// Remove the task that `position` picks from `order`'s bucket.
-    fn take_from(
-        &mut self,
-        order: DeliveryOrder,
-        position: impl FnOnce(&VecDeque<T>) -> usize,
-    ) -> Option<T> {
+    /// Remove the task at `position` in `order`'s bucket.
+    fn take_from(&mut self, order: DeliveryOrder, position: usize) -> Option<T> {
         let bucket = self
             .entries
             .get_mut(&order)
             .expect("selected delivery-order bucket exists");
-        let value = bucket.remove(position(bucket));
+        let value = bucket.remove(position);
         if bucket.is_empty() {
             self.entries.remove(&order);
         }
@@ -176,7 +178,8 @@ impl<T: Ready> OrderedReady<T> {
         value
     }
 
-    pub(super) fn retain(&mut self, mut keep: impl FnMut(&T) -> bool) {
+    /// Drop every task that `keep` refuses.
+    pub fn retain(&mut self, mut keep: impl FnMut(&T) -> bool) {
         let Self {
             entries,
             len,
@@ -195,8 +198,9 @@ impl<T: Ready> OrderedReady<T> {
         });
     }
 
-    /// Add this list's tasks of `source` to `backlog`.
-    fn count_into(
+    /// Add this list's tasks of `source` to `backlog`. `age` gives how long ago a
+    /// creation time was. It reads the counts kept by priority, not the tasks.
+    pub fn count_into(
         &self,
         source: TaskSource,
         backlog: &mut ReadyBacklog,
@@ -444,6 +448,35 @@ mod tests {
             }
         }
         sample
+    }
+
+    #[test]
+    fn a_task_is_picked_by_asking_once_about_each_up_to_it() {
+        let mut ready = OrderedReady::default();
+        // Three have the same order, so that the one to pick is inside a bucket.
+        for (id, key) in [(0, 1), (1, 3), (2, 3), (3, 3), (4, 5)] {
+            let source = TaskSource::Default;
+            let task = Task {
+                id,
+                source,
+                key,
+                created: 0,
+            };
+            ready.insert(order(&task), task);
+        }
+        let asked = std::cell::RefCell::new(Vec::new());
+        let pick = |wanted: usize| {
+            let asked = &asked;
+            move |task: &Task| {
+                asked.borrow_mut().push(task.id);
+                task.id == wanted
+            }
+        };
+        assert_eq!(ready.remove_where(pick(2)).map(|task| task.id), Some(2));
+        assert_eq!(asked.take(), [0, 1, 2]);
+        assert!(ready.remove_where(pick(2)).is_none());
+        assert_eq!(asked.take(), [0, 1, 3, 4]);
+        assert_eq!(ready.len(), 4);
     }
 
     proptest! {

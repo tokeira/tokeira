@@ -32,7 +32,7 @@ mod bug_condition_exploration_tests;
 pub mod chasm;
 #[cfg(test)]
 mod child_start;
-mod circuit_breaker;
+pub mod circuit_breaker;
 mod close_attempts;
 #[cfg(feature = "conformance")]
 pub mod conformance;
@@ -167,3 +167,81 @@ pub use activity_task_start::{
 };
 
 mod successor;
+
+/// Decisions about a workflow run that don't depend on where the run is stored.
+///
+/// What they go by is passed to them: the run's state, its events and the time. There are
+/// two exceptions:
+///
+/// - [`decisions::poll_stamp`] also reads what the current request's worker reported.
+/// - With the feature `conformance`, the limits also read what a test run has overridden,
+///   each time that they are asked for. That goes for [`decisions::run_growth_limits`] and
+///   [`decisions::workflow_task_completion_limits`], and for
+///   [`decisions::successor_start_after`], which gives the next run the thresholds at which
+///   it is advised to continue as new. In every other build they are v1.32.0's values.
+///
+/// An engine that keeps its runs in a store of its own asks here, so that a rule of the
+/// public API is written once and both engines answer alike.
+pub mod decisions {
+    use tokeira_kernel::{ActivityState, NexusOperationResolvedRequest, RetryState, WorkflowState};
+
+    use crate::{
+        nexus,
+        retry::{ActivityFailure, RetryExhaustedReason},
+        runtime::activity,
+    };
+
+    pub use crate::{
+        run_growth::{
+            completes_workflow_task, run_growth_limits, terminate_command, terminating_breach,
+        },
+        runtime::{
+            activity::{ActivityRetryBackoff, ActivityRetryDecision},
+            lifecycle::{prepare_start_request, recorded_request, retry_closing_update},
+            query::rejects_query,
+            workflow_task::{
+                refuse_continue_as_new, refuses_the_commands, resolve_continue_as_new_timeouts,
+                server_failure_payload, validate_completion_task, validate_completion_version,
+                workflow_retry, workflow_run_timeout_failure, workflow_task_completion_limits,
+            },
+        },
+        successor::{
+            SuccessorCause, SuccessorPlan, SuccessorStartedEvent, SuccessorTiming,
+            started_event_inputs, successor_start_after,
+        },
+        worker_stamp::poll_stamp,
+    };
+
+    /// Whether an activity attempt that failed or timed out is tried again, and if not,
+    /// why. `activity` is the state before the failure is recorded.
+    ///
+    /// This and [`exhausted_retry_state`] stand apart from the functions they call
+    /// because the behaviour harness keeps its results by a function's whole text, its
+    /// visibility included.
+    pub fn activity_retry(
+        activity: &ActivityState,
+        failure: &ActivityFailure,
+        now: time::OffsetDateTime,
+    ) -> ActivityRetryDecision {
+        activity::activity_retry_decision(activity, failure, now)
+    }
+
+    /// The retry state that an activity's last event carries when its retries end for
+    /// `reason`.
+    pub fn exhausted_retry_state(reason: RetryExhaustedReason) -> RetryState {
+        activity::exhausted_reason_to_retry_state(reason)
+    }
+
+    /// Make the callback of an asynchronous Nexus operation ready for the run it is
+    /// for, or refuse it. Any other resolution is left as it is.
+    ///
+    /// `state` must be the state that `request` is applied to. A callback for another
+    /// workflow is refused as [`KernelRejected`](crate::KernelRejected), a failure
+    /// that can't be read as [`InvalidNexusCompletion`](crate::InvalidNexusCompletion).
+    pub fn prepare_nexus_completion(
+        state: &WorkflowState,
+        request: &mut NexusOperationResolvedRequest,
+    ) -> anyhow::Result<()> {
+        nexus::prepare_callback(state, request)
+    }
+}

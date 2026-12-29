@@ -369,7 +369,7 @@ async fn shutdown_cancels_and_unloads_while_the_registry_is_silent() {
         Arc::new(LocalOnlyRouter),
         Arc::new(BlockingPollRuntime {
             ready: ready.clone(),
-            release: Arc::new(Notify::new()),
+            ..Default::default()
         }),
         PollerRegistry::default(),
     )

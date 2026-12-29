@@ -13,7 +13,7 @@ use std::{
 };
 
 use async_trait::async_trait;
-use tokeira_chasm::ExecutionKey;
+use tokeira_chasm::{ExecutionKey, VersionedTransition};
 use tokio_util::sync::CancellationToken;
 
 use super::ChasmEngine;
@@ -42,10 +42,19 @@ pub(crate) const MAX_CONCURRENT_EVALUATIONS: usize = 32;
 pub trait TimeoutEvaluator: Send + Sync {
     /// Evaluate the execution at `now`, applying at most one timeout (or a
     /// retry-reschedule) under a single fenced transition. Returns the next timeout
-    /// deadline to re-arm — `None` when the execution is terminal, gone, or has no
-    /// timeout outstanding. Idempotent and fenced: a not-actually-due or superseded
-    /// evaluation is a no-op that still returns the next deadline.
-    async fn evaluate_timeouts(&self, key: &ExecutionKey, now: i64) -> anyhow::Result<Option<i64>>;
+    /// deadline to re-arm — `None` when the execution is terminal or has no timeout
+    /// outstanding — with the version of the state that it was read from. The whole
+    /// answer is `None` when the execution is gone. Idempotent and fenced: a
+    /// not-actually-due or superseded evaluation is a no-op that still returns the next
+    /// deadline.
+    ///
+    /// Version and deadline have to come from one read. A deadline that names an older
+    /// version than its own gives way to the timer of a state that it has replaced.
+    async fn evaluate_timeouts(
+        &self,
+        key: &ExecutionKey,
+        now: i64,
+    ) -> anyhow::Result<Option<(VersionedTransition, Option<i64>)>>;
 }
 
 /// Fires armed root timers through registered handlers or an archetype's
@@ -104,14 +113,19 @@ impl ChasmTimerSweeper {
         ChasmSweepPass::new(interval, self.engine.now())
     }
 
-    async fn evaluate(&self, key: &ExecutionKey, now: i64) -> anyhow::Result<Option<i64>> {
+    /// The next deadline, with the version of the state that has it. `None` if there is no
+    /// such execution.
+    async fn evaluate(
+        &self,
+        key: &ExecutionKey,
+        now: i64,
+    ) -> anyhow::Result<Option<(VersionedTransition, Option<i64>)>> {
         let Some(root) = self.engine.root_node(key).await? else {
             return Ok(None);
         };
-        if let Some(evaluator) = self.evaluators.get(&root.metadata.component_type_id) {
-            evaluator.evaluate_timeouts(key, now).await
-        } else {
-            Ok(self.engine.execute_due_pure_tasks(key, now).await?)
+        match self.evaluators.get(&root.metadata.component_type_id) {
+            Some(evaluator) => evaluator.evaluate_timeouts(key, now).await,
+            None => Ok(self.engine.execute_due_pure_tasks(key, now).await?),
         }
     }
 
@@ -176,14 +190,16 @@ impl ChasmTimerSweeper {
     /// Evaluate one execution and re-arm it, reporting whether the evaluation held.
     async fn fire(&self, key: ExecutionKey, now: i64) -> bool {
         match self.evaluate(&key, now).await {
-            Ok(next) => {
-                // Re-arm to the state-derived next deadline (or clear it). This
-                // overrides the engine's pure-task-derived arming, which can be
-                // stale once a heartbeat pushes the deadline out — the sweeper's
-                // re-derivation from durable state is authoritative for "when
-                // next to wake" (Property 4: derived). It follows this execution's
-                // own evaluation, whatever the others in the pass are doing.
-                self.engine.set_armed_timer(&key, next);
+            Ok(Some((version, next))) => {
+                // An evaluator derives its deadline from the state. It takes the place of
+                // the one that the same state's timer tasks gave, which can be too early
+                // (Property 4: derived). The state can also be that of a commit whose
+                // answer is still on its way. Nothing else times that one until then.
+                self.engine.arm_timer(&key, version, next);
+                true
+            }
+            Ok(None) => {
+                self.engine.drop_timer(&key);
                 true
             }
             Err(error) => {
@@ -262,6 +278,9 @@ mod tests {
     use crate::chasm::test_support::{self, Root};
     use tokeira_chasm::{Component, archetype_id_for_fqn};
 
+    /// The version of a run that has had no transition since its start.
+    const STARTED: VersionedTransition = VersionedTransition::new(0, 1);
+
     /// Records the keys it was asked to evaluate; re-arms to a fixed next deadline.
     #[derive(Default)]
     struct RecordingEvaluator {
@@ -275,12 +294,12 @@ mod tests {
             &self,
             key: &ExecutionKey,
             _now: i64,
-        ) -> anyhow::Result<Option<i64>> {
+        ) -> anyhow::Result<Option<(VersionedTransition, Option<i64>)>> {
             self.seen
                 .lock()
                 .expect("seen lock poisoned")
                 .push(key.clone());
-            Ok(self.next)
+            Ok(Some((STARTED, self.next)))
         }
     }
 
@@ -300,8 +319,8 @@ mod tests {
         let future = ExecutionKey::new("ns", "future", "run");
         test_support::start(&engine, due.clone()).await;
         test_support::start(&engine, future.clone()).await;
-        engine.set_armed_timer(&due, Some(50)); // already past
-        engine.set_armed_timer(&future, Some(500)); // not yet
+        test_support::arm(&engine, &due, 50); // already past
+        test_support::arm(&engine, &future, 500); // not yet
 
         let evaluator = Arc::new(RecordingEvaluator {
             next: Some(900),
@@ -322,7 +341,11 @@ mod tests {
     struct AlwaysFails(std::sync::atomic::AtomicUsize);
     #[async_trait]
     impl TimeoutEvaluator for AlwaysFails {
-        async fn evaluate_timeouts(&self, _: &ExecutionKey, _: i64) -> anyhow::Result<Option<i64>> {
+        async fn evaluate_timeouts(
+            &self,
+            _: &ExecutionKey,
+            _: i64,
+        ) -> anyhow::Result<Option<(VersionedTransition, Option<i64>)>> {
             self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             anyhow::bail!("evaluation unavailable")
         }
@@ -334,7 +357,7 @@ mod tests {
         let engine = engine(now.clone());
         let key = ExecutionKey::new("ns", "failed", "run");
         test_support::start(&engine, key.clone()).await;
-        engine.set_armed_timer(&key, Some(100));
+        test_support::arm(&engine, &key, 100);
         let evaluator = Arc::new(AlwaysFails(std::sync::atomic::AtomicUsize::new(0)));
         let sweeper = ChasmTimerSweeper::new(engine)
             .with_evaluator(archetype_id_for_fqn(Root::FQN), evaluator.clone());
@@ -363,9 +386,9 @@ mod tests {
             &self,
             key: &ExecutionKey,
             _now: i64,
-        ) -> anyhow::Result<Option<i64>> {
+        ) -> anyhow::Result<Option<(VersionedTransition, Option<i64>)>> {
             self.barrier.wait().await;
-            Ok(self.next.get(key).copied())
+            Ok(Some((STARTED, self.next.get(key).copied())))
         }
     }
 
@@ -377,7 +400,7 @@ mod tests {
         let keys: Vec<_> = (0..4).map(test_support::key).collect();
         for (deadline, key) in (10..).zip(&keys) {
             test_support::start(&engine, key.clone()).await;
-            engine.set_armed_timer(key, Some(deadline));
+            test_support::arm(&engine, key, deadline);
         }
         let evaluator = Arc::new(Rendezvous {
             barrier: tokio::sync::Barrier::new(keys.len()),
@@ -411,7 +434,7 @@ mod tests {
             &self,
             _key: &ExecutionKey,
             _now: i64,
-        ) -> anyhow::Result<Option<i64>> {
+        ) -> anyhow::Result<Option<(VersionedTransition, Option<i64>)>> {
             let current = self.current.fetch_add(1, Ordering::SeqCst) + 1;
             self.peak.fetch_max(current, Ordering::SeqCst);
             tokio::task::yield_now().await;
@@ -429,7 +452,7 @@ mod tests {
         let due = MAX_CONCURRENT_EVALUATIONS + 8;
         for key in (0..due).map(test_support::key) {
             test_support::start(&engine, key.clone()).await;
-            engine.set_armed_timer(&key, Some(50));
+            test_support::arm(&engine, &key, 50);
         }
         let evaluator = Arc::new(InFlight::default());
         let sweeper = ChasmTimerSweeper::new(engine)
@@ -451,7 +474,11 @@ mod tests {
 
     #[async_trait]
     impl TimeoutEvaluator for EndsEngine {
-        async fn evaluate_timeouts(&self, _: &ExecutionKey, _: i64) -> anyhow::Result<Option<i64>> {
+        async fn evaluate_timeouts(
+            &self,
+            _: &ExecutionKey,
+            _: i64,
+        ) -> anyhow::Result<Option<(VersionedTransition, Option<i64>)>> {
             self.engine.cancel();
             tokio::task::yield_now().await;
             self.evaluated.fetch_add(1, Ordering::SeqCst);
@@ -466,7 +493,7 @@ mod tests {
         let engine = engine(Arc::new(AtomicI64::new(100)));
         for key in (0..MAX_CONCURRENT_EVALUATIONS + 8).map(test_support::key) {
             test_support::start(&engine, key.clone()).await;
-            engine.set_armed_timer(&key, Some(50));
+            test_support::arm(&engine, &key, 50);
         }
         let ended = CancellationToken::new();
         let evaluator = Arc::new(EndsEngine {
@@ -489,7 +516,7 @@ mod tests {
         let engine = engine(now.clone());
         let key = ExecutionKey::new("ns", "act", "run");
         test_support::start(&engine, key.clone()).await;
-        engine.set_armed_timer(&key, Some(10));
+        test_support::arm(&engine, &key, 10);
         let evaluator = Arc::new(RecordingEvaluator::default()); // next = None
         let sweeper = ChasmTimerSweeper::new(engine.clone())
             .with_evaluator(archetype_id_for_fqn(Root::FQN), evaluator);

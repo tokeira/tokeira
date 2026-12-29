@@ -34,8 +34,8 @@ use tokio::sync::Notify;
 use uuid::Uuid;
 
 use super::{
-    CommitOutcome, Engine, NotifyEvent, PollRequest, ReadOutcome, StagedTask, StartOutcome,
-    StartRequest, UpdateOutcome, UpdateRequest,
+    CommitOutcome, Engine, NewExecution, NotifyEvent, PollRequest, ReadOutcome, StagedTask,
+    StartOutcome, StartRequest, UpdateOutcome, UpdateRequest,
 };
 
 /// The encoded path of an execution's root component node. The MVP materializes a
@@ -363,6 +363,8 @@ impl MutableContext for TransitionContext {
 
 #[derive(Clone, Copy, Debug)]
 struct ArmedTimer {
+    /// Of the state that has this deadline.
+    version: VersionedTransition,
     deadline: Option<i64>,
     attempted: bool,
 }
@@ -557,15 +559,6 @@ impl ChasmEngine {
         due
     }
 
-    /// Re-arm (or clear, with `None`) an execution's physical timer to `deadline`.
-    /// The sweeper calls this after evaluating timeouts so the next wake is the
-    /// state-derived next deadline rather than a stale pure-task deadline — firing
-    /// is a derived effect re-computable from node state (Requirement 7.6, 7.7;
-    /// `crates/tokeira-runtime/AGENTS.md`).
-    pub fn set_armed_timer(&self, key: &ExecutionKey, deadline: Option<i64>) {
-        self.arm_timer(key, deadline);
-    }
-
     /// Load an execution's node tree plus the per-node baseline VTs that fence the
     /// next commit. The execution clock is reconstructed as the maximum node VT
     /// (every committed transition stamps at least one node with the committing
@@ -709,11 +702,15 @@ impl ChasmEngine {
     /// one fenced transition. Validation is repeated against each preceding
     /// handler's result, and tasks resolved by an earlier handler are skipped.
     /// Newly staged tasks wait for a later pass, bounding each transition's work.
+    ///
+    /// Returns the earliest deadline that is left, with the version of the state that has
+    /// it: the committed one, or the one that was read if nothing was due. `None` if there
+    /// is no such execution.
     pub async fn execute_due_pure_tasks(
         &self,
         key: &ExecutionKey,
         now: i64,
-    ) -> Result<Option<i64>, ChasmError> {
+    ) -> Result<Option<(VersionedTransition, Option<i64>)>, ChasmError> {
         let attempts = self.config.max_commit_retries.max(1);
         for _ in 0..attempts {
             let (mut tree, baseline) = self.load_tree(key).await?;
@@ -738,7 +735,8 @@ impl ChasmEngine {
                 )
             });
             if due.is_empty() {
-                return Ok(root.metadata.outbox.earliest_pure_deadline());
+                let next = root.metadata.outbox.earliest_pure_deadline();
+                return Ok(Some((tree.execution_vt(), next)));
             }
             // A closed root cannot legitimately hold work. Preserve an empty
             // stale wake as a no-op, but surface a held-task lifecycle anomaly.
@@ -789,7 +787,7 @@ impl ChasmEngine {
             }
             self.post_commit(key, result, archetype_id, vt, visibility)
                 .await?;
-            return Ok(next);
+            return Ok(Some((vt, next)));
         }
         Err(ChasmError::RetriesExhausted { attempts })
     }
@@ -849,10 +847,20 @@ impl ChasmEngine {
         tree: &mut NodeTree,
         ctx: &mut TransitionContext,
     ) -> Result<(), ChasmError> {
-        for id in ctx.take_resolved_tasks() {
+        self.change_tasks(tree, ctx.take_resolved_tasks(), ctx.take_staged_tasks())
+    }
+
+    /// Settle the root's tasks in `resolved`, and give it those in `staged`.
+    fn change_tasks(
+        &self,
+        tree: &mut NodeTree,
+        resolved: Vec<TaskId>,
+        staged: Vec<StagedTask>,
+    ) -> Result<(), ChasmError> {
+        for id in resolved {
             tree.resolve_task(ROOT_PATH, id)?;
         }
-        for task in ctx.take_staged_tasks() {
+        for task in staged {
             tree.add_task(
                 ROOT_PATH,
                 task.kind,
@@ -896,22 +904,169 @@ impl ChasmEngine {
         baseline: &HashMap<Vec<u8>, VersionedTransition>,
         result: &TransitionResult,
     ) -> Result<NodePersistOutcome, ChasmError> {
-        let batch: Vec<NodeWrite> = result
-            .dirty_nodes
-            .iter()
-            .map(|(path, node)| NodeWrite {
-                encoded_path: path.clone(),
-                node: node.clone(),
-                expected: match baseline.get(path) {
-                    Some(vt) => ExpectedVersion::Vt(*vt),
-                    None => ExpectedVersion::Absent,
-                },
-            })
-            .collect();
         self.repo
-            .persist_dirty(key, batch)
+            .persist_dirty(key, node_writes(baseline, result))
             .await
             .map_err(|error| store_error("persist dirty nodes", &error))
+    }
+
+    /// Apply `req` to the execution loaded as `tree`, at the logical time that `now`
+    /// gives. `None` if the execution has moved on since the mutation was computed.
+    ///
+    /// `now` is asked only once the update has passed its checks and is staged. A task is
+    /// kept or dropped by that time, so it should be the latest there is.
+    fn apply_update(
+        &self,
+        tree: &mut NodeTree,
+        req: UpdateRequest,
+        now: impl FnOnce() -> i64,
+    ) -> Result<Option<(TransitionResult, UpdateOutcome)>, ChasmError> {
+        let root = tree.node(ROOT_PATH).ok_or(ChasmError::ExecutionNotFound)?;
+        // Reject any mutating transition on a closed execution (Requirement 2.4).
+        if root
+            .metadata
+            .lifecycle_state
+            .is_some_and(LifecycleState::is_closed)
+        {
+            return Err(ChasmError::ExecutionClosed);
+        }
+        let archetype_id = root.metadata.component_type_id;
+        let initial_vt = root.metadata.initial_versioned_transition;
+
+        // Fence: if the live clock has moved past what the mutation was computed
+        // against, reject so the caller reloads and recomputes (Requirement 9.5).
+        if tree.execution_vt() != req.expected_execution_vt {
+            return Ok(None);
+        }
+
+        tree.set_data(ROOT_PATH, Some(req.new_root_data))?;
+        tree.set_lifecycle(ROOT_PATH, req.new_lifecycle)?;
+        self.change_tasks(tree, req.resolved, req.tasks)?;
+
+        let committed_vt = next_vt(tree.execution_vt());
+        let ctx = TransitionContext::new(req.key, tree.execution_vt(), now());
+        let result = self.close_root(tree, committed_vt, &ctx)?;
+        let outcome = UpdateOutcome {
+            reference: self.root_ref(&ctx.key, archetype_id, committed_vt, initial_vt),
+            execution_vt: committed_vt,
+            closed: req.new_lifecycle.is_closed(),
+        };
+        Ok(Some((result, outcome)))
+    }
+
+    /// Commit `close` on one execution and create `next`, which follows it under the same
+    /// business ID, in one durable step.
+    ///
+    /// So a crash can't leave the one without the other, and nobody finds the business ID
+    /// without a run in between. Both have the same logical time, and `next` becomes the
+    /// current run. The closed one may still owe work to others
+    /// ([`persist_continuation`](ChasmNodeRepository::persist_continuation)).
+    ///
+    /// Returns what [`update_component`](Engine::update_component) returns for `close`.
+    /// After a conflict nothing is written, and the caller reloads and computes both
+    /// again. That can't help once another run has the business ID, which is
+    /// [`ChasmError::BusinessIdConflict`].
+    ///
+    /// The timers of both runs are armed and their waiting calls told before the work of
+    /// either is handed out. Then this waits until both have been handed out. As for a
+    /// single run, nothing limits how long the [`DispatchSink`] may take for that, so a
+    /// caller that must go on has to set a limit of its own. The commit stands if it does,
+    /// and the rebuild scanner hands out what wasn't.
+    pub async fn update_and_start(
+        &self,
+        mut close: UpdateRequest,
+        next: NewExecution,
+    ) -> Result<CommitOutcome, ChasmError> {
+        let closing_key = close.key.clone();
+        let ExecutionKey {
+            namespace_id,
+            business_id,
+            run_id,
+        } = &closing_key;
+        if next.key.namespace_id != *namespace_id
+            || next.key.business_id != *business_id
+            || next.key.run_id == *run_id
+        {
+            return Err(ChasmError::Internal(format!(
+                "{:?} can't follow {closing_key:?}",
+                next.key
+            )));
+        }
+        let (mut tree, baseline) = self.load_tree(&closing_key).await?;
+        let close_visibility = close.visibility.take();
+        // One reading for both. The next run begins at the moment at which this one ends.
+        let now = self.now();
+        let Some((closed, outcome)) = self.apply_update(&mut tree, close, || now)? else {
+            return Ok(CommitOutcome::Conflict);
+        };
+        let archetype_id = outcome.reference.archetype_id;
+        let closing = self
+            .current_run(namespace_id, archetype_id, business_id)
+            .await?
+            .filter(|current| current.run_id == *run_id)
+            .ok_or_else(|| {
+                ChasmError::BusinessIdConflict(format!(
+                    "run id `{run_id}` is not the current one of business id `{business_id}`, \
+                     so no run can follow it",
+                ))
+            })?;
+
+        let mut tree = NodeTree::new();
+        let mut ctx = TransitionContext::new(next.key.clone(), tree.execution_vt(), now);
+        ctx.staged_tasks = next.tasks;
+        let lifecycle = LifecycleState::Running;
+        tree.create_node(
+            ROOT_PATH.to_vec(),
+            archetype_id,
+            Some(lifecycle),
+            Some(next.data),
+        )?;
+        self.apply_context(&mut tree, &mut ctx)?;
+        let started_vt = next_vt(tree.execution_vt());
+        let started = self.close_root(&mut tree, started_vt, &ctx)?;
+        let current = CurrentRun {
+            run_id: next.key.run_id.clone(),
+            request_id: next.request_id.unwrap_or_default(),
+            status: lifecycle,
+            vt_epoch: started_vt,
+        };
+        let persisted = self
+            .repo
+            .persist_continuation(
+                &next.key,
+                archetype_id,
+                node_writes(&baseline, &closed),
+                node_writes(&HashMap::new(), &started),
+                current,
+                closing,
+            )
+            .await
+            .map_err(|error| store_error("persist continuation", &error))?;
+        if matches!(persisted, NodePersistOutcome::Conflict { .. }) {
+            return Ok(CommitOutcome::Conflict);
+        }
+        // Both before the work of either, which can change the other run as well as its own.
+        self.announce(&closing_key, &closed, outcome.execution_vt);
+        self.announce(&next.key, &started, started_vt);
+        // Side by side, because an executor may take long over what the close staged, and
+        // the next run's first tasks shouldn't wait for that.
+        tokio::join!(
+            self.hand_out(
+                &closing_key,
+                closed,
+                archetype_id,
+                outcome.execution_vt,
+                close_visibility,
+            ),
+            self.hand_out(
+                &next.key,
+                started,
+                archetype_id,
+                started_vt,
+                next.visibility,
+            ),
+        );
+        Ok(CommitOutcome::Applied(outcome))
     }
 
     /// Apply the derived effects of a committed transition (Requirement 7.6, 7.8,
@@ -925,13 +1080,36 @@ impl ChasmEngine {
         version: VersionedTransition,
         visibility: Option<VisibilitySnapshot>,
     ) -> Result<(), ChasmError> {
-        // Executors can synchronously commit an outcome on this same execution.
-        // Publish our timer hint first, so a nested transition's newer retry timer
-        // is not replaced by this transition's already-obsolete deadline.
-        self.arm_timer(key, result.earliest_pure_deadline_unix_nanos);
-        // What a waiting call reads is committed. The effects below write to the store
+        self.announce(key, &result, version);
+        self.hand_out(key, result, archetype_id, version, visibility)
+            .await;
+        Ok(())
+    }
+
+    /// Arm the timer of the committed transition to `version` and wake the calls that wait
+    /// for one.
+    fn announce(
+        &self,
+        key: &ExecutionKey,
+        result: &TransitionResult,
+        version: VersionedTransition,
+    ) {
+        self.arm_timer(key, version, result.earliest_pure_deadline_unix_nanos);
+        // What a waiting call reads is committed. The effects after this write to the store
         // and may run an embedder's executor, and no caller should wait for those.
         self.wake_pollers(key);
+    }
+
+    /// Give the work of a committed transition to its executors, and its visibility to the
+    /// projection. Called after [`announce`](Self::announce).
+    async fn hand_out(
+        &self,
+        key: &ExecutionKey,
+        result: TransitionResult,
+        archetype_id: u32,
+        version: VersionedTransition,
+        visibility: Option<VisibilitySnapshot>,
+    ) {
         if !result.side_effect_tasks.is_empty()
             && let Err(error) = self.dispatch.dispatch(key, result.side_effect_tasks).await
         {
@@ -963,30 +1141,61 @@ impl ChasmEngine {
                 );
             }
         }
-        Ok(())
     }
 
-    /// Arm at most one physical timer per execution at `deadline` (Requirement
-    /// 7.6). Replacing the entry is what enforces "at most one armed timer".
-    fn arm_timer(&self, key: &ExecutionKey, deadline: Option<i64>) {
+    /// Arm at most one physical timer per execution at `deadline`, or none (Requirement
+    /// 7.6). Replacing the entry is what enforces "at most one armed timer". `version` is
+    /// that of the state which has this deadline. Returns whether it counts from now on.
+    ///
+    /// A commit is announced once the store has answered, and a rebuild and a sweep go by
+    /// a root that they read before. Meanwhile another commit can be announced, whose
+    /// deadline may be an earlier one. So an older version changes nothing here. The same
+    /// version may replace itself: a sweep may have its deadline from the state itself, and
+    /// that one counts more than the timer tasks'.
+    pub(crate) fn arm_timer(
+        &self,
+        key: &ExecutionKey,
+        version: VersionedTransition,
+        deadline: Option<i64>,
+    ) -> bool {
+        let Ok(mut timers) = self.timers.lock() else {
+            return false;
+        };
+        // Compared under the lock, so that nothing newer comes in between.
+        if timers
+            .get(key)
+            .is_some_and(|armed| version.staleness_check(&armed.version) == Staleness::Behind)
+        {
+            return false;
+        }
+        timers.insert(
+            key.clone(),
+            ArmedTimer {
+                version,
+                deadline,
+                attempted: false,
+            },
+        );
+        // Mutation precedes the wake lock, as in the other deadline indexes.
+        // Every i64 Unix-nanosecond timestamp fits OffsetDateTime's range.
+        self.timer_wake.changed(
+            deadline.map(|at| {
+                time::OffsetDateTime::from_unix_timestamp_nanos(i128::from(at))
+                    .expect("i64 nanoseconds are representable")
+            }),
+            #[cfg(any(test, feature = "test-support"))]
+            || vec![execution_hint_resource(key)],
+        );
+        true
+    }
+
+    /// Drop the timer of an execution that the store no longer has, whatever its version.
+    ///
+    /// A commit from before the deletion that is announced only now arms it again. That
+    /// does no harm: the sweep then finds no execution, and drops the timer once more.
+    pub(crate) fn drop_timer(&self, key: &ExecutionKey) {
         if let Ok(mut timers) = self.timers.lock() {
-            timers.insert(
-                key.clone(),
-                ArmedTimer {
-                    deadline,
-                    attempted: false,
-                },
-            );
-            // Mutation precedes the wake lock, as in the other deadline indexes.
-            // Every i64 Unix-nanosecond timestamp fits OffsetDateTime's range.
-            self.timer_wake.changed(
-                deadline.map(|at| {
-                    time::OffsetDateTime::from_unix_timestamp_nanos(i128::from(at))
-                        .expect("i64 nanoseconds are representable")
-                }),
-                #[cfg(any(test, feature = "test-support"))]
-                || vec![execution_hint_resource(key)],
-            );
+            timers.remove(key);
         }
     }
 
@@ -1230,18 +1439,7 @@ impl ChasmEngine {
             self.apply_context(&mut tree, &mut ctx)?;
             let committed_vt = next_vt(tree.execution_vt());
             let result = self.close_root(&mut tree, committed_vt, &ctx)?;
-            let batch: Vec<NodeWrite> = result
-                .dirty_nodes
-                .iter()
-                .map(|(path, node)| NodeWrite {
-                    encoded_path: path.clone(),
-                    node: node.clone(),
-                    expected: match baseline.get(path) {
-                        Some(vt) => ExpectedVersion::Vt(*vt),
-                        None => ExpectedVersion::Absent,
-                    },
-                })
-                .collect();
+            let batch = node_writes(&baseline, &result);
             let current = CurrentRun {
                 run_id: req.key.run_id.clone(),
                 // The create request id pins id-reuse idempotency and the AlreadyStarted
@@ -1290,6 +1488,25 @@ fn already_started(current: &CurrentRun) -> ChasmError {
     }
 }
 
+/// What a transition writes, each node fenced on the version it was loaded at.
+fn node_writes(
+    baseline: &HashMap<Vec<u8>, VersionedTransition>,
+    result: &TransitionResult,
+) -> Vec<NodeWrite> {
+    result
+        .dirty_nodes
+        .iter()
+        .map(|(path, node)| NodeWrite {
+            encoded_path: path.clone(),
+            node: node.clone(),
+            expected: match baseline.get(path) {
+                Some(vt) => ExpectedVersion::Vt(*vt),
+                None => ExpectedVersion::Absent,
+            },
+        })
+        .collect()
+}
+
 /// Compute the next execution VT: same failover version, transition count + 1. The
 /// MVP keeps `namespace_failover_version` constant; namespace-failover bumps ride
 /// the same clock when wired (Requirement 5.4).
@@ -1316,57 +1533,21 @@ impl Engine for ChasmEngine {
             .await
     }
 
-    async fn update_component(&self, req: UpdateRequest) -> Result<CommitOutcome, ChasmError> {
+    async fn update_component(&self, mut req: UpdateRequest) -> Result<CommitOutcome, ChasmError> {
         let (mut tree, baseline) = self.load_tree(&req.key).await?;
-        let root = tree.node(ROOT_PATH).ok_or(ChasmError::ExecutionNotFound)?;
-        // Reject any mutating transition on a closed execution (Requirement 2.4).
-        if root
-            .metadata
-            .lifecycle_state
-            .is_some_and(LifecycleState::is_closed)
-        {
-            return Err(ChasmError::ExecutionClosed);
-        }
-        let archetype_id = root.metadata.component_type_id;
-        let initial_vt = root.metadata.initial_versioned_transition;
-
-        // Fence: if the live clock has moved past what the mutation was computed
-        // against, reject so the caller reloads and recomputes (Requirement 9.5).
-        if tree.execution_vt() != req.expected_execution_vt {
+        let visibility = req.visibility.take();
+        let Some((result, outcome)) = self.apply_update(&mut tree, req, || self.now())? else {
             return Ok(CommitOutcome::Conflict);
-        }
-
-        tree.set_data(ROOT_PATH, Some(req.new_root_data))?;
-        tree.set_lifecycle(ROOT_PATH, req.new_lifecycle)?;
-        for task in req.tasks {
-            tree.add_task(
-                ROOT_PATH,
-                task.kind,
-                task.task_type_id,
-                task.payload,
-                task.fire_at_unix_nanos,
-            )?;
-        }
-
-        for id in req.resolved {
-            tree.resolve_task(ROOT_PATH, id)?;
-        }
-
-        let committed_vt = next_vt(tree.execution_vt());
-        let ctx = TransitionContext::new(req.key.clone(), tree.execution_vt(), self.now());
-        let result = self.close_root(&mut tree, committed_vt, &ctx)?;
-        match self.commit(&req.key, &baseline, &result).await? {
+        };
+        let key = &outcome.reference.execution_key;
+        match self.commit(key, &baseline, &result).await? {
             NodePersistOutcome::Applied => {}
             NodePersistOutcome::Conflict { .. } => return Ok(CommitOutcome::Conflict),
         }
-        let closed = req.new_lifecycle.is_closed();
-        self.post_commit(&req.key, result, archetype_id, committed_vt, req.visibility)
+        let archetype_id = outcome.reference.archetype_id;
+        self.post_commit(key, result, archetype_id, outcome.execution_vt, visibility)
             .await?;
-        Ok(CommitOutcome::Applied(UpdateOutcome {
-            reference: self.root_ref(&req.key, archetype_id, committed_vt, initial_vt),
-            execution_vt: committed_vt,
-            closed,
-        }))
+        Ok(CommitOutcome::Applied(outcome))
     }
 
     async fn read_component(&self, key: &ExecutionKey) -> Result<ReadOutcome, ChasmError> {
@@ -1446,7 +1627,7 @@ impl Engine for ChasmEngine {
                 .await
                 .map_err(|error| store_error("delete execution", &error))?;
             if deleted == NodePersistOutcome::Applied {
-                self.arm_timer(key, None);
+                self.drop_timer(key);
                 self.wake_pollers(key);
                 return Ok(());
             }
@@ -2046,7 +2227,9 @@ mod tests {
                     }],
                 )
                 .await;
-                assert_eq!(engine.execute_due_pure_tasks(&key, 1).await.unwrap(), None);
+                let left = engine.execute_due_pure_tasks(&key, 1).await.unwrap();
+                let root = engine.root_node(&key).await.unwrap().unwrap();
+                assert_eq!(left, Some((root.metadata.versioned_transition, None)));
             }
             let root = engine.root_node(&key).await.unwrap().unwrap();
             assert_eq!(
@@ -2138,7 +2321,7 @@ mod hint_tests {
         let key = ts::key(0);
         let _wake = engine.poller_notify(&key);
         in_task(TaskKey::root("commit"), async {
-            engine.arm_timer(&key, Some(1));
+            engine.arm_timer(&key, VersionedTransition::new(0, 1), Some(1));
             engine.wake_pollers(&key);
         })
         .await;

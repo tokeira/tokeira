@@ -141,7 +141,7 @@ mod dsql_tests;
 mod lane_end_tests;
 #[cfg(test)]
 mod lease_fence_tests;
-mod lifecycle;
+pub(crate) mod lifecycle;
 pub(crate) use lifecycle::{
     DeletionProgress, replacement_termination, run_records_request, signaled,
 };
@@ -159,7 +159,7 @@ mod paused_workflow_task_tests;
 mod poll_start_budget_tests;
 #[cfg(test)]
 mod previous_release_routing_tests;
-mod query;
+pub(crate) mod query;
 #[cfg(test)]
 mod queue_home_delivery_exploration_tests;
 #[cfg(test)]

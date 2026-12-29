@@ -753,26 +753,18 @@ async fn namespace_cache_error_retries_at_shared_backoff_and_evaluator_rearms() 
         .whole_nanoseconds() as i64;
     assert_eq!(callback.state(), CallbackState::BackingOff);
     assert_eq!(callback.next_attempt_time_nanos, expected);
-    assert_eq!(
-        fixture
-            .bridge
-            .evaluate_timeouts(&key, expected - 1)
-            .await
-            .unwrap(),
-        Some(expected)
-    );
+    let root = fixture.engine.root_node(&key).await.unwrap().unwrap();
+    let before = root.metadata.versioned_transition;
+    let evaluated = fixture.bridge.evaluate_timeouts(&key, expected - 1).await;
+    assert_eq!(evaluated.unwrap(), Some((before, Some(expected))));
     fixture.clock.store(expected, Ordering::SeqCst);
-    assert_eq!(
-        fixture
-            .bridge
-            .evaluate_timeouts(&key, expected)
-            .await
-            .unwrap(),
-        None
-    );
+    let evaluated = fixture.bridge.evaluate_timeouts(&key, expected).await;
     let state = fixture.state(&key).await;
     assert_eq!(state.callbacks[0].state(), CallbackState::Scheduled);
     let root = fixture.engine.root_node(&key).await.unwrap().unwrap();
+    let after = root.metadata.versioned_transition;
+    assert_ne!(after, before);
+    assert_eq!(evaluated.unwrap(), Some((after, None)));
     assert_eq!(root.metadata.outbox.side_effect_tasks.len(), 1);
     assert!(root.metadata.outbox.pure_tasks.is_empty());
 }

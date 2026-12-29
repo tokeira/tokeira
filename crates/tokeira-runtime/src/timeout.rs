@@ -237,7 +237,7 @@ pub fn evaluate_workflow_timeout(
 /// (service/history/shard/task_key_generator.go:76-78,
 /// service/history/timer_queue_active_task_executor.go:685-701 and common/util.go:585-588
 /// @ v1.32.0).
-fn chain_goes_on(deadline: Option<OffsetDateTime>, now: OffsetDateTime) -> bool {
+pub fn chain_goes_on(deadline: Option<OffsetDateTime>, now: OffsetDateTime) -> bool {
     deadline.is_none_or(|deadline| deadline - now > Duration::MILLISECOND)
 }
 

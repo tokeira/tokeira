@@ -325,6 +325,12 @@ impl Window {
         }
     }
 
+    /// The window of a call with `budget` for the whole request, as
+    /// [`NexusDeliveryAuthority::new`] takes it.
+    pub(super) fn of_call(budget: Duration) -> Self {
+        Self::of(budget.saturating_sub(Duration::from_secs(1)))
+    }
+
     pub(super) fn of_delivery(delivery: &NexusDeliveryAuthority) -> Self {
         Self {
             began: delivery.dispatched_at,

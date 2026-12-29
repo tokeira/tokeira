@@ -93,6 +93,7 @@ pub use activity_dispatch::*;
 pub use api::*;
 pub use batch_operation::*;
 pub use chasm::*;
+pub use growth::{CommitMeasures, check_commit};
 pub use memory::*;
 pub use metrics::*;
 pub use namespace::*;

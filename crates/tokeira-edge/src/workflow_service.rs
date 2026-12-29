@@ -1066,6 +1066,22 @@ pub trait WorkflowRuntimeApi: Send + Sync + 'static {
     /// that its routing gives them now.
     async fn reroute_waiting_tasks(&self, _queue: &tokeira_types::QueueKey) {}
 
+    /// Unload a stopping worker's sticky workflow queue, as v1.32.0's
+    /// `ShutdownWorker` does (`ForceUnloadTaskQueuePartition`,
+    /// `service/frontend/workflow_handler.go:3051-3059 @ v1.32.0`): the queue
+    /// forgets its pollers, so the next tasks of the worker's runs go to their
+    /// normal queue at once instead of waiting out their sticky
+    /// schedule-to-start timeout.
+    ///
+    /// The default does nothing. The edge denies the worker on the broker in
+    /// memory itself, which covers a runtime that matches through it.
+    async fn unload_sticky_task_queue(
+        &self,
+        _namespace_id: tokeira_types::NamespaceId,
+        _sticky_task_queue: tokeira_types::TaskQueueName,
+    ) {
+    }
+
     /// Apply the v1.32.0 worker-shutdown cancellation policy to outstanding
     /// matching polls. Returns whether the policy was enabled and applied.
     async fn cancel_outstanding_worker_polls(
@@ -5249,6 +5265,18 @@ impl WorkflowService {
     /// into this service and so draws that poll's jitter itself.
     pub(crate) fn long_polls(&self) -> &LongPollGate {
         &self.long_polls
+    }
+
+    /// Unload a stopping worker's sticky queue in the runtime
+    /// ([`WorkflowRuntimeApi::unload_sticky_task_queue`]).
+    pub(crate) async fn unload_sticky_task_queue(
+        &self,
+        namespace_id: tokeira_types::NamespaceId,
+        sticky_task_queue: tokeira_types::TaskQueueName,
+    ) {
+        self.runtime
+            .unload_sticky_task_queue(namespace_id, sticky_task_queue)
+            .await;
     }
 
     /// Cancel and suppress a worker's task-queue polls when the release-pinned

@@ -849,10 +849,20 @@ impl ChasmEngine {
         tree: &mut NodeTree,
         ctx: &mut TransitionContext,
     ) -> Result<(), ChasmError> {
-        for id in ctx.take_resolved_tasks() {
+        self.change_tasks(tree, ctx.take_resolved_tasks(), ctx.take_staged_tasks())
+    }
+
+    /// Settle the root's tasks in `resolved`, and give it those in `staged`.
+    fn change_tasks(
+        &self,
+        tree: &mut NodeTree,
+        resolved: Vec<TaskId>,
+        staged: Vec<StagedTask>,
+    ) -> Result<(), ChasmError> {
+        for id in resolved {
             tree.resolve_task(ROOT_PATH, id)?;
         }
-        for task in ctx.take_staged_tasks() {
+        for task in staged {
             tree.add_task(
                 ROOT_PATH,
                 task.kind,
@@ -902,13 +912,16 @@ impl ChasmEngine {
             .map_err(|error| store_error("persist dirty nodes", &error))
     }
 
-    /// Apply `req` to the execution loaded as `tree`, at the logical time `now`. `None`
-    /// if the execution has moved on since the mutation was computed.
+    /// Apply `req` to the execution loaded as `tree`, at the logical time that `now`
+    /// gives. `None` if the execution has moved on since the mutation was computed.
+    ///
+    /// `now` is asked only once the update has passed its checks and is staged. A task is
+    /// kept or dropped by that time, so it should be the latest there is.
     fn apply_update(
         &self,
         tree: &mut NodeTree,
         req: UpdateRequest,
-        now: i64,
+        now: impl FnOnce() -> i64,
     ) -> Result<Option<(TransitionResult, UpdateOutcome)>, ChasmError> {
         let root = tree.node(ROOT_PATH).ok_or(ChasmError::ExecutionNotFound)?;
         // Reject any mutating transition on a closed execution (Requirement 2.4).
@@ -930,12 +943,10 @@ impl ChasmEngine {
 
         tree.set_data(ROOT_PATH, Some(req.new_root_data))?;
         tree.set_lifecycle(ROOT_PATH, req.new_lifecycle)?;
-        let mut ctx = TransitionContext::new(req.key, tree.execution_vt(), now);
-        ctx.staged_tasks = req.tasks;
-        ctx.resolved = req.resolved;
-        self.apply_context(tree, &mut ctx)?;
+        self.change_tasks(tree, req.resolved, req.tasks)?;
 
         let committed_vt = next_vt(tree.execution_vt());
+        let ctx = TransitionContext::new(req.key, tree.execution_vt(), now());
         let result = self.close_root(tree, committed_vt, &ctx)?;
         let outcome = UpdateOutcome {
             reference: self.root_ref(&ctx.key, archetype_id, committed_vt, initial_vt),
@@ -957,6 +968,12 @@ impl ChasmEngine {
     /// After a conflict nothing is written, and the caller reloads and computes both
     /// again. That can't help once another run has the business ID, which is
     /// [`ChasmError::BusinessIdConflict`].
+    ///
+    /// The timers of both runs are armed and their waiting calls told before the work of
+    /// either is handed out. Then this waits until both have been handed out. As for a
+    /// single run, nothing limits how long the [`DispatchSink`] may take for that, so a
+    /// caller that must go on has to set a limit of its own. The commit stands if it does,
+    /// and the rebuild scanner hands out what wasn't.
     pub async fn update_and_start(
         &self,
         mut close: UpdateRequest,
@@ -977,10 +994,11 @@ impl ChasmEngine {
                 next.key
             )));
         }
-        let now = self.now();
         let (mut tree, baseline) = self.load_tree(&closing_key).await?;
         let close_visibility = close.visibility.take();
-        let Some((closed, outcome)) = self.apply_update(&mut tree, close, now)? else {
+        // One reading for both. The next run begins at the moment at which this one ends.
+        let now = self.now();
+        let Some((closed, outcome)) = self.apply_update(&mut tree, close, || now)? else {
             return Ok(CommitOutcome::Conflict);
         };
         let archetype_id = outcome.reference.archetype_id;
@@ -1029,24 +1047,27 @@ impl ChasmEngine {
         if matches!(persisted, NodePersistOutcome::Conflict { .. }) {
             return Ok(CommitOutcome::Conflict);
         }
+        // Both before the work of either, which can change the other run as well as its own.
+        self.announce(&closing_key, &closed);
+        self.announce(&next.key, &started);
         // Side by side, because an executor may take long over what the close staged, and
-        // the next run's timer and first tasks shouldn't wait for that.
-        tokio::try_join!(
-            self.post_commit(
+        // the next run's first tasks shouldn't wait for that.
+        tokio::join!(
+            self.hand_out(
                 &closing_key,
                 closed,
                 archetype_id,
                 outcome.execution_vt,
                 close_visibility,
             ),
-            self.post_commit(
+            self.hand_out(
                 &next.key,
                 started,
                 archetype_id,
                 started_vt,
                 next.visibility,
             ),
-        )?;
+        );
         Ok(CommitOutcome::Applied(outcome))
     }
 
@@ -1061,13 +1082,33 @@ impl ChasmEngine {
         version: VersionedTransition,
         visibility: Option<VisibilitySnapshot>,
     ) -> Result<(), ChasmError> {
+        self.announce(key, &result);
+        self.hand_out(key, result, archetype_id, version, visibility)
+            .await;
+        Ok(())
+    }
+
+    /// Arm the timer of a committed transition and wake the calls that wait for one.
+    fn announce(&self, key: &ExecutionKey, result: &TransitionResult) {
         // Executors can synchronously commit an outcome on this same execution.
         // Publish our timer hint first, so a nested transition's newer retry timer
         // is not replaced by this transition's already-obsolete deadline.
         self.arm_timer(key, result.earliest_pure_deadline_unix_nanos);
-        // What a waiting call reads is committed. The effects below write to the store
+        // What a waiting call reads is committed. The effects after this write to the store
         // and may run an embedder's executor, and no caller should wait for those.
         self.wake_pollers(key);
+    }
+
+    /// Give the work of a committed transition to its executors, and its visibility to the
+    /// projection. Called after [`announce`](Self::announce).
+    async fn hand_out(
+        &self,
+        key: &ExecutionKey,
+        result: TransitionResult,
+        archetype_id: u32,
+        version: VersionedTransition,
+        visibility: Option<VisibilitySnapshot>,
+    ) {
         if !result.side_effect_tasks.is_empty()
             && let Err(error) = self.dispatch.dispatch(key, result.side_effect_tasks).await
         {
@@ -1099,7 +1140,6 @@ impl ChasmEngine {
                 );
             }
         }
-        Ok(())
     }
 
     /// Arm at most one physical timer per execution at `deadline` (Requirement
@@ -1463,7 +1503,7 @@ impl Engine for ChasmEngine {
     async fn update_component(&self, mut req: UpdateRequest) -> Result<CommitOutcome, ChasmError> {
         let (mut tree, baseline) = self.load_tree(&req.key).await?;
         let visibility = req.visibility.take();
-        let Some((result, outcome)) = self.apply_update(&mut tree, req, self.now())? else {
+        let Some((result, outcome)) = self.apply_update(&mut tree, req, || self.now())? else {
             return Ok(CommitOutcome::Conflict);
         };
         let key = &outcome.reference.execution_key;

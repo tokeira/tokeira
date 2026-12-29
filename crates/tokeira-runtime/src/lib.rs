@@ -170,9 +170,15 @@ mod successor;
 
 /// Decisions about a workflow run that don't depend on where the run is stored.
 ///
-/// What they go by is passed to them: the run's state, its events and the time.
-/// [`decisions::poll_stamp`] is the exception. It also reads what the current request's
-/// worker reported.
+/// What they go by is passed to them: the run's state, its events and the time. There are
+/// two exceptions:
+///
+/// - [`decisions::poll_stamp`] also reads what the current request's worker reported.
+/// - With the feature `conformance`, the limits also read what a test run has overridden,
+///   each time that they are asked for. That goes for [`decisions::run_growth_limits`] and
+///   [`decisions::workflow_task_completion_limits`], and for
+///   [`decisions::successor_start_after`], which gives the next run the thresholds at which
+///   it is advised to continue as new. In every other build they are v1.32.0's values.
 ///
 /// An engine that keeps its runs in a store of its own asks here, so that a rule of the
 /// public API is written once and both engines answer alike.

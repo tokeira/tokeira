@@ -53,6 +53,13 @@ const LIMIT: f64 = 0.8;
 
 const LOG: u8 = 0;
 
+/// The statements that read the copies of [`RUNS`] due runs, in their order.
+const COPIES_DUE: [&str; 3] = [
+    "the first copies due",
+    "more copies due",
+    "the last copies due",
+];
+
 const ANALYZE: [&str; 6] = [
     "ANALYZE fast_path_log",
     "ANALYZE fast_path_segment",
@@ -109,6 +116,21 @@ fn new_run(namespace: NamespaceId, place: Place) -> StoreRun {
     }
 }
 
+/// How many copies of `runs` due runs the store reads in each of its statements.
+fn batches(runs: usize) -> Vec<usize> {
+    let mut room = Room::new(PAGE_BYTES);
+    let mut batches = Vec::new();
+    let mut left = runs;
+    while left > 0 {
+        let now = room.ask().min(left);
+        let fit = now > 0 && (0..now).all(|_| room.take(RUN));
+        assert!(fit, "{runs} runs take more than one page");
+        batches.push(now);
+        left -= now;
+    }
+    batches
+}
+
 /// `run` once it has finished.
 fn moved(run: &StoreRun, delete_at: OffsetDateTime) -> StoreRun {
     StoreRun {
@@ -134,6 +156,8 @@ struct Fixture {
     /// Where the small segments begin.
     small: u64,
     active: Vec<StoreRun>,
+    /// None of them has parts. The first [`RUNS`] are the first ones that are due, one second
+    /// after the other from the first moment on, and one deletion pass deletes them.
     finished: Vec<StoreRun>,
     /// Each run has the parts 0 and 1.
     in_parts: Vec<StoreRun>,
@@ -166,7 +190,7 @@ impl Fixture {
             let delete_at = small_time(number)?;
             let place = Place::Finished { delete_at };
             let run = new_run(fixture.namespace, place);
-            if number % 4 == 0 {
+            if number >= RUNS && number % 4 == 0 {
                 let run = StoreRun { parts: 2, ..run };
                 fixture.in_parts.push(run);
             } else {
@@ -389,7 +413,6 @@ impl Fixture {
         let middle = &self.active[THERE / 2];
         let small = i64_from_u64(self.small, "a segment")?;
         let page = 200_i64;
-        // The finished runs are due one second after the other, from the first moment on.
         let due = |runs: usize| small_time(runs - 1);
         let none = OffsetDateTime::UNIX_EPOCH - time::Duration::SECOND;
         let format = i16::try_from(FORMAT)?;
@@ -417,11 +440,13 @@ impl Fixture {
         add("one run due", 1, bound!(KEYS_TO_DELETE, log, due(1)?, page));
         add("no run due", 1, bound!(KEYS_TO_DELETE, log, none, page));
         let one = vec![finished[0]];
-        add(
-            "finished runs",
-            RUNS,
-            bound!(FINISHED_COPIES, finished.clone()),
-        );
+        let mut left = &finished[..];
+        for (name, runs) in iter::zip(COPIES_DUE, batches(RUNS)) {
+            let (now, later) = left.split_at(runs);
+            left = later;
+            add(name, runs, bound!(FINISHED_COPIES, now.to_vec()));
+        }
+        anyhow::ensure!(left.is_empty(), "the pass reads its copies in more batches");
         add("one finished run", 1, bound!(FINISHED_COPIES, one.clone()));
         add("no parts", RUNS, bound!(PART_KEYS, finished));
         add("no part of one run", 1, bound!(PART_KEYS, one));
@@ -585,7 +610,7 @@ fn one_activity(costs: &BTreeMap<&'static str, f64>, pass: Pass) -> (f64, String
         Pass::Many => (
             many,
             "runs due",
-            "finished runs",
+            &COPIES_DUE[..],
             "no parts",
             "with runs deleted",
             segments * more("with a trim") / SMALL as f64,
@@ -593,12 +618,13 @@ fn one_activity(costs: &BTreeMap<&'static str, f64>, pass: Pass) -> (f64, String
         Pass::One => (
             1.0,
             "one run due",
-            "one finished run",
+            &["one finished run"][..],
             "no part of one run",
             "with one run deleted",
             more("with one workflow trimmed"),
         ),
     };
+    let rows: f64 = rows.iter().map(|batch| costs[batch]).sum();
     let parts = [
         ("its workflow ID, looked up", costs["no last run"]),
         (
@@ -611,7 +637,7 @@ fn one_activity(costs: &BTreeMap<&'static str, f64>, pass: Pass) -> (f64, String
             "the looks for due runs in all logs",
             (costs[due] + (logs - 1.0) * costs["no run due"]) / runs,
         ),
-        ("its row, read once more", costs[rows] / runs),
+        ("its row, read once more", rows / runs),
         ("the look for its parts", costs[parts] / runs),
         (
             "its deletion, and the append for it",
@@ -639,6 +665,13 @@ async fn dsql_fast_path_costs() -> Result<()> {
     let node = DsqlStore::from_database_url_for_tests(&url, config).await?;
     let store = DsqlFastPathStore::new(node.connection_director_arc());
     let mut fixture = Fixture::new(store).await?;
+    // The sum for many runs is that of one pass only if the store finds the runs whose copies,
+    // parts and deletion are measured.
+    let until = small_time(RUNS - 1)?;
+    let due = fixture.store.runs_to_delete(LOG, until, 200).await?;
+    let found: Vec<_> = due.iter().map(|row| (row.run, row.parts.len())).collect();
+    let measured = fixture.finished[..RUNS].iter().map(|run| (run.run, 0));
+    assert_eq!(found, measured.collect::<Vec<_>>());
 
     let both = check_by_keys(&pool, &ANALYZE, &|| fixture.statements()).await?;
     let mut report = String::new();
@@ -672,7 +705,9 @@ fn known_prices() -> BTreeMap<&'static str, f64> {
         ("runs due", 0.0055),
         ("one run due", 0.002),
         ("no run due", 0.001),
-        ("finished runs", 0.02 * 55.0),
+        (COPIES_DUE[0], 0.02 * 8.0),
+        (COPIES_DUE[1], 0.02 * 32.0),
+        (COPIES_DUE[2], 0.02 * 15.0),
         ("one finished run", 0.026),
         ("no parts", 0.011),
         ("no part of one run", 0.0015),
@@ -682,6 +717,13 @@ fn known_prices() -> BTreeMap<&'static str, f64> {
         ("with a trim", 0.047 + 0.0055 * 100.0),
         ("with one workflow trimmed", 0.047 + 0.05),
     ])
+}
+
+#[test]
+fn each_batch_of_copies_has_a_price_of_its_own() {
+    assert_eq!(batches(RUNS), [8, 32, 15]);
+    assert_eq!(batches(RUNS).len(), COPIES_DUE.len());
+    assert_eq!(batches(1), [1]);
 }
 
 #[test]
@@ -708,10 +750,14 @@ fn a_workflow_costs_too_much_if_a_look_of_its_deletion_does() {
     let looks = [
         (Pass::Many, "runs due"),
         (Pass::Many, "no run due"),
+        (Pass::Many, COPIES_DUE[0]),
+        (Pass::Many, COPIES_DUE[1]),
+        (Pass::Many, COPIES_DUE[2]),
         (Pass::Many, "no parts"),
         (Pass::Many, "the next deletion"),
         (Pass::One, "one run due"),
         (Pass::One, "no run due"),
+        (Pass::One, "one finished run"),
         (Pass::One, "no part of one run"),
         (Pass::One, "the next deletion"),
     ];

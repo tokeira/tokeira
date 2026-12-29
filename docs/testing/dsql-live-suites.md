@@ -1477,8 +1477,11 @@ that reads 300 passes here, and shows only in its cost.
 
 From the costs the test adds up what a workflow with one activity takes at a low rate, with
 its deletion. It does so twice for each of the two measurements: for a deletion pass that
-finds 55 runs, and for one that finds only this run and has nothing else to write. It fails
-if a sum is over 0.8 DPU. The visibility record is counted with the 0.12 DPU that were
+finds 55 runs, and for one that finds only this run and has nothing else to write. All
+statements of the pass are for the same runs: the look for those that are due, the reads of
+their rows, the look for their parts, and the append that deletes them. The store reads 55
+rows of this size in three statements, and the sum has the cost of each. It fails if a sum
+is over 0.8 DPU. The visibility record is counted with the 0.12 DPU that were
 measured before, because that store isn't in this crate. Its removal isn't counted, because
 nobody has measured it. Last, the test times five appends of each of three sizes with their
 commits, the largest with 55 runs that move from one table to the other. Set

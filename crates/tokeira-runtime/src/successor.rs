@@ -5,7 +5,7 @@
 use anyhow::{Context as _, Result, anyhow, ensure};
 use time::{Duration, OffsetDateTime};
 use tokeira_kernel::{
-    HistoryEvent, HistoryEventKind, Link, StartRequest, Transition, VersioningBehavior,
+    HistoryEvent, HistoryEventKind, Link, Priority, StartRequest, Transition, VersioningBehavior,
     WorkerVersionStamp, WorkflowState, WorkflowTaskFailedCause, WorkflowVersioningInfo,
     continue_as_new_successor_backoff,
 };
@@ -36,6 +36,9 @@ pub(crate) struct SuccessorStartedEvent {
     pub memo: Memo,
     pub search_attributes: SearchAttributes,
     pub links: Vec<Link>,
+    /// Not the one that an options update may have set since
+    /// (`service/history/workflow/retry.go:262 @ v1.32.0`).
+    pub priority: Option<Priority>,
     pub cron_schedule: Option<String>,
     pub last_completion_result: Option<Payloads>,
     pub versioning_info: Option<WorkflowVersioningInfo>,
@@ -97,6 +100,7 @@ pub(crate) fn started_event_inputs(event: &HistoryEvent) -> Result<SuccessorStar
             memo,
             search_attributes,
             links,
+            priority,
             cron_schedule,
             last_completion_result,
             versioning_info,
@@ -109,6 +113,7 @@ pub(crate) fn started_event_inputs(event: &HistoryEvent) -> Result<SuccessorStar
             memo,
             search_attributes,
             links,
+            priority,
             cron_schedule,
             last_completion_result,
             versioning_info,
@@ -121,6 +126,7 @@ pub(crate) fn started_event_inputs(event: &HistoryEvent) -> Result<SuccessorStar
             memo,
             search_attributes,
             links,
+            priority,
             cron_schedule,
             last_completion_result,
             versioning_info,
@@ -134,6 +140,7 @@ pub(crate) fn started_event_inputs(event: &HistoryEvent) -> Result<SuccessorStar
             memo: memo.clone(),
             search_attributes: search_attributes.clone(),
             links: links.clone(),
+            priority: priority.clone(),
             cron_schedule: cron_schedule.clone(),
             last_completion_result: last_completion_result.clone(),
             versioning_info: versioning_info.clone(),

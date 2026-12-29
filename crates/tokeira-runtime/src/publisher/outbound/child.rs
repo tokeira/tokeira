@@ -11,8 +11,8 @@ use std::{
 use anyhow::{Result, ensure};
 use time::OffsetDateTime;
 use tokeira_kernel::{
-    ChildStartConfirmedRequest, ChildStartResult, ChildStartSeed, Command, HistoryEventKind,
-    LoadedRun, StartRequest, VersioningOverride, WorkerDeploymentVersionRef,
+    ChildStartConfirmedRequest, ChildStartResult, ChildStartSeed, Command, ContinueAsNewInitiator,
+    HistoryEventKind, LoadedRun, StartRequest, VersioningOverride, WorkerDeploymentVersionRef,
     WorkflowIdConflictPolicy, WorkflowIdReusePolicy, WorkflowState, WorkflowVersioningInfo,
 };
 use tokeira_storage::{
@@ -1154,7 +1154,12 @@ pub(super) fn child_start_request(
         } else {
             reuse_policy
         },
-        initiator: None,
+        // Every start with a schedule names it as what began the run
+        // (common/util.go:591-593 @ v1.32.0).
+        initiator: cron_schedule
+            .as_ref()
+            .filter(|schedule| !schedule.is_empty())
+            .map(|_| ContinueAsNewInitiator::CronSchedule),
         attempt: 1,
         continued_execution_run_id: None,
         // Every start but a successor's begins its own chain
@@ -1176,7 +1181,10 @@ pub(super) fn child_start_request(
         first_run_started_at: None,
         request: RequestContext {
             request_id: seed.request_id.clone(),
-            caller_identity: Some("runtime-child-orchestrator".into()),
+            // The server starts a child for its parent, so the started event names no
+            // client (startWorkflow in
+            // service/history/transfer_queue_active_task_executor.go:1697-1720 @ v1.32.0).
+            caller_identity: None,
             principal: None,
             received_at: now,
         },

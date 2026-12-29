@@ -779,6 +779,56 @@ async fn zero_timeout_child_transfer_keeps_presence_without_deadlines() {
     );
 }
 
+/// A start with a cron schedule names it as what began the run, and no other child
+/// start names anything. The server makes the start for the parent, so no client's
+/// identity stands in it (common/util.go:591-593 and startWorkflow in
+/// service/history/transfer_queue_active_task_executor.go:1697-1720 @ v1.32.0).
+#[tokio::test]
+async fn a_child_start_names_its_cron_schedule_and_no_identity() {
+    for schedule in [None, Some(""), Some("0 0 1 1 *")] {
+        let fixture = Fixture::new(0).await;
+        let mut command = fixture.child_command(Vec::new());
+        let WorkflowCommand::StartChildWorkflow { cron_schedule, .. } = &mut command else {
+            unreachable!()
+        };
+        *cron_schedule = schedule.map(Into::into);
+        let before = fixture.complete(&fixture.source, vec![command]).await;
+        let row = tokeira_storage::derive_operations(&before, ShardId(0))
+            .unwrap()
+            .remove(0);
+        let initiated = row.incarnation.key.initiating_event;
+        let attempt = super::driver::Attempt::capture(&fixture.owner, ShardId(0)).unwrap();
+        fixture
+            .publisher()
+            .drive_outbound_operation(row, attempt, &fixture.owner)
+            .await
+            .unwrap();
+        let parent = state(&fixture.repo, before.run_key).await;
+        let seed = &parent.outbound.as_ref().unwrap().child_seeds[&initiated];
+        let key = RunKey::derive(
+            before.namespace_id,
+            &fixture.target.workflow_id,
+            seed.child_run_id,
+        );
+        let event = fixture.repo.read_history_event(key, 1).await.unwrap();
+        let HistoryEventKind::WorkflowExecutionStartedV2 {
+            initiator,
+            identity,
+            ..
+        } = event.unwrap().kind
+        else {
+            panic!("expected child start")
+        };
+        let cron = schedule.is_some_and(|schedule| !schedule.is_empty());
+        assert_eq!(
+            initiator,
+            cron.then_some(tokeira_kernel::ContinueAsNewInitiator::CronSchedule),
+            "{schedule:?}"
+        );
+        assert_eq!(identity, "", "{schedule:?}");
+    }
+}
+
 #[tokio::test]
 async fn legacy_child_uses_the_winning_transfer_assignment_or_stamp() {
     for (assigned, explicit) in [(true, false), (false, false), (false, true)] {

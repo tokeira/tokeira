@@ -3145,8 +3145,11 @@ pub(crate) fn build_retry_successor_start(
                 .clone()
                 .filter(|_| state.deployment.is_some())
         }),
-        versioning_override: state.versioning_override().cloned(),
+        versioning_override: inherited_override(state),
         workflow_start_delay: timing.minimum_backoff(state),
+        // A close with a retry to come fires none of them, so the attempt that
+        // ends the chain still owes them (service/history/workflow/retry.go:191-197
+        // @ v1.32.0).
         completion_callbacks: state.completion_callbacks.clone(),
         // The summary and details describe the start that set them, so no later
         // run gets them (SetupNewWorkflowForRetryOrCron in
@@ -3154,7 +3157,7 @@ pub(crate) fn build_retry_successor_start(
         user_metadata: None,
         links: started.links.clone(),
         on_conflict_options: None,
-        priority: state.priority.clone(),
+        priority: started.priority.clone(),
         input: started.input.clone(),
         header: started.header.clone(),
         memo: started.memo.clone(),
@@ -3209,15 +3212,25 @@ pub(crate) fn build_retry_successor_start(
     }
 }
 
+/// The override that a retry or cron run takes over: a pin, and no other. The rest
+/// apply to the run that they were set on, and a pin whose behavior this release
+/// doesn't know has no version to go on with (OverrideIsPinned in
+/// common/worker_versioning/worker_versioning.go:654-658, read by
+/// service/history/workflow/retry.go:199-203 @ v1.32.0).
+fn inherited_override(state: &WorkflowState) -> Option<VersioningOverride> {
+    state
+        .versioning_override()
+        .filter(|set| matches!(set, VersioningOverride::Pinned { .. }))
+        .cloned()
+}
+
 fn retry_successor_versioning_info(
     state: &WorkflowState,
     started_versioning_info: Option<&WorkflowVersioningInfo>,
 ) -> Option<WorkflowVersioningInfo> {
     let started_decline =
         started_versioning_info.and_then(|info| info.declined_target_version_upgrade.clone());
-    let pinned_override = state.versioning_override().and_then(|override_| {
-        matches!(override_, VersioningOverride::Pinned { .. }).then(|| override_.clone())
-    });
+    let pinned_override = inherited_override(state);
     let effective_behavior = state.effective_behavior();
     let effective_version = state.effective_deployment().cloned();
     let revision_number = state
@@ -3325,16 +3338,19 @@ pub(crate) fn build_cron_successor_start(
                 .clone()
                 .filter(|_| state.deployment.is_some())
         }),
-        versioning_override: state.versioning_override().cloned(),
+        versioning_override: inherited_override(state),
         workflow_start_delay: timing.minimum_backoff(state),
-        completion_callbacks: state.completion_callbacks.clone(),
+        // The close of this run has just fired its callbacks, and each completes one
+        // operation of its caller. A copy would complete it a second time
+        // (service/history/workflow/retry.go:191-197 @ v1.32.0).
+        completion_callbacks: Vec::new(),
         // The summary and details describe the start that set them, so no later
         // run gets them (SetupNewWorkflowForRetryOrCron in
         // service/history/workflow/retry.go @ v1.32.0).
         user_metadata: None,
         links: started.links.clone(),
         on_conflict_options: None,
-        priority: state.priority.clone(),
+        priority: started.priority.clone(),
         input: started.input.clone(),
         header: started.header.clone(),
         memo: started.memo.clone(),

@@ -773,7 +773,9 @@ weight clips to `[0.001, 1000]`.
 
 *For any* valid workflow Priority and any generated sequence of continue-as-new,
 retry, and cron successor creation, each successor's committed start metadata and
-workflow-task dispatch Priority SHALL equal the predecessor Priority.
+workflow-task dispatch Priority SHALL equal the predecessor's current Priority after
+a continue-as-new, and the Priority that the predecessor started with after a retry
+or cron creation.
 
 **Validates: Requirements 2.1–2.8**
 

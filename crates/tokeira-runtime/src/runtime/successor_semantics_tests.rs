@@ -17,10 +17,10 @@ use prost::Message as _;
 use std::sync::atomic::Ordering;
 use time::macros::datetime;
 use tokeira_kernel::{
-    BasicKernel, HistoryEvent, Kernel, Link, OfferedBuild, ReplayContext, RetryState,
-    StartWorkflowTaskRequest, UserMetadata, VersioningBehavior, VersioningOverride,
-    WorkerDeploymentVersionRef, WorkerVersionStamp, WorkflowStartDelayElapsedRequest,
-    WorkflowTaskWorkerVersion, WorkflowVersioningInfo,
+    BasicKernel, CallbackSpec, CallbackState, CallbackTrigger, CompletionCallback, HistoryEvent,
+    Kernel, Link, OfferedBuild, ReplayContext, RetryState, StartWorkflowTaskRequest, UserMetadata,
+    VersioningBehavior, VersioningOverride, WorkerDeploymentVersionRef, WorkerVersionStamp,
+    WorkflowStartDelayElapsedRequest, WorkflowTaskWorkerVersion, WorkflowVersioningInfo,
 };
 use tokeira_proto::failure::{ApplicationFailureInfo, Failure, failure::FailureInfo};
 use tokeira_storage::{InMemoryStore, WorkerDeploymentRepository, WriteFence};
@@ -347,6 +347,194 @@ async fn no_later_run_gets_the_summary_and_details_of_the_first() {
             panic!("start")
         };
         assert_eq!(user_metadata, None, "{kind}");
+    }
+}
+
+/// A cron run's close completes the callbacks that its start registered, so the
+/// next run has none. A retry goes on with the same attempt chain and keeps them
+/// (service/history/workflow/retry.go:191-197 and
+/// service/history/workflow/mutable_state_impl.go:4860-4875,4918-4926 @ v1.32.0).
+#[tokio::test(start_paused = true)]
+async fn a_retry_keeps_the_completion_callbacks_and_a_cron_run_gets_none() {
+    for retry in [true, false] {
+        let runtime = runtime().await;
+        let mut start = request(vec![1]);
+        if !retry {
+            start.retry_policy = None;
+            start.cron_schedule = Some("@every 2s".into());
+        }
+        let callback = CompletionCallback {
+            spec: CallbackSpec::Nexus {
+                url: "https://callback.example/first".into(),
+                header: Default::default(),
+            },
+            links: Vec::new(),
+            trigger: CallbackTrigger::WorkflowClosed,
+            registration_time: Some(start.now),
+            state: CallbackState::Standby,
+            attempt: 0,
+            last_attempt_failure: None,
+            last_attempt_complete_time: None,
+            next_attempt_at: None,
+        };
+        start.completion_callbacks = vec![callback.clone()];
+        runtime.start_workflow(start.clone()).await.unwrap();
+        runtime
+            .complete_workflow_task(completion(&runtime, &start).await)
+            .await
+            .unwrap();
+        let closed = load(&runtime.repo, &start).await;
+        assert_eq!(
+            closed.completion_callbacks[0].state == CallbackState::Standby,
+            retry,
+            "the close of a run that is not retried fires its callback"
+        );
+        let (state, event) = successor(&runtime, &start).await.unwrap();
+        let expected = if retry { vec![callback] } else { Vec::new() };
+        assert_eq!(state.completion_callbacks, expected, "retry: {retry}");
+        let (HistoryEventKind::WorkflowExecutionStartedV2 {
+            completion_callbacks,
+            ..
+        }
+        | HistoryEventKind::WorkflowExecutionStartedV3 {
+            completion_callbacks,
+            ..
+        }) = event.kind
+        else {
+            panic!("start")
+        };
+        assert_eq!(completion_callbacks, expected, "retry: {retry}");
+    }
+}
+
+/// Only a pin outlives the run that it was set on (OverrideIsPinned in
+/// service/history/workflow/retry.go:199-203 and
+/// common/worker_versioning/worker_versioning.go:654-658 @ v1.32.0).
+#[tokio::test(start_paused = true)]
+async fn only_a_pin_passes_to_a_retry_or_cron_run() {
+    let pin = VersioningOverride::Pinned {
+        version: version("b"),
+    };
+    for set in [
+        pin.clone(),
+        VersioningOverride::AutoUpgrade,
+        VersioningOverride::OneTime {
+            target: version("b"),
+        },
+        VersioningOverride::PinnedUnrecognised {
+            version: version("b"),
+            behavior: 7,
+        },
+    ] {
+        for retry in [true, false] {
+            let runtime = runtime().await;
+            let mut start = request(vec![1]);
+            start.workflow_run_timeout = Some(Duration::seconds(5));
+            if !retry {
+                start.retry_policy = None;
+                start.cron_schedule = Some("@every 2s".into());
+            }
+            runtime.start_workflow(start.clone()).await.unwrap();
+            runtime
+                .update_workflow_execution_options(
+                    execution_of(&start),
+                    VersioningOverrideChange::Set(set.clone()),
+                    FieldChange::Unchanged,
+                    RequestContext::unattributed(start.now),
+                    None,
+                    crate::VersionReactivation::Unchecked,
+                )
+                .await
+                .unwrap();
+            timeout_at(
+                &runtime,
+                &start,
+                start.now + Duration::seconds(5),
+                WorkflowTimeoutViolation::RunTimeout,
+            )
+            .await;
+            let closed = load(&runtime.repo, &start).await;
+            assert_eq!(closed.versioning_override(), Some(&set));
+            let (state, event) = successor(&runtime, &start).await.unwrap();
+            let expected = (set == pin).then_some(&pin);
+            assert_eq!(
+                state.versioning_override(),
+                expected,
+                "{set:?}, retry: {retry}"
+            );
+            let HistoryEventKind::WorkflowExecutionStartedV2 {
+                versioning_info, ..
+            } = event.kind
+            else {
+                panic!("start")
+            };
+            let info = versioning_info.as_ref();
+            assert_eq!(
+                info.and_then(|info| info.versioning_override.as_ref()),
+                expected,
+                "{set:?}, retry: {retry}"
+            );
+        }
+    }
+}
+
+/// A retry and a cron run begin again with the priority of the start that they
+/// repeat (service/history/workflow/retry.go:262 @ v1.32.0). A continued run goes
+/// on with the current one
+/// (service/history/workflow/mutable_state_impl.go:2755-2757 @ v1.32.0).
+#[tokio::test(start_paused = true)]
+async fn a_retry_or_cron_run_has_the_priority_of_the_start_it_repeats() {
+    let key = |key| {
+        Some(tokeira_kernel::Priority {
+            priority_key: key,
+            fairness_key: String::new(),
+            fairness_weight: 0.0,
+        })
+    };
+    for started in [None, key(1)] {
+        for kind in ["continue-as-new", "retry", "cron"] {
+            let runtime = runtime().await;
+            let mut start = request(vec![1]);
+            start.priority = started.clone();
+            if kind == "cron" {
+                start.retry_policy = None;
+                start.cron_schedule = Some("@every 2s".into());
+            }
+            runtime.start_workflow(start.clone()).await.unwrap();
+            runtime
+                .update_workflow_execution_options(
+                    execution_of(&start),
+                    VersioningOverrideChange::Unchanged,
+                    FieldChange::Set(tokeira_kernel::PriorityPatch {
+                        priority_key: Some(4),
+                        ..Default::default()
+                    }),
+                    RequestContext::unattributed(start.now),
+                    None,
+                    crate::VersionReactivation::Unchecked,
+                )
+                .await
+                .unwrap();
+            let mut task = completion(&runtime, &start).await;
+            if kind == "continue-as-new" {
+                task.commands = vec![continue_command(&start)];
+            }
+            runtime.complete_workflow_task(task).await.unwrap();
+            assert_eq!(load(&runtime.repo, &start).await.priority, key(4));
+            let (state, event) = successor(&runtime, &start).await.unwrap();
+            let expected = if kind == "continue-as-new" {
+                key(4)
+            } else {
+                started.clone()
+            };
+            assert_eq!(state.priority, expected, "{kind} after {started:?}");
+            let (HistoryEventKind::WorkflowExecutionStartedV2 { priority, .. }
+            | HistoryEventKind::WorkflowExecutionStartedV3 { priority, .. }) = event.kind
+            else {
+                panic!("start")
+            };
+            assert_eq!(priority, expected, "{kind} after {started:?}");
+        }
     }
 }
 

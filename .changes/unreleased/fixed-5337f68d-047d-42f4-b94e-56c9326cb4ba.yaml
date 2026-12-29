@@ -1,0 +1,5 @@
+kind: fixed
+body: The completion callbacks of a cron workflow go out once, when its first run closes. Later runs carry none, as in v1.32.0.
+time: 2026-12-28T22:18:34+00:00
+custom:
+    Slice: 5337f68d-047d-42f4-b94e-56c9326cb4ba

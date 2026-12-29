@@ -1,0 +1,5 @@
+kind: fixed
+body: A workflow retry or cron run takes over a version override only if it pins a version, as in v1.32.0. Every other override ends with its run.
+time: 2026-12-28T22:18:35+00:00
+custom:
+    Slice: 011f5ef3-5de0-428e-89a2-f0817075900b

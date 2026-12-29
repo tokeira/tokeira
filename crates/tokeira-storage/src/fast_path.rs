@@ -536,7 +536,7 @@ pub(crate) fn check_claim(number: u64, claim: &[u8]) -> Result<i64, AppendError>
 
 /// What an error calls the numbers that DSQL has less room for than this code.
 pub(crate) const SEGMENT_NUMBER: &str = "the number of a segment";
-pub(crate) const VERSION: &str = "the version of a stored run";
+pub(crate) const VERSION_OF_A_RUN: &str = "the version of a stored run";
 pub(crate) const PARTS: &str = "the number of a run's parts";
 pub(crate) const PART: &str = "the number of a part";
 pub(crate) const RUNNING: &str = "the number of running workflows";
@@ -619,7 +619,7 @@ impl Append<'_> {
             large(trim.running_bytes, RUNNING_BYTES)?;
         }
         for run in self.stored {
-            large(run.version, VERSION)?;
+            large(run.version, VERSION_OF_A_RUN)?;
             small(run.parts, PARTS)?;
             let at = run.place.at();
             if at <= BEFORE_ALL {
@@ -629,11 +629,11 @@ impl Append<'_> {
             }
         }
         for part in self.parts {
-            large(part.version, VERSION)?;
+            large(part.version, VERSION_OF_A_RUN)?;
             small(part.part, PART)?;
         }
         for key in self.deleted.iter().flat_map(|gone| &gone.parts) {
-            large(key.version, VERSION)?;
+            large(key.version, VERSION_OF_A_RUN)?;
             small(key.part, PART)?;
         }
         Ok(())

@@ -32,7 +32,7 @@ use uuid::Uuid;
 use super::begins_code;
 use crate::fast_path::{
     Append, AppendError, PART, PARTS, PartKey, RUNNING, RUNNING_BYTES, RunTable, SEGMENT_NUMBER,
-    StoreLastRun, StoreRun, VERSION, large, small,
+    StoreLastRun, StoreRun, VERSION_OF_A_RUN, large, small,
 };
 
 /// The statement of `append`, with everything that it binds. It names nothing twice, which
@@ -139,7 +139,11 @@ impl Statement {
     fn copies(&mut self, log: u8, runs: &[&StoreRun]) -> Result<(), AppendError> {
         let mut rows = Vec::with_capacity(runs.len());
         for run in runs {
-            rows.push((run, large(run.version, VERSION)?, small(run.parts, PARTS)?));
+            rows.push((
+                run,
+                large(run.version, VERSION_OF_A_RUN)?,
+                small(run.parts, PARTS)?,
+            ));
         }
         self.0.push_values(rows, |mut row, (run, version, parts)| {
             row.push_bind(run.run.0)
@@ -214,7 +218,11 @@ impl Statement {
         let mut gone = Vec::new();
         for run in append.deleted {
             for PartKey { part, version } in &run.parts {
-                gone.push((run.run.0, small(*part, PART)?, large(*version, VERSION)?));
+                gone.push((
+                    run.run.0,
+                    small(*part, PART)?,
+                    large(*version, VERSION_OF_A_RUN)?,
+                ));
             }
         }
         if !gone.is_empty() {
@@ -245,7 +253,11 @@ impl Statement {
 
         let mut new = Vec::with_capacity(append.parts.len());
         for part in append.parts {
-            new.push((part, small(part.part, PART)?, large(part.version, VERSION)?));
+            new.push((
+                part,
+                small(part.part, PART)?,
+                large(part.version, VERSION_OF_A_RUN)?,
+            ));
         }
         if !new.is_empty() {
             self.part("parts_new").push(

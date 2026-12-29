@@ -173,6 +173,12 @@ fn the_longest_ids_fit_every_key() {
         "tokeira_schedule",
         "tokeira_schedule_value",
         "nexus_endpoint",
+        "fast_path_log",
+        "fast_path_segment",
+        "fast_path_active_run",
+        "fast_path_finished_run",
+        "fast_path_run_part",
+        "fast_path_last_run",
     ] {
         assert!(keys.contains_key(table), "{table} was not read");
     }
@@ -181,6 +187,10 @@ fn the_longest_ids_fit_every_key() {
         "idx_schedule_wake",
         "idx_schedule_asked",
         "nexus_endpoint_name_key",
+        "idx_fast_path_active_run_due",
+        "idx_fast_path_active_run_namespace",
+        "idx_fast_path_finished_run_delete",
+        "idx_fast_path_finished_run_namespace",
     ] {
         assert!(indexes.contains_key(index), "{index} was not read");
     }

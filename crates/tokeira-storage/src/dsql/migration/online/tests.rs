@@ -73,6 +73,18 @@ fn previous() -> SchemaCompatibilityContract {
     }
 }
 
+fn v0_10_0() -> SchemaCompatibilityContract {
+    SchemaCompatibilityContract {
+        tokeira_release: "0.10.0".into(),
+        minimum_supported_version: 1,
+        target_version: 155,
+        maximum_readable_version: 155,
+        // crates/tokeira-storage/schema-contract.toml @ v0.10.0
+        migration_set_digest:
+            "sha256:05f21cfbf63a3d7eb062e23ae6be808e43ec5e34494d173d7fef5a2779f54cf2".into(),
+    }
+}
+
 #[derive(Default)]
 struct Store {
     observed: SchemaObservation,
@@ -110,8 +122,11 @@ fn catalog_conflict() -> sqlx::Error {
 }
 
 fn served() -> Model {
+    served_by(previous())
+}
+
+fn served_by(old: SchemaCompatibilityContract) -> Model {
     let files = MigrationRunner::embedded().discover().unwrap();
-    let old = previous();
     Rc::new(RefCell::new(Store {
         observed: SchemaObservation {
             applied_migrations: files
@@ -132,9 +147,16 @@ fn served() -> Model {
 }
 
 fn old_decision(model: &Model) -> SchemaDecision {
-    let identities = MigrationRunner::embedded().recognized_identities().unwrap();
+    decision_of(&previous(), model)
+}
+
+/// What a process of the release with `contract`, which knows only its own migrations,
+/// decides at its start.
+fn decision_of(contract: &SchemaCompatibilityContract, model: &Model) -> SchemaDecision {
+    let mut identities = MigrationRunner::embedded().recognized_identities().unwrap();
+    identities.truncate(contract.maximum_readable_version as usize);
     assess_schema_compatibility(
-        &previous(),
+        contract,
         &identities,
         &model.borrow().observed,
         SchemaMigrationPolicy::ValidateOnly,
@@ -727,6 +749,52 @@ impl RecordingTransaction for Snapshot {
         });
         Ok(())
     }
+}
+
+// 0.10.0 serves while the tables that came after it are added, and one of its processes may
+// have to start again meanwhile. Only the recording ends that.
+#[test]
+fn a_store_of_0_10_0_gets_the_later_tables_beside_0_10_0() {
+    let before = v0_10_0();
+    let mut model = served_by(before.clone());
+    let files = MigrationRunner::embedded().discover().unwrap();
+    let later: Vec<_> = files[before.target_version as usize..]
+        .iter()
+        .map(row)
+        .collect();
+    assert!(!later.is_empty());
+
+    let mut new_process = Box::pin(process(model.clone()));
+    let prepared = loop {
+        assert!(matches!(
+            decision_of(&before, &model),
+            SchemaDecision::Compatible { .. }
+        ));
+        if let Poll::Ready(prepared) = poll(new_process.as_mut()) {
+            break prepared.unwrap();
+        }
+    };
+    assert_eq!(prepared.added.len(), later.len());
+    assert_eq!(model.borrow().observed.prepared_migrations, later);
+    assert!(matches!(
+        decision_of(&before, &model),
+        SchemaDecision::Compatible { .. }
+    ));
+
+    let recorded = finish(MigrationRunner::embedded().record_with(&mut model, None)).unwrap();
+    assert_eq!(recorded.added, later.len());
+    let target = MigrationRunner::compatibility_contract().target_version;
+    assert_eq!(
+        model.borrow().observed.applied_migrations.len(),
+        target as usize
+    );
+    assert!(matches!(
+        decision_of(&before, &model),
+        SchemaDecision::Reject(SchemaIncompatibility {
+            category: SchemaIncompatibilityCategory::FutureSchema,
+            ..
+        })
+    ));
 }
 
 #[test]

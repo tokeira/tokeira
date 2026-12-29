@@ -36,6 +36,10 @@ use turmoil_sim::{
 
 use crate::{logs, seed};
 
+/// What a reader takes 0.9.1 for, which writes no data version. Its nodes are played
+/// here, because this repository doesn't have their code.
+const V0_9_1: DataVersion = DataVersion(0);
+
 /// Two releases that follow each other.
 #[derive(Clone, Copy, Debug)]
 struct Pair {
@@ -59,16 +63,17 @@ impl Pair {
     /// seed it begins beside an older controller, unless that would be 0.9.1's.
     fn for_random_faults(self, seed: u64) -> Upgrade {
         let upgrade = self.upgrade_on(seed);
-        if self.old == DATA_VERSION && seed.is_multiple_of(2) {
+        if self.old != V0_9_1 && seed.is_multiple_of(2) {
             upgrade.with_an_older_controller()
         } else {
             upgrade
         }
     }
 
-    /// When the new nodes come. Old nodes of this release need their shards first.
+    /// When the new nodes come. Old nodes that run the code here need their shards
+    /// first.
     fn new_nodes_come(self) -> Duration {
-        Duration::from_secs(if self.old == DATA_VERSION { 15 } else { 0 })
+        Duration::from_secs(if self.old == V0_9_1 { 0 } else { 15 })
     }
 }
 
@@ -84,12 +89,13 @@ macro_rules! tests {
     };
 }
 
-/// The upgrade from 0.9.1, which has no data version, to this release.
+/// The upgrade from 0.9.1, which has no data version, to the first release with one.
+/// A store has to go through that one before a later release serves it.
 mod from_0_9_1 {
-    use super::{DataVersion, Pair};
+    use super::{DataVersion, Pair, V0_9_1};
 
     const PAIR: Pair = Pair {
-        old: DataVersion(0),
+        old: V0_9_1,
         new: DataVersion(1),
         module: "from_0_9_1",
     };
@@ -121,11 +127,11 @@ mod from_0_9_1 {
 /// The upgrade from this release to the one after it, whose data version is one
 /// higher.
 mod to_the_next_release {
-    use super::{DataVersion, Pair};
+    use super::{DATA_VERSION, DataVersion, Pair};
 
     const PAIR: Pair = Pair {
-        old: DataVersion(1),
-        new: DataVersion(2),
+        old: DATA_VERSION,
+        new: DataVersion(DATA_VERSION.0 + 1),
         module: "to_the_next_release",
     };
 

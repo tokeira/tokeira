@@ -317,6 +317,16 @@ fn startup_schema_contract_migrates_and_accepts_required_tables() {
         (153, "tokeira_control_lease_handover_requested_by"),
         (154, "tokeira_control_lease_handover_requested_at"),
         (155, "nexus_endpoint"),
+        (156, "fast_path_log"),
+        (157, "fast_path_segment"),
+        (158, "fast_path_active_run"),
+        (159, "idx_fast_path_active_run_due"),
+        (160, "idx_fast_path_active_run_namespace"),
+        (161, "fast_path_finished_run"),
+        (162, "idx_fast_path_finished_run_delete"),
+        (163, "idx_fast_path_finished_run_namespace"),
+        (164, "fast_path_run_part"),
+        (165, "fast_path_last_run"),
     ] {
         assert!(
             recognized
@@ -328,7 +338,7 @@ fn startup_schema_contract_migrates_and_accepts_required_tables() {
         0, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89,
         90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101, 110, 119, 120, 126, 127, 128, 129, 130,
         131, 132, 133, 134, 135, 136, 137, 138, 139, 140, 141, 142, 143, 144, 145, 146, 147, 148,
-        149, 150, 151, 152, 153, 154, 155,
+        149, 150, 151, 152, 153, 154, 155, 156, 157, 158, 159, 160, 161, 162, 163, 164, 165,
     ] {
         let observed = observation(&recognized, current, (current > 0).then_some(current));
         for policy in [
@@ -336,24 +346,24 @@ fn startup_schema_contract_migrates_and_accepts_required_tables() {
             SchemaMigrationPolicy::ValidateOnly,
         ] {
             let expected = match (current, policy) {
-                (155, _) => SchemaDecision::Compatible {
-                    current: 155,
+                (165, _) => SchemaDecision::Compatible {
+                    current: 165,
                     legacy_backfill: false,
                 },
-                (0, SchemaMigrationPolicy::Automatic) => SchemaDecision::Initialize { target: 155 },
+                (0, SchemaMigrationPolicy::Automatic) => SchemaDecision::Initialize { target: 165 },
                 (_, SchemaMigrationPolicy::Automatic) => SchemaDecision::Migrate {
                     from: current,
-                    to: 155,
+                    to: 165,
                 },
                 (_, SchemaMigrationPolicy::ValidateOnly) => SchemaDecision::MigrationRequired {
                     current,
-                    target: 155,
+                    target: 165,
                 },
             };
             assert_eq!(
                 assess_schema_compatibility(&contract, &recognized, &observed, policy),
                 expected,
-                "Unconditional startup requires V155: current={current}, policy={policy:?}",
+                "Unconditional startup requires V165: current={current}, policy={policy:?}",
             );
         }
     }

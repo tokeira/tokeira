@@ -39,7 +39,7 @@ The order follows two risks:
     - _Requirements: 13.1_
 
 - [ ] 2. The tables and the store
-  - [ ] 2.1 Add the migrations for the six `fast_path_*` tables and their four indexes, one statement each, from the
+  - [x] 2.1 Add the migrations for the six `fast_path_*` tables and their four indexes, one statement each, from the
     next free number on. Move the schema contract, the baseline lock, the build information and the counts in tests, and
     name the migrations in `crates/tokeira-storage/AGENTS.md`.
     - _Requirements: 14.7, 15.1_

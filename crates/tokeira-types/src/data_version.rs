@@ -10,7 +10,7 @@ pub struct DataVersion(pub u32);
 
 /// Raised by a release that stores something the release before it can't read,
 /// or that adds a migration. 0.9.x has none, which every reader takes as 0.
-pub const DATA_VERSION: DataVersion = DataVersion(1);
+pub const DATA_VERSION: DataVersion = DataVersion(2);
 
 /// The data version that this process goes by, which is always [`DATA_VERSION`].
 ///

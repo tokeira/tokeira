@@ -2095,7 +2095,7 @@ mod tests {
         let plans = MigrationRunner::embedded()
             .dry_run()
             .expect("embedded migrations are valid");
-        assert_eq!(plans.len(), 155);
+        assert_eq!(plans.len(), 165);
         for plan in plans {
             assert!(
                 migration_is_idempotent(&plan.sql),

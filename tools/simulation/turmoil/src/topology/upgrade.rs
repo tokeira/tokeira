@@ -169,11 +169,11 @@ pub struct Upgrade {
 ///
 /// # Panics
 ///
-/// Unless this release is one of the two and the other is right before or after
-/// it: 0 and 1, or 1 and 2.
+/// Unless `new` comes right after `old`, and is at most the version after this
+/// release's. The code here can run a node of every version up to that one.
 pub fn upgrade(seed: u64, old: DataVersion, new: DataVersion) -> Upgrade {
     assert!(
-        new.0 == old.0 + 1 && [old, new].contains(&DATA_VERSION),
+        new.0 == old.0 + 1 && old <= DATA_VERSION,
         "there is no upgrade between these two data versions"
     );
     Upgrade {

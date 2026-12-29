@@ -3,7 +3,6 @@
 //! still be partway through creation and have none of the records.
 
 use sqlx::{Connection, PgConnection};
-use time::OffsetDateTime;
 use tokeira_types::data_version::{DATA_VERSION, DataVersion};
 
 use super::{
@@ -122,7 +121,11 @@ pub(super) trait ReadStore {
     async fn outbound(&mut self) -> sqlx::Result<Option<(i32, i16)>>;
     async fn chasm(&mut self) -> sqlx::Result<bool>;
     async fn copied(&mut self) -> sqlx::Result<bool>;
-    async fn finished(&mut self, version: u32) -> sqlx::Result<bool>;
+    /// The newest data version whose upgrade is finished, or zero.
+    ///
+    /// A release that creates a store records only its own data version. So the version
+    /// before it can have no row although nothing of it is left to do.
+    async fn finished(&mut self) -> sqlx::Result<u32>;
 }
 
 impl ReadStore for PgConnection {
@@ -165,17 +168,19 @@ impl ReadStore for PgConnection {
         .await?
         .unwrap_or(false))
     }
-    async fn finished(&mut self, version: u32) -> sqlx::Result<bool> {
-        let row: sqlx::Result<Option<Option<OffsetDateTime>>> =
-            sqlx::query_scalar("SELECT finished_at FROM store_upgrade WHERE data_version = $1")
-                .bind(i32::try_from(version).expect("data version fits a DSQL integer"))
-                .fetch_optional(self)
-                .await;
+    async fn finished(&mut self) -> sqlx::Result<u32> {
+        let newest: sqlx::Result<Option<i32>> = sqlx::query_scalar(
+            "SELECT max(data_version) FROM store_upgrade WHERE finished_at IS NOT NULL",
+        )
+        .fetch_one(self)
+        .await;
         // A V136 store may have prepared V144 without recording it. This
         // is the last read and the transaction always rolls back.
-        match row {
-            Err(sqlx::Error::Database(e)) if e.code().as_deref() == Some("42P01") => Ok(false),
-            row => Ok(row?.flatten().is_some()),
+        match newest {
+            Err(sqlx::Error::Database(e)) if e.code().as_deref() == Some("42P01") => Ok(0),
+            newest => Ok(newest?
+                .and_then(|version| u32::try_from(version).ok())
+                .unwrap_or_default()),
         }
     }
 }
@@ -206,7 +211,7 @@ async fn check(
     // V144 creates store_upgrade. A store without that table cannot have
     // finished a numbered upgrade. Data version zero needs no record.
     let finished =
-        data.0 <= 1 || (schema >= MINIMUM_SERVED_VERSION && store.finished(data.0 - 1).await?);
+        data.0 <= 1 || (schema >= MINIMUM_SERVED_VERSION && store.finished().await? >= data.0 - 1);
     Ok(decide(schema, observed, configured, data, finished))
 }
 
@@ -249,7 +254,8 @@ mod tests {
         leases: Vec<uuid::Uuid>,
         markers: [u8; 4],
         recorded: i64,
-        previous: Option<bool>,
+        /// The rows of `store_upgrade`: the data version, and whether it is finished.
+        upgrades: Vec<(u32, bool)>,
     }
 
     impl ReadStore for Model {
@@ -278,10 +284,13 @@ mod tests {
             self.reads += 1;
             Ok(self.markers[3] == 3)
         }
-        async fn finished(&mut self, version: u32) -> sqlx::Result<bool> {
+        async fn finished(&mut self) -> sqlx::Result<u32> {
             self.reads += 1;
-            assert_eq!(version, 1);
-            Ok(self.previous == Some(true))
+            let finished = self.upgrades.iter().filter(|(_, finished)| *finished);
+            Ok(finished
+                .map(|(version, _)| *version)
+                .max()
+                .unwrap_or_default())
         }
     }
 
@@ -300,9 +309,9 @@ mod tests {
                 leases,
                 markers: [0; 4],
                 recorded: 8,
-                previous: None,
+                upgrades: Vec::new(),
             };
-            for schema in [135, 136, 155] {
+            for schema in [135, 136, 155, 165] {
                 let result = check(&mut store, schema, 8, DATA_VERSION).await.unwrap();
                 let refusal = if schema < 136 {
                     StoreUpgradeRefusal::OlderSchema
@@ -311,6 +320,36 @@ mod tests {
                 };
                 assert_eq!(result, if served { Err(refusal) } else { Ok(()) });
             }
+        }
+    }
+
+    // A release that creates a store writes one row, for its own data version. Its next
+    // start must not take the missing row of the version before for unfinished work.
+    #[tokio::test]
+    async fn a_served_store_needs_the_upgrade_before_this_one_and_no_row_of_its_own() {
+        let refused = Err(StoreUpgradeRefusal::Unfinished(1));
+        let own = DATA_VERSION.0;
+        assert_eq!(own, 2);
+        for (upgrades, expected) in [
+            // 0.9.1 left it, or 0.10.0 died before it was done.
+            (vec![], refused),
+            (vec![(1, false)], refused),
+            // 0.10.0 created it or finished it.
+            (vec![(1, true)], Ok(())),
+            // This release is on its way, finished it, or created it.
+            (vec![(1, true), (own, false)], Ok(())),
+            (vec![(1, true), (own, true)], Ok(())),
+            (vec![(own, true)], Ok(())),
+        ] {
+            let mut store = Model {
+                reads: 0,
+                leases: vec![DsqlRunRepository::shard_id_to_uuid(ShardId(0))],
+                markers: [3; 4],
+                recorded: 8,
+                upgrades: upgrades.clone(),
+            };
+            let result = check(&mut store, 165, 8, DATA_VERSION).await.unwrap();
+            assert_eq!(result, expected, "{upgrades:?}");
         }
     }
 
@@ -359,7 +398,7 @@ mod tests {
         // Feature: online-upgrades, Property 16: A store that can't be upgraded is refused without a write
         #[test]
         fn start_checks_every_record_without_writing(
-            schema in prop_oneof![0u32..=135, 136u32..=155], lease in any::<bool>(), leader in any::<bool>(),
+            schema in prop_oneof![0u32..=135, 136u32..=165], lease in any::<bool>(), leader in any::<bool>(),
             markers in prop_oneof![Just([3u8;4]), prop::array::uniform4(0u8..4)],
             recorded in 1u32..=64, different in any::<bool>(),
             version in 1u32..=2, previous in prop::option::of(any::<bool>()),
@@ -372,7 +411,8 @@ mod tests {
             if schema >= 2 && leader {
                 leases.push(DsqlRunRepository::shard_id_to_uuid(AUTOSCALER_LEASE_BUNDLE));
             }
-            let mut store = Model { reads: 0, leases, markers, recorded: recorded.into(), previous };
+            let upgrades = previous.map(|finished| (1, finished)).into_iter().collect();
+            let mut store = Model { reads: 0, leases, markers, recorded: recorded.into(), upgrades };
             let result = tokio::runtime::Builder::new_current_thread().build().unwrap()
                 .block_on(check(&mut store,schema,configured,DataVersion(version))).unwrap();
             let ready = schema >= 136 && markers == [3;4] && (version == 1 || previous == Some(true));

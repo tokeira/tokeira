@@ -273,13 +273,13 @@ anything by it.
 
 There are two upgrades, and most scenarios run in both:
 
-- **`from_0_9_1`**: from 0.9.1, which has no data version, to this release, which has 1. The
+- **`from_0_9_1`**: from 0.9.1, which has no data version, to the first release with one. The
   old nodes are 0.9.1's clients and lease statements ([Limits](#limits)). They have every
   shard from the first moment, and each run's state is in the bytes that 0.9.1 writes.
 - **`to_the_next_release`**: from this release to the one after it. The old nodes are whole
   nodes of this release, because their code can't be changed any more when that upgrade
-  comes. The new nodes and the controllers run the same code and say that they have data
-  version 2. The old nodes are offered the shards when all three have registered, and the
+  comes. The new nodes and the controllers run the same code and say that their data
+  version is one higher. The old nodes are offered the shards when all three have registered, and the
   new ones join 15 seconds after the start, when every shard is served.
 
 There are two controllers of the later release. Each node's controller address leads to one

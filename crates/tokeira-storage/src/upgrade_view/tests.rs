@@ -357,7 +357,7 @@ fn a_recorded_store_moves_without_settling() {
 #[test]
 fn each_data_version_has_its_own_first_migration() {
     // Each entry is the last migration of the preceding data version.
-    let previous_targets = [crate::dsql::MINIMUM_SERVED_VERSION];
+    let previous_targets = [crate::dsql::MINIMUM_SERVED_VERSION, 155];
     let target = crate::dsql::MigrationRunner::compatibility_contract().target_version;
     assert_eq!(previous_targets.len(), DATA_VERSION.0 as usize);
     assert!(previous_targets.is_sorted_by(|a, b| a < b));
@@ -365,7 +365,7 @@ fn each_data_version_has_its_own_first_migration() {
     // A store that records this data version never records a later migration of
     // the same one. So once a release has this data version, a new migration
     // needs the next: add this number to the list above and raise the version.
-    assert_eq!(target, 155);
+    assert_eq!(target, 165);
 }
 
 fn holder() -> ClaimHolder {

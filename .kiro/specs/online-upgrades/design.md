@@ -1086,7 +1086,7 @@ versions 9 and 10 before reading any section. The snapshot section rows describe
 | `dsql/ledger/store.rs SHARD_KEY_PREFIX = "dsql_connect_nodes#"` | Never reads the allocations | Yes |
 | `dsql/ledger/store.rs ENTRY_PREFIX = "n_"` | Never adds its own entry | Yes |
 | `dsql/ledger/policy/count.rs NODE_SHARDS = 64` | Never reads these partitions | Yes |
-| `tokeira-types DATA_VERSION = 1` | Ignores the added lease columns and never reads the finish | Yes |
+| `tokeira-types DATA_VERSION = 2` | Ignores the added lease columns and never reads the finish | Yes |
 | `api.rs QUEUE_ROUTING_VERSION = 1` | Skips the suffix and loses it on a write | No |
 | `batch_operation.rs REQUEST_VERSION = 1` | Never opens the table | Yes |
 | `batch_operation.rs RECORD_VERSION = 1` | Never opens the table | Yes |
@@ -1207,6 +1207,16 @@ never reads it. The indexes below can be built before the finish on new tables t
 | `V153 tokeira_control_lease.handover_requested_by` | Ignores the handover fields | Yes |
 | `V154 tokeira_control_lease.handover_requested_at` | Ignores the handover fields | Yes |
 | `V155 nexus_endpoint (endpoint_id, name, version, description, target_url, target_namespace_id, target_namespace_name, target_task_queue, created_time_unix_nanos, last_modified_time_unix_nanos)` | Never opens it | Yes |
+| `V156 fast_path_log (log, logs, format, owner, first_segment, running, running_bytes)` | Never opens it, nor does 0.10.0 | Yes |
+| `V157 fast_path_segment (log, segment, begins, body)` | Never opens it, nor does 0.10.0 | Yes |
+| `V158 fast_path_active_run (run_key, log, namespace_id, due_at, version, parts, body)` | Never opens it, nor does 0.10.0 | Yes |
+| `V159 idx_fast_path_active_run_due` | Never queries its table, nor does 0.10.0 | Yes |
+| `V160 idx_fast_path_active_run_namespace` | Never queries its table, nor does 0.10.0 | Yes |
+| `V161 fast_path_finished_run (run_key, log, namespace_id, delete_at, version, parts, body)` | Never opens it, nor does 0.10.0 | Yes |
+| `V162 idx_fast_path_finished_run_delete` | Never queries its table, nor does 0.10.0 | Yes |
+| `V163 idx_fast_path_finished_run_namespace` | Never queries its table, nor does 0.10.0 | Yes |
+| `V164 fast_path_run_part (run_key, part, version, body)` | Never opens it, nor does 0.10.0 | Yes |
+| `V165 fast_path_last_run (id_hash, run_key, body)` | Never opens it, nor does 0.10.0 | Yes |
 
 A batch job or schedule that a client creates through a new node survives its restart on DSQL. The older
 node answers from its own memory and can accept another with the same ID. The new node reads the stored job

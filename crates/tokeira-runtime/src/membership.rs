@@ -1252,9 +1252,12 @@ mod tests {
         let question = controller.question().await;
         settle().await;
         assert_eq!(known(&controller), ControllerRelease::Unknown);
-        question.answer(1);
+        question.answer(DATA_VERSION.0);
         let (_stream, registration) = registered(&mut controller).await;
-        assert_eq!((registration.data_version, registration.stream), (1, 1));
+        assert_eq!(
+            (registration.data_version, registration.stream),
+            (DATA_VERSION.0, 1)
+        );
         assert_eq!(known(&controller), ControllerRelease::Current);
     }
 

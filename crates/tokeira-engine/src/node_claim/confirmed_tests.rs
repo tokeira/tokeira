@@ -22,6 +22,14 @@ fn open_gate() -> OwnershipAdmissionGate {
     OwnershipAdmissionGate::new(OwnershipAdmissionState::Open)
 }
 
+/// Let the paused clock go on by `time`, and the claim's task do what is due then.
+async fn pass(time: StdDuration) {
+    // The task has to run once before its first renewal has a time.
+    tokio::task::yield_now().await;
+    tokio::time::advance(time).await;
+    tokio::task::yield_now().await;
+}
+
 /// When the last request was sent that `claim` counts from.
 fn counted_from(claim: &ConfirmedClaim) -> Option<BootInstant> {
     let until = StdDuration::from_nanos(claim.until.load(Ordering::Relaxed));
@@ -41,13 +49,22 @@ fn a_claim_holds_for_nine_tenths_of_its_lease() {
     assert!(!claim.holds_at(boot(1_000)));
 }
 
+/// The other tests give the moments themselves. Here the clock has to end a claim.
 #[test]
 fn the_clock_goes_on() {
     let first = BootInstant::now();
     let claim = ConfirmedClaim::default();
     claim.confirmed(first, LEASE);
     assert!(claim.holds());
-    assert!(first <= BootInstant::now());
+
+    let brief = StdDuration::from_micros(1);
+    claim.confirmed(first, brief);
+    let began = Instant::now();
+    while claim.holds() {
+        assert!(began.elapsed() < LEASE, "the clock stands still");
+        std::hint::spin_loop();
+    }
+    assert!(first < BootInstant::now());
 }
 
 /// What becomes of one renewal, in milliseconds.
@@ -122,10 +139,8 @@ async fn each_renewal_that_worked_counts_from_before_it_was_sent() {
     assert!((started..=BootInstant::now()).contains(&acquired));
 
     let mut last = acquired;
-    // Between two renewals, so that none is due at the moment this looks.
-    tokio::time::sleep(RENEW_RETRY_INTERVAL).await;
     for renewed in 1..=3 {
-        tokio::time::sleep(OWNER_RENEW_INTERVAL.unsigned_abs()).await;
+        pass(OWNER_RENEW_INTERVAL.unsigned_abs()).await;
         let sent = row.renewals_sent();
         assert_eq!(sent.len(), renewed);
         let counted = counted_from(&node.confirmed).expect("the claim is held");
@@ -141,11 +156,23 @@ async fn a_renewal_that_failed_leaves_the_claim_to_run_out() {
     let node = row.claim(&open_gate());
     let acquired = counted_from(&node.confirmed);
     row.lose_renewals();
-    // The first renewal, one repetition, and half the wait for the next.
-    let two_tries = OWNER_RENEW_INTERVAL.unsigned_abs() + RENEW_RETRY_INTERVAL * 3 / 2;
-    tokio::time::sleep(two_tries).await;
+    pass(OWNER_RENEW_INTERVAL.unsigned_abs()).await;
+    assert_eq!(row.renewals_sent().len(), 1);
+    pass(RENEW_RETRY_INTERVAL).await;
     assert_eq!(row.renewals_sent().len(), 2);
     assert_eq!(counted_from(&node.confirmed), acquired);
+}
+
+/// The gate closes 14 seconds before the claim runs out by itself. Whoever hears of the
+/// loss must not find the claim confirmed until then.
+#[tokio::test(start_paused = true)]
+async fn a_claim_that_nothing_confirmed_in_time_holds_no_more() {
+    let row = TestRow::default();
+    let mut node = row.claim(&open_gate());
+    row.lose_renewals();
+    assert!(node.confirmed.holds());
+    assert_eq!(node.lost().await, Loss::Unconfirmed);
+    assert_eq!(counted_from(&node.confirmed), None);
 }
 
 #[tokio::test(start_paused = true)]

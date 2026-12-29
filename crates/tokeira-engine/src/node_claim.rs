@@ -1309,22 +1309,21 @@ impl<Row: ClaimRow> ClaimTask<Row> {
                     // The gate was fenced meanwhile: the repository found
                     // another owner.
                     let _ = self.hold.fenced();
-                    self.fence();
+                    self.gate.fence();
                 }
             }
             GateEffect::Close => self.gate.begin_closing(),
-            GateEffect::Fence => self.fence(),
+            GateEffect::Fence => self.gate.fence(),
         }
         self.publish();
     }
 
-    /// Another process may have the store: admit nothing, and answer nothing from memory.
-    fn fence(&self) {
-        self.confirmed.ended();
-        self.gate.fence();
-    }
-
+    /// Tell the phase that the hold is in. However the hold ended, nothing may be answered
+    /// from memory any more, and whoever hears of the end must find it so.
     fn publish(&self) {
+        if !self.hold.renewing() {
+            self.confirmed.ended();
+        }
         self.phase.send_replace(self.hold.phase());
     }
 

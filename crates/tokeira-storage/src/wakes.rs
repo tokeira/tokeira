@@ -7,10 +7,10 @@
 //!
 //! # How it stays complete
 //!
-//! Each function that writes such a row takes a [`Written`] and names the part of a loop's
-//! work that the row belongs to. The transaction around it hands the [`Written`] over once it
-//! is over ([`StoreWakes::tell`]), unless it certainly wrote nothing. A commit whose answer
-//! was lost may have written, so it tells too, and at worst a loop looks in vain.
+//! Each function that writes such a row takes a `Written` and names the part of a loop's work
+//! that the row belongs to. The transaction around it hands the `Written` to
+//! `StoreWakes::tell` once it is over, unless it certainly wrote nothing. A commit whose
+//! answer was lost may have written, so it tells too, and at worst a loop looks in vain.
 //!
 //! # What it promises
 //!

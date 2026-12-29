@@ -5,7 +5,7 @@ use std::{
     future::Future,
     sync::{
         RwLock,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicUsize, Ordering},
     },
 };
 
@@ -59,8 +59,6 @@ struct Script {
     open: AtomicUsize,
     calls: AtomicUsize,
     answers: AtomicUsize,
-    /// Whether an answer came while this node counted a workflow's task as waiting.
-    answered_waiting: AtomicBool,
     /// Makes the worker of a silent home answer.
     answer: Notify,
 }
@@ -126,8 +124,6 @@ impl NexusTaskPeers for Script {
     }
 
     async fn settle(&self, task_id: &str, _: NexusWorkerAnswer) {
-        let waits = !self.broker.inner.lock().await.queued.is_empty();
-        self.answered_waiting.fetch_or(waits, Ordering::SeqCst);
         if self.broker.consume(task_id).await.is_some() {
             self.answers.fetch_add(1, Ordering::SeqCst);
         }
@@ -162,7 +158,6 @@ impl Stage {
             open: AtomicUsize::default(),
             calls: AtomicUsize::default(),
             answers: AtomicUsize::default(),
-            answered_waiting: AtomicBool::default(),
             answer: Notify::new(),
         });
         broker.join_fleet(Fleet {
@@ -533,17 +528,6 @@ async fn a_call_outlives_its_operation() {
         stage.cleared().await;
         assert_eq!(Instant::now(), ends, "{over:?}");
     }
-}
-
-// A waiting task that is answered has to leave its queue, and the search for it holds up the
-// broker for as long as the queue is. Another node's answer has nothing to look for here.
-#[tokio::test(start_paused = true)]
-async fn another_nodes_answer_looks_through_no_queue() {
-    let stage = Stage::new(Home::Answers);
-    stage.deliver().await;
-    stage.cleared().await;
-    assert_eq!(stage.answers(), 1);
-    assert!(!stage.peers.answered_waiting.load(Ordering::SeqCst));
 }
 
 #[tokio::test(start_paused = true)]

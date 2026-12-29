@@ -49,6 +49,11 @@ fn a_claim_holds_for_nine_tenths_of_its_lease() {
     }
     claim.ended();
     assert!(!claim.holds_at(boot(1_000)));
+    claim.confirmed(boot(1_000), LEASE);
+    assert!(
+        claim.holds_at(boot(1_000)),
+        "only an abandoned claim ends for good"
+    );
 }
 
 /// The other tests give the moments themselves. Here the clock has to end a claim.
@@ -202,10 +207,18 @@ async fn a_claim_that_was_abandoned_holds_no_more() {
     assert!(confirmed.holds());
     node.abandon();
     assert!(!confirmed.holds(), "right after it, before the task runs");
+    // A check that overlaps with this could still use a deadline that a renewal leaves
+    // behind, so the value itself has to stay.
+    let until = || confirmed.until.load(Ordering::Relaxed);
     confirmed.confirmed(BootInstant::now(), LEASE);
-    assert!(!confirmed.holds(), "a renewal was on its way");
+    assert_eq!(
+        until(),
+        ConfirmedClaim::GIVEN_UP,
+        "a renewal was on its way"
+    );
     // The task can still tell its phase, too. That isn't a way back for a renewal either.
     confirmed.ended();
+    assert_eq!(until(), ConfirmedClaim::GIVEN_UP, "the task told its end");
     confirmed.confirmed(BootInstant::now(), LEASE);
     assert!(!confirmed.holds(), "a renewal came after the end");
 }

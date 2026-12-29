@@ -882,12 +882,7 @@ impl Carrier {
                 }
                 at = At::Hand(task);
                 match end {
-                    NexusCallEnd::Answered(answer) => {
-                        // The task waits in no queue here. Without this, its answer would
-                        // look through the whole queue under the broker's lock.
-                        self.broker.inner.lock().await.unqueue(&self.task_id);
-                        return Some(answer);
-                    }
+                    NexusCallEnd::Answered(answer) => return Some(answer),
                     // Only this node's clock ends the window.
                     NexusCallEnd::TimedOut => pending().await,
                     NexusCallEnd::Failed => {

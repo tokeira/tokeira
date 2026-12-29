@@ -124,7 +124,7 @@ pub(crate) const PERMIT_WAIT: LatencySpec = LatencySpec {
 /// 12.6 ms and a workflow 3.6 seconds. The bounds are those of the wait for a connection.
 /// Both are waits in front of a write, which are over almost at once on a server that
 /// keeps up.
-pub const HAND_OVER: LatencySpec = LatencySpec {
+pub(crate) const HAND_OVER: LatencySpec = LatencySpec {
     name: "hand_over",
     minimum: PERMIT_WAIT.minimum,
     ceiling: PERMIT_WAIT.ceiling,

@@ -328,8 +328,12 @@ pub struct Breakers {
     pool: Arc<Mutex<Pool>>,
     /// Notified once when the probe of a Nexus destination has ended. Whoever waits for
     /// one that [`Blocked`] gave no time for asks again then.
+    ///
+    /// Meant for one listener, the driver of the calls. A notification reaches one waiter
+    /// only, so a second one would take it from the first.
     pub wake: Arc<Notify>,
-    /// [`Self::wake`] for the probe of a callback's destination.
+    /// [`Self::wake`] for the probe of a callback's destination. Its one listener is the
+    /// driver of the callbacks.
     pub callback_wake: Arc<Notify>,
     // Expiry takes only the overflow lock. Writers that need both take
     // the pool first, so admission and Describe can still wait behind a

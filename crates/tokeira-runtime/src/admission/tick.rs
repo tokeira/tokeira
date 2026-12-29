@@ -76,7 +76,7 @@ pub fn spawn(
 /// `appends` is what the fast path's writer records of its appends: how long each took,
 /// how long it waited for a connection, and whether it failed. A store in memory leaves
 /// it empty. `hand_over` times each request from its arrival until its change is handed
-/// to the writer ([`HAND_OVER`](super::HAND_OVER)).
+/// to the writer.
 ///
 /// The limit moves by the same rule as the normal engine's. The loop leaves the start
 /// admission's gauges and its count of decisions to that engine and only logs what

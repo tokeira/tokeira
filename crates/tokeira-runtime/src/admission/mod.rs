@@ -89,7 +89,7 @@ use std::{
     time::Duration,
 };
 
-pub use signals::{ACTIVATION_WAIT, HAND_OVER, LatencySpec, SignalReading};
+pub use signals::{ACTIVATION_WAIT, LatencySpec, SignalReading};
 pub use tick::{spawn, spawn_for_fast_path};
 
 /// One tick: the load signals are read and the rule runs once a second.

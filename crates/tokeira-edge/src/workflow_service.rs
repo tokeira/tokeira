@@ -5269,7 +5269,7 @@ impl WorkflowService {
 
     /// Unload a stopping worker's sticky queue in the runtime
     /// ([`WorkflowRuntimeApi::unload_sticky_task_queue`]).
-    pub async fn unload_sticky_task_queue(
+    pub(crate) async fn unload_sticky_task_queue(
         &self,
         namespace_id: tokeira_types::NamespaceId,
         sticky_task_queue: tokeira_types::TaskQueueName,

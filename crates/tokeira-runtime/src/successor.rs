@@ -278,6 +278,15 @@ pub(crate) fn build_successor_start(
 ///
 /// For a caller that holds the closed state and those events, and no longer the
 /// transition that made them.
+///
+/// `successor_now` is when the next run starts, and its timeouts count from it. It is the
+/// wall clock's time at which the close was submitted, read once and kept when the commit
+/// is tried again, so that every attempt writes the same start. It isn't the time that a
+/// retry's or a cron schedule's delay was chosen at, which is in the plan
+/// ([`SuccessorTiming::now`]).
+///
+/// The run key of the returned start is the normal engine's. A caller that keeps the next
+/// run on the fast path marks it ([`RunKey::on_fast_path`]).
 pub fn successor_start_after(
     state: &WorkflowState,
     close_events: &[HistoryEvent],

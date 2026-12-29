@@ -137,7 +137,7 @@ impl<T: Ready> OrderedReady<T> {
     /// Take the task that is delivered next.
     pub fn pop_front(&mut self) -> Option<T> {
         let order = *self.entries.first_key_value()?.0;
-        self.take_from(order, |_| 0)
+        self.take_from(order, 0)
     }
 
     /// All waiting tasks in delivery order.
@@ -151,32 +151,23 @@ impl<T: Ready> OrderedReady<T> {
         self.entries.values_mut().flat_map(VecDeque::iter_mut)
     }
 
-    /// Take the first task in delivery order that `predicate` picks. It walks the tasks
-    /// before it.
+    /// Take the first task in delivery order that `predicate` picks. It is asked once about
+    /// that task and about each before it.
     pub fn remove_where(&mut self, predicate: impl Fn(&T) -> bool) -> Option<T> {
-        let order = self
+        let (order, position) = self
             .entries
             .iter()
-            .find_map(|(order, bucket)| bucket.iter().any(&predicate).then_some(*order))?;
-        self.take_from(order, |bucket| {
-            bucket
-                .iter()
-                .position(predicate)
-                .expect("selected bucket contains matching task")
-        })
+            .find_map(|(order, bucket)| Some((*order, bucket.iter().position(&predicate)?)))?;
+        self.take_from(order, position)
     }
 
-    /// Remove the task that `position` picks from `order`'s bucket.
-    fn take_from(
-        &mut self,
-        order: DeliveryOrder,
-        position: impl FnOnce(&VecDeque<T>) -> usize,
-    ) -> Option<T> {
+    /// Remove the task at `position` in `order`'s bucket.
+    fn take_from(&mut self, order: DeliveryOrder, position: usize) -> Option<T> {
         let bucket = self
             .entries
             .get_mut(&order)
             .expect("selected delivery-order bucket exists");
-        let value = bucket.remove(position(bucket));
+        let value = bucket.remove(position);
         if bucket.is_empty() {
             self.entries.remove(&order);
         }
@@ -457,6 +448,35 @@ mod tests {
             }
         }
         sample
+    }
+
+    #[test]
+    fn a_task_is_picked_by_asking_once_about_each_up_to_it() {
+        let mut ready = OrderedReady::default();
+        // Three have the same order, so that the one to pick is inside a bucket.
+        for (id, key) in [(0, 1), (1, 3), (2, 3), (3, 3), (4, 5)] {
+            let source = TaskSource::Default;
+            let task = Task {
+                id,
+                source,
+                key,
+                created: 0,
+            };
+            ready.insert(order(&task), task);
+        }
+        let asked = std::cell::RefCell::new(Vec::new());
+        let pick = |wanted: usize| {
+            let asked = &asked;
+            move |task: &Task| {
+                asked.borrow_mut().push(task.id);
+                task.id == wanted
+            }
+        };
+        assert_eq!(ready.remove_where(pick(2)).map(|task| task.id), Some(2));
+        assert_eq!(asked.take(), [0, 1, 2]);
+        assert!(ready.remove_where(pick(2)).is_none());
+        assert_eq!(asked.take(), [0, 1, 3, 4]);
+        assert_eq!(ready.len(), 4);
     }
 
     proptest! {

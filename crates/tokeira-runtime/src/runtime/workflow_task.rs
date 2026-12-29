@@ -504,6 +504,10 @@ pub fn validate_completion_task(
 /// The request keeps the commands up to the close, so the kernel still judges what
 /// comes before it. The returned plan makes [`crate::decisions::successor_start_after`]
 /// refuse the tentative close with the fault.
+///
+/// # Panics
+///
+/// If `req` has no command at `index`. The caller has found the close command there.
 pub fn refuse_continue_as_new(
     req: &mut WorkflowTaskCompletedRequest,
     index: usize,
@@ -746,10 +750,12 @@ pub(crate) fn directive_target_with_revision(
 
 /// The run timeout and the workflow task timeout of the run that a continue-as-new
 /// command asks for.
-// Validate only a new command. A recorded close already owns both values,
-// including an absent run timeout, so rebuilding its successor must never
-// apply these defaults again (service/history/api/command_attr_validator.go:435-445,
-// service/history/historybuilder/event_factory.go:489-490 @ v1.32.0).
+///
+/// For a new command only. The close event that is recorded for it holds both values, and
+/// having no run timeout is one of them. A caller that starts the next run from a recorded
+/// close takes them from there and must not apply these defaults again
+/// (`service/history/api/command_attr_validator.go:435-445`,
+/// `service/history/historybuilder/event_factory.go:489-490 @ v1.32.0`).
 pub fn resolve_continue_as_new_timeouts(
     predecessor: &WorkflowState,
     requested_run: Option<Duration>,

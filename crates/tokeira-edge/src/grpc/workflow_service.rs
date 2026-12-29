@@ -5793,6 +5793,14 @@ mod tests {
     };
 
     #[test]
+    fn a_schedule_that_cannot_run_in_its_namespace_is_unimplemented() {
+        let message = "no schedule starts workflows of this namespace";
+        let status = schedule_error_status(ScheduleError::Unimplemented(message.to_owned()));
+        assert_eq!(status.code(), tonic::Code::Unimplemented);
+        assert_eq!(status.message(), message);
+    }
+
+    #[test]
     fn chasm_activity_outcome_terminated_carries_terminated_failure_info() {
         // TransitionTerminated yields a Failure with TerminatedFailureInfo
         // (statemachine.go:355 @ v1.32.0); the describe outcome must carry non-nil

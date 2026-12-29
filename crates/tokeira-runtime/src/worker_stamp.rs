@@ -26,6 +26,10 @@ pub fn worker_stamp() -> Option<WorkerVersionStamp> {
 
 /// The stamp that a task start on `queue` records for the worker of this poll.
 ///
+/// Where the queue names no build, this reads what the worker of the current request
+/// reported. That is there only inside [`scope_worker_stamp`], and a spawned task doesn't
+/// inherit it. Anywhere else the answer is `None`, as for a worker that reported nothing.
+///
 /// Matching strips version-set builds. With version-set writes disabled,
 /// a bare build on a matched queue is a legacy versioned worker. A named
 /// deployment contributes no stamp, even if capabilities were also sent

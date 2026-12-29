@@ -1,3 +1,8 @@
+//! The fast path's start limit: which measurements set it, that it reports in the log
+//! alone, and when its loop ticks and ends.
+//!
+//! The clock is paused, so a test says itself when a second is over.
+
 use std::{
     sync::{Arc, Mutex, atomic::Ordering},
     time::Duration,
@@ -13,7 +18,9 @@ use tokio_util::sync::CancellationToken;
 use tracing_subscriber::fmt::MakeWriter as _;
 
 use super::{
-    Decision, HAND_OVER, StartLimit, signals::SignalReading, spawn_for_fast_path,
+    Decision, StartLimit,
+    signals::{HAND_OVER, SignalReading},
+    spawn_for_fast_path,
     tick::FastPathTicks,
 };
 
@@ -220,7 +227,6 @@ fn the_fast_path_reports_in_the_log_alone() {
 #[tokio::test(start_paused = true)]
 async fn the_loop_ticks_once_a_second_and_stops_on_shutdown() {
     let limit = Arc::new(StartLimit::new(true));
-    let started = Instant::now();
     limit.set_for_test(limit.now(), 50.0);
     let shutdown = CancellationToken::new();
     let handle = spawn_for_fast_path(
@@ -229,11 +235,15 @@ async fn the_loop_ticks_once_a_second_and_stops_on_shutdown() {
         Arc::default(),
         shutdown.clone(),
     );
-    // The 60th quiet tick opens the limit. The clock is paused, so this waits for no
-    // real time.
-    tokio::time::sleep_until(started + Duration::from_millis(59_500)).await;
-    assert_eq!(limit.limit(), Some(50.0));
-    tokio::time::sleep_until(started + Duration::from_millis(60_500)).await;
+    // The loop has to run before its first tick has a time.
+    tokio::task::yield_now().await;
+    // The 60th quiet tick opens the limit. Each second comes by itself, because the loop
+    // makes one tick of several that are due.
+    for ticks in 0..60 {
+        assert_eq!(limit.limit(), Some(50.0), "after {ticks} ticks");
+        tokio::time::advance(Duration::from_secs(1)).await;
+        tokio::task::yield_now().await;
+    }
     assert_eq!(limit.limit(), None);
     shutdown.cancel();
     handle.await.expect("the loop ends on shutdown");

@@ -20,13 +20,13 @@
 //! delivers (`send_by_event`).
 
 use std::{
-    collections::{BTreeSet, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet, btree_map},
     sync::{Arc, Mutex},
 };
 
 pub use tokeira_kernel::AdmittedUpdateRequest;
 use tokeira_kernel::{
-    LoadedRun, UpdateProtocolBody, WorkflowCommand,
+    UpdateProtocolBody, WorkflowCommand, WorkflowState,
     limits::{self, UpdateLimits},
 };
 use tokeira_types::{
@@ -271,9 +271,7 @@ impl Drop for Admission {
         let key = (self.run_key, std::mem::take(&mut self.update_id));
         let mut inner = self.registry.inner.lock().expect("inner lock poisoned");
         let given_up = match inner.entry(key) {
-            std::collections::hash_map::Entry::Occupied(entry)
-                if entry.get().admitted_seq == self.admitted_seq =>
-            {
+            btree_map::Entry::Occupied(entry) if entry.get().admitted_seq == self.admitted_seq => {
                 entry.remove()
             }
             _ => return,
@@ -340,7 +338,7 @@ pub(crate) struct UpdateRegistryEntry {
     /// the worker sorted by admitted time (`registry.Send` orders by
     /// `admittedTime`, update/registry.go:341-348 @ v1.32.0), which the corpus
     /// asserts (`TestUpdatesAreSentToWorkerInOrderOfAdmission`). The registry's
-    /// backing map has no stable order, so each entry records the sequence in
+    /// map is in the order of the IDs, so each entry records the sequence in
     /// which it was admitted and `drain_pending_updates` sorts by it.
     pub admitted_seq: u64,
 }
@@ -361,10 +359,37 @@ impl UpdateRegistryEntry {
     }
 }
 
+/// The entries of all runs, those of one run side by side. All lanes share one lock, so
+/// what concerns one run looks at that run's entries only ([`of_run`]), however many
+/// other runs have some.
+type Entries = BTreeMap<(RunKey, String), UpdateRegistryEntry>;
+
+/// The entries of one run with their update IDs.
+fn of_run(
+    entries: &Entries,
+    run_key: RunKey,
+) -> impl Iterator<Item = (&String, &UpdateRegistryEntry)> {
+    entries
+        .range((run_key, String::new())..)
+        .take_while(move |((run, _), _)| *run == run_key)
+        .map(|((_, update_id), entry)| (update_id, entry))
+}
+
+/// [`of_run`], to change the entries.
+fn of_run_mut(
+    entries: &mut Entries,
+    run_key: RunKey,
+) -> impl Iterator<Item = (&String, &mut UpdateRegistryEntry)> {
+    entries
+        .range_mut((run_key, String::new())..)
+        .take_while(move |((run, _), _)| *run == run_key)
+        .map(|((_, update_id), entry)| (update_id, entry))
+}
+
 /// In-memory registry of waiting update callers.
 #[derive(Clone, Default, Debug)]
 pub struct UpdateRegistry {
-    inner: Arc<Mutex<HashMap<(RunKey, String), UpdateRegistryEntry>>>,
+    inner: Arc<Mutex<Entries>>,
     /// Monotonic counter stamped onto each entry at admission so the worker
     /// sees updates in admission order (see `UpdateRegistryEntry::admitted_seq`).
     next_seq: Arc<std::sync::atomic::AtomicU64>,
@@ -436,7 +461,7 @@ impl UpdateRegistry {
         let waiter = UpdateWaiter { wait_policy, tx };
         let mut inner = self.inner.lock().expect("inner lock poisoned");
         match inner.entry((run_key, request.update_id.clone())) {
-            std::collections::hash_map::Entry::Occupied(mut occupied) => {
+            btree_map::Entry::Occupied(mut occupied) => {
                 let entry = occupied.get_mut();
                 entry.waiters.push(waiter);
                 // A caller registers because the run doesn't know the update.
@@ -452,7 +477,7 @@ impl UpdateRegistry {
                     entry.admitted_seq
                 })
             }
-            std::collections::hash_map::Entry::Vacant(vacant) => {
+            btree_map::Entry::Vacant(vacant) => {
                 let admitted_seq = self.next_admitted_seq();
                 vacant.insert(UpdateRegistryEntry {
                     home,
@@ -567,7 +592,7 @@ impl UpdateRegistry {
     /// the worker's completion decides that update.
     pub(crate) fn clear_waiter(&self, run_key: RunKey, update_id: &str) {
         let mut inner = self.inner.lock().expect("inner lock poisoned");
-        if let std::collections::hash_map::Entry::Occupied(mut occupied) =
+        if let btree_map::Entry::Occupied(mut occupied) =
             inner.entry((run_key, update_id.to_string()))
         {
             let entry = occupied.get_mut();
@@ -745,7 +770,7 @@ impl UpdateRegistry {
         let answered = {
             let mut inner = self.inner.lock().expect("inner lock poisoned");
             match inner.entry((run_key, update_id.clone())) {
-                std::collections::hash_map::Entry::Occupied(entry) if !entry.get().accepted => {
+                btree_map::Entry::Occupied(entry) if !entry.get().accepted => {
                     entry.remove().waiters
                 }
                 _ => return,
@@ -774,10 +799,7 @@ impl UpdateRegistry {
                 .collect::<HashMap<_, _>>()
         });
         let mut inner = self.inner.lock().expect("inner lock poisoned");
-        for ((run, id), entry) in inner.iter_mut() {
-            if *run != run_key {
-                continue;
-            }
+        for (id, entry) in of_run_mut(&mut inner, run_key) {
             let eligible = !entry.accepted
                 && admitted.contains(id)
                 && !(heartbeat && entry.sent)
@@ -805,26 +827,24 @@ impl UpdateRegistry {
         run_key: RunKey,
         task: Option<(LogicalTaskSeq, i64, u32)>,
     ) -> Vec<AdmittedUpdateRequest> {
-        let mut deliverable: Vec<(u64, AdmittedUpdateRequest)> = self
-            .inner
-            .lock()
-            .expect("inner lock poisoned")
-            .iter_mut()
-            .filter(|((run, _), entry)| {
-                *run == run_key
-                    && !entry.accepted
-                    && entry
-                        .delivery
-                        .is_some_and(|actual| task.is_none_or(|expected| expected == actual))
-            })
-            .filter_map(|(_, entry)| {
-                entry.delivery = None;
-                Some((entry.admitted_seq, entry.request.clone()?))
-            })
-            .collect();
+        let mut deliverable: Vec<(u64, AdmittedUpdateRequest)> = {
+            let mut inner = self.inner.lock().expect("inner lock poisoned");
+            of_run_mut(&mut inner, run_key)
+                .filter(|(_, entry)| {
+                    !entry.accepted
+                        && entry
+                            .delivery
+                            .is_some_and(|actual| task.is_none_or(|expected| expected == actual))
+                })
+                .filter_map(|(_, entry)| {
+                    entry.delivery = None;
+                    Some((entry.admitted_seq, entry.request.clone()?))
+                })
+                .collect()
+        };
         // v1.32.0 delivers updates to the worker in admission order
-        // (`TestUpdatesAreSentToWorkerInOrderOfAdmission`); the backing map is
-        // unordered, so sort by the admission sequence recorded at register.
+        // (`TestUpdatesAreSentToWorkerInOrderOfAdmission`); the map is in the
+        // order of the IDs, so sort by the admission sequence recorded at register.
         deliverable.sort_by_key(|(seq, _)| *seq);
         deliverable.into_iter().map(|(_, update)| update).collect()
     }
@@ -833,9 +853,8 @@ impl UpdateRegistry {
     /// can validate its complete envelope before committing a task start.
     pub fn snapshot_pending_updates(&self, run_key: RunKey) -> Vec<AdmittedUpdateRequest> {
         let inner = self.inner.lock().expect("inner lock poisoned");
-        let mut entries: Vec<_> = inner
-            .iter()
-            .filter(|((run, _), entry)| *run == run_key && !entry.accepted)
+        let mut entries: Vec<_> = of_run(&inner, run_key)
+            .filter(|(_, entry)| !entry.accepted)
             .collect();
         entries.sort_by_key(|(_, entry)| entry.admitted_seq);
         entries
@@ -851,14 +870,10 @@ impl UpdateRegistry {
     /// follow-up task, K7). Read at completion-build time before the commit
     /// processes the worker's accept/reject commands.
     pub(crate) fn sent_update_ids(&self, run_key: RunKey) -> Vec<String> {
-        self.inner
-            .lock()
-            .expect("inner lock poisoned")
-            .iter()
-            .filter(|((entry_run_key, _), entry)| {
-                *entry_run_key == run_key && entry.sent && !entry.accepted
-            })
-            .map(|((_entry_run_key, update_id), _)| update_id.clone())
+        let inner = self.inner.lock().expect("inner lock poisoned");
+        of_run(&inner, run_key)
+            .filter(|(_, entry)| entry.sent && !entry.accepted)
+            .map(|(update_id, _)| update_id.clone())
             .collect()
     }
 
@@ -872,8 +887,8 @@ impl UpdateRegistry {
         let mut aborted_waiters = Vec::new();
         {
             let mut inner = self.inner.lock().expect("inner lock poisoned");
-            for ((entry_run_key, _), entry) in inner.iter_mut() {
-                if *entry_run_key == run_key && entry.sent && !entry.accepted {
+            for (_, entry) in of_run_mut(&mut inner, run_key) {
+                if entry.sent && !entry.accepted {
                     aborted_waiters.append(&mut entry.waiters);
                     entry.sent = false;
                     entry.delivery = None;
@@ -902,12 +917,9 @@ impl UpdateRegistry {
         let mut rejected = Vec::new();
         {
             let mut inner = self.inner.lock().expect("inner lock poisoned");
-            let keys: Vec<(RunKey, String)> = inner
-                .iter()
-                .filter(|((entry_run_key, _), entry)| {
-                    *entry_run_key == run_key && entry.sent && !entry.accepted
-                })
-                .map(|(key, _)| key.clone())
+            let keys: Vec<(RunKey, String)> = of_run(&inner, run_key)
+                .filter(|(_, entry)| entry.sent && !entry.accepted)
+                .map(|(update_id, _)| (run_key, update_id.clone()))
                 .collect();
             for key in keys {
                 if let Some(entry) = inner.remove(&key) {
@@ -992,8 +1004,8 @@ impl UpdateRegistry {
         notified
     }
 
-    /// Take over which of the run's updates are accepted or completed in `loaded`, the
-    /// run as just read from the store, and answer those who wait for that.
+    /// Take over which of the run's updates are accepted or completed in `state`, the run
+    /// as the store has just answered with it, and answer those who wait for that.
     ///
     /// The lane tells each committed step itself, but not when the store applied the
     /// commit and answered with an error. Without this, a later task that doesn't
@@ -1002,16 +1014,24 @@ impl UpdateRegistry {
     /// finds the outcome there (service/history/workflow/context.go:145-157 and
     /// service/history/workflow/update/registry.go:189-222 @ v1.32.0). Neither step is
     /// ever taken back, so an older image does no harm.
-    pub(crate) fn learn(&self, run_key: RunKey, loaded: &LoadedRun) {
-        let LoadedRun::Existing(state) = loaded else {
-            return;
-        };
-        let known: Vec<String> = {
+    pub(crate) fn learn(&self, state: &WorkflowState) {
+        let run_key = state.run_key;
+        let news: Vec<String> = {
             let inner = self.inner.lock().expect("inner lock poisoned");
-            let of_run = inner.keys().filter(|(run, _)| *run == run_key);
-            of_run.map(|(_, update_id)| update_id.clone()).collect()
+            of_run(&inner, run_key)
+                .filter(|(update_id, entry)| {
+                    // An acceptance that the entry knows is news only to who waits for it.
+                    let waits = |waiter: &UpdateWaiter| {
+                        matches!(waiter.wait_policy, UpdateWaitPolicy::Accepted)
+                    };
+                    state.completed_updates.contains(*update_id)
+                        || state.pending_updates.contains_key(*update_id)
+                            && (!entry.accepted || entry.waiters.iter().any(waits))
+                })
+                .map(|(update_id, _)| update_id.clone())
+                .collect()
         };
-        for update_id in known {
+        for update_id in news {
             if state.completed_updates.contains(&update_id) {
                 // Who waits reads the outcome from the history.
                 let result = Payloads::default();
@@ -1066,10 +1086,8 @@ impl UpdateRegistry {
         let mut drained = Vec::new();
         {
             let mut inner = self.inner.lock().expect("inner lock poisoned");
-            let keys: Vec<_> = inner
-                .keys()
-                .filter(|(key_run, _)| *key_run == run_key)
-                .cloned()
+            let keys: Vec<_> = of_run(&inner, run_key)
+                .map(|(update_id, _)| (run_key, update_id.clone()))
                 .collect();
             for key in keys {
                 if let Some(entry) = inner.remove(&key) {
@@ -1108,7 +1126,7 @@ impl UpdateRegistry {
     /// just then, and who no longer finds the update, does find this answer.
     pub(crate) fn clear_shard(&self, home: ShardId) {
         let mut inner = self.inner.lock().expect("inner lock poisoned");
-        for (_, entry) in inner.extract_if(|_, entry| entry.home == home) {
+        for (_, entry) in inner.extract_if(.., |_, entry| entry.home == home) {
             self.answer_cleared(entry);
         }
     }
@@ -1181,7 +1199,6 @@ impl UpdateRegistry {
 mod tests {
     use super::*;
     use proptest::prelude::*;
-    use std::collections::BTreeMap;
     use tokeira_types::Payload;
 
     // ── Generators ──────────────────────────────────
@@ -2260,6 +2277,103 @@ mod tests {
             let admitted = HashSet::from(["update".to_string()]);
             let held = registry.held_request_bytes(run_key, &admitted, "");
             assert_eq!(held, if accepted { 0 } else { 7 });
+        }
+    }
+
+    // A search for one run finds all of its entries and none of the runs next to it.
+    #[test]
+    fn the_entries_of_a_run_are_found_between_those_of_others() {
+        let registry = UpdateRegistry::new();
+        let runs = [1, 2, 3].map(|run| RunKey(uuid::Uuid::from_u128(run)));
+        let ids = ["", "a", "\u{10ffff}"].map(String::from);
+        for run_key in runs {
+            for update_id in &ids {
+                let (tx, _) = oneshot::channel();
+                let request = AdmittedUpdateRequest::new(
+                    update_id.clone(),
+                    "handler".to_string(),
+                    Payloads::default(),
+                );
+                let policy = UpdateWaitPolicy::Completed;
+                assert!(registry.register(ShardId(0), run_key, request, 0, policy, tx));
+            }
+        }
+        let [before, run_key, after] = runs;
+        assert_eq!(registry.snapshot_pending_updates(run_key).len(), 3);
+        registry.commit_task_start(
+            run_key,
+            (LogicalTaskSeq(1), 3, 1),
+            &HashSet::from(ids.clone()),
+            None,
+            false,
+        );
+        for other in [before, after] {
+            assert!(registry.sent_update_ids(other).is_empty());
+        }
+        assert_eq!(registry.sent_update_ids(run_key), ids);
+        assert_eq!(registry.drain_pending_updates(run_key, None).len(), 3);
+        assert_eq!(registry.reject_unprocessed(run_key), ids);
+        assert_eq!(registry.drain_for_run(run_key, false), 0);
+        for other in [before, after] {
+            assert_eq!(registry.drain_for_run(other, false), 3);
+        }
+    }
+
+    // The run's state tells each caller what it waits for, also one that began to wait for
+    // an acceptance which the entry knew already.
+    #[test]
+    fn callers_learn_from_the_runs_state_what_they_wait_for() {
+        let queue = tokeira_types::QueueKey {
+            namespace_id: NamespaceId::new(),
+            task_queue: TaskQueueName("queue".into()),
+            task_kind: tokeira_types::TaskKind::Workflow,
+            deployment: None,
+            build_id: None,
+        };
+        let mut state = crate::discovery::tests::transition(&queue, 0).next_state;
+        state.completed_updates.insert("completed".into());
+        state.pending_updates.insert(
+            "accepted".into(),
+            tokeira_kernel::PendingUpdate {
+                update_id: "accepted".into(),
+                accepted_event_id: 7,
+                name: "handler".into(),
+            },
+        );
+        let registry = UpdateRegistry::new();
+        let wait = |update_id: &str, policy| {
+            let (tx, rx) = oneshot::channel();
+            registry.join(ShardId(0), state.run_key, update_id, false, policy, tx);
+            rx
+        };
+        let mut completed = wait("completed", UpdateWaitPolicy::Completed);
+        let mut open = wait("admitted", UpdateWaitPolicy::Accepted);
+        let mut last = wait("accepted", UpdateWaitPolicy::Completed);
+        for _ in 0..2 {
+            let mut accepted = wait("accepted", UpdateWaitPolicy::Accepted);
+            registry.learn(&state);
+            let answer = accepted.try_recv().unwrap();
+            assert!(
+                matches!(
+                    answer,
+                    UpdateResolution::Accepted {
+                        accepted_event_id: 7
+                    }
+                ),
+                "{answer:?}"
+            );
+        }
+        let answer = completed.try_recv().unwrap();
+        assert!(
+            matches!(answer, UpdateResolution::Completed { .. }),
+            "{answer:?}"
+        );
+        assert!(!registry.contains(state.run_key, "completed"));
+        for waiting in [&mut open, &mut last] {
+            assert_eq!(
+                waiting.try_recv().unwrap_err(),
+                oneshot::error::TryRecvError::Empty
+            );
         }
     }
 

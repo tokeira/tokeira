@@ -447,6 +447,9 @@ impl<R: RunRepository + 'static> TokeiraRuntime<R> {
                     if !participant.is_open() {
                         workflow.remove(participant.run_key);
                         wft.remove(participant.run_key);
+                        // An update that the run completed can still be waited for here,
+                        // if the answer to that commit was lost. It isn't cut off.
+                        updates.learn(&participant);
                         updates.drain_for_run(participant.run_key, false);
                         // No lane commits this close, so none settles the queries that
                         // waited for the run's next workflow task.

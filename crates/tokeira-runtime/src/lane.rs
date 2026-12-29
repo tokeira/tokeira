@@ -772,7 +772,9 @@ impl LaneHandle {
             repo.load_run(run_key),
         )
         .await?;
-        self.update_registry.learn(run_key, &loaded);
+        if let LoadedRun::Existing(state) = &loaded {
+            self.update_registry.learn(state);
+        }
         let identity = loaded_execution_identity(&loaded);
         let mut state = self.shared.lock();
         if state.cache.generation == generation
@@ -3105,7 +3107,9 @@ where
         repo.load_run(run_key),
     )
     .await?;
-    update_registry.learn(run_key, &loaded);
+    if let LoadedRun::Existing(state) = &loaded {
+        update_registry.learn(state);
+    }
     cache.insert(run_key, loaded.clone());
     Ok(loaded)
 }

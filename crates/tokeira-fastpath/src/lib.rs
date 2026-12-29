@@ -21,3 +21,6 @@
 //!   nothing that grows with the number of workflows.
 
 pub mod record;
+pub mod residents;
+#[cfg(test)]
+mod testing;

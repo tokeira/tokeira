@@ -1,0 +1,734 @@
+//! What memory knows: the runs, what the log still needs for each of them, and the locks.
+//!
+//! There is one [`Table`] for each log. A record gets into it in one way only, [`Table::apply`].
+//! The writer calls it when an append is durable, and a start calls it for what it reads. So a
+//! run is the same before and after a restart.
+//!
+//! **Unknown isn't absent.** Memory has the runs of the logs' tails, and those that somebody has
+//! asked for. A run or a workflow ID that it doesn't know may be in the store.
+//!
+//! # What the log is needed for
+//!
+//! The log has to keep each change of a run until a copy of the run covers it. A copy is taken
+//! while the run goes on, so it can be older than the run's last change. Then the changes after
+//! it are still needed, and no others. Memory therefore keeps for each of these where it begins
+//! and how long it is. The run whose oldest one lies furthest back is the one that holds the
+//! log's beginning ([`Table::oldest_needed`]).
+//!
+//! # Runs that a tail has only in part
+//!
+//! A tail can begin after the start of a run. Then its first record of the run is a change, and
+//! the rest is in a copy. Such a run is [`Stage::Cut`] and holds its changes as they are in the
+//! log, until [`Table::load`] puts them on top of the copy. A server that has only just started
+//! can answer for all other runs before that.
+//!
+//! # Locks
+//!
+//! They are always taken in this order:
+//!
+//! 1. **The locks of workflow IDs** ([`Residents::lock`]). A caller has one from before it looks
+//!    at a run until its change is durable and applied, and so over many `await`s. What it
+//!    decided by is then still true when the log takes the change. Who needs several takes them
+//!    in one call, which goes by their numbers and takes none twice. So no two callers can wait
+//!    for each other. They travel with the change to the writer, which lets them go once it has
+//!    applied it. A caller that is gone by then would let them go too early.
+//! 2. **The table of one log** ([`Residents::table`]). It is held for a few steps, never over an
+//!    `await`, and never together with that of another log.
+//!
+//! The writer takes no lock of a workflow ID. So a caller that has one can wait for it. The
+//! queue of [`LastRuns`] has a lock inside, which is like that of a table: held for a few steps,
+//! with nothing else taken meanwhile.
+
+use std::{
+    collections::{BTreeSet, HashMap, VecDeque},
+    fmt,
+    sync::{Arc, Mutex, MutexGuard},
+};
+
+use bytes::Bytes;
+use time::OffsetDateTime;
+use tokeira_chasm::{ExecutionKey, LifecycleState};
+use tokeira_storage::fast_path::{IdHash, LOGS};
+use tokeira_types::{RunKey, spread::dsql_spread_uuid};
+use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
+
+use crate::record::{Change, Create, NodeChange, Nodes, Record, RecordError, StoredCopy, Whole};
+
+mod last_runs;
+#[cfg(test)]
+mod tests;
+
+pub use last_runs::{LastRuns, StoreUnavailable};
+
+/// How many locks the workflow IDs share. At high rates some 1,800 are held at any moment, and
+/// two IDs that share one wait for each other.
+const LOCKS: usize = 65_536;
+
+/// What memory knows of all logs.
+pub struct Residents {
+    tables: [Mutex<Table>; LOGS as usize],
+    locks: Box<[Arc<AsyncMutex<()>>]>,
+}
+
+impl fmt::Debug for Residents {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Residents").finish_non_exhaustive()
+    }
+}
+
+impl Default for Residents {
+    fn default() -> Self {
+        Self {
+            tables: Default::default(),
+            locks: (0..LOCKS).map(|_| Arc::default()).collect(),
+        }
+    }
+}
+
+/// Some workflow IDs that nobody else can do anything with. Dropping it lets them go.
+#[derive(Debug)]
+pub struct IdGuard {
+    _locks: Vec<OwnedMutexGuard<()>>,
+}
+
+impl Residents {
+    /// The table of `log`.
+    ///
+    /// # Panics
+    ///
+    /// If a panic has left the table half changed.
+    pub fn table(&self, log: u8) -> MutexGuard<'_, Table> {
+        self.tables[usize::from(log)]
+            .lock()
+            .expect("no change of a table panics")
+    }
+
+    /// Wait until nobody else has any of `ids`, and take them. The module's documentation says
+    /// for how long, and in which order with other locks.
+    pub async fn lock(&self, ids: &[IdHash]) -> IdGuard {
+        let mut places: Vec<_> = ids.iter().copied().map(place).collect();
+        places.sort_unstable();
+        places.dedup();
+        let mut locks = Vec::with_capacity(places.len());
+        for place in places {
+            locks.push(self.locks[place].clone().lock_owned().await);
+        }
+        IdGuard { _locks: locks }
+    }
+
+    /// Keep a run in memory for as long as the answer lives. `None` if memory doesn't know it.
+    #[must_use]
+    pub fn pin(self: &Arc<Self>, log: u8, run: RunKey) -> Option<Pinned> {
+        self.table(log).runs.get_mut(&run)?.pins += 1;
+        Some(Pinned {
+            residents: self.clone(),
+            log,
+            run,
+        })
+    }
+}
+
+/// The lock that `id` has.
+fn place(id: IdHash) -> usize {
+    let (_, low) = id.0.as_u64_pair();
+    // The remainder is far below what a `usize` holds.
+    (low % LOCKS as u64) as usize
+}
+
+/// The key of a workflow ID in memory and in the store's table of last runs. `archetype` is the
+/// kind of its executions.
+///
+/// The store keeps it, so it must stay the same for ever.
+#[must_use]
+pub fn id_hash(namespace_id: &str, archetype: u32, workflow_id: &str) -> IdHash {
+    IdHash(dsql_spread_uuid(&[
+        b"fast path last run",
+        namespace_id.as_bytes(),
+        &archetype.to_be_bytes(),
+        workflow_id.as_bytes(),
+    ]))
+}
+
+/// A run that stays in memory while somebody uses it.
+#[derive(Debug)]
+pub struct Pinned {
+    residents: Arc<Residents>,
+    log: u8,
+    run: RunKey,
+}
+
+impl Drop for Pinned {
+    fn drop(&mut self) {
+        // A run that was deleted meanwhile is gone, pinned or not.
+        if let Some(resident) = self.residents.table(self.log).runs.get_mut(&self.run) {
+            resident.pins -= 1;
+        }
+    }
+}
+
+/// What a durable record says doesn't fit what memory has. Memory and the log have parted, and
+/// the server can't go on with either.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum Mismatch {
+    /// The record itself, or a node.
+    #[error(transparent)]
+    Record(#[from] RecordError),
+    /// The record is about another version of the run.
+    #[error("a record is about version {version} of run {}, which has {found} here", .run.0)]
+    Version {
+        /// The run.
+        run: RunKey,
+        /// The version that the record makes or names.
+        version: u64,
+        /// The run's version in memory.
+        found: u64,
+    },
+    /// A run has no root, so nobody can say what it is.
+    #[error("run {} has no root", .0.0)]
+    NoRoot(RunKey),
+}
+
+/// How far a run is.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Stage {
+    /// It runs.
+    Running,
+    /// It has finished, and may still owe something. Only the code that knows what a workflow
+    /// owes can say that it doesn't ([`Table::settle`]).
+    Owing,
+    /// It has finished and owes nothing.
+    Settled {
+        /// When it is to be deleted.
+        delete_at: OffsetDateTime,
+    },
+    /// Memory has none of it but what the tail said, and its copy in the store isn't loaded yet.
+    Cut {
+        /// Its changes, as they are in the log.
+        changes: Vec<Bytes>,
+    },
+    /// Its copy can't be read, for this reason.
+    Aside(Arc<str>),
+}
+
+/// A change that the log still has to keep.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Uncovered {
+    /// From which segment on the log has to be kept for it.
+    from: u64,
+    /// How many bytes it takes there.
+    bytes: usize,
+}
+
+/// What memory knows of one run.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Resident {
+    /// `None` for a run that is cut. Only the first change and the copy say it.
+    key: Option<ExecutionKey>,
+    version: u64,
+    nodes: Nodes,
+    /// The changes that no copy covers, one for each version up to the newest.
+    uncovered: VecDeque<Uncovered>,
+    /// The `Stored` record that says that the visibility record is still to be written.
+    visibility_owed: Option<u64>,
+    copy: Option<StoredCopy>,
+    /// Parts of a copy that isn't complete, by version and number.
+    loose_parts: Vec<(u64, u16)>,
+    stage: Stage,
+    bytes: usize,
+    pins: u32,
+}
+
+impl Resident {
+    fn new(version: u64, stage: Stage) -> Self {
+        Self {
+            key: None,
+            version,
+            nodes: Nodes::new(),
+            uncovered: VecDeque::new(),
+            visibility_owed: None,
+            copy: None,
+            loose_parts: Vec::new(),
+            stage,
+            bytes: 0,
+            pins: 0,
+        }
+    }
+
+    /// A run of which the tail has only a part.
+    fn cut(version: u64) -> Self {
+        let changes = Vec::new();
+        Self::new(version, Stage::Cut { changes })
+    }
+
+    /// Whose run it is. `None` while its copy isn't loaded.
+    #[must_use]
+    pub fn key(&self) -> Option<&ExecutionKey> {
+        self.key.as_ref()
+    }
+
+    /// The version that its last durable change gave it.
+    #[must_use]
+    pub fn version(&self) -> u64 {
+        self.version
+    }
+
+    /// Its nodes as of that change. Empty while its copy isn't loaded.
+    #[must_use]
+    pub fn nodes(&self) -> &Nodes {
+        &self.nodes
+    }
+
+    /// How far it is.
+    #[must_use]
+    pub fn stage(&self) -> &Stage {
+        &self.stage
+    }
+
+    /// Its newest copy in the store.
+    #[must_use]
+    pub fn copy(&self) -> Option<StoredCopy> {
+        self.copy
+    }
+
+    /// Parts in the store that no copy names, each with the version that wrote it.
+    #[must_use]
+    pub fn loose_parts(&self) -> &[(u64, u16)] {
+        &self.loose_parts
+    }
+
+    /// From which segment on the log has to be kept for it. `None` if the log can do without.
+    #[must_use]
+    pub fn needed_from(&self) -> Option<u64> {
+        let change = self.uncovered.front().map(|change| change.from);
+        change.into_iter().chain(self.visibility_owed).min()
+    }
+
+    /// The bytes that its changes take in the log, those that no copy covers.
+    #[must_use]
+    pub fn uncovered_bytes(&self) -> usize {
+        self.uncovered.iter().map(|change| change.bytes).sum()
+    }
+
+    /// The bytes that it holds.
+    #[must_use]
+    pub fn bytes(&self) -> usize {
+        self.bytes
+    }
+
+    /// Whether memory can do without it: it has finished and owes nothing, its copy says all of
+    /// that, and nobody uses it.
+    #[must_use]
+    pub fn may_leave(&self) -> bool {
+        matches!(self.stage, Stage::Settled { .. })
+            && self.pins == 0
+            && self.needed_from().is_none()
+            && self.copy.is_some_and(|copy| copy.finished)
+    }
+
+    /// Make the nodes what `changes` say, and the stage what the root says then.
+    fn put(&mut self, run: RunKey, changes: Vec<NodeChange<'_>>) -> Result<(), Mismatch> {
+        for change in changes {
+            let had = change.was.unwrap_or(0) as usize;
+            let has = change
+                .rest
+                .map_or(0, |rest| change.keep as usize + rest.len());
+            change.apply(&mut self.nodes)?;
+            self.bytes = self.bytes - had + has;
+        }
+        let root = self.nodes.get(ROOT).ok_or(Mismatch::NoRoot(run))?;
+        let closed = root.metadata.lifecycle_state;
+        self.stage = if closed.is_some_and(LifecycleState::is_closed) {
+            Stage::Owing
+        } else {
+            Stage::Running
+        };
+        Ok(())
+    }
+
+    /// The kind of execution that it is.
+    fn archetype(&self) -> Option<u32> {
+        Some(self.nodes.get(ROOT)?.metadata.component_type_id)
+    }
+
+    /// Whether the tail has said nothing yet of what the run is.
+    fn is_bare(&self) -> bool {
+        matches!(&self.stage, Stage::Cut { changes } if changes.is_empty())
+    }
+
+    /// The log says that the run once had `version`.
+    fn had(&mut self, run: RunKey, version: u64) -> Result<(), Mismatch> {
+        if self.is_bare() {
+            // A tail can begin with the copy of one version and go on after a later one, if a
+            // newer copy covers what is between. So this is no more than a lower bound.
+            self.version = self.version.max(version);
+        }
+        if self.version < version {
+            return Err(self.other_than(run, version));
+        }
+        Ok(())
+    }
+
+    fn other_than(&self, run: RunKey, version: u64) -> Mismatch {
+        Mismatch::Version {
+            run,
+            version,
+            found: self.version,
+        }
+    }
+
+    /// The log can do without the changes up to `version`, which the run has had.
+    fn cover(&mut self, version: u64) {
+        let newer = usize::try_from(self.version - version).unwrap_or(usize::MAX);
+        let covered = self.uncovered.len().saturating_sub(newer);
+        self.uncovered.drain(..covered);
+        if let Stage::Cut { changes } = &mut self.stage {
+            for change in changes.drain(..covered) {
+                self.bytes -= change.len();
+            }
+        }
+    }
+}
+
+/// The path of the root node.
+const ROOT: &[u8] = b"";
+
+/// The last run of a workflow ID.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LastRun {
+    /// The run.
+    pub run: RunKey,
+    /// Whether the store has a row for the workflow ID, for this run or for one before it.
+    pub has_row: bool,
+}
+
+/// How much a log holds.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Tail {
+    /// How many segments.
+    pub segments: u64,
+    /// Their bytes.
+    pub bytes: u64,
+}
+
+/// What memory knows of one log.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Table {
+    runs: HashMap<RunKey, Resident>,
+    ids: HashMap<IdHash, LastRun>,
+    /// The runs that the log is still needed for, by where.
+    needed: BTreeSet<(u64, RunKey)>,
+    /// How much the log holds.
+    pub tail: Tail,
+}
+
+impl Table {
+    /// What is known of `run`. `None` doesn't say that there is no such run.
+    #[must_use]
+    pub fn get(&self, run: RunKey) -> Option<&Resident> {
+        self.runs.get(&run)
+    }
+
+    /// All runs that memory knows, in no order.
+    pub fn runs(&self) -> impl Iterator<Item = (RunKey, &Resident)> {
+        self.runs.iter().map(|(run, resident)| (*run, resident))
+    }
+
+    /// The last run of a workflow ID. `None` doesn't say that there is none.
+    #[must_use]
+    pub fn last_run(&self, id: IdHash) -> Option<LastRun> {
+        self.ids.get(&id).copied()
+    }
+
+    /// The run that needs the log from furthest back, and from where. Everything before that
+    /// can go. `None` if the log is needed for none.
+    #[must_use]
+    pub fn oldest_needed(&self) -> Option<(u64, RunKey)> {
+        self.needed.first().copied()
+    }
+
+    /// Take in a durable record. `from` says from which segment on the log has to be kept so
+    /// that it still has it. The records of a log come one after the other, in its order.
+    ///
+    /// # Errors
+    ///
+    /// If the record doesn't fit what is here. The table is then of no use any more.
+    pub fn apply(&mut self, from: u64, frame: &Bytes) -> Result<(), Mismatch> {
+        let bytes = frame.len();
+        match Record::read(frame)? {
+            Record::Change(change) => self.change(from, bytes, frame, change),
+            Record::Create(create) => self.create(from, bytes, create),
+            Record::CloseAndStart { close, start } => {
+                // Both runs need the frame. Each byte counts for one of them, so that all of
+                // what is uncovered never adds up to more than the log has.
+                let closing = close.nodes.iter().filter_map(|node| node.rest);
+                let closing = closing.map(<[u8]>::len).sum();
+                self.change(from, closing, frame, close)?;
+                self.create(from, bytes - closing, start)
+            }
+            Record::StoredPart {
+                run,
+                version,
+                parts,
+            } => self.update(run, version, |resident| {
+                let parts = parts.into_iter().map(|part| (version, part));
+                resident.loose_parts.extend(parts);
+            }),
+            Record::Stored {
+                run,
+                copy,
+                last_run,
+                visibility_owed,
+            } => self.stored(from, run, copy, last_run, visibility_owed),
+            Record::Whole(whole) => self.whole(from, bytes, whole),
+            Record::Deleted { run } => {
+                self.remove(run);
+                Ok(())
+            }
+        }
+    }
+
+    /// Put the copy of a run into memory, and on top of it what the tail has said since.
+    /// `nodes` are those of `copy`. Nothing changes if memory has the run already.
+    ///
+    /// # Errors
+    ///
+    /// If the tail begins after a change that isn't in the copy, or doesn't fit it. The run
+    /// stays as it was.
+    pub fn load(
+        &mut self,
+        run: RunKey,
+        key: ExecutionKey,
+        copy: StoredCopy,
+        nodes: Nodes,
+    ) -> Result<(), Mismatch> {
+        let mut resident = match self.runs.get(&run) {
+            None => Resident::new(copy.version, Stage::Owing),
+            Some(cut) if matches!(cut.stage, Stage::Cut { .. }) => cut.clone(),
+            Some(_) => return Ok(()),
+        };
+        resident.had(run, copy.version)?;
+        resident.cover(copy.version);
+        let changes = match &mut resident.stage {
+            Stage::Cut { changes } => std::mem::take(changes),
+            _ => Vec::new(),
+        };
+        if resident.version - copy.version != changes.len() as u64 {
+            return Err(resident.other_than(run, copy.version));
+        }
+
+        let data = nodes.values().filter_map(|node| node.data.as_ref());
+        resident.bytes = data.map(Vec::len).sum();
+        resident.key = Some(key);
+        resident.nodes = nodes;
+        resident.copy = Some(copy);
+        resident.put(run, Vec::new())?;
+        for frame in &changes {
+            let (Record::Change(change) | Record::CloseAndStart { close: change, .. }) =
+                Record::read(frame)?
+            else {
+                unreachable!("a run that is cut keeps only its changes");
+            };
+            resident.put(run, change.nodes)?;
+        }
+        self.replace(run, resident);
+        Ok(())
+    }
+
+    /// Say that `run`, which has finished, owes nothing any more and is to be deleted at
+    /// `delete_at`. `version` is the one by which the caller has found that out. Nothing changes
+    /// if the run has another by now.
+    pub fn settle(&mut self, run: RunKey, version: u64, delete_at: OffsetDateTime) {
+        if let Some(resident) = self.runs.get_mut(&run)
+            && resident.version == version
+            && resident.stage == Stage::Owing
+        {
+            resident.stage = Stage::Settled { delete_at };
+        }
+    }
+
+    /// Say that the visibility record of a finished run is written. The log doesn't need the
+    /// record any more that says it was owed.
+    pub fn visibility_written(&mut self, run: RunKey) {
+        if let Some(resident) = self.runs.get_mut(&run) {
+            let before = resident.needed_from();
+            resident.visibility_owed = None;
+            let after = resident.needed_from();
+            self.move_needed(run, before, after);
+        }
+    }
+
+    /// Say that the copy of `run` can't be read, and why.
+    pub fn set_aside(&mut self, run: RunKey, why: &str) {
+        if let Some(resident) = self.runs.get_mut(&run) {
+            resident.stage = Stage::Aside(why.into());
+        }
+    }
+
+    fn change(
+        &mut self,
+        from: u64,
+        bytes: usize,
+        frame: &Bytes,
+        change: Change<'_>,
+    ) -> Result<(), Mismatch> {
+        let Change {
+            run,
+            version,
+            nodes,
+        } = change;
+        let before = version.saturating_sub(1);
+        // A tail that begins after the start of a run says no more than its changes.
+        let resident = self
+            .runs
+            .entry(run)
+            .or_insert_with(|| Resident::cut(before));
+        resident.had(run, before)?;
+        if resident.version >= version {
+            return Err(resident.other_than(run, version));
+        }
+        if let Stage::Cut { changes } = &mut resident.stage {
+            changes.push(frame.clone());
+            resident.bytes += frame.len();
+        } else {
+            resident.put(run, nodes)?;
+        }
+        resident.version = version;
+        resident.uncovered.push_back(Uncovered { from, bytes });
+        // A run that needed the log already does so from where it did.
+        if resident.uncovered.len() == 1 && resident.visibility_owed.is_none() {
+            self.needed.insert((from, run));
+        }
+        Ok(())
+    }
+
+    fn create(&mut self, from: u64, bytes: usize, create: Create<'_>) -> Result<(), Mismatch> {
+        let run = create.run;
+        if let Some(known) = self.runs.get(&run) {
+            return Err(known.other_than(run, 1));
+        }
+        let mut resident = Resident::new(1, Stage::Running);
+        resident.put(run, create.nodes)?;
+        resident.uncovered.push_back(Uncovered { from, bytes });
+        resident.key = Some(create.key.into_owned());
+        self.name_last_run(run, &resident, create.had_last_run);
+        self.replace(run, resident);
+        Ok(())
+    }
+
+    fn whole(&mut self, from: u64, bytes: usize, whole: Whole<'_>) -> Result<(), Mismatch> {
+        let (run, version) = (whole.run, whole.version);
+        let mut resident = Resident::new(version, Stage::Running);
+        if let Some(known) = self.runs.get_mut(&run) {
+            known.had(run, version)?;
+            if known.version != version {
+                return Err(known.other_than(run, version));
+            }
+            resident.pins = known.pins;
+            resident.loose_parts.clone_from(&known.loose_parts);
+        }
+        resident.put(run, whole.nodes)?;
+        resident.uncovered.push_back(Uncovered { from, bytes });
+        resident.key = Some(whole.key.into_owned());
+        resident.copy = whole.copy;
+        if let Some(had_last_run) = whole.had_last_run {
+            self.name_last_run(run, &resident, had_last_run);
+        }
+        self.replace(run, resident);
+        Ok(())
+    }
+
+    fn stored(
+        &mut self,
+        from: u64,
+        run: RunKey,
+        copy: StoredCopy,
+        last_run: bool,
+        visibility_owed: bool,
+    ) -> Result<(), Mismatch> {
+        self.update(run, copy.version, |resident| {
+            resident.cover(copy.version);
+            resident.copy = Some(copy);
+            resident
+                .loose_parts
+                .retain(|(version, _)| *version != copy.version);
+            resident.visibility_owed = visibility_owed.then_some(from);
+        })?;
+        let resident = &self.runs[&run];
+        if last_run
+            && let Some(id) = id_of(resident)
+            && let Some(last) = self.ids.get_mut(&id)
+        {
+            last.has_row = true;
+        }
+        if resident.is_bare() && !visibility_owed && resident.loose_parts.is_empty() {
+            // Everything that the tail said of this run is in its copy, and nothing is left to
+            // do. It is read from the store when somebody asks for it.
+            self.remove(run);
+        }
+        Ok(())
+    }
+
+    /// `run` is the last one of its workflow ID from now on.
+    fn name_last_run(&mut self, run: RunKey, resident: &Resident, had_row: bool) {
+        if let Some(id) = id_of(resident) {
+            // The store may have got the row of the run before while this start was on its way.
+            let has_row = had_row || self.ids.get(&id).is_some_and(|last| last.has_row);
+            self.ids.insert(id, LastRun { run, has_row });
+        }
+    }
+
+    /// Change what is known of a run that has had `version`, and keep the order of what is
+    /// needed. A run that memory doesn't know is one that the tail has cut.
+    fn update(
+        &mut self,
+        run: RunKey,
+        version: u64,
+        change: impl FnOnce(&mut Resident),
+    ) -> Result<(), Mismatch> {
+        let resident = self
+            .runs
+            .entry(run)
+            .or_insert_with(|| Resident::cut(version));
+        resident.had(run, version)?;
+        let before = resident.needed_from();
+        change(resident);
+        let after = resident.needed_from();
+        self.move_needed(run, before, after);
+        Ok(())
+    }
+
+    fn replace(&mut self, run: RunKey, resident: Resident) {
+        let after = resident.needed_from();
+        let before = self.runs.insert(run, resident);
+        let before = before.and_then(|before| before.needed_from());
+        self.move_needed(run, before, after);
+    }
+
+    fn remove(&mut self, run: RunKey) {
+        let Some(resident) = self.runs.remove(&run) else {
+            return;
+        };
+        self.move_needed(run, resident.needed_from(), None);
+        if let Some(id) = id_of(&resident)
+            && self.ids.get(&id).is_some_and(|last| last.run == run)
+        {
+            self.ids.remove(&id);
+        }
+    }
+
+    fn move_needed(&mut self, run: RunKey, before: Option<u64>, after: Option<u64>) {
+        if before != after {
+            if let Some(from) = before {
+                self.needed.remove(&(from, run));
+            }
+            self.needed.extend(after.map(|from| (from, run)));
+        }
+    }
+}
+
+/// The workflow ID of a run, if memory knows it.
+fn id_of(resident: &Resident) -> Option<IdHash> {
+    let key = resident.key()?;
+    let archetype = resident.archetype()?;
+    Some(id_hash(&key.namespace_id, archetype, &key.business_id))
+}

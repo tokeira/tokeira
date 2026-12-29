@@ -76,7 +76,7 @@ The order follows two risks:
   - [ ] 4.3 Write the writer (`writer.rs`): changes over 8 MiB, reading back after an unclear answer, growing pauses,
     refusal after 5 seconds, content that DSQL refuses, a row that exists already, and being replaced.
     - _Requirements: 5.2, 5.3, 5.4, 5.5, 5.6, 6.1, 6.4, 7.2_
-  - [ ] 4.4 Write the table of runs in memory (`residents.rs`) with its stages and pins, and 65,536 locks.
+  - [x] 4.4 Write the table of runs in memory (`residents.rs`) with its stages and pins, and 65,536 locks.
     - _Requirements: 8.7_
   - [ ] 4.5 Write the start (`serving.rs`): read the log rows, check version and number of logs, take over in two steps,
     read the tails in pages of 8 MiB side by side, rebuild the runs, serve.

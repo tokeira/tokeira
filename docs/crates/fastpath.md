@@ -16,6 +16,7 @@ namespace runs on it.
 | Module | Contract |
 |---|---|
 | `record` | What a log says about a run (`Record`), how records lie in the segments (`Layout`, `FrameReader`), the claim of a new owner, and the log of a workflow ID (`log_for`) |
+| `residents` | What memory knows of the runs of each log (`Table`, `Resident`, `Stage`), from where on the log is still needed, the locks of the workflow IDs, and the lookups of last runs (`LastRuns`) |
 
 ## Contracts
 

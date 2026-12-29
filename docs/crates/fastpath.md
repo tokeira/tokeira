@@ -1,0 +1,36 @@
+# tokeira-fastpath
+
+The path for short-lived workflows. It runs them in memory on one server and
+makes each change durable with an append to one of four logs, many changes in
+one write.
+
+## Where it sits
+
+The crate belongs to the authoritative runtime and storage plane, beside
+`tokeira-runtime`. It writes through `FastPathStore` of `tokeira-storage`,
+which has the tables and their statements. No other crate uses it yet, so no
+namespace runs on it.
+
+## Contracts
+
+- A change counts once its append is durable. Before that it can't be seen,
+  and nobody is answered.
+- The changes of a log are applied to memory in the log's order, by the same
+  code when they are made and when a restart reads them.
+- Only the server that owns the logs writes. The first append that finds
+  another owner stops all of them.
+- A start reads what the logs still hold, which has a bound, and nothing that
+  grows with the number of workflows.
+
+## It does not own
+
+The crate has no SQL and doesn't decide what a workflow does. The tables and
+their statements belong to `tokeira-storage`, and the transitions to
+`tokeira-kernel`.
+
+## Pointers
+
+- [Crate root](../../crates/tokeira-fastpath/src/lib.rs)
+- [Storage](storage.md)
+- [Runtime](runtime.md)
+- [Kernel](kernel.md)

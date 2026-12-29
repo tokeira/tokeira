@@ -20,13 +20,14 @@ shape.
 | [`tokeira-proto`](proto.md) | Generated Temporal and Tokeira wire types, service descriptors, and common conversions |
 | [`tokeira-types`](types.md) | Shared value types used at and below the compatibility boundary |
 
-## Authoritative runtime and storage — 6 crates
+## Authoritative runtime and storage — 7 crates
 
 | Crate | Role |
 |---|---|
 | [`tokeira-chasm`](chasm.md) | Pure component state-machine substrate, parallel to the workflow kernel |
 | [`tokeira-chasm-activity`](chasm-activity.md) | Pure standalone-activity component and transition rules |
 | [`tokeira-chasm-derive`](chasm-derive.md) | Compile-time `Component` implementation and static field registry generation |
+| [`tokeira-fastpath`](fastpath.md) | The path for short-lived workflows: runs in memory, made durable by appends to a few logs |
 | [`tokeira-kernel`](kernel.md) | Pure deterministic workflow transition engine |
 | [`tokeira-runtime`](runtime.md) | Lane execution, CHASM execution, schedules, timers, delivery, and shard orchestration |
 | [`tokeira-storage`](storage.md) | Authoritative persistence traits plus in-memory and Aurora DSQL implementations |

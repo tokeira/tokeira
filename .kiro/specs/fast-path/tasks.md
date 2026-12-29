@@ -67,7 +67,7 @@ The order follows two risks:
 - [ ] 3. Checkpoint: the bar passes, the price is known, and the design holds the measured figures.
 
 - [ ] 4. The crate: records, writer, memory and start
-  - [ ] 4.1 Create `crates/tokeira-fastpath` as a member of the workspace, with module docs and the lint wall. It has no
+  - [x] 4.1 Create `crates/tokeira-fastpath` as a member of the workspace, with module docs and the lint wall. It has no
     cargo feature and reads no environment variable.
     - _Requirements: 1.6_
   - [ ] 4.2 Write the records and frames of format version 1 (`record.rs`), with the mark at each segment that says how

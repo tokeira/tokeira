@@ -1,0 +1,44 @@
+[package]
+name = "tokeira-fastpath"
+description = "The path for short-lived workflows of the Tokeira durable execution engine"
+version.workspace = true
+rust-version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme = "README.md"
+keywords = ["tokeira", "temporal", "workflow", "aurora-dsql"]
+categories = ["asynchronous", "concurrency"]
+publish = true
+# Property-test corpora stay out of the archive.
+exclude = ["proptest-regressions"]
+
+[dependencies]
+anyhow.workspace = true
+bytes = "1"
+metrics.workspace = true
+postcard = { version = "1.0", default-features = false, features = ["alloc"] }
+serde.workspace = true
+thiserror.workspace = true
+time.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+tokeira-chasm = { path = "../tokeira-chasm", version = "0.10.0" }
+tokeira-runtime = { path = "../tokeira-runtime", version = "0.10.0" }
+tokeira-storage = { path = "../tokeira-storage", version = "0.10.0" }
+tokeira-types = { path = "../tokeira-types", version = "0.10.0" }
+
+[dev-dependencies]
+async-trait.workspace = true
+metrics-util.workspace = true
+proptest.workspace = true
+# Failures and pauses run on a paused tokio clock.
+tokio = { workspace = true, features = ["test-util"] }
+# The store in memory with its faults.
+tokeira-storage = { path = "../tokeira-storage", features = ["test-support"] }
+
+[lints]
+workspace = true

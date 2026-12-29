@@ -363,6 +363,8 @@ impl MutableContext for TransitionContext {
 
 #[derive(Clone, Copy, Debug)]
 struct ArmedTimer {
+    /// Of the state that has this deadline.
+    version: VersionedTransition,
     deadline: Option<i64>,
     attempted: bool,
 }
@@ -555,15 +557,6 @@ impl ChasmEngine {
             ))
         });
         due
-    }
-
-    /// Re-arm (or clear, with `None`) an execution's physical timer to `deadline`.
-    /// The sweeper calls this after evaluating timeouts so the next wake is the
-    /// state-derived next deadline rather than a stale pure-task deadline — firing
-    /// is a derived effect re-computable from node state (Requirement 7.6, 7.7;
-    /// `crates/tokeira-runtime/AGENTS.md`).
-    pub fn set_armed_timer(&self, key: &ExecutionKey, deadline: Option<i64>) {
-        self.arm_timer(key, deadline);
     }
 
     /// Load an execution's node tree plus the per-node baseline VTs that fence the
@@ -1048,8 +1041,8 @@ impl ChasmEngine {
             return Ok(CommitOutcome::Conflict);
         }
         // Both before the work of either, which can change the other run as well as its own.
-        self.announce(&closing_key, &closed);
-        self.announce(&next.key, &started);
+        self.announce(&closing_key, &closed, outcome.execution_vt);
+        self.announce(&next.key, &started, started_vt);
         // Side by side, because an executor may take long over what the close staged, and
         // the next run's first tasks shouldn't wait for that.
         tokio::join!(
@@ -1082,18 +1075,21 @@ impl ChasmEngine {
         version: VersionedTransition,
         visibility: Option<VisibilitySnapshot>,
     ) -> Result<(), ChasmError> {
-        self.announce(key, &result);
+        self.announce(key, &result, version);
         self.hand_out(key, result, archetype_id, version, visibility)
             .await;
         Ok(())
     }
 
-    /// Arm the timer of a committed transition and wake the calls that wait for one.
-    fn announce(&self, key: &ExecutionKey, result: &TransitionResult) {
-        // Executors can synchronously commit an outcome on this same execution.
-        // Publish our timer hint first, so a nested transition's newer retry timer
-        // is not replaced by this transition's already-obsolete deadline.
-        self.arm_timer(key, result.earliest_pure_deadline_unix_nanos);
+    /// Arm the timer of the committed transition to `version` and wake the calls that wait
+    /// for one.
+    fn announce(
+        &self,
+        key: &ExecutionKey,
+        result: &TransitionResult,
+        version: VersionedTransition,
+    ) {
+        self.arm_timer(key, version, result.earliest_pure_deadline_unix_nanos);
         // What a waiting call reads is committed. The effects after this write to the store
         // and may run an embedder's executor, and no caller should wait for those.
         self.wake_pollers(key);
@@ -1142,13 +1138,33 @@ impl ChasmEngine {
         }
     }
 
-    /// Arm at most one physical timer per execution at `deadline` (Requirement
-    /// 7.6). Replacing the entry is what enforces "at most one armed timer".
-    fn arm_timer(&self, key: &ExecutionKey, deadline: Option<i64>) {
+    /// Arm at most one physical timer per execution at `deadline`, or none (Requirement
+    /// 7.6). Replacing the entry is what enforces "at most one armed timer". `version` is
+    /// that of the state which has this deadline.
+    ///
+    /// A commit is announced once the store has answered, and a rebuild and a sweep go by
+    /// a root that they read before. Meanwhile another commit can be announced, whose
+    /// deadline may be an earlier one. So an older version changes nothing here. The same
+    /// version may replace itself: a sweep that finds nothing due has its deadline from the
+    /// state itself, and that one counts more than the timer tasks'.
+    pub(crate) fn arm_timer(
+        &self,
+        key: &ExecutionKey,
+        version: VersionedTransition,
+        deadline: Option<i64>,
+    ) {
         if let Ok(mut timers) = self.timers.lock() {
+            // Compared under the lock, so that nothing newer comes in between.
+            if timers
+                .get(key)
+                .is_some_and(|armed| version.staleness_check(&armed.version) == Staleness::Behind)
+            {
+                return;
+            }
             timers.insert(
                 key.clone(),
                 ArmedTimer {
+                    version,
                     deadline,
                     attempted: false,
                 },
@@ -1163,6 +1179,16 @@ impl ChasmEngine {
                 #[cfg(any(test, feature = "test-support"))]
                 || vec![execution_hint_resource(key)],
             );
+        }
+    }
+
+    /// Drop the timer of an execution that the store no longer has, whatever its version.
+    ///
+    /// A commit from before the deletion that is announced only now arms it again. That
+    /// does no harm: the sweep then finds no execution, and drops the timer once more.
+    pub(crate) fn drop_timer(&self, key: &ExecutionKey) {
+        if let Ok(mut timers) = self.timers.lock() {
+            timers.remove(key);
         }
     }
 
@@ -1594,7 +1620,7 @@ impl Engine for ChasmEngine {
                 .await
                 .map_err(|error| store_error("delete execution", &error))?;
             if deleted == NodePersistOutcome::Applied {
-                self.arm_timer(key, None);
+                self.drop_timer(key);
                 self.wake_pollers(key);
                 return Ok(());
             }
@@ -2286,7 +2312,7 @@ mod hint_tests {
         let key = ts::key(0);
         let _wake = engine.poller_notify(&key);
         in_task(TaskKey::root("commit"), async {
-            engine.arm_timer(&key, Some(1));
+            engine.arm_timer(&key, VersionedTransition::new(0, 1), Some(1));
             engine.wake_pollers(&key);
         })
         .await;

@@ -20,8 +20,8 @@ use tokeira_storage::{
 };
 
 use super::{
-    ChasmEngine, CollectingDispatchSink, CollectingVisibilitySink, CommitOutcome, DispatchSink,
-    Engine, NewExecution, StagedTask, UpdateRequest,
+    ChasmEngine, ChasmTimerSweeper, CollectingDispatchSink, CollectingVisibilitySink,
+    CommitOutcome, DispatchSink, Engine, NewExecution, StagedTask, UpdateRequest,
     test_support::{self as ts, ConflictingStore, Data, Work},
 };
 
@@ -104,19 +104,28 @@ impl DispatchSink for SettlesAtOnce {
             return Ok(());
         }
         let engine = self.engine.get().and_then(Weak::upgrade).unwrap();
-        let next = engine.read_component(&next_key()).await?;
-        let sooner = Work::<false> {
-            deadline: 20,
-            ..Default::default()
-        };
-        let request = UpdateRequest {
-            key: next_key(),
-            tasks: vec![staged(sooner)],
-            ..owing(next.execution_vt, Work::default())
-        };
-        engine.update_component(request).await?;
+        wake_next_sooner(&engine).await;
         Ok(())
     }
+}
+
+/// Give the next run a timer that is due before the one it began with, and of no use
+/// long after that.
+async fn wake_next_sooner(engine: &ChasmEngine) {
+    let next = engine.read_component(&next_key()).await.unwrap();
+    let sooner = Work::<false> {
+        token: 7,
+        deadline: 20,
+        drop_at: 30,
+        ..Default::default()
+    };
+    let request = UpdateRequest {
+        key: next_key(),
+        tasks: vec![staged(sooner)],
+        ..owing(next.execution_vt, Work::default())
+    };
+    let changed = engine.update_component(request).await.unwrap();
+    assert!(matches!(changed, CommitOutcome::Applied(_)));
 }
 
 /// A store that leaves [`persist_continuation`](ChasmNodeRepository::persist_continuation)
@@ -342,6 +351,29 @@ async fn work_of_the_first_run_can_change_the_next_one_at_once() {
     let pair = engine.update_and_start(owing, next()).await;
     assert!(matches!(pair, Ok(CommitOutcome::Applied(_))));
     assert_eq!(engine.armed_timer(&next_key()), Some(20));
+}
+
+// The store shows both runs before the pair's own call hears of its commit. So another
+// caller can change the next run first.
+#[tokio::test]
+async fn a_pair_that_hears_late_of_its_commit_keeps_the_next_runs_newer_timer() {
+    let clock = Arc::new(AtomicI64::new(0));
+    let time = clock.clone();
+    let fixture = Fixture::with_clock(move || time.load(Ordering::SeqCst)).await;
+    let engine = &fixture.engine;
+    let at = fixture.first.execution_versioned_transition;
+    let (committed, answer) = fixture.repo.held_write.hold();
+    let (pair, ()) = tokio::join!(engine.update_and_start(close(at), next()), async {
+        committed.await.unwrap();
+        wake_next_sooner(engine).await;
+        answer.send(()).unwrap();
+    });
+    assert!(matches!(pair, Ok(CommitOutcome::Applied(_))));
+
+    clock.store(20, Ordering::SeqCst);
+    let sweeper = ChasmTimerSweeper::new(engine.clone());
+    assert_eq!(sweeper.sweep_once().await, 1);
+    assert_eq!(ts::data(engine, &next_key()).await.pure, [7]);
 }
 
 #[tokio::test]

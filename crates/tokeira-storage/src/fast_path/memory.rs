@@ -17,16 +17,16 @@ use std::{
     sync::{Arc, Mutex, MutexGuard, PoisonError},
 };
 
-use anyhow::Result;
+use anyhow::{Context, Result, ensure};
 use async_trait::async_trait;
-use time::{OffsetDateTime, PrimitiveDateTime};
+use time::OffsetDateTime;
 use tokeira_types::{NamespaceId, RunKey};
 use uuid::Uuid;
 
 use super::{
-    APPEND_ROWS, ActiveCursor, Append, AppendError, Begins, FORMAT, FastPathStore, FinishedRow,
+    ActiveCursor, Append, AppendError, BEFORE_ALL, Begins, FORMAT, FastPathStore, FinishedRow,
     IdHash, LOGS, LastRunRow, LogRow, PAGE_BYTES, PartKey, Place, Row, RunPart, RunTable, Segment,
-    StoreRun, StoredRunRow, TRIM_SEGMENTS, VALUE_BYTES,
+    StoreRun, StoredRunRow, TAKE_OVER_RETRIES, check_claim,
 };
 
 #[cfg(any(test, feature = "test-support"))]
@@ -39,6 +39,18 @@ macro_rules! turn {
         $store.turn($call, faults::Step::$step).await?;
     };
 }
+
+/// Give a page, as much of it as the script of a test leaves. In a server that is all of it.
+macro_rules! end_early {
+    ($store:expr, $call:expr, $page:ident) => {{
+        #[cfg(any(test, feature = "test-support"))]
+        let $page = $store.end_early($call, $page);
+        Ok($page)
+    }};
+}
+
+/// Why a write that lost against another one isn't durable.
+const CONFLICT: &str = "another transaction wrote one of the rows first";
 
 /// The fast path's store in memory. Its clones are handles of one store.
 #[derive(Clone, Debug, Default)]
@@ -238,9 +250,43 @@ impl Rows {
         }
     }
 
-    fn owned(&self, log: u8, owner: Uuid) -> Result<LogRow, AppendError> {
-        let row = self.logs.get(&log).filter(|row| row.owner == owner);
-        row.copied().ok_or(AppendError::NotOwner)
+    /// The row that `log` gets if `owner` takes it over from `previous`. `None` if that isn't
+    /// possible.
+    fn taken_over(&self, log: u8, owner: Uuid, previous: Option<Uuid>) -> Option<LogRow> {
+        match (self.logs.get(&log), previous) {
+            (None, None) => Some(LogRow {
+                log,
+                logs: LOGS.into(),
+                format: FORMAT,
+                owner,
+                first_segment: 1,
+                running: 0,
+                running_bytes: 0,
+            }),
+            (Some(row), Some(previous)) if row.owner == previous && row.format <= FORMAT => {
+                Some(LogRow { owner, ..*row })
+            }
+            _ => None,
+        }
+    }
+
+    /// The row of `log`, if `owner` may write from the segment `first` on.
+    fn owned(&self, log: u8, owner: Uuid, first: u64) -> Result<LogRow, AppendError> {
+        let row = self.logs.get(&log).copied();
+        let row = row.filter(|row| row.owner == owner && row.first_segment <= first);
+        let row = row.ok_or(AppendError::NotOwner)?;
+        if first > self.next_segment(&row) {
+            return Err(wrong_guess(Row::Segment(log, first), "would leave a gap"));
+        }
+        Ok(row)
+    }
+
+    /// `segment`, whose number must be free.
+    fn new_segment(&self, log: u8, segment: Segment) -> Result<Write, AppendError> {
+        if self.has(Row::Segment(log, segment.number)) {
+            return Err(AppendError::Taken);
+        }
+        Ok(Write::Segment(log, segment))
     }
 
     /// The number after the newest segment.
@@ -253,16 +299,13 @@ impl Rows {
 
     /// What `append` writes, seen from here.
     ///
-    /// The segments come first, as in DSQL's statement. An append that is durable already, and
-    /// is sent again with its copies, is told that its number is taken.
+    /// The segments decide first, as on DSQL. An append that is durable already, and is sent
+    /// again with its copies, is told that its number is taken.
     fn append(&self, append: &Append<'_>) -> Result<Vec<Write>, AppendError> {
-        let log = self.owned(append.log, append.owner)?;
+        let log = self.owned(append.log, append.owner, append.first)?;
         let mut writes = Vec::new();
         for segment in append.segments {
-            if self.has(Row::Segment(append.log, segment.number)) {
-                return Err(AppendError::Taken);
-            }
-            writes.push(Write::Segment(append.log, segment.clone()));
+            writes.push(self.new_segment(append.log, segment.clone())?);
         }
         for run in append.stored {
             self.store(append.log, run, &mut writes)?;
@@ -284,22 +327,15 @@ impl Rows {
             }
         }
         if let Some(trim) = append.trim {
-            if trim.first_segment < log.first_segment {
-                return Err(wrong_guess(
-                    Row::Log(append.log),
-                    "would begin before its first segment",
-                ));
+            if trim.from != log.first_segment {
+                // The check of the append has counted the wrong segments.
+                return Err(wrong_guess(Row::Log(append.log), "begins elsewhere"));
             }
-            let trimmed = self
-                .segments
-                .range((append.log, 0)..(append.log, trim.first_segment))
-                .map(|((log, number), _)| Write::Delete(Row::Segment(*log, *number)));
-            let before = writes.len();
-            writes.extend(trimmed);
-            let trimmed = writes.len() - before;
-            if trimmed > TRIM_SEGMENTS {
-                return Err(AppendError::Refused(format!("it trims {trimmed} segments")));
-            }
+            let trimmed = (append.log, trim.from)..(append.log, trim.first_segment);
+            let trimmed = self.segments.range(trimmed);
+            writes.extend(
+                trimmed.map(|((log, number), _)| Write::Delete(Row::Segment(*log, *number))),
+            );
             writes.push(Write::Log(LogRow {
                 first_segment: trim.first_segment,
                 running: trim.running,
@@ -307,16 +343,18 @@ impl Rows {
                 ..log
             }));
         }
-        if writes.len() > APPEND_ROWS {
-            let rows = writes.len();
-            return Err(AppendError::Refused(format!(
-                "the append touches {rows} rows"
-            )));
-        }
         Ok(writes)
     }
 
     fn store(&self, log: u8, run: &StoreRun, writes: &mut Vec<Write>) -> Result<(), AppendError> {
+        if let Some(table) = run.replaces
+            && let Some(old) = self.runs.get(&(table, run.run))
+            && (old.log, old.namespace) != (log, run.namespace)
+        {
+            // An update on DSQL would leave both as they were.
+            let row = Row::Run(table, run.run);
+            return Err(wrong_guess(row, "belongs to another log or namespace"));
+        }
         let place = match run.place {
             Place::Active { due_at } => Place::Active {
                 due_at: whole_microseconds(due_at),
@@ -433,10 +471,7 @@ impl Rows {
     ) -> impl Iterator<Item = (OffsetDateTime, RunKey)> {
         let start = match after {
             Some(after) => Bound::Excluded((table, log, after.due_at, after.run)),
-            None => {
-                let first = PrimitiveDateTime::MIN.assume_utc();
-                Bound::Included((table, log, first, RunKey(Uuid::nil())))
-            }
+            None => Bound::Excluded((table, log, BEFORE_ALL, RunKey(Uuid::nil()))),
         };
         self.by_time
             .range((start, Bound::Unbounded))
@@ -445,13 +480,13 @@ impl Rows {
     }
 }
 
-/// At most `limit` rows and about [`PAGE_BYTES`], and at least one row if there is any.
-fn page<R>(rows: impl Iterator<Item = R>, limit: usize, bytes: impl Fn(&R) -> usize) -> Vec<R> {
+/// The first of `rows` that take at most `most` bytes, and at least one row if there is any.
+fn page<R>(rows: impl Iterator<Item = R>, most: usize, bytes: impl Fn(&R) -> usize) -> Vec<R> {
     let mut page = Vec::new();
-    let mut taken = 0;
-    for row in rows.take(limit) {
-        taken += bytes(&row);
-        if taken > PAGE_BYTES && !page.is_empty() {
+    let mut taken = 0_usize;
+    for row in rows {
+        taken = taken.saturating_add(bytes(&row));
+        if taken > most && !page.is_empty() {
             break;
         }
         page.push(row);
@@ -485,10 +520,24 @@ impl InMemoryFastPathStore {
         Err(fault)
     }
 
+    #[cfg(any(test, feature = "test-support"))]
+    fn end_early<R>(&self, call: faults::Call<'_>, mut page: Vec<R>) -> Vec<R> {
+        if let Some(faults) = &self.faults {
+            page.truncate(faults.page(call, page.len()).max(1));
+        }
+        page
+    }
+
     /// Every row as it is now.
     #[cfg(test)]
     pub(super) fn rows(&self) -> Rows {
         lock(&self.tables).rows.clone()
+    }
+
+    /// Give a log the row that it has only after years, or under a later release.
+    #[cfg(test)]
+    pub(super) fn set_log(&self, row: LogRow) {
+        lock(&self.tables).rows.logs.insert(row.log, row);
     }
 
     fn read<T>(&self, read: impl FnOnce(&Rows) -> T) -> T {
@@ -530,81 +579,95 @@ impl FastPathStore for InMemoryFastPathStore {
         Ok(logs)
     }
 
-    async fn take_over(&self, log: u8, owner: Uuid) -> Result<LogRow> {
-        turn!(self, faults::Call::TakeOver { log, owner }, Sent);
-        loop {
-            let (row, transaction) = self.begin(|rows| {
-                let new = LogRow {
-                    log,
-                    logs: LOGS.into(),
-                    format: FORMAT,
-                    owner,
-                    first_segment: 1,
-                    running: 0,
-                    running_bytes: 0,
-                };
-                let row = rows
-                    .logs
-                    .get(&log)
-                    .map_or(new, |row| LogRow { owner, ..*row });
-                Ok((row, vec![Write::Log(row)]))
-            })?;
-            turn!(self, faults::Call::TakeOver { log, owner }, Read);
-            if transaction.commit() {
-                turn!(self, faults::Call::TakeOver { log, owner }, Written);
-                return Ok(row);
-            }
+    async fn take_over(
+        &self,
+        log: u8,
+        owner: Uuid,
+        previous: Option<Uuid>,
+    ) -> Result<(LogRow, u64)> {
+        macro_rules! at {
+            ($step:ident) => {
+                turn!(
+                    self,
+                    faults::Call::TakeOver {
+                        log,
+                        owner,
+                        previous
+                    },
+                    $step
+                );
+            };
         }
+
+        at!(Sent);
+        for tries_left in (0..=TAKE_OVER_RETRIES).rev() {
+            let (writes, transaction) = self.begin(|rows| {
+                let row = rows.taken_over(log, owner, previous);
+                Ok((row.is_some(), row.map(Write::Log).into_iter().collect()))
+            })?;
+            at!(Read);
+            if transaction.commit() {
+                if writes {
+                    at!(Written);
+                }
+                break;
+            }
+            ensure!(tries_left > 0, "{CONFLICT}");
+        }
+        // A statement of its own on DSQL too, so it sees what others have done since.
+        self.read(|rows| {
+            let row = rows.logs.get(&log).copied();
+            let row = row.with_context(|| format!("log {log} of the fast path has no row"))?;
+            Ok((row, rows.next_segment(&row)))
+        })
     }
 
-    async fn claim(&self, log: u8, owner: Uuid, claim: &[u8]) -> Result<u64, AppendError> {
-        if claim.len() > VALUE_BYTES {
-            let bytes = claim.len();
-            return Err(AppendError::Refused(format!("a claim has {bytes} bytes")));
-        }
-        turn!(self, faults::Call::Claim { log, owner }, Sent);
-        loop {
-            let (number, transaction) = self.begin(|rows| {
-                let row = rows.owned(log, owner)?;
-                let number = rows.next_segment(&row);
+    async fn claim(
+        &self,
+        log: u8,
+        owner: Uuid,
+        number: u64,
+        claim: &[u8],
+    ) -> Result<(), AppendError> {
+        check_claim(number, claim)?;
+        turn!(self, faults::Call::Claim { log, owner, number }, Sent);
+        for _ in 0..=TAKE_OVER_RETRIES {
+            let ((), transaction) = self.begin(|rows| {
+                let row = rows.owned(log, owner, number)?;
                 let segment = Segment {
                     number,
                     begins: Begins::Claim,
                     body: claim.to_vec(),
                 };
-                let mut writes = vec![Write::Segment(log, segment)];
+                let mut writes = vec![rows.new_segment(log, segment)?];
                 if row.format < FORMAT {
                     writes.push(Write::Log(LogRow {
                         format: FORMAT,
                         ..row
                     }));
                 }
-                Ok((number, writes))
+                Ok(((), writes))
             })?;
-            turn!(self, faults::Call::Claim { log, owner }, Read);
+            turn!(self, faults::Call::Claim { log, owner, number }, Read);
             if transaction.commit() {
-                turn!(self, faults::Call::Claim { log, owner }, Written);
-                return Ok(number);
+                turn!(self, faults::Call::Claim { log, owner, number }, Written);
+                return Ok(());
             }
         }
+        Err(AppendError::Unknown(CONFLICT.into()))
     }
 
     async fn segments(&self, log: u8, from: u64, bytes: usize) -> Result<Vec<Segment>> {
         turn!(self, faults::Call::Segments { log, from }, Sent);
         let segments = self.read(|rows| {
-            let mut segments = Vec::new();
-            let mut taken = 0;
-            for segment in rows.segments.range((log, from)..=(log, u64::MAX)) {
-                taken += segment.1.body.len();
-                if taken > bytes && !segments.is_empty() {
-                    break;
-                }
-                segments.push(segment.1.clone());
-            }
-            segments
+            let segments = rows.segments.range((log, from)..=(log, u64::MAX));
+            page(segments, bytes, |(_, segment)| segment.body.len())
+                .into_iter()
+                .map(|(_, segment)| segment.clone())
+                .collect()
         });
         turn!(self, faults::Call::Segments { log, from }, Read);
-        Ok(segments)
+        end_early!(self, faults::Call::Segments { log, from }, segments)
     }
 
     async fn append(&self, append: Append<'_>) -> Result<(), AppendError> {
@@ -615,8 +678,7 @@ impl FastPathStore for InMemoryFastPathStore {
         if !transaction.commit() {
             // DSQL gives a conflict here, which is no more than that: the caller can't tell
             // from it whether it was replaced.
-            let why = "another transaction wrote one of the rows first";
-            return Err(AppendError::Unknown(why.into()));
+            return Err(AppendError::Unknown(CONFLICT.into()));
         }
         turn!(self, faults::Call::Append(append), Written);
         Ok(())
@@ -654,13 +716,13 @@ impl FastPathStore for InMemoryFastPathStore {
             let runs = rows
                 .in_time(RunTable::Active, log, after)
                 .filter_map(|(_, run)| rows.stored(RunTable::Active, run));
-            page(runs, limit, |run| {
+            page(runs.take(limit), PAGE_BYTES, |run| {
                 let parts = run.parts.iter().map(|part| part.body.len());
                 run.body.len() + parts.sum::<usize>()
             })
         });
         turn!(self, faults::Call::ActiveRuns { log }, Read);
-        Ok(runs)
+        end_early!(self, faults::Call::ActiveRuns { log }, runs)
     }
 
     async fn runs_to_delete(
@@ -675,10 +737,10 @@ impl FastPathStore for InMemoryFastPathStore {
                 .in_time(RunTable::Finished, log, None)
                 .take_while(|(delete_at, _)| *delete_at <= until)
                 .filter_map(|(_, run)| rows.to_delete(RunTable::Finished, run));
-            page(runs, limit, |run| run.body.len())
+            page(runs.take(limit), PAGE_BYTES, |run| run.body.len())
         });
         turn!(self, faults::Call::RunsToDelete { log }, Read);
-        Ok(runs)
+        end_early!(self, faults::Call::RunsToDelete { log }, runs)
     }
 
     async fn runs_of(&self, namespace: NamespaceId, limit: usize) -> Result<Vec<FinishedRow>> {
@@ -692,10 +754,10 @@ impl FastPathStore for InMemoryFastPathStore {
             let runs = of_table(RunTable::Finished)
                 .chain(of_table(RunTable::Active))
                 .filter_map(|(_, table, run)| rows.to_delete(*table, *run));
-            page(runs, limit, |run| run.body.len())
+            page(runs.take(limit), PAGE_BYTES, |run| run.body.len())
         });
         turn!(self, faults::Call::RunsOf(namespace), Read);
-        Ok(runs)
+        end_early!(self, faults::Call::RunsOf(namespace), runs)
     }
 
     async fn next_deletion(&self) -> Result<Option<OffsetDateTime>> {

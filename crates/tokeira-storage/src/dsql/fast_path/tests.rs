@@ -85,6 +85,7 @@ impl Everything {
             parts: &self.parts,
             deleted: &self.deleted,
             trim: Some(Trim {
+                from: 1,
                 first_segment: 4,
                 running: 2,
                 running_bytes: 3,
@@ -113,10 +114,11 @@ fn an_append_of_one_segment_is_what_was_measured() {
     let words = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
     assert_eq!(
         words(&text(&append)),
-        "WITH own AS (SELECT 1 FROM fast_path_log WHERE log = $1 AND owner = $2) \
+        "WITH own AS (SELECT 1 FROM fast_path_log \
+         WHERE log = $1 AND owner = $2 AND first_segment <= $3) \
          INSERT INTO fast_path_segment (log, segment, begins, body) \
          SELECT $1, s.segment, s.begins, s.body \
-         FROM (VALUES ($3::bigint, $4::smallint, $5::bytea)) AS s(segment, begins, body) \
+         FROM (VALUES ($4::bigint, $5::smallint, $6::bytea)) AS s(segment, begins, body) \
          WHERE EXISTS (SELECT 1 FROM own)"
     );
 }
@@ -128,8 +130,10 @@ fn each_part_of_an_append_has_the_form_that_dsql_is_fast_with() {
     let text = text(&all.append());
     assert!(!text.contains("RETURNING") && !text.contains("ON CONFLICT"));
 
+    // A part that doesn't look at the log's beginning would let a late attempt through.
+    let condition = " WHERE log = $1 AND owner = $2 AND first_segment <= $3)";
     let (own, parts) = text.split_once(",\n").unwrap();
-    assert!(own.ends_with("WHERE log = $1 AND owner = $2)"), "{own}");
+    assert!(own.ends_with(condition), "{own}");
     let (parts, segments) = parts.rsplit_once('\n').unwrap();
     assert!(segments.starts_with("INSERT INTO fast_path_segment "));
     assert!(segments.ends_with(" WHERE EXISTS (SELECT 1 FROM own)"));
@@ -140,11 +144,10 @@ fn each_part_of_an_append_has_the_form_that_dsql_is_fast_with() {
         names.push(name);
         let kind = statement.split(' ').next().unwrap();
         match (name, kind) {
-            ("begun", "UPDATE") => {
-                assert!(statement.ends_with(" WHERE log = $1 AND owner = $2)"));
-            }
+            ("begun", "UPDATE") => assert!(statement.ends_with(condition), "{part}"),
             ("trimmed", "DELETE") => {
-                assert!(statement.contains(" WHERE log = $1 AND segment < (SELECT $"));
+                assert!(statement.contains(" WHERE log = $1 AND segment >= $"));
+                assert!(statement.contains(" AND segment < (SELECT $"), "{part}");
                 assert!(statement.ends_with("::bigint FROM own))"), "{part}");
             }
             (_, "INSERT") => {
@@ -238,25 +241,14 @@ fn the_largest_append_binds_no_more_than_a_statement_may() {
 }
 
 #[test]
-fn a_number_that_a_column_cannot_hold_is_refused() {
-    let all = Everything::new();
-    let segments = [Segment {
-        number: u64::MAX,
-        ..all.segments[0].clone()
-    }];
-    let append = Append {
-        first: u64::MAX,
-        segments: &segments,
-        ..all.append()
-    };
-    assert!(append::statement(&append).is_err());
-    let mut stored = all.stored[..1].to_vec();
-    stored[0].parts = u16::MAX;
-    let append = Append {
-        stored: &stored,
-        ..all.append()
-    };
-    assert!(append::statement(&append).is_err());
+fn a_read_of_the_log_ends_with_the_largest_number() {
+    assert_eq!(last_asked(5, 1), 5);
+    assert_eq!(last_asked(5, 8), 12);
+    // The caller asks for nothing after this one.
+    assert_eq!(last_asked(i64::MAX - 1, 8), i64::MAX);
+    assert_eq!(last_asked(i64::MAX, 1), i64::MAX);
+    assert_eq!(at_most(9), 9);
+    assert_eq!(at_most(usize::MAX), i64::MAX);
 }
 
 /// What DSQL answers with.
@@ -326,6 +318,7 @@ fn an_error_says_only_what_is_certain() {
         ("23505", Some("fast_path_finished_run_pkey"), "row exists"),
         ("23505", Some("fast_path_run_part_pkey"), "row exists"),
         ("23505", Some("fast_path_last_run_pkey"), "row exists"),
+        ("23505", None, "row exists"),
         // More than DSQL's limits, and data that no column can hold.
         ("54000", None, "refused"),
         ("54001", None, "refused"),
@@ -345,6 +338,16 @@ fn an_error_says_only_what_is_certain() {
     let too_large = sqlx::Error::Encode("too large".into());
     assert_eq!(kind(&too_large.into()), "refused");
     assert_eq!(kind(&anyhow::anyhow!("no connection")), "unknown");
+}
+
+// An append that is sent again meets its own rows as well as its own segment, and DSQL may name
+// either. If the caller took the first for the reason, it would send the rest once more.
+#[test]
+fn a_row_that_exists_is_the_reason_only_if_the_segment_is_not_there() {
+    assert_eq!(which_exists(Ok(true)), AppendError::Taken);
+    assert_eq!(which_exists(Ok(false)), AppendError::RowExists);
+    let error = which_exists(Err(anyhow::anyhow!("no connection")));
+    assert_eq!(error, AppendError::Unknown("no connection".into()));
 }
 
 #[test]

@@ -1465,17 +1465,25 @@ one store. It takes the four logs over, writes and reads segments of up to 983,0
 and stores, moves and deletes runs, one of them in 13 parts. An append whose segment number
 is taken, or that takes a row for new which is there, must fail and leave nothing. After
 the other node has taken a log over, no append and no claim of the first may change a row.
+Neither may an append, a takeover or a claim that arrives after it has been repeated.
 
 `dsql_fast_path_costs` puts 2,000 active and 2,000 finished runs of 2 KiB into the store
 and runs each statement under `EXPLAIN (ANALYZE, VERBOSE)`, before and after `ANALYZE`, in
 a transaction that it rolls back. No step of a plan may run more than twice, because a step
 that runs once for each row makes a statement several times slower. None may read more than
-three times the rows that the statement needs. Then it times five appends of each of three
-sizes with their commits, the largest with 55 runs that move from one table to the other.
-Last it adds up what a workflow with one activity costs at a low rate, and fails if that is
-over 0.8 DPU. Its visibility record is counted with the 0.12 DPU that were measured before,
-because that store isn't in this crate. Set `TOKEIRA_LOOK_PLAN_OUTPUT` to a file to keep
-the plans, the cost of each statement, the times and the sum.
+three times the rows that the statement needs, or 300 if it needs fewer than 100: DSQL's
+lowest step, the B-tree scan, reads an index in pages of 100 entries. So a look for one row
+that reads 300 passes here, and shows only in its cost.
+
+From the costs the test adds up what a workflow with one activity takes at a low rate, with
+its deletion. It does so twice for each of the two measurements: for a deletion pass that
+finds 55 runs, and for one that finds only this run and has nothing else to write. It fails
+if a sum is over 0.8 DPU. The visibility record is counted with the 0.12 DPU that were
+measured before, because that store isn't in this crate. Its removal isn't counted, because
+nobody has measured it. Last, the test times five appends of each of three sizes with their
+commits, the largest with 55 runs that move from one table to the other. Set
+`TOKEIRA_LOOK_PLAN_OUTPUT` to a file to keep the plans, both costs of each statement, the
+sums and the times.
 
 ```bash
 cargo nextest run -p tokeira-storage --features dsql-integration --locked --profile dsql-live --run-ignored all --no-tests fail -E 'test(dsql_fast_path_)'
@@ -1483,8 +1491,8 @@ cargo nextest run -p tokeira-storage --features dsql-integration --locked --prof
 
 Select an ephemeral cluster with `TOKEIRA_DSQL_TEST_DATABASE_URL`, and one that no server
 uses. The entries apply the embedded migrations before testing, including V156 to V165 (the
-fast path's tables). Beside those, one run of both should take about 1,300 DPU and send 16
-MiB in some 700 statements. That is an estimate from the prices of single statements.
+fast path's tables). Beside those, one run of both should take about 1,300 DPU and send 15
+MiB in some 900 statements. That is an estimate from the prices of single statements.
 Missing configuration fails an explicitly selected run.
 
 ## Schedules

@@ -15,18 +15,28 @@
 //!
 //! # Only the owner writes
 //!
-//! Every write is part of an [`Append`], and an append checks two things in the statement that
-//! writes. The log's row has to name the server, which stops one that was replaced before the
-//! statement began, however long ago. And the number of the segment has to be free, which stops
-//! one that was replaced while the statement ran: a new owner writes its claim at the very
-//! number that the owner before would use next, and DSQL refuses the later of two transactions
-//! that write one key. Neither is enough alone. Trimming frees the numbers of old segments, so
-//! a server that slept for an hour would find its number free.
+//! Every write is part of an [`Append`], and an append checks three things in the statement that
+//! writes:
 //!
-//! That is why taking over has two steps, [`FastPathStore::take_over`] and
-//! [`FastPathStore::claim`], and why the second comes only after the first is durable. From the
-//! first on, the owner before can begin no append. At most the one that was under way can still
-//! take the claim's number, and then the claim goes after it.
+//! - **The log's row names the server.** This stops one that was replaced before the statement
+//!   began, however long ago.
+//! - **The number of the segment is free.** This stops one that was replaced while the statement
+//!   ran: a new owner writes its claim at the very number that the owner before would use next,
+//!   and DSQL refuses the later of two transactions that write one key.
+//! - **The log doesn't begin after that number.** This stops an attempt of the owner itself that
+//!   nobody waits for any more. DSQL can run it long after the caller has given it up, with a
+//!   snapshot of that later moment. By then the same append may have been sent again, and its
+//!   runs deleted.
+//!
+//! None is enough without the others. Trimming frees the numbers of old segments, so a server
+//! that slept for an hour would find its number free, and so would the late attempt.
+//!
+//! Taking over has two steps, [`FastPathStore::take_over`] and [`FastPathStore::claim`], and the
+//! second comes only after the first is durable. From the first on, the owner before can begin
+//! no append. At most the one that was under way can still take the claim's number, and then the
+//! claim goes after it. Both steps can arrive late as well. So the first says whom it replaces,
+//! and changes nothing once the log names somebody else. And the second says its number, under
+//! the same three conditions as an append.
 //!
 //! # Two stores
 //!
@@ -34,12 +44,15 @@
 //! server whose whole store is in memory and for tests. The second one is the stricter. DSQL
 //! says nothing when an update or a deletion finds no row, so a wrong guess of the caller would
 //! pass there without a trace. In memory it fails.
+//!
+//! Neither has a deadline of its own. A caller that gives up on a write learns nothing about it,
+//! and goes on as after [`AppendError::Unknown`].
 
 use std::{collections::HashSet, fmt::Debug};
 
 use anyhow::Result;
 use async_trait::async_trait;
-use time::OffsetDateTime;
+use time::{OffsetDateTime, macros::datetime};
 use tokeira_types::{NamespaceId, RunKey};
 use uuid::Uuid;
 
@@ -81,10 +94,24 @@ pub const TRIM_SEGMENTS: usize = 1_000;
 /// About how many bytes of stored runs one page has. A page has at least one run.
 pub const PAGE_BYTES: usize = 8 * 1024 * 1024;
 
+/// How often each step of taking a log over is tried again when another transaction was in its
+/// way.
+///
+/// The first step meets the appends of an owner that is busy, because one that trims writes the
+/// log's row too. Such an append takes several times as long as the step, so a few attempts are
+/// nearly always enough. The second step meets at most the one append that was under way.
+pub(crate) const TAKE_OVER_RETRIES: u32 = 20;
+
+/// Before the time of every stored run.
+pub(crate) const BEFORE_ALL: OffsetDateTime = datetime!(0001-01-01 00:00 UTC);
+
 /// The logs, the stored runs and the last run of each workflow ID.
 ///
-/// Reads tell the truth of the moment, and say nothing about whether the caller owns a log. A
-/// caller that must know has just written.
+/// A read says nothing about whether the caller owns a log. A caller that must know has just
+/// written.
+///
+/// Some reads give a page at a time. A page can end anywhere after its first row, however much
+/// room is left in it. Only an empty one says that nothing is left. A limit is at least 1.
 #[async_trait]
 pub trait FastPathStore: Send + Sync + Debug {
     /// The rows of all logs. Empty for a store that has none yet.
@@ -93,21 +120,51 @@ pub trait FastPathStore: Send + Sync + Debug {
     /// takes anything over.
     async fn logs(&self) -> Result<Vec<LogRow>>;
 
-    /// Make `owner` the owner of `log`, and give the row as it is then. The previous owner can
-    /// begin no append after this. A log that the store doesn't have is created.
-    async fn take_over(&self, log: u8, owner: Uuid) -> Result<LogRow>;
-
-    /// Write the claim segment after the newest one, if the log still names `owner`, and give
-    /// its number. The owner's next append begins with the number after it.
+    /// Make `owner` the owner of `log` in place of `previous`. `None` stands for a log that the
+    /// store doesn't have yet, which is then created.
     ///
-    /// After [`AppendError::Unknown`] a further claim is safe. At worst the log has two.
-    async fn claim(&self, log: u8, owner: Uuid, claim: &[u8]) -> Result<u64, AppendError>;
+    /// Nothing changes if the log names somebody else by now, or if its [`LogRow::format`] is
+    /// newer than [`FORMAT`]. So a call that arrives late can't take the log from a server that
+    /// came after. If the log names `owner` already, the call has done its work before, and can
+    /// be repeated.
+    ///
+    /// Gives the row as it is afterwards, whose [`LogRow::owner`] says who has the log, and the
+    /// number after the newest segment. If that is `owner`, the previous one can begin no append
+    /// any more.
+    ///
+    /// `previous` comes from [`Self::logs`], and only a server that still holds the claim of the
+    /// node after that read may use it. One that slept before the read could find a server there
+    /// that came after it.
+    async fn take_over(
+        &self,
+        log: u8,
+        owner: Uuid,
+        previous: Option<Uuid>,
+    ) -> Result<(LogRow, u64)>;
 
-    /// The next segments from `from` on, as many as fit into `bytes`, at least one. None if the
-    /// log ends before `from`.
+    /// Write the claim segment at `number`, under the conditions of an append, and raise the
+    /// log's format to [`FORMAT`]. The owner's next append begins with the number after it.
+    ///
+    /// The number comes from [`Self::take_over`]. After [`AppendError::Taken`], as after
+    /// [`AppendError::Unknown`], the caller reads the log from there. If its own claim is there,
+    /// it is done. Otherwise it tries the number after the last one. So an attempt that arrives
+    /// late meets its own number, and the log never has two claims of one server.
+    async fn claim(
+        &self,
+        log: u8,
+        owner: Uuid,
+        number: u64,
+        claim: &[u8],
+    ) -> Result<(), AppendError>;
+
+    /// A page of the segments from `from` on, of about `bytes`. Empty if the log ends before
+    /// `from`.
     ///
     /// The numbers of a log have no gap. The caller checks that, because only it knows with
     /// which number the page has to begin.
+    ///
+    /// A page can come from more than one look at the store. So this is for the owner of the
+    /// log, at a time when it doesn't trim.
     async fn segments(&self, log: u8, from: u64, bytes: usize) -> Result<Vec<Segment>>;
 
     /// Make everything in `append` durable, or none of it.
@@ -115,17 +172,22 @@ pub trait FastPathStore: Send + Sync + Debug {
     /// An append that is durable already and is sent again fails as [`AppendError::Taken`]. So
     /// after that error, as after [`AppendError::Unknown`], the caller reads the log to learn
     /// whose bytes are there.
+    ///
+    /// A caller can give up on this call and send the same append again. If the first one
+    /// arrives later, it finds its number taken or trimmed, and changes nothing.
     async fn append(&self, append: Append<'_>) -> Result<(), AppendError>;
 
     /// What the last run of each workflow ID was, in the order asked.
+    ///
+    /// Each ID is answered by itself. If one append changes two of them, the answer can have one
+    /// from before it and one from after it.
     async fn last_runs(&self, ids: &[IdHash]) -> Result<Vec<Option<LastRunRow>>>;
 
     /// One stored run, active or finished, with its parts.
     async fn run(&self, run: RunKey) -> Result<Option<StoredRunRow>>;
 
-    /// The next active runs of `log` after `after`, by when they need something, with their
-    /// parts. A page has at most `limit` runs and about [`PAGE_BYTES`], so it can end early:
-    /// only an empty one says that there are no more.
+    /// A page of the active runs of `log` after `after`, by when they need something, with their
+    /// parts. It has at most `limit` runs and about [`PAGE_BYTES`].
     async fn active_runs(
         &self,
         log: u8,
@@ -133,8 +195,8 @@ pub trait FastPathStore: Send + Sync + Debug {
         limit: usize,
     ) -> Result<Vec<StoredRunRow>>;
 
-    /// Finished runs of `log` whose retention has ended by `until`, the earliest first. A page
-    /// can end early, as with [`Self::active_runs`].
+    /// A page of the finished runs of `log` whose retention has ended by `until`, the earliest
+    /// first. The next page is the same call, once these are deleted.
     async fn runs_to_delete(
         &self,
         log: u8,
@@ -142,11 +204,14 @@ pub trait FastPathStore: Send + Sync + Debug {
         limit: usize,
     ) -> Result<Vec<FinishedRow>>;
 
-    /// Stored runs of `namespace`, active and finished, for its deletion. A page can end early,
-    /// as with [`Self::active_runs`].
+    /// A page of the stored runs of `namespace`, active and finished, for its deletion. The next
+    /// page is the same call, once these are deleted.
     async fn runs_of(&self, namespace: NamespaceId, limit: usize) -> Result<Vec<FinishedRow>>;
 
-    /// When the retention of the next finished run ends, over all logs.
+    /// About when the retention of the next finished run ends, over all logs.
+    ///
+    /// This is a hint for the server that owns the logs. Each log is looked at by itself, so a
+    /// run that is stored or deleted meanwhile may count or not.
     async fn next_deletion(&self) -> Result<Option<OffsetDateTime>>;
 }
 
@@ -215,18 +280,22 @@ pub struct Append<'a> {
     /// Copies of runs.
     pub stored: &'a [StoreRun],
     /// Parts of runs that are too large for one row. They needn't be of a run in `stored`: the
-    /// row that makes them count can come with a later append.
+    /// row that makes them count can come with a later append. That one deletes the versions
+    /// which these replace, so a part never has more than two.
     pub parts: &'a [RunPart],
     /// Runs, or parts of runs, that go.
     pub deleted: &'a [DeleteRun],
-    /// Delete the segments below this number, at most [`TRIM_SEGMENTS`], and record what the log
-    /// now starts with.
+    /// Delete the oldest segments, at most [`TRIM_SEGMENTS`], and record what the log now starts
+    /// with.
     pub trim: Option<Trim>,
 }
 
 /// Where a log begins from now on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Trim {
+    /// Where the log began until now, its [`LogRow::first_segment`]. The segments from here up to
+    /// the new one are deleted, and each counts as a row of the append.
+    pub from: u64,
     /// The new [`LogRow::first_segment`], at most the append's own first number.
     pub first_segment: u64,
     /// The new [`LogRow::running`].
@@ -371,9 +440,9 @@ pub struct StoredRunRow {
     pub version: u64,
     /// The table that has it.
     pub place: Place,
-    /// Its parts by number and then by version, of the numbers below [`StoreRun::parts`]. A
-    /// number can have more versions than the one that the body names: of an earlier copy, not
-    /// deleted yet, and of a later one that isn't complete.
+    /// Its parts by number and then by version, of the numbers below [`StoreRun::parts`]. Beside
+    /// the version that the body names, a number can have one of a later copy that isn't
+    /// complete.
     pub parts: Vec<RunPart>,
     /// [`StoreRun::body`].
     pub body: Vec<u8>,
@@ -426,6 +495,10 @@ pub struct FinishedRow {
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum AppendError {
     /// The log names another owner.
+    ///
+    /// It may also have moved past this attempt, and begin after its number. Only an attempt
+    /// that nobody waits for can meet that, because the owner trims no further than it has
+    /// written.
     #[error("another server owns the log")]
     NotOwner,
     /// The segment number is written already, perhaps by an earlier attempt of this server.
@@ -442,32 +515,73 @@ pub enum AppendError {
     Unknown(String),
 }
 
+/// `value` as a column for large numbers holds it, if it does.
+pub(crate) fn large(value: u64, what: &str) -> Result<i64, AppendError> {
+    i64::try_from(value).map_err(|_| AppendError::Refused(format!("{what} is {value}")))
+}
+
+/// `value` as a column for small numbers holds it, if it does.
+pub(crate) fn small(value: u16, what: &str) -> Result<i16, AppendError> {
+    i16::try_from(value).map_err(|_| AppendError::Refused(format!("{what} is {value}")))
+}
+
+/// Refuse a claim that DSQL would refuse each time, and give its number as DSQL holds it.
+pub(crate) fn check_claim(number: u64, claim: &[u8]) -> Result<i64, AppendError> {
+    let bytes = claim.len();
+    if bytes > VALUE_BYTES {
+        return Err(AppendError::Refused(format!("a claim has {bytes} bytes")));
+    }
+    large(number, SEGMENT_NUMBER)
+}
+
+/// What an error calls the numbers that DSQL has less room for than this code.
+pub(crate) const SEGMENT_NUMBER: &str = "the number of a segment";
+pub(crate) const VERSION: &str = "the version of a stored run";
+pub(crate) const PARTS: &str = "the number of a run's parts";
+pub(crate) const PART: &str = "the number of a part";
+pub(crate) const RUNNING: &str = "the number of running workflows";
+pub(crate) const RUNNING_BYTES: &str = "the size of the running workflows";
+
 impl Append<'_> {
     /// Refuse what DSQL would refuse each time, and what it would do wrong without a word.
     ///
     /// Both stores call this first, so the one in memory takes nothing that the other wouldn't.
-    /// How many segments a trim deletes isn't known here. Those rows count as well, and the
-    /// caller, which knows the log, leaves room for them.
     pub(crate) fn check(&self) -> Result<(), AppendError> {
         let refuse = |why: String| Err(AppendError::Refused(why));
         if self.segments.is_empty() {
             return refuse("an append has at least one segment".into());
         }
-        for (number, segment) in (self.first..).zip(self.segments) {
-            if segment.number != number {
+        let mut next = Some(self.first);
+        for segment in self.segments {
+            let number = segment.number;
+            if next != Some(number) {
                 return refuse(format!(
-                    "segment {} stands where {number} has to be",
-                    segment.number
+                    "segment {number} stands in an append from {} on, and leaves a gap",
+                    self.first
                 ));
             }
+            next = number.checked_add(1);
         }
-        if let Some(trim) = self.trim
-            && trim.first_segment > self.first
-        {
-            return refuse(format!(
-                "a log that begins at {} would not hold its new segment {}",
-                trim.first_segment, self.first
-            ));
+        self.numbers()?;
+
+        let mut trimmed = 0;
+        if let Some(trim) = self.trim {
+            if trim.first_segment > self.first {
+                return refuse(format!(
+                    "a log that begins at {} would not hold its new segment {}",
+                    trim.first_segment, self.first
+                ));
+            }
+            let Some(segments) = trim.first_segment.checked_sub(trim.from) else {
+                return refuse(format!(
+                    "a log that begins at {} can't begin at {} again",
+                    trim.from, trim.first_segment
+                ));
+            };
+            trimmed = usize::try_from(segments).unwrap_or(usize::MAX);
+            if trimmed > TRIM_SEGMENTS {
+                return refuse(format!("the append trims {trimmed} segments"));
+            }
         }
 
         let mut bytes = 0;
@@ -487,9 +601,40 @@ impl Append<'_> {
                 return refuse(format!("the append names {row:?} twice"));
             }
         }
-        let rows = rows.len() + self.segments.len() + usize::from(self.trim.is_some());
+        // A trim writes the log's row as well.
+        let rows = rows.len() + self.segments.len() + trimmed + usize::from(self.trim.is_some());
         if rows > APPEND_ROWS {
             return refuse(format!("the append touches {rows} rows"));
+        }
+        Ok(())
+    }
+
+    /// Refuse a number or a time that its column can't hold.
+    fn numbers(&self) -> Result<(), AppendError> {
+        for segment in self.segments {
+            large(segment.number, SEGMENT_NUMBER)?;
+        }
+        if let Some(trim) = self.trim {
+            large(trim.running, RUNNING)?;
+            large(trim.running_bytes, RUNNING_BYTES)?;
+        }
+        for run in self.stored {
+            large(run.version, VERSION)?;
+            small(run.parts, PARTS)?;
+            let at = run.place.at();
+            if at <= BEFORE_ALL {
+                return Err(AppendError::Refused(format!(
+                    "a stored run has the time {at}"
+                )));
+            }
+        }
+        for part in self.parts {
+            large(part.version, VERSION)?;
+            small(part.part, PART)?;
+        }
+        for key in self.deleted.iter().flat_map(|gone| &gone.parts) {
+            large(key.version, VERSION)?;
+            small(key.part, PART)?;
         }
         Ok(())
     }

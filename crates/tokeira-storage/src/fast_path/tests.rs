@@ -99,11 +99,38 @@ struct Writer<'a> {
     store: &'a dyn FastPathStore,
     log: u8,
     owner: Uuid,
+    begins: u64,
     next: u64,
 }
 
+/// The row of `log`, if it has one.
+async fn log_row(store: &dyn FastPathStore, log: u8) -> Result<Option<LogRow>> {
+    let logs = store.logs().await?;
+    Ok(logs.into_iter().find(|row| row.log == log))
+}
+
+/// The segments of `log` from `from` on, in pages of about `bytes`.
+async fn read_log(
+    store: &dyn FastPathStore,
+    log: u8,
+    mut from: u64,
+    bytes: usize,
+) -> Result<Vec<Segment>> {
+    let mut read = Vec::new();
+    loop {
+        let page = store.segments(log, from, bytes).await?;
+        let Some(last) = page.last() else {
+            return Ok(read);
+        };
+        from = last.number + 1;
+        let taken: usize = page.iter().map(|segment| segment.body.len()).sum();
+        assert!(taken <= bytes || page.len() == 1, "{taken} of {bytes}");
+        read.extend(page);
+    }
+}
+
 /// What an append has besides its segment.
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 struct Rows<'a> {
     stored: &'a [StoreRun],
     parts: &'a [RunPart],
@@ -114,17 +141,28 @@ struct Rows<'a> {
 impl<'a> Writer<'a> {
     async fn start(store: &'a dyn FastPathStore, log: u8) -> Result<Self> {
         let owner = Uuid::new_v4();
-        let row = store.take_over(log, owner).await?;
+        let previous = log_row(store, log).await?.map(|row| row.owner);
+        let (row, claim) = store.take_over(log, owner, previous).await?;
         assert_eq!((row.log, row.owner), (log, owner));
         assert_eq!((row.logs, row.format), (LOGS.into(), FORMAT));
-        assert!(store.logs().await?.contains(&row));
-        let claim = store.claim(log, owner, b"claim").await?;
-        assert!(claim >= row.first_segment);
+        assert_eq!(log_row(store, log).await?, Some(row));
+        store.claim(log, owner, claim, b"claim").await?;
         Ok(Self {
             store,
             log,
             owner,
+            begins: row.first_segment,
             next: claim + 1,
+        })
+    }
+
+    /// Let the log begin at `first_segment`.
+    fn trim(&self, first_segment: u64) -> Option<Trim> {
+        Some(Trim {
+            from: self.begins,
+            first_segment,
+            running: 7,
+            running_bytes: 7_000,
         })
     }
 
@@ -144,14 +182,15 @@ impl<'a> Writer<'a> {
 
     /// Append one segment and `rows`.
     async fn write(&mut self, rows: Rows<'_>) -> Result<(), AppendError> {
+        let trim = rows.trim;
         self.send(&[frame(self.next, b"changes")], rows).await?;
         self.next += 1;
+        self.begins = trim.map_or(self.begins, |trim| trim.first_segment);
         Ok(())
     }
 
     async fn row(&self) -> Result<LogRow> {
-        let logs = self.store.logs().await?;
-        let row = logs.into_iter().find(|row| row.log == self.log);
+        let row = log_row(self.store, self.log).await?;
         Ok(row.expect("the log has a row"))
     }
 }
@@ -163,7 +202,10 @@ async fn contract(one: &dyn FastPathStore, other: &dyn FastPathStore) -> Result<
     runs_are_stored_moved_and_deleted(one).await?;
     a_large_run_is_stored_in_parts(one).await?;
     a_failed_append_leaves_nothing(one).await?;
-    a_replaced_server_writes_nothing(one, other).await
+    a_replaced_server_writes_nothing(one, other).await?;
+    a_late_append_changes_nothing(one, other).await?;
+    a_late_take_over_changes_nothing(one, other).await?;
+    a_late_claim_changes_nothing(one, other).await
 }
 
 async fn segments_are_numbered_and_read_in_pages(store: &dyn FastPathStore) -> Result<()> {
@@ -199,31 +241,26 @@ async fn segments_are_numbered_and_read_in_pages(store: &dyn FastPathStore) -> R
         log.next += 1;
     }
 
-    let all = store.segments(0, claim, 8 * VALUE_BYTES).await?;
-    assert_eq!(all, expected);
-    assert_eq!(store.segments(0, log.next, VALUE_BYTES).await?, []);
-    // A page ends before the segment that doesn't fit, and has one even if none fits.
-    assert_eq!(store.segments(0, claim, 1005).await?, expected[..2]);
-    assert_eq!(store.segments(0, claim, 1).await?, expected[..1]);
-    assert_eq!(store.segments(0, claim + 1, 1).await?, expected[1..2]);
-    assert_eq!(store.segments(0, claim + 3, 105).await?, expected[3..14]);
+    // However small the pages are, together they have everything.
+    for bytes in [1, 105, 1005, 8 * VALUE_BYTES, usize::MAX] {
+        assert_eq!(read_log(store, 0, claim, bytes).await?, expected);
+    }
+    for after_all in [log.next, i64::MAX.cast_unsigned(), u64::MAX] {
+        assert_eq!(store.segments(0, after_all, VALUE_BYTES).await?, []);
+    }
 
     // The numbers go on when everything up to the newest is gone.
-    let trim = Trim {
-        first_segment: log.next,
-        running: 7,
-        running_bytes: 7_000,
-    };
+    let first = log.next;
     log.write(Rows {
-        trim: Some(trim),
+        trim: log.trim(first),
         ..Rows::default()
     })
     .await?;
     let row = log.row().await?;
-    assert_eq!(row.first_segment, trim.first_segment);
+    assert_eq!(row.first_segment, first);
     assert_eq!((row.running, row.running_bytes), (7, 7_000));
     let left = store.segments(0, 0, VALUE_BYTES).await?;
-    assert_eq!(left, [frame(trim.first_segment, b"changes")]);
+    assert_eq!(left, [frame(first, b"changes")]);
     let again = Writer::start(store, 0).await?;
     assert_eq!(again.next, log.next + 1);
     assert_eq!(again.row().await?.running, 7);
@@ -578,7 +615,7 @@ impl Everything {
         let namespace = self.stored[0].namespace;
         Ok((
             log.row().await?,
-            log.store.segments(log.log, 0, 8 * VALUE_BYTES).await?,
+            read_log(log.store, log.log, 0, VALUE_BYTES).await?,
             log.store.runs_of(namespace, 9).await?,
             log.store.last_runs(&self.ids).await?,
         ))
@@ -589,11 +626,7 @@ async fn a_failed_append_leaves_nothing(store: &dyn FastPathStore) -> Result<()>
     let mut log = Writer::start(store, 3).await?;
     let all = Everything::new();
     log.write(all.setup()).await?;
-    let trim = Some(Trim {
-        first_segment: log.next,
-        running: 1,
-        running_bytes: 100,
-    });
+    let trim = log.trim(log.next);
     let before = all.seen(&log).await?;
 
     // The number is taken.
@@ -661,27 +694,24 @@ async fn a_replaced_server_writes_nothing(
 
     // Named and not yet claimed: the number is still free.
     let owner = Uuid::new_v4();
-    other.take_over(3, owner).await?;
-    let trim = Some(Trim {
-        first_segment: old.next,
-        running: 1,
-        running_bytes: 100,
-    });
+    let (row, claim) = other.take_over(3, owner, Some(old.owner)).await?;
+    assert_eq!((row.owner, claim), (owner, old.next));
+    let trim = old.trim(old.next);
     let before = all.seen(&old).await?;
     assert_eq!(old.write(all.rows(trim)).await, Err(AppendError::NotOwner));
     assert_eq!(
-        one.claim(3, old.owner, b"late").await,
+        one.claim(3, old.owner, claim, b"late").await,
         Err(AppendError::NotOwner)
     );
     assert_eq!(all.seen(&old).await?, before);
 
     // The claim takes the very number, and a trim frees it again.
-    let claim = other.claim(3, owner, b"claim").await?;
-    assert_eq!(claim, old.next);
+    other.claim(3, owner, claim, b"claim").await?;
     let mut new = Writer {
         store: other,
         log: 3,
         owner,
+        begins: row.first_segment,
         next: claim + 1,
     };
     assert_eq!(
@@ -689,13 +719,8 @@ async fn a_replaced_server_writes_nothing(
         Err(AppendError::NotOwner),
         "whoever isn't the owner hears that, also when the number is taken"
     );
-    let trim = Some(Trim {
-        first_segment: new.next,
-        running: 0,
-        running_bytes: 0,
-    });
     new.write(Rows {
-        trim,
+        trim: new.trim(new.next),
         ..Rows::default()
     })
     .await?;
@@ -710,6 +735,124 @@ async fn a_replaced_server_writes_nothing(
         ..Rows::default()
     })
     .await?;
+    Ok(())
+}
+
+/// The caller had no answer to an append and sent it again, and that one is durable. Then the
+/// first one arrives, after its run is deleted and its segment trimmed.
+async fn a_late_append_changes_nothing(
+    one: &dyn FastPathStore,
+    other: &dyn FastPathStore,
+) -> Result<()> {
+    let mut log = Writer::start(one, 3).await?;
+    let id = IdHash(Uuid::new_v4());
+    let run = StoreRun {
+        parts: 1,
+        last_run: last_run(id, "late", false),
+        ..copy(NamespaceId(Uuid::new_v4()), active(5), 1)
+    };
+    let parts = [part(run.run, 0, 1)];
+    let segments = [frame(log.next, b"changes")];
+    let late = Rows {
+        stored: std::slice::from_ref(&run),
+        parts: &parts,
+        ..Rows::default()
+    };
+    log.write(late).await?;
+    let gone = DeleteRun {
+        run: run.run,
+        copy: Some(RunTable::Active),
+        parts: vec![key(0, 1)],
+        last_run: Some(id),
+    };
+    log.write(Rows {
+        deleted: &[gone],
+        trim: log.trim(log.next),
+        ..Rows::default()
+    })
+    .await?;
+
+    // Its rows are gone and its number is free, and the log still names its owner.
+    let seen = async || -> Result<_> {
+        Ok((
+            log_row(one, 3).await?,
+            read_log(one, 3, 0, 100).await?,
+            one.run(run.run).await?,
+            one.last_runs(&[id]).await?,
+        ))
+    };
+    let before = seen().await?;
+    assert_eq!((&before.2, &before.3[..]), (&None, &[None][..]));
+    let result = log.send(&segments, late).await;
+    assert_eq!(result, Err(AppendError::NotOwner));
+    assert_eq!(seen().await?, before);
+
+    Writer::start(other, 3).await?;
+    let before = seen().await?;
+    let result = log.send(&segments, late).await;
+    assert_eq!(result, Err(AppendError::NotOwner));
+    assert_eq!(seen().await?, before);
+    Ok(())
+}
+
+/// A server had no answer when it took the log over, and another one has taken it since. Then
+/// the first one's call arrives, or it calls again.
+async fn a_late_take_over_changes_nothing(
+    one: &dyn FastPathStore,
+    other: &dyn FastPathStore,
+) -> Result<()> {
+    let before = Writer::start(one, 3).await?;
+    let (first, second) = (Uuid::new_v4(), Uuid::new_v4());
+    let (row, number) = one.take_over(3, first, Some(before.owner)).await?;
+    assert_eq!((row.owner, number), (first, before.next));
+    // Asked again it says the same, also when its claim is there.
+    let again = one.take_over(3, first, Some(before.owner)).await?;
+    assert_eq!(again, (row, number));
+    one.claim(3, first, number, b"first").await?;
+    let again = one.take_over(3, first, Some(before.owner)).await?;
+    assert_eq!(again, (row, number + 1));
+
+    let taken = other.take_over(3, second, Some(first)).await?;
+    assert_eq!((taken.0.owner, taken.1), (second, number + 1));
+    // The last of these takes the log for one that doesn't exist.
+    for previous in [Some(before.owner), Some(first), None] {
+        let late = one.take_over(3, first, previous).await?;
+        assert_eq!(late, taken, "{previous:?}");
+        assert_eq!(log_row(one, 3).await?, Some(taken.0));
+    }
+    other.claim(3, second, number + 1, b"second").await?;
+    Ok(())
+}
+
+/// A server had no answer to its claim and sent it again, and that one is durable. Then the
+/// first one arrives.
+async fn a_late_claim_changes_nothing(
+    one: &dyn FastPathStore,
+    other: &dyn FastPathStore,
+) -> Result<()> {
+    let mut log = Writer::start(one, 3).await?;
+    let claim = log.next - 1;
+    let expected = one.segments(3, claim, 100).await?;
+    assert_eq!(
+        one.claim(3, log.owner, claim, b"claim").await,
+        Err(AppendError::Taken)
+    );
+    assert_eq!(read_log(one, 3, claim, 100).await?, expected);
+
+    // The number is free again, and still it isn't used twice.
+    log.write(Rows {
+        trim: log.trim(log.next),
+        ..Rows::default()
+    })
+    .await?;
+    let expected = read_log(one, 3, 0, 100).await?;
+    assert_eq!(
+        one.claim(3, log.owner, claim, b"claim").await,
+        Err(AppendError::NotOwner)
+    );
+    assert_eq!(read_log(one, 3, 0, 100).await?, expected);
+    let next = Writer::start(other, 3).await?;
+    assert_eq!(next.next, log.next + 1);
     Ok(())
 }
 
@@ -780,6 +923,15 @@ impl Sent {
         }
     }
 
+    /// With one segment, `number`.
+    fn at(number: u64) -> Self {
+        Self {
+            first: number,
+            segments: vec![frame(number, b"a")],
+            ..Self::new()
+        }
+    }
+
     fn append(&self, log: u8, owner: Uuid) -> Append<'_> {
         Append {
             log,
@@ -816,14 +968,16 @@ fn an_append_that_cannot_succeed_is_refused_before_it_is_sent() {
     let run = copy(namespace, active(1), 1);
 
     refused(&|sent| sent.segments.clear(), "at least one segment");
-    refused(&|sent| sent.first = 4, "segment 5 stands where 4");
+    refused(
+        &|sent| sent.first = 4,
+        "segment 5 stands in an append from 4",
+    );
     refused(&|sent| sent.segments[1].number = 7, "segment 7 stands");
-    let trim = |first_segment| Trim {
-        first_segment,
-        running: 0,
-        running_bytes: 0,
-    };
-    refused(&|sent| sent.trim = Some(trim(6)), "begins at 6");
+    refused(&|sent| sent.trim = Some(trim(1, 6)), "begins at 6");
+    refused(
+        &|sent| sent.trim = Some(trim(5, 4)),
+        "can't begin at 4 again",
+    );
 
     let too_large = vec![0; VALUE_BYTES + 1];
     refused(
@@ -842,6 +996,76 @@ fn an_append_that_cannot_succeed_is_refused_before_it_is_sent() {
         },
         "the append has 8847360 bytes",
     );
+}
+
+fn trim(from: u64, first_segment: u64) -> Trim {
+    Trim {
+        from,
+        first_segment,
+        running: 0,
+        running_bytes: 0,
+    }
+}
+
+// DSQL has a sign in its numbers and this code has none. Both stores ask this check.
+#[test]
+fn an_append_has_only_numbers_and_times_that_a_column_can_hold() {
+    let namespace = NamespaceId(Uuid::new_v4());
+    let run = copy(namespace, active(1), 1);
+    let gone = |key| DeleteRun {
+        run: run.run,
+        copy: None,
+        parts: vec![key],
+        last_run: None,
+    };
+    let (large, small) = (i64::MAX.cast_unsigned(), i16::MAX.cast_unsigned());
+    let refusal = |large: u64, small: u16, at: OffsetDateTime, which: usize| {
+        let mut sent = Sent::new();
+        match which {
+            0 => sent = Sent::at(large),
+            1 => {
+                let running = large;
+                let trim = trim(5, 5);
+                sent.trim = Some(Trim { running, ..trim });
+            }
+            2 => {
+                let running_bytes = large;
+                let trim = trim(5, 5);
+                sent.trim = Some(Trim {
+                    running_bytes,
+                    ..trim
+                });
+            }
+            3 => sent.stored.push(StoreRun {
+                version: large,
+                ..run.clone()
+            }),
+            4 => sent.stored.push(StoreRun {
+                parts: small,
+                ..run.clone()
+            }),
+            5 => sent.parts.push(part(run.run, 0, large)),
+            6 => sent.parts.push(part(run.run, small, 1)),
+            7 => sent.deleted.push(gone(key(0, large))),
+            8 => sent.deleted.push(gone(key(small, 1))),
+            _ => sent.stored.push(StoreRun {
+                place: finished(at),
+                ..run.clone()
+            }),
+        }
+        sent.refusal()
+    };
+    let after_all = BEFORE_ALL + Duration::microseconds(1);
+    for which in 0..10 {
+        assert_eq!(refusal(large, small, after_all, which), None, "{which}");
+        let why = refusal(large + 1, small + 1, BEFORE_ALL, which);
+        assert!(why.is_some(), "{which}");
+    }
+    // Nor does the last number that there is overflow.
+    let mut last = Sent::at(u64::MAX);
+    assert!(last.refusal().is_some());
+    last.segments.push(frame(0, b"after the last"));
+    assert!(last.refusal().unwrap().contains("leaves a gap"));
 }
 
 #[test]
@@ -901,8 +1125,9 @@ proptest! {
 
     #[test]
     fn an_append_counts_every_row_that_it_touches(
-        moved in 0usize..900, new in 0usize..900, parts in 0usize..900,
-        deleted in 0usize..900, segments in 1usize..9, trims: bool,
+        moved in 0usize..700, new in 0usize..700, parts in 0usize..700,
+        deleted in 0usize..400, segments in 1usize..9,
+        trimmed in prop::option::of(0usize..=TRIM_SEGMENTS + 100),
     ) {
         let namespace = NamespaceId(Uuid::nil());
         let row = |replaces, last_run| StoreRun {
@@ -914,8 +1139,10 @@ proptest! {
         let id = || last_run(IdHash(Uuid::new_v4()), "", false);
         let mut stored: Vec<_> = (0..moved).map(|_| row(Some(RunTable::Active), None)).collect();
         stored.extend((0..new).map(|_| row(None, id())));
-        let numbers = 5..5 + segments as u64;
+        let first = 5_000;
+        let numbers = first..first + segments as u64;
         let sent = Sent {
+            first,
             segments: numbers.map(|number| frame(number, b"")).collect(),
             stored,
             parts: (0..parts).map(|_| part(RunKey(Uuid::new_v4()), 0, 1)).collect(),
@@ -925,11 +1152,14 @@ proptest! {
                 parts: vec![key(0, 1), key(1, 1)],
                 last_run: Some(IdHash(Uuid::new_v4())),
             }).collect(),
-            trim: trims.then_some(Trim { first_segment: 5, running: 0, running_bytes: 0 }),
-            ..Sent::new()
+            trim: trimmed.map(|trimmed| trim(first - trimmed as u64, first)),
         };
-        let rows = 2 * moved + 2 * new + parts + 4 * deleted + segments + usize::from(trims);
-        let expected = (rows > APPEND_ROWS).then(|| format!("the append touches {rows} rows"));
+        let trims = trimmed.map_or(0, |trimmed| trimmed + 1);
+        let rows = 2 * moved + 2 * new + parts + 4 * deleted + segments + trims;
+        let expected = match trimmed {
+            Some(trimmed @ 1_001..) => Some(format!("the append trims {trimmed} segments")),
+            _ => (rows > APPEND_ROWS).then(|| format!("the append touches {rows} rows")),
+        };
         prop_assert_eq!(sent.refusal(), expected);
     }
 }
@@ -942,27 +1172,19 @@ async fn a_trim_counts_the_segments_that_it_deletes() -> Result<()> {
     for _ in 0..TRIM_SEGMENTS {
         log.write(Rows::default()).await?;
     }
-    let trim = |first_segment| {
-        Some(Trim {
-            first_segment,
-            running: 0,
-            running_bytes: 0,
-        })
-    };
     let all = Rows {
-        trim: trim(log.next),
+        trim: log.trim(log.next),
         ..Rows::default()
     };
-    assert_eq!(
-        log.write(all).await,
-        Err(AppendError::Refused("it trims 1001 segments".into()))
-    );
+    let why = "the append trims 1001 segments";
+    assert_eq!(log.write(all).await, Err(AppendError::Refused(why.into())));
     // With 1,000 of them there is room for 1,498 more rows beside the segment and the log's.
     let limit = first + TRIM_SEGMENTS as u64;
     let run = RunKey(Uuid::new_v4());
     let parts: Vec<_> = (0..1_499).map(|number| part(run, number, 1)).collect();
+    let trim = log.trim(limit);
     let rows = |parts| Rows {
-        trim: trim(limit),
+        trim,
         parts,
         ..Rows::default()
     };
@@ -975,38 +1197,81 @@ async fn a_trim_counts_the_segments_that_it_deletes() -> Result<()> {
     Ok(())
 }
 
-/// Run `append` on a store with one active run whose workflow ID has a row, and say what the
-/// store panicked with.
-fn wrong_guess(append: impl Fn(&StoreRun, IdHash) -> (Vec<StoreRun>, Vec<DeleteRun>)) -> String {
+/// What `call` panics with.
+fn panic_of<T>(call: impl Future<Output = T>) -> String {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .build()
         .unwrap();
-    let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        runtime.block_on(async {
-            let store = InMemoryFastPathStore::default();
-            let mut log = Writer::start(&store, 0).await.unwrap();
-            let id = IdHash(Uuid::new_v4());
-            let run = StoreRun {
-                last_run: last_run(id, "", false),
-                ..copy(NamespaceId(Uuid::new_v4()), active(1), 1)
-            };
-            let stored = std::slice::from_ref(&run);
-            let rows = Rows {
-                stored,
-                ..Rows::default()
-            };
-            log.write(rows).await.unwrap();
-            let (stored, deleted) = append(&run, id);
-            let rows = Rows {
-                stored: &stored,
-                deleted: &deleted,
-                ..Rows::default()
-            };
-            log.write(rows).await
-        })
-    }));
-    let panic = panic.expect_err("the guess was taken for right");
+    let call = std::panic::AssertUnwindSafe(|| {
+        runtime.block_on(call);
+    });
+    let panic = std::panic::catch_unwind(call).expect_err("the guess was taken for right");
     *panic.downcast::<String>().unwrap()
+}
+
+/// Send `append` to a store with one active run in log 0 whose workflow ID has a row, and say
+/// what the store panicked with.
+fn wrong_guess(append: impl Fn(&StoreRun, IdHash) -> (Vec<StoreRun>, Vec<DeleteRun>)) -> String {
+    wrong_guess_for(0, append)
+}
+
+fn wrong_guess_for(
+    log: u8,
+    append: impl Fn(&StoreRun, IdHash) -> (Vec<StoreRun>, Vec<DeleteRun>),
+) -> String {
+    panic_of(async {
+        let store = InMemoryFastPathStore::default();
+        let id = IdHash(Uuid::new_v4());
+        let run = StoreRun {
+            last_run: last_run(id, "", false),
+            ..copy(NamespaceId(Uuid::new_v4()), active(1), 1)
+        };
+        let rows = Rows {
+            stored: std::slice::from_ref(&run),
+            ..Rows::default()
+        };
+        let mut first = Writer::start(&store, 0).await.unwrap();
+        first.write(rows).await.unwrap();
+        let (stored, deleted) = append(&run, id);
+        let rows = Rows {
+            stored: &stored,
+            deleted: &deleted,
+            ..Rows::default()
+        };
+        let mut log = Writer::start(&store, log).await.unwrap();
+        log.write(rows).await
+    })
+}
+
+#[test]
+#[cfg(debug_assertions)]
+fn a_wrong_guess_of_what_a_log_has_is_loud() {
+    let gap = "would leave a gap";
+    let why = panic_of(async {
+        let store = InMemoryFastPathStore::default();
+        let log = Writer::start(&store, 0).await.unwrap();
+        log.send(&[frame(log.next + 1, b"")], Rows::default()).await
+    });
+    assert!(why.contains(gap), "{why}");
+    let why = panic_of(async {
+        let store = InMemoryFastPathStore::default();
+        let log = Writer::start(&store, 0).await.unwrap();
+        store.claim(0, log.owner, log.next + 1, b"").await
+    });
+    assert!(why.contains(gap), "{why}");
+    // What is left between the two beginnings would stay for good.
+    let why = panic_of(async {
+        let store = InMemoryFastPathStore::default();
+        let mut log = Writer::start(&store, 0).await.unwrap();
+        log.begins += 1;
+        let trim = log.trim(log.next);
+        log.write(Rows {
+            trim,
+            ..Rows::default()
+        })
+        .await
+    });
+    assert!(why.contains("begins elsewhere"), "{why}");
 }
 
 #[test]
@@ -1073,6 +1338,163 @@ fn a_change_or_deletion_of_a_row_that_is_not_there_is_loud() {
         (Vec::new(), vec![gone])
     });
     assert!(why.contains("names another run"), "{why}");
+
+    // A copy can't take its run to another log or namespace, not even with its table.
+    for place in [active(2), finished(EPOCH)] {
+        let next = |run: &StoreRun| StoreRun {
+            place,
+            replaces: Some(RunTable::Active),
+            last_run: None,
+            ..run.clone()
+        };
+        let namespace = wrong_guess(|run, _| {
+            let namespace = NamespaceId(Uuid::nil());
+            let run = StoreRun {
+                namespace,
+                ..next(run)
+            };
+            (vec![run], Vec::new())
+        });
+        let log = wrong_guess_for(1, |run, _| (vec![next(run)], Vec::new()));
+        for why in [namespace, log] {
+            assert!(why.contains("another log or namespace"), "{why}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn the_largest_number_ends_a_log() -> Result<()> {
+    let store = InMemoryFastPathStore::default();
+    let largest = i64::MAX.cast_unsigned();
+    let owner = Uuid::new_v4();
+    let (row, _) = store.take_over(0, owner, None).await?;
+    let first_segment = largest;
+    store.set_log(LogRow {
+        first_segment,
+        ..row
+    });
+    assert_eq!(store.take_over(0, owner, None).await?.1, largest);
+    store.claim(0, owner, largest, b"claim").await.unwrap();
+    assert_eq!(read_log(&store, 0, 0, 1).await?.len(), 1);
+
+    let (_, next) = store.take_over(0, owner, None).await?;
+    let sent = Sent::at(next);
+    for result in [
+        store.append(sent.append(0, owner)).await,
+        store.claim(0, owner, next, b"claim").await,
+    ] {
+        assert!(matches!(result, Err(AppendError::Refused(_))), "{result:?}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_log_in_a_newer_form_is_left_alone() -> Result<()> {
+    let store = InMemoryFastPathStore::default();
+    let (owner, next) = (Uuid::new_v4(), Uuid::new_v4());
+    let (row, _) = store.take_over(0, owner, None).await?;
+    for (format, taken) in [(FORMAT + 1, false), (FORMAT, true)] {
+        let row = LogRow { format, ..row };
+        store.set_log(row);
+        let (found, _) = store.take_over(0, next, Some(owner)).await?;
+        let owner = if taken { next } else { owner };
+        assert_eq!(found, LogRow { owner, ..row });
+    }
+    Ok(())
+}
+
+/// While somebody takes the log over, its owner trims it, each time that this is tried.
+#[derive(Debug)]
+struct Busy {
+    store: InMemoryFastPathStore,
+    owner: Uuid,
+    left: Mutex<u32>,
+}
+
+#[async_trait]
+impl Faults for Busy {
+    async fn at(&self, call: Call<'_>, step: Step) -> Option<Fault> {
+        if matches!(call, Call::TakeOver { .. }) && step == Step::Read {
+            let trims = {
+                let mut left = self.left.lock().unwrap();
+                *left = left.saturating_sub(1);
+                *left
+            };
+            if trims > 0 {
+                let (row, next) = self.store.take_over(0, self.owner, None).await.unwrap();
+                let mut sent = Sent::at(next);
+                sent.trim = Some(trim(row.first_segment, next));
+                let append = sent.append(0, self.owner);
+                self.store.append(append).await.unwrap();
+            }
+        }
+        None
+    }
+}
+
+#[tokio::test]
+async fn taking_over_ends_after_as_many_conflicts_as_on_dsql() -> Result<()> {
+    for (conflicts, taken) in [(TAKE_OVER_RETRIES, true), (TAKE_OVER_RETRIES + 1, false)] {
+        let store = InMemoryFastPathStore::default();
+        let owner = Writer::start(&store, 0).await?.owner;
+        let busy = store.with_faults(std::sync::Arc::new(Busy {
+            store: store.clone(),
+            owner,
+            left: Mutex::new(conflicts + 1),
+        }));
+        let result = busy.take_over(0, Uuid::new_v4(), Some(owner)).await;
+        assert_eq!(result.is_ok(), taken, "{result:?}");
+        assert_eq!(store.logs().await?[0].owner != owner, taken);
+    }
+    Ok(())
+}
+
+/// Ends each page after one row, and has no say in whether there is one.
+#[derive(Debug)]
+struct ShortPages;
+
+#[async_trait]
+impl Faults for ShortPages {
+    async fn at(&self, _: Call<'_>, _: Step) -> Option<Fault> {
+        None
+    }
+
+    fn page(&self, _: Call<'_>, _: usize) -> usize {
+        0
+    }
+}
+
+#[tokio::test]
+async fn a_test_can_end_every_page_early() -> Result<()> {
+    let store = InMemoryFastPathStore::default();
+    let mut log = Writer::start(&store, 0).await?;
+    let namespace = NamespaceId(Uuid::new_v4());
+    let places = [
+        active(1),
+        active(2),
+        finished(EPOCH),
+        finished(EPOCH + Duration::SECOND),
+    ];
+    let stored = places.map(|place| copy(namespace, place, 1));
+    log.write(Rows {
+        stored: &stored,
+        ..Rows::default()
+    })
+    .await?;
+
+    let short = store.with_faults(std::sync::Arc::new(ShortPages));
+    assert_eq!(short.segments(0, 0, usize::MAX).await?.len(), 1);
+    assert_eq!(read_log(&short, 0, 0, usize::MAX).await?.len(), 2);
+    let first = short.active_runs(0, None, 9).await?;
+    assert_eq!(first, [found(0, &stored[0], &[])]);
+    let second = short.active_runs(0, first[0].cursor(), 9).await?;
+    assert_eq!(second, [found(0, &stored[1], &[])]);
+    let after_all = second[0].cursor();
+    assert_eq!(short.active_runs(0, after_all, 9).await?, []);
+    let until = EPOCH + Duration::DAY;
+    assert_eq!(short.runs_to_delete(0, until, 9).await?.len(), 1);
+    assert_eq!(short.runs_of(namespace, 9).await?.len(), 1);
+    Ok(())
 }
 
 /// Does one thing to the first append that comes to a step, and lets everything else go on.
@@ -1134,10 +1556,11 @@ struct Replaced {
 impl Faults for Replaced {
     async fn at(&self, call: Call<'_>, step: Step) -> Option<Fault> {
         if let (Call::Append(append), Step::Read) = (call, step) {
-            let owner = Uuid::new_v4();
-            self.store.take_over(append.log, owner).await.unwrap();
+            let (log, owner) = (append.log, Uuid::new_v4());
+            let taken = self.store.take_over(log, owner, Some(append.owner)).await;
+            let (_, number) = taken.unwrap();
             if self.claims {
-                self.store.claim(append.log, owner, b"").await.unwrap();
+                self.store.claim(log, owner, number, b"").await.unwrap();
             }
         }
         None
@@ -1167,7 +1590,9 @@ async fn an_append_under_way_is_stopped_by_the_claim_alone() -> Result<()> {
             assert_eq!(segment.begins, Begins::Frame);
             // The claim comes after it, and nothing else does.
             let owner = store.logs().await?[0].owner;
-            assert_eq!(store.claim(0, owner, b"").await, Ok(number + 1));
+            let claim = store.claim(0, owner, number, b"").await;
+            assert_eq!(claim, Err(AppendError::Taken));
+            assert_eq!(store.claim(0, owner, number + 1, b"").await, Ok(()));
             assert_eq!(log.write(Rows::default()).await, Err(AppendError::NotOwner));
         }
     }

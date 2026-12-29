@@ -5,13 +5,15 @@
 //! DSQL otherwise fetches each row by itself. These rules come from measurements on DSQL, and
 //! the tests here keep them:
 //!
-//! - **Every part checks the owner itself.** The first part, `own`, has a row if the log names
-//!   this server and none otherwise. What a part writes depends on it.
+//! - **Every part checks the log's row itself.** The first part, `own`, has a row if the log
+//!   names this server and doesn't begin after this append, and none otherwise. What a part
+//!   writes depends on it.
 //! - **New rows are plain inserts.** The caller knows what exists. `ON CONFLICT` takes about
 //!   0.4 ms for each row.
-//! - **Rows are changed and deleted by an array of keys, with the check inside the array.** The
-//!   array is empty for a server that isn't the owner. With the check beside it, as an `EXISTS`
-//!   of its own, or with `RETURNING`, a deletion of 55 rows takes four times as long.
+//! - **Rows are changed and deleted by an array of keys, with the check inside the array.** If
+//!   `own` has no row there is no array but `NULL`, and no key is one of that. With the check
+//!   beside it, as an `EXISTS` of its own, or with `RETURNING`, a deletion of 55 rows takes four
+//!   times as long.
 //! - **The array is read out of `own` and cast once more.** PostgreSQL ignores a second pair of
 //!   parentheses around a query. So `run_key = ANY((SELECT $1::uuid[] FROM own))` compares a
 //!   key with each row of the query, which is a whole array, and is refused. With the cast
@@ -19,32 +21,33 @@
 //! - **Segments are trimmed by range.** By a list of numbers it costs five times as much.
 //!
 //! The segments are what the statement itself inserts, so the number of rows that it reports is
-//! theirs: 0 if the log names another owner.
+//! theirs: 0 if `own` has no row.
 
 use std::{collections::BTreeSet, fmt::Display};
 
-use anyhow::Result;
 use sqlx::{Postgres, QueryBuilder};
 use tokeira_types::RunKey;
 use uuid::Uuid;
 
 use super::begins_code;
-use crate::{
-    dsql::convert::{i16_from_u16, i64_from_u64},
-    fast_path::{Append, PartKey, RunTable, StoreLastRun, StoreRun},
+use crate::fast_path::{
+    Append, AppendError, PART, PARTS, PartKey, RUNNING, RUNNING_BYTES, RunTable, SEGMENT_NUMBER,
+    StoreLastRun, StoreRun, VERSION, large, small,
 };
 
 /// The statement of `append`, with everything that it binds. It names nothing twice, which
 /// [`Append::check`] has seen to.
-pub(super) fn statement(append: &Append<'_>) -> Result<QueryBuilder<Postgres>> {
+pub(super) fn statement(append: &Append<'_>) -> Result<QueryBuilder<Postgres>, AppendError> {
     let mut sql = Statement(QueryBuilder::new(
         "WITH own AS (SELECT 1 FROM fast_path_log WHERE log = ",
     ));
-    // $1 and $2, which later parts name again.
+    // $1, $2 and $3, which later parts name again.
     sql.0
         .push_bind(i16::from(append.log))
         .push(" AND owner = ")
         .push_bind(append.owner)
+        .push(" AND first_segment <= ")
+        .push_bind(large(append.first, SEGMENT_NUMBER)?)
         .push(")");
     for table in [RunTable::Active, RunTable::Finished] {
         sql.runs(append, table)?;
@@ -64,7 +67,7 @@ impl Statement {
         self.0.push(",\n").push(name).push(" AS (")
     }
 
-    /// `column` is one of `keys`, if this server owns the log. `kind` is the type of one key.
+    /// `column` is one of `keys`, if `own` has a row. `kind` is the type of one key.
     fn one_of<'a, K>(&mut self, column: &str, keys: Vec<K>, kind: &str)
     where
         Vec<K>: sqlx::Encode<'a, Postgres> + sqlx::Type<Postgres>,
@@ -77,7 +80,7 @@ impl Statement {
     }
 
     /// What happens to one of the two tables of stored runs.
-    fn runs(&mut self, append: &Append<'_>, table: RunTable) -> Result<()> {
+    fn runs(&mut self, append: &Append<'_>, table: RunTable) -> Result<(), AppendError> {
         let (place, name, time) = match table {
             RunTable::Active => ("active", "fast_path_active_run", "due_at"),
             RunTable::Finished => ("finished", "fast_path_finished_run", "delete_at"),
@@ -133,12 +136,10 @@ impl Statement {
     }
 
     /// The rows of stored runs, as values.
-    fn copies(&mut self, log: u8, runs: &[&StoreRun]) -> Result<()> {
+    fn copies(&mut self, log: u8, runs: &[&StoreRun]) -> Result<(), AppendError> {
         let mut rows = Vec::with_capacity(runs.len());
         for run in runs {
-            let version = i64_from_u64(run.version, "the version of a stored run")?;
-            let parts = i16_from_u16(run.parts, "the number of a run's parts")?;
-            rows.push((run, version, parts));
+            rows.push((run, large(run.version, VERSION)?, small(run.parts, PARTS)?));
         }
         self.0.push_values(rows, |mut row, (run, version, parts)| {
             row.push_bind(run.run.0)
@@ -209,13 +210,11 @@ impl Statement {
     }
 
     /// The parts of runs that are too large for one row.
-    fn run_parts(&mut self, append: &Append<'_>) -> Result<()> {
+    fn run_parts(&mut self, append: &Append<'_>) -> Result<(), AppendError> {
         let mut gone = Vec::new();
         for run in append.deleted {
             for PartKey { part, version } in &run.parts {
-                let part = i16_from_u16(*part, "the number of a part")?;
-                let version = i64_from_u64(*version, "the version of a part")?;
-                gone.push((run.run.0, part, version));
+                gone.push((run.run.0, small(*part, PART)?, large(*version, VERSION)?));
             }
         }
         if !gone.is_empty() {
@@ -246,9 +245,7 @@ impl Statement {
 
         let mut new = Vec::with_capacity(append.parts.len());
         for part in append.parts {
-            let number = i16_from_u16(part.part, "the number of a part")?;
-            let version = i64_from_u64(part.version, "the version of a part")?;
-            new.push((part, number, version));
+            new.push((part, small(part.part, PART)?, large(part.version, VERSION)?));
         }
         if !new.is_empty() {
             self.part("parts_new").push(
@@ -270,31 +267,34 @@ impl Statement {
         Ok(())
     }
 
-    fn trim(&mut self, append: &Append<'_>) -> Result<()> {
+    fn trim(&mut self, append: &Append<'_>) -> Result<(), AppendError> {
         let Some(trim) = append.trim else {
             return Ok(());
         };
-        let first = i64_from_u64(trim.first_segment, "the first segment of a log")?;
+        let first = large(trim.first_segment, SEGMENT_NUMBER)?;
+        // The range has both ends, so that it is the one which the append was checked with.
         self.part("trimmed")
-            .push("DELETE FROM fast_path_segment WHERE log = $1 AND segment < (SELECT ")
+            .push("DELETE FROM fast_path_segment WHERE log = $1 AND segment >= ")
+            .push_bind(large(trim.from, SEGMENT_NUMBER)?)
+            .push(" AND segment < (SELECT ")
             .push_bind(first)
             .push("::bigint FROM own))");
-        // The log's own row is found by its key, so its owner is tested where it is.
+        // The log's own row is found by its key, so it is tested where it is.
         self.part("begun")
             .push("UPDATE fast_path_log SET first_segment = ")
             .push_bind(first)
             .push(", running = ")
-            .push_bind(i64_from_u64(trim.running, "the running workflows")?)
+            .push_bind(large(trim.running, RUNNING)?)
             .push(", running_bytes = ")
-            .push_bind(i64_from_u64(trim.running_bytes, "their bytes")?)
-            .push(" WHERE log = $1 AND owner = $2)");
+            .push_bind(large(trim.running_bytes, RUNNING_BYTES)?)
+            .push(" WHERE log = $1 AND owner = $2 AND first_segment <= $3)");
         Ok(())
     }
 
-    fn segments(&mut self, append: &Append<'_>) -> Result<()> {
+    fn segments(&mut self, append: &Append<'_>) -> Result<(), AppendError> {
         let mut rows = Vec::with_capacity(append.segments.len());
         for segment in append.segments {
-            let number = i64_from_u64(segment.number, "the number of a segment")?;
+            let number = large(segment.number, SEGMENT_NUMBER)?;
             rows.push((number, segment));
         }
         self.0.push(

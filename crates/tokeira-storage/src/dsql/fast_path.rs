@@ -17,23 +17,23 @@ use std::{collections::HashMap, sync::Arc};
 use anyhow::{Context, Result};
 use async_trait::async_trait;
 use sqlx::{FromRow, PgConnection, Row, postgres::PgRow};
-use time::{OffsetDateTime, macros::datetime};
+use time::OffsetDateTime;
 use tokeira_types::{NamespaceId, RunKey};
 use uuid::Uuid;
 
 use super::{
     DsqlConnectionAcquirer, DsqlConnectionDirector,
-    convert::{i64_from_u64, i64_from_usize, u64_from_i64},
+    convert::u64_from_i64,
     in_operation,
-    run_repository::{repeat_read, retry_serialization},
+    run_repository::{READ_RETRIES, repeat_read, retry_serialization},
 };
 use crate::{
     DbClass,
     codec::UnknownStoredForm,
     fast_path::{
-        ActiveCursor, Append, AppendError, Begins, FORMAT, FastPathStore, FinishedRow, IdHash,
-        LOGS, LastRunRow, LogRow, PAGE_BYTES, PartKey, Place, RunPart, RunTable, Segment,
-        StoredRunRow, VALUE_BYTES,
+        ActiveCursor, Append, AppendError, BEFORE_ALL, Begins, FORMAT, FastPathStore, FinishedRow,
+        IdHash, LOGS, LastRunRow, LogRow, PAGE_BYTES, PartKey, Place, RunPart, RunTable,
+        SEGMENT_NUMBER, Segment, StoredRunRow, TAKE_OVER_RETRIES, VALUE_BYTES, check_claim, large,
     },
 };
 
@@ -46,45 +46,61 @@ mod tests;
 /// The most workflow IDs that one statement looks up.
 const LOOKED_UP: usize = 500;
 
-/// The most rows with a body that one statement reads. If small ones are followed by the
+/// The most segments or stored runs that one statement reads. If small ones are followed by the
 /// largest that there are, this is 60 MiB in memory.
 const ROWS_READ: usize = 64;
 
 /// The most part numbers that one statement reads. Each part can have 960 KiB.
 const PARTS_READ: u16 = 8;
 
-/// How often each step of taking a log over is tried again when DSQL refuses it for a conflict.
-///
-/// The first step meets the appends of an owner that is busy, because one that trims writes the
-/// log's row too. Such an append takes several times as long as the step, so a few attempts are
-/// nearly always enough. The second step meets at most the one append that was under way.
-const TAKE_OVER_RETRIES: u32 = 20;
+/// The columns of a [`LogRow`].
+macro_rules! log_row {
+    () => {
+        "SELECT log, logs, format, owner, first_segment, running, running_bytes"
+    };
+}
 
-/// Create a log, or give the one that exists to another owner.
-const TAKE_OVER: &str = "\
+const LOG_ROWS: &str = concat!(log_row!(), " FROM fast_path_log ORDER BY log");
+
+/// Create a log, unless somebody has done so.
+const CREATE_LOG: &str = "\
     INSERT INTO fast_path_log (log, logs, format, owner, first_segment, running, running_bytes)
     VALUES ($1, $3, $4, $2, 1, 0, 0)
-    ON CONFLICT (log) DO UPDATE SET owner = EXCLUDED.owner
-    RETURNING log, logs, format, owner, first_segment, running, running_bytes";
+    ON CONFLICT (log) DO NOTHING";
 
-/// Write a claim after the newest segment, if the log names this owner.
+/// Give a log from the owner that the caller has seen to another one.
+const TAKE_OVER: &str = "\
+    UPDATE fast_path_log SET owner = $2 WHERE log = $1 AND owner = $3 AND format <= $4";
+
+/// The row of a log, and the number of its newest segment.
+const LOG_AND_NEWEST: &str = concat!(
+    log_row!(),
+    ", (SELECT segment FROM fast_path_segment WHERE log = $1 ORDER BY segment DESC LIMIT 1) AS newest
+     FROM fast_path_log WHERE log = $1"
+);
+
+/// Write a claim, under the conditions of an append.
 const CLAIM: &str = "\
-    WITH own AS (SELECT first_segment FROM fast_path_log WHERE log = $1 AND owner = $2),
-    raised AS (UPDATE fast_path_log SET format = $3 WHERE log = $1 AND owner = $2 AND format < $3)
+    WITH own AS (
+        SELECT 1 FROM fast_path_log WHERE log = $1 AND owner = $2 AND first_segment <= $3
+    ),
+    raised AS (
+        UPDATE fast_path_log SET format = $4
+        WHERE log = $1 AND owner = $2 AND first_segment <= $3 AND format < $4
+    )
     INSERT INTO fast_path_segment (log, segment, begins, body)
-    SELECT $1, coalesce(
-        (SELECT segment + 1 FROM fast_path_segment WHERE log = $1 ORDER BY segment DESC LIMIT 1),
-        own.first_segment
-    ), $4, $5
-    FROM own
-    RETURNING segment";
+    SELECT $1, $3, $5, $6 WHERE EXISTS (SELECT 1 FROM own)";
 
-/// The segments of a range of numbers. With a `LIMIT` in its place, DSQL would read further than
-/// that, and charge for it.
+/// The segments of a range of numbers, both ends included. With a `LIMIT` in its place, DSQL
+/// would read further than that, and charge for it.
 const SEGMENTS: &str = "\
     SELECT segment, begins, body FROM fast_path_segment
-    WHERE log = $1 AND segment >= $2 AND segment < $3
+    WHERE log = $1 AND segment >= $2 AND segment <= $3
     ORDER BY segment";
+
+/// Whether a segment is there.
+const SEGMENT_EXISTS: &str = "\
+    SELECT EXISTS (SELECT 1 FROM fast_path_segment WHERE log = $1 AND segment = $2)";
 
 /// Where the log goes on, for a caller that asks from before its beginning. Whoever reads a log
 /// in order never needs it.
@@ -214,7 +230,7 @@ impl Room {
     /// How many rows to ask for next. 0 once the page is full, and never before the first row.
     fn ask(&self) -> usize {
         match self.rows {
-            0 => (self.bytes / VALUE_BYTES).max(1),
+            0 => (self.bytes / VALUE_BYTES).clamp(1, ROWS_READ),
             rows => (self.bytes / self.largest).min(4 * rows).min(ROWS_READ),
         }
     }
@@ -417,6 +433,9 @@ async fn with_part_keys(tx: &mut PgConnection, copies: Vec<CopyRow>) -> Result<V
 ///
 /// A refused commit is a conflict with another transaction, and says nothing about the log's
 /// owner. So the caller has to look, as after an answer that never came.
+///
+/// [`AppendError::RowExists`] isn't the last word. It also stands for a violation whose
+/// constraint isn't known, and the segment can be there as well ([`which_exists`]).
 fn append_error(error: &anyhow::Error) -> AppendError {
     let said = || format!("{error:#}");
     match error.chain().find_map(|cause| cause.downcast_ref()) {
@@ -441,84 +460,143 @@ fn append_error(error: &anyhow::Error) -> AppendError {
     }
 }
 
+/// What a write failed for that met a row which exists. `there` is whether its first segment is
+/// there. If that is so, its other rows can be its own.
+fn which_exists(there: Result<bool>) -> AppendError {
+    match there {
+        Ok(true) => AppendError::Taken,
+        Ok(false) => AppendError::RowExists,
+        Err(error) => AppendError::Unknown(format!("{error:#}")),
+    }
+}
+
+/// The last number of a range of `ask` numbers from `from` on.
+fn last_asked(from: i64, ask: usize) -> i64 {
+    let further = ask.saturating_sub(1);
+    from.saturating_add(i64::try_from(further).unwrap_or(i64::MAX))
+}
+
+/// `limit` for a statement. No table has as many rows as the largest number.
+fn at_most(limit: usize) -> i64 {
+    i64::try_from(limit).unwrap_or(i64::MAX)
+}
+
 #[async_trait]
 impl FastPathStore for DsqlFastPathStore {
     async fn logs(&self) -> Result<Vec<LogRow>> {
         in_operation(tracing::debug_span!("dsql.fast_path.logs"), async move {
             repeat_read!(self.director, DbClass::Maintenance, |permit| {
-                sqlx::query(
-                    "SELECT log, logs, format, owner, first_segment, running, running_bytes
-                     FROM fast_path_log ORDER BY log",
-                )
-                .fetch_all(permit.connection()?)
-                .await?
-                .iter()
-                .map(log_row)
-                .collect::<Result<Vec<_>>>()
+                sqlx::query(LOG_ROWS)
+                    .fetch_all(permit.connection()?)
+                    .await?
+                    .iter()
+                    .map(log_row)
+                    .collect::<Result<Vec<_>>>()
             })
         })
         .await
     }
 
-    async fn take_over(&self, log: u8, owner: Uuid) -> Result<LogRow> {
+    async fn take_over(
+        &self,
+        log: u8,
+        owner: Uuid,
+        previous: Option<Uuid>,
+    ) -> Result<(LogRow, u64)> {
         in_operation(
             tracing::debug_span!("dsql.fast_path.take_over"),
             async move {
                 let mut permit = self.director.acquire(DbClass::Maintenance).await?;
+                // After a conflict the same condition is tested again, on what the other
+                // transaction has left.
                 retry_serialization!(TAKE_OVER_RETRIES, {
-                    let row = sqlx::query(TAKE_OVER)
+                    let format = i16::try_from(FORMAT)?;
+                    let query = match previous {
+                        None => sqlx::query(CREATE_LOG)
+                            .bind(i16::from(log))
+                            .bind(owner)
+                            .bind(i16::from(LOGS))
+                            .bind(format),
+                        Some(previous) => sqlx::query(TAKE_OVER)
+                            .bind(i16::from(log))
+                            .bind(owner)
+                            .bind(previous)
+                            .bind(format),
+                    };
+                    query.execute(permit.connection()?).await?;
+                    Ok(())
+                })?;
+                // Whether the row was written just now or by an earlier attempt, or belongs to
+                // somebody else, only a look tells.
+                retry_serialization!(READ_RETRIES, {
+                    let found = sqlx::query(LOG_AND_NEWEST)
                         .bind(i16::from(log))
-                        .bind(owner)
-                        .bind(i16::from(LOGS))
-                        .bind(i16::try_from(FORMAT)?)
-                        .fetch_one(permit.connection()?)
+                        .fetch_optional(permit.connection()?)
                         .await?;
-                    log_row(&row)
+                    let found =
+                        found.with_context(|| format!("log {log} of the fast path has no row"))?;
+                    let row = log_row(&found)?;
+                    let next = match found.try_get("newest")? {
+                        Some(newest) => u64_from_i64(newest, "newest")? + 1,
+                        None => row.first_segment,
+                    };
+                    Ok((row, next))
                 })
             },
         )
         .await
     }
 
-    async fn claim(&self, log: u8, owner: Uuid, claim: &[u8]) -> Result<u64, AppendError> {
-        let bytes = claim.len();
-        if bytes > VALUE_BYTES {
-            return Err(AppendError::Refused(format!("a claim has {bytes} bytes")));
-        }
-        let number: Result<Option<i64>> =
-            in_operation(tracing::debug_span!("dsql.fast_path.claim"), async move {
-                let mut permit = self.director.acquire(DbClass::Maintenance).await?;
-                retry_serialization!(TAKE_OVER_RETRIES, {
-                    Ok(sqlx::query_scalar(CLAIM)
-                        .bind(i16::from(log))
-                        .bind(owner)
-                        .bind(i16::try_from(FORMAT)?)
-                        .bind(begins_code(Begins::Claim))
-                        .bind(claim)
-                        .fetch_optional(permit.connection()?)
-                        .await?)
-                })
+    async fn claim(
+        &self,
+        log: u8,
+        owner: Uuid,
+        number: u64,
+        claim: &[u8],
+    ) -> Result<(), AppendError> {
+        let number = check_claim(number, claim)?;
+        let written = in_operation(tracing::debug_span!("dsql.fast_path.claim"), async move {
+            let mut permit = self.director.acquire(DbClass::Maintenance).await?;
+            retry_serialization!(TAKE_OVER_RETRIES, {
+                let done = sqlx::query(CLAIM)
+                    .bind(i16::from(log))
+                    .bind(owner)
+                    .bind(number)
+                    .bind(i16::try_from(FORMAT)?)
+                    .bind(begins_code(Begins::Claim))
+                    .bind(claim)
+                    .execute(permit.connection()?)
+                    .await?;
+                Ok(done.rows_affected())
             })
-            .await;
-        match number {
-            Ok(Some(number)) => u64_from_i64(number, "segment")
-                .map_err(|error| AppendError::Unknown(error.to_string())),
-            Ok(None) => Err(AppendError::NotOwner),
-            Err(error) => Err(append_error(&error)),
+        })
+        .await;
+        match written {
+            Ok(0) => Err(AppendError::NotOwner),
+            Ok(_) => Ok(()),
+            // The statement inserts nothing but the segment.
+            Err(error) => Err(match append_error(&error) {
+                AppendError::RowExists => AppendError::Taken,
+                error => error,
+            }),
         }
     }
 
     async fn segments(&self, log: u8, from: u64, bytes: usize) -> Result<Vec<Segment>> {
+        let Ok(from) = i64::try_from(from) else {
+            // No segment has such a number.
+            return Ok(Vec::new());
+        };
         in_operation(
             tracing::debug_span!("dsql.fast_path.segments"),
             async move {
                 repeat_read!(self.director, DbClass::Maintenance, |permit| {
                     let mut room = Room::new(bytes);
-                    let mut from = i64_from_u64(from, "the number of a segment")?;
+                    let mut from = from;
                     let mut found = Vec::new();
                     loop {
                         let ask = room.ask();
-                        let to = from.saturating_add(i64_from_usize(ask, "a page")?);
+                        let to = last_asked(from, ask);
                         let rows = sqlx::query(SEGMENTS)
                             .bind(i16::from(log))
                             .bind(from)
@@ -532,10 +610,14 @@ impl FastPathStore for DsqlFastPathStore {
                             }
                             found.push(segment);
                         }
+                        // After the largest number there is nothing.
+                        let Some(after) = to.checked_add(1) else {
+                            return Ok(found);
+                        };
                         if found.is_empty() {
                             let next = sqlx::query_scalar(NEXT_SEGMENT)
                                 .bind(i16::from(log))
-                                .bind(to)
+                                .bind(after)
                                 .fetch_one(permit.connection()?)
                                 .await?;
                             let Some(next) = next else {
@@ -548,7 +630,7 @@ impl FastPathStore for DsqlFastPathStore {
                         if rows.len() < ask || room.ask() == 0 {
                             return Ok(found);
                         }
-                        from = to;
+                        from = after;
                     }
                 })
             },
@@ -558,8 +640,7 @@ impl FastPathStore for DsqlFastPathStore {
 
     async fn append(&self, append: Append<'_>) -> Result<(), AppendError> {
         append.check()?;
-        let mut statement = append::statement(&append)
-            .map_err(|error| AppendError::Refused(format!("{error:#}")))?;
+        let mut statement = append::statement(&append)?;
         // With rows of runs in it, hardly any two statements have the same text. Kept on the
         // connection, they would push out those that do.
         let lasting =
@@ -574,11 +655,32 @@ impl FastPathStore for DsqlFastPathStore {
             Ok(done.rows_affected())
         })
         .await;
-        match written {
-            Ok(0) => Err(AppendError::NotOwner),
-            Ok(_) => Ok(()),
-            Err(error) => Err(append_error(&error)),
+        let error = match written {
+            Ok(0) => return Err(AppendError::NotOwner),
+            Ok(_) => return Ok(()),
+            Err(error) => append_error(&error),
+        };
+        if error != AppendError::RowExists {
+            return Err(error);
         }
+        // PostgreSQL doesn't promise which of several violations it reports. If the append is
+        // durable already, its copies are there as well as its segment.
+        let first = large(append.first, SEGMENT_NUMBER)?;
+        let there = in_operation(
+            tracing::debug_span!("dsql.fast_path.append_look"),
+            async move {
+                repeat_read!(self.director, DbClass::Commit, |permit| {
+                    let there: bool = sqlx::query_scalar(SEGMENT_EXISTS)
+                        .bind(i16::from(append.log))
+                        .bind(first)
+                        .fetch_one(permit.connection()?)
+                        .await?;
+                    Ok(there)
+                })
+            },
+        )
+        .await;
+        Err(which_exists(there))
     }
 
     async fn last_runs(&self, ids: &[IdHash]) -> Result<Vec<Option<LastRunRow>>> {
@@ -645,9 +747,8 @@ impl FastPathStore for DsqlFastPathStore {
         after: Option<ActiveCursor>,
         limit: usize,
     ) -> Result<Vec<StoredRunRow>> {
-        // Before every run. The earliest time that anything here has is 1970.
         let after = after.unwrap_or(ActiveCursor {
-            due_at: datetime!(0001-01-01 00:00 UTC),
+            due_at: BEFORE_ALL,
             run: RunKey(Uuid::nil()),
         });
         in_operation(
@@ -659,7 +760,7 @@ impl FastPathStore for DsqlFastPathStore {
                         .bind(i16::from(log))
                         .bind(after.due_at)
                         .bind(after.run.0)
-                        .bind(i64_from_usize(limit, "a page")?)
+                        .bind(at_most(limit))
                         .fetch_all(&mut *tx)
                         .await?;
                     let mut room = Room::new(PAGE_BYTES);
@@ -668,9 +769,17 @@ impl FastPathStore for DsqlFastPathStore {
                     let copies =
                         read_copies(&mut tx, RunTable::Active, &keys, &mut room, bytes).await?;
                     let mut runs = Vec::with_capacity(copies.len());
+                    let mut taken = 0;
                     for copy in copies {
                         let parts = read_parts(&mut tx, copy.run, copy.parts).await?;
+                        taken += copy.body.len();
+                        taken += parts.iter().map(|part| part.body.len()).sum::<usize>();
                         runs.push(copy.with_parts(parts));
+                        // The rows of the runs don't say how many of their parts have a second
+                        // version.
+                        if taken >= PAGE_BYTES {
+                            break;
+                        }
                     }
                     tx.commit().await?;
                     Ok(runs)
@@ -694,7 +803,7 @@ impl FastPathStore for DsqlFastPathStore {
                     let keys: Vec<Uuid> = sqlx::query_scalar(KEYS_TO_DELETE)
                         .bind(i16::from(log))
                         .bind(until)
-                        .bind(i64_from_usize(limit, "a page")?)
+                        .bind(at_most(limit))
                         .fetch_all(&mut *tx)
                         .await?;
                     let mut room = Room::new(PAGE_BYTES);
@@ -721,10 +830,9 @@ impl FastPathStore for DsqlFastPathStore {
                     (RunTable::Finished, FINISHED_KEYS_OF),
                     (RunTable::Active, ACTIVE_KEYS_OF),
                 ] {
-                    let limit = i64_from_usize(limit - copies.len(), "a page")?;
                     let keys: Vec<Uuid> = sqlx::query_scalar(keys_of)
                         .bind(namespace.0)
-                        .bind(limit)
+                        .bind(at_most(limit - copies.len()))
                         .fetch_all(&mut *tx)
                         .await?;
                     let found = read_copies(&mut tx, table, &keys, &mut room, bytes).await?;

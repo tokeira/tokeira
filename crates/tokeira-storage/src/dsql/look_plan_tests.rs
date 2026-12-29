@@ -322,22 +322,27 @@ pub(crate) struct ByKeys {
     pub(crate) rows: usize,
 }
 
-/// Check that none of `statements` fetches its rows one by one, or reads more than three times
-/// the rows that it needs, and give what each costs. Every statement runs in a transaction that
-/// is rolled back, first with the statistics as they are and then once more after `analyze`,
-/// which has one `ANALYZE` for each table. The tables have to have many rows.
+/// Check that none of `statements` fetches its rows one by one, or has a step that reads more
+/// than it may, and give what each costs: before the statistics are renewed, and after. Every
+/// statement runs in a transaction that is rolled back, first with the statistics as they are
+/// and then once more after `analyze`, which has one `ANALYZE` for each table. The tables have
+/// to have many rows.
 ///
 /// A step that runs once for each row is what makes a statement slow here, because each time
 /// asks the storage again. Two such rounds are allowed for a table that is read in two ways.
+///
+/// A step may read three times the rows that the statement needs, and 300 if it needs fewer
+/// than 100. The lowest step reads an index in pages of [`BTREE_PAGE_ENTRIES`], so this can't
+/// tell a look for one row from one for 100. What the statement costs can.
 #[cfg(feature = "dsql-integration")]
 pub(crate) async fn check_by_keys(
     pool: &PgPool,
     analyze: &[&'static str],
     statements: &dyn Fn() -> Result<Vec<ByKeys>>,
-) -> Result<BTreeMap<&'static str, f64>> {
+) -> Result<[BTreeMap<&'static str, f64>; 2]> {
     let (mut report, mut faults) = (String::new(), Vec::new());
-    let mut costs = BTreeMap::new();
-    for renewed in [false, true] {
+    let mut both = [BTreeMap::new(), BTreeMap::new()];
+    for (renewed, costs) in [false, true].into_iter().zip(&mut both) {
         if renewed {
             for analyze in analyze {
                 sqlx::query(*analyze).execute(pool).await?;
@@ -372,7 +377,7 @@ pub(crate) async fn check_by_keys(
     }
     keep(&report)?;
     assert!(faults.is_empty(), "{faults:#?}\n{report}");
-    Ok(costs)
+    Ok(both)
 }
 
 #[test]

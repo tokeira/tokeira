@@ -107,8 +107,10 @@ sequenceDiagram
     participant D as DSQL
     S->>D: Read the four log rows
     Note over S: Unknown version or number of logs: change nothing, don't serve
-    S->>D: Make itself the owner of each log
-    S->>D: Write a claim segment to each log
+    Note over S: No longer holds the claim of the node: stop
+    S->>D: Make itself the owner of each log, in place of the one that it read
+    Note over S: Another owner is there: begin again
+    S->>D: Write a claim segment to each log, at the number after the newest
     S->>D: Read each log's tail
     Note over S: Rebuild the runs of the tails
     Note over S: Serve
@@ -119,29 +121,44 @@ sequenceDiagram
 Everything above "Serve" depends on the size of the tails only, and those have a bound. The four logs are read side by
 side.
 
-### The two halves of the fence
+A server takes a log over only from the owner that it read. If it finds another one there, it reads the log rows again
+and starts over, as long as it still holds the claim of the node. It looks at that claim after each read of the rows and
+before it uses them. Then no owner that it read can have come after it, however long it sleeps at any step.
+
+### The three conditions of the fence
 
 Trimming makes the prototype's fence too weak. The prototype relies on a segment number being taken. If a server sleeps
 for an hour, is replaced, and the new owner then trims, the number is free again, and the sleeper's append would
-succeed.
+succeed. The owner itself can do the same harm. It gives up on an attempt that has no answer, sends the append again,
+and later trims the log and deletes the runs. DSQL may run the first attempt only then, with a snapshot of that moment,
+and it would bring the deleted runs back.
 
-So an append checks two things in one statement:
+So an append checks three things in one statement:
 
 - **The log row names this owner.** This stops a server that was replaced before the statement began, however long ago.
 - **The segment number is free.** This stops one that was replaced while the statement ran. The new owner writes a claim
   segment at the very number that the previous owner would use next, and DSQL refuses the later of two transactions that
   write the same key.
+- **The log doesn't begin after this number.** This stops an attempt that arrives after its number was written and
+  trimmed.
 
 Taking over is two transactions. The first names the new owner in the log row. From then on the previous owner can't
 begin an append. The second writes the claim after the newest segment. At most the one append that was already under way
 can take that number first, and then the claim goes after it. In one transaction the claim could lose its number again
 and again to a busy owner.
 
-Neither is enough alone. Together they cover stored runs, last-run rows, trimming and deletion as well, because all of
-them are part of that statement. Both were tried on DSQL: with another owner in the log row the statement wrote nothing,
-and a server that was replaced after it had read the log row was refused at its commit. The check adds 0.0009 DPU and
-about 0.3 ms to an append. The new owner serves only when it has taken all four logs, so a check of one log row is
-enough where a write concerns no log, as in the visibility tables.
+Each of the two can arrive late as well. The first changes the owner only if the log still names the one that is being
+replaced, so it can't take a log back from a later server. The second is written at a number that the caller gives,
+under the conditions of an append. If the number is taken, or the outcome isn't known, the server reads the log from
+there. Its own claim there means that it is done. Otherwise it tries the number after the last one. So a late attempt
+meets its own number.
+
+None of the conditions is enough alone. Together they cover stored runs, last-run rows, trimming and deletion as well,
+because all of them are part of that statement. The first two were tried on DSQL: with another owner in the log row the
+statement wrote nothing, and a server that was replaced after it had read the log row was refused at its commit. That
+check adds 0.0009 DPU and about 0.3 ms to an append. The third reads the same row and nothing more. The new owner serves
+only when it has taken all four logs, so a check of one log row is enough where a write concerns no log, as in the
+visibility tables.
 
 ### Availability
 
@@ -267,11 +284,14 @@ give up its claim.
 pub trait FastPathStore: Send + Sync + Debug {
     /// The rows of all logs. Empty for a store that has none yet.
     async fn logs(&self) -> Result<Vec<LogRow>>;
-    /// Make `owner` the owner of `log`. The previous owner can begin no append after this.
-    async fn take_over(&self, log: u8, owner: Uuid) -> Result<LogRow>;
-    /// Write the claim segment after the newest one, if the log still names `owner`.
-    async fn claim(&self, log: u8, owner: Uuid, claim: &[u8]) -> Result<u64, AppendError>;
-    /// The next segments from `from` on, as many as fit into `bytes`, at least one.
+    /// Make `owner` the owner of `log` if the log still names `previous`, or doesn't exist if that is `None`, and
+    /// if its format isn't newer than this release's. Gives the row as it then is, whose owner says who has the
+    /// log, and the number after the newest segment. A previous owner can begin no append after this.
+    async fn take_over(&self, log: u8, owner: Uuid, previous: Option<Uuid>) -> Result<(LogRow, u64)>;
+    /// Write the claim segment at `number`, under the conditions of an append.
+    async fn claim(&self, log: u8, owner: Uuid, number: u64, claim: &[u8]) -> Result<(), AppendError>;
+    /// A page of the segments from `from` on, of about `bytes`. Like every page it has at least one row unless
+    /// nothing is left, and may end early.
     async fn segments(&self, log: u8, from: u64, bytes: usize) -> Result<Vec<Segment>>;
     async fn append(&self, append: Append<'_>) -> Result<(), AppendError>;
 
@@ -293,12 +313,13 @@ pub struct Append<'a> {
     pub stored: &'a [StoreRun],
     pub parts: &'a [RunPart],
     pub deleted: &'a [DeleteRun],
-    /// Delete the segments below this number, at most 1,000, and record what the log now starts with.
+    /// Delete the segments from where the log began until now up to where it begins next, at most 1,000, and record
+    /// what it now starts with.
     pub trim: Option<Trim>,
 }
 
 pub enum AppendError {
-    /// The log names another owner.
+    /// The log names another owner. Or it has moved past this attempt, which only one that nobody waits for can meet.
     NotOwner,
     /// The segment number is written already, perhaps by an earlier attempt of this server.
     Taken,
@@ -318,10 +339,10 @@ On DSQL an append is one statement. It has as many parts as there is something t
 two:
 
 ```sql
-WITH own AS (SELECT 1 FROM fast_path_log WHERE log = $1 AND owner = $2)
+WITH own AS (SELECT 1 FROM fast_path_log WHERE log = $1 AND owner = $2 AND first_segment <= $3)
 INSERT INTO fast_path_segment (log, segment, begins, body)
 SELECT $1, s.segment, s.begins, s.body
-FROM (VALUES ($3::bigint, $4::smallint, $5::bytea)) AS s(segment, begins, body)
+FROM (VALUES ($4::bigint, $5::smallint, $6::bytea)) AS s(segment, begins, body)
 WHERE EXISTS (SELECT 1 FROM own)
 ```
 
@@ -333,17 +354,20 @@ and a test keeps them:
 - **New rows are plain inserts.** The writer knows whether a workflow ID has a row already, so it never uses `ON
   CONFLICT`, which takes about 0.4 ms for each row.
 - **Rows are updated and deleted by an array of keys, and the owner check is inside the array.** `run_key = ANY((SELECT
-  $6::uuid[] FROM own))` finds nothing for a server that isn't the owner. 55 rows take 3 to 4 ms together. With a
-  separate `EXISTS (SELECT 1 FROM own)`, or with `RETURNING`, a delete takes 14 to 16 ms.
-- **Segments are trimmed by range**, `segment < (SELECT $7::bigint FROM own)`. 100 small ones take 4 ms.
+  $7::uuid[] FROM own)::uuid[])` finds nothing for a server that isn't the owner. The cast behind the parentheses makes
+  the query a single value, so that `ANY` looks into the array. 55 rows take 3 to 4 ms together. With a separate
+  `EXISTS (SELECT 1 FROM own)`, or with `RETURNING`, a delete takes 14 to 16 ms.
+- **Segments are trimmed by range**, `segment >= $8 AND segment < (SELECT $9::bigint FROM own)`. 100 small ones take
+  4 ms.
 - **Look-ups go by an array of keys too.** 100 workflow IDs take 1.3 ms.
 - **An append touches at most 2,500 rows**, those it deletes included. DSQL allows 3,000 in a transaction, and a refusal
   would come back each time.
 - **An append names each row once.** PostgreSQL applies only one change if two parts of a statement touch the same row.
   So the writer merges what an append has for one run or one workflow ID: a deletion beats a copy, and of a chain only
   the newest run writes the last-run row.
-- **A unique violation is told apart by its constraint.** On the segments' key it means `Taken`, on any other
-  `RowExists`.
+- **A unique violation is told apart by its constraint.** On the segments' key it means `Taken`. PostgreSQL doesn't
+  promise which violation it reports first, so on any other the store looks whether the first segment is there. If it
+  is, the answer is `Taken` too, and otherwise `RowExists`. If that look fails, it is `Unknown`.
 
 55 stored runs add about 2 ms to the statement if their workflow IDs are new. They add about 9 ms if every ID was used
 before and every run had been stored while it ran. Both are without what sending and committing the bytes adds. The
@@ -388,7 +412,8 @@ before. It gains the following.
 - **Failures.** After `Unknown` or `Taken` the writer reads the log from the append's first number. The same bytes there
   mean that it is durable. Other bytes mean that the server was replaced. If there is nothing, it sends the append
   again, after 50 ms and then twice as long each time, up to 5 seconds. Each attempt is logged with the error and
-  counted.
+  counted. An attempt that has no answer after 5 seconds counts as `Unknown`; it may still arrive later, and the check
+  of the log's beginning refuses it then.
 - **Answers during a failure.** When a failure has lasted 5 seconds, new changes are answered `UNAVAILABLE` at once, and
   so are those that wait but aren't part of the append in doubt. Those in it wait for the outcome or for their caller's
   deadline. The first append that works ends this.
@@ -927,9 +952,10 @@ that it updates or deletes.
 ### Property 4: Only the owner writes
 
 *For any* two servers on one store and any interleaving of their steps, where either may pause for any time at any step,
-and the other may trim and delete meanwhile: once the second has taken over a log, nothing that the first sends changes
-a segment, a stored run, a last-run row or a log row, or leaves a visibility record that the second has removed. The
-first server's next append fails and stops it on every log.
+and the other may trim and delete meanwhile: once the second has taken over a log, neither writes of the first nor
+further attempts at an append that is durable change a segment, a stored run, a last-run row or a log row, or leave a
+visibility record that the second has removed, whoever sent them, and however late they arrive. The first server's next
+append fails and stops it on every log.
 
 **Validates: Requirements 7.1, 7.2, 7.3**
 

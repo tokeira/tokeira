@@ -18,6 +18,13 @@ use crate::fast_path::{Append, AppendError, IdHash};
 pub trait Faults: Send + Sync + Debug {
     /// `call` is at `step`. To let the call go on, return `None`.
     async fn at(&self, call: Call<'_>, step: Step) -> Option<Fault>;
+
+    /// How many of the `rows` that would fit into it the page of `call` has. Whatever this says,
+    /// it has at least one. A caller that takes a short page for the last one fails with a
+    /// script that ends pages early.
+    fn page(&self, _call: Call<'_>, rows: usize) -> usize {
+        rows
+    }
 }
 
 /// A call of [`FastPathStore`](crate::fast_path::FastPathStore), under the name of its method
@@ -25,14 +32,29 @@ pub trait Faults: Send + Sync + Debug {
 #[derive(Clone, Copy, Debug)]
 pub enum Call<'a> {
     Logs,
-    TakeOver { log: u8, owner: Uuid },
-    Claim { log: u8, owner: Uuid },
-    Segments { log: u8, from: u64 },
+    TakeOver {
+        log: u8,
+        owner: Uuid,
+        previous: Option<Uuid>,
+    },
+    Claim {
+        log: u8,
+        owner: Uuid,
+        number: u64,
+    },
+    Segments {
+        log: u8,
+        from: u64,
+    },
     Append(Append<'a>),
     LastRuns(&'a [IdHash]),
     Run(RunKey),
-    ActiveRuns { log: u8 },
-    RunsToDelete { log: u8 },
+    ActiveRuns {
+        log: u8,
+    },
+    RunsToDelete {
+        log: u8,
+    },
     RunsOf(NamespaceId),
     NextDeletion,
 }
@@ -46,7 +68,8 @@ pub enum Step {
     /// of that is durable, and nobody else sees it. What others make durable from here on it
     /// doesn't see. If they write one of its rows, the store refuses it.
     Read,
-    /// What it wrote is durable, and the caller hasn't heard of it. Only writes come here.
+    /// What it wrote is durable, and the caller hasn't heard of it. Only calls that have written
+    /// something come here.
     Written,
 }
 

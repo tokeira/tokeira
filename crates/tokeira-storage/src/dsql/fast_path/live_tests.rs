@@ -13,6 +13,7 @@ use super::*;
 use crate::{
     dsql::{
         DsqlPoolConfig, DsqlStore, MigrationRunner,
+        convert::{i64_from_u64, i64_from_usize},
         look_plan_tests::{ByKeys, check_by_keys, keep},
     },
     fast_path::{DeleteRun, StoreLastRun, StoreRun, Trim},
@@ -41,8 +42,11 @@ const BUSY: usize = 230 * 1024;
 const LEAST_WRITE: f64 = 0.05;
 
 /// The visibility record of a one-activity workflow. That store isn't in this crate, so this is
-/// what the prototype measured.
+/// what the prototype measured. It is without the record's removal, which nobody has measured.
 const VISIBILITY: f64 = 0.12;
+
+/// How many changes such a workflow makes.
+const CHANGES: usize = 7;
 
 /// The most that a one-activity workflow may cost in all.
 const LIMIT: f64 = 0.8;
@@ -124,6 +128,8 @@ struct Fixture {
     store: DsqlFastPathStore,
     owner: Uuid,
     namespace: NamespaceId,
+    /// Where the log begins.
+    begins: u64,
     next: u64,
     /// Where the small segments begin.
     small: u64,
@@ -136,13 +142,17 @@ struct Fixture {
 impl Fixture {
     async fn new(store: DsqlFastPathStore) -> Result<Self> {
         let owner = Uuid::new_v4();
-        store.take_over(LOG, owner).await?;
-        let next = store.claim(LOG, owner, b"claim").await? + 1;
+        let logs = store.logs().await?;
+        let before = logs.iter().find(|row| row.log == LOG).map(|row| row.owner);
+        let (row, number) = store.take_over(LOG, owner, before).await?;
+        anyhow::ensure!(row.owner == owner, "another server uses this cluster");
+        store.claim(LOG, owner, number, b"claim").await?;
         let mut fixture = Self {
             store,
             owner,
             namespace: NamespaceId(Uuid::new_v4()),
-            next,
+            begins: row.first_segment,
+            next: number + 1,
             small: 0,
             active: Vec::new(),
             finished: Vec::new(),
@@ -205,8 +215,9 @@ impl Fixture {
         }
     }
 
-    fn trim(&self, first_segment: u64) -> Option<Trim> {
+    fn trim(from: u64, first_segment: u64) -> Option<Trim> {
         Some(Trim {
+            from,
             first_segment,
             running: 1_000,
             running_bytes: 1_000_000,
@@ -269,6 +280,15 @@ impl Fixture {
         };
         let deleted: Vec<_> = self.finished[..RUNS].iter().map(gone).collect();
         let deleted_parts: Vec<_> = self.in_parts[..RUNS].iter().map(gone).collect();
+        let parts: Vec<_> = self.active[..RUNS]
+            .iter()
+            .map(|run| RunPart {
+                run: run.run,
+                part: 0,
+                version: run.version,
+                body: random(CHANGE),
+            })
+            .collect();
 
         add("a change", self.append(&change))?;
         add("a busy segment", self.append(&busy))?;
@@ -307,12 +327,33 @@ impl Fixture {
                 ..self.append(&change)
             },
         )?;
-        // The segments before the small ones carried this test's rows. They go first.
-        let small = self.small + SMALL as u64;
+        add(
+            "with one run deleted",
+            Append {
+                deleted: &deleted[..1],
+                ..self.append(&change)
+            },
+        )?;
+        add(
+            "with new parts",
+            Append {
+                parts: &parts,
+                ..self.append(&change)
+            },
+        )?;
+        // Both begin with the small segments, so that nothing else is in what they cost.
+        let trim = |count: usize| Self::trim(self.small, self.small + count as u64);
         add(
             "with a trim",
             Append {
-                trim: self.trim(small),
+                trim: trim(SMALL),
+                ..self.append(&change)
+            },
+        )?;
+        add(
+            "with one workflow trimmed",
+            Append {
+                trim: trim(CHANGES + 1),
                 ..self.append(&change)
             },
         )?;
@@ -320,7 +361,7 @@ impl Fixture {
             "all of the keeper's",
             Append {
                 stored: &moved,
-                trim: self.trim(small),
+                trim: trim(SMALL),
                 ..self.append(&busy)
             },
         )
@@ -348,6 +389,10 @@ impl Fixture {
         let middle = &self.active[THERE / 2];
         let small = i64_from_u64(self.small, "a segment")?;
         let page = 200_i64;
+        // The finished runs are due one second after the other, from the first moment on.
+        let due = |runs: usize| small_time(runs - 1);
+        let none = OffsetDateTime::UNIX_EPOCH - time::Duration::SECOND;
+        let format = i16::try_from(FORMAT)?;
 
         add("no last run", 1, bound!(LAST_RUNS, vec![Uuid::new_v4()]));
         add("last runs", 100, bound!(LAST_RUNS, ids));
@@ -364,7 +409,22 @@ impl Fixture {
             200,
             bound!(KEYS_TO_DELETE, log, small_time(THERE)?, page),
         );
-        add("finished runs", RUNS, bound!(FINISHED_COPIES, finished));
+        add(
+            "runs due",
+            RUNS,
+            bound!(KEYS_TO_DELETE, log, due(RUNS)?, page),
+        );
+        add("one run due", 1, bound!(KEYS_TO_DELETE, log, due(1)?, page));
+        add("no run due", 1, bound!(KEYS_TO_DELETE, log, none, page));
+        let one = vec![finished[0]];
+        add(
+            "finished runs",
+            RUNS,
+            bound!(FINISHED_COPIES, finished.clone()),
+        );
+        add("one finished run", 1, bound!(FINISHED_COPIES, one.clone()));
+        add("no parts", RUNS, bound!(PART_KEYS, finished));
+        add("no part of one run", 1, bound!(PART_KEYS, one));
         add(
             "keys of parts",
             2 * RUNS,
@@ -382,12 +442,34 @@ impl Fixture {
             bound!(ACTIVE_KEYS_OF, namespace, page),
         );
         add("the next deletion", 1, bound!(NEXT_DELETION, log));
-        add("segments", 8, bound!(SEGMENTS, log, small, small + 8));
+        add("segments", 8, bound!(SEGMENTS, log, small, small + 7));
         add(
             "no segment",
             1,
             bound!(SEGMENTS, log, 1_i64 << 60, i64::MAX),
         );
+        add("the next segment", 1, bound!(NEXT_SEGMENT, log, small));
+        add("no next segment", 1, bound!(NEXT_SEGMENT, log, i64::MAX));
+        // What an append asks that met a row which exists.
+        add("a segment is there", 1, bound!(SEGMENT_EXISTS, log, small));
+
+        // A start.
+        add("the logs", LOGS.into(), QueryBuilder::new(LOG_ROWS));
+        let next = Uuid::new_v4();
+        let logs = i16::from(LOGS);
+        // This log is none of the store's, so the row is new on every cluster.
+        add("a new log", 1, bound!(CREATE_LOG, logs, next, logs, format));
+        add(
+            "a log taken over",
+            1,
+            bound!(TAKE_OVER, log, next, self.owner, format),
+        );
+        add(
+            "a log not taken over",
+            1,
+            bound!(TAKE_OVER, log, next, Uuid::new_v4(), format),
+        );
+        add("a log and its newest", 1, bound!(LOG_AND_NEWEST, log));
         add(
             "a claim",
             1,
@@ -395,7 +477,8 @@ impl Fixture {
                 CLAIM,
                 log,
                 self.owner,
-                i16::try_from(FORMAT)?,
+                i64_from_u64(self.next, "a segment")?,
+                format,
                 begins_code(Begins::Claim),
                 random(50),
             ),
@@ -423,14 +506,19 @@ impl Fixture {
                     .map(|run| moved(run, at))
                     .collect();
                 let segments = segments(self.next, 1, bytes);
+                let trims = runs > 0;
+                let trim = Self::trim(self.begins, self.next).filter(|_| trims);
                 let append = Append {
                     stored: &stored,
-                    trim: if runs > 0 { self.trim(self.next) } else { None },
+                    trim,
                     ..self.append(&segments)
                 };
                 let started = Instant::now();
                 self.store.append(append).await?;
                 times.push(format!("{:.1}", started.elapsed().as_secs_f64() * 1e3));
+                if trims {
+                    self.begins = self.next;
+                }
                 self.next += 1;
             }
             writeln!(report, "{name}: {} ms with the commit", times.join(", "))?;
@@ -462,33 +550,74 @@ impl Fixture {
             let segments = segments(self.next, 1, CHANGE);
             let append = Append {
                 deleted: &deleted,
-                trim: self.trim(self.next),
+                trim: Self::trim(self.begins, self.next),
                 ..self.append(&segments)
             };
             self.store.append(append).await?;
+            self.begins = self.next;
             self.next += 1;
         }
     }
 }
 
+/// How many runs a deletion pass finds. There is at most one pass in 50 minutes, so it finds
+/// many as soon as one workflow a minute has finished.
+#[derive(Clone, Copy, Debug)]
+enum Pass {
+    Many,
+    /// The pass writes nothing else, so this run bears all of it.
+    One,
+}
+
 /// What a one-activity workflow costs at a low rate, where each of its changes is an append of
-/// its own and a deletion pass takes many runs at once.
-fn one_activity(costs: &BTreeMap<&'static str, f64>) -> (f64, String) {
-    let share = |name: &str, of: usize| (costs[name] - costs["a change"]) / of as f64;
+/// its own. A part is added to an append that is there anyway, except for the deletion.
+fn one_activity(costs: &BTreeMap<&'static str, f64>, pass: Pass) -> (f64, String) {
+    let more = |name: &str| costs[name] - costs["a change"];
+    let logs = f64::from(LOGS);
+    // The deletion is a change itself, whose segment is trimmed like the others.
+    let many = RUNS as f64;
+    let segments = CHANGES as f64 + 1.0 / many;
+    let (runs, due, rows, parts, deleted, trimmed) = match pass {
+        Pass::Many => (
+            many,
+            "runs due",
+            "finished runs",
+            "no parts",
+            "with runs deleted",
+            segments * more("with a trim") / SMALL as f64,
+        ),
+        Pass::One => (
+            1.0,
+            "one run due",
+            "one finished run",
+            "no part of one run",
+            "with one run deleted",
+            more("with one workflow trimmed"),
+        ),
+    };
     let parts = [
         ("its workflow ID, looked up", costs["no last run"]),
-        ("7 changes", 7.0 * costs["a change"].max(LEAST_WRITE)),
+        (
+            "7 changes",
+            CHANGES as f64 * costs["a change"].max(LEAST_WRITE),
+        ),
         ("its visibility record", VISIBILITY),
-        ("its stored run", share("with new copies", RUNS)),
+        ("its stored run", more("with new copies") / many),
         (
-            "the trimming of 7 segments",
-            7.0 * share("with a trim", SMALL),
+            "the looks for due runs in all logs",
+            (costs[due] + (logs - 1.0) * costs["no run due"]) / runs,
         ),
-        ("its deletion", share("with runs deleted", RUNS)),
+        ("its row, read once more", costs[rows] / runs),
+        ("the look for its parts", costs[parts] / runs),
         (
-            "its row, read by the deletion",
-            costs["finished runs"] / RUNS as f64,
+            "its deletion, and the append for it",
+            costs[deleted].max(LEAST_WRITE) / runs,
         ),
+        (
+            "the looks for the next deletion",
+            logs * costs["the next deletion"] / runs,
+        ),
+        ("the trimming of its segments", trimmed),
     ];
     let lines = parts.map(|(name, cost)| format!("{cost:.4} DPU for {name}\n"));
     (parts.iter().map(|(_, cost)| cost).sum(), lines.concat())
@@ -507,36 +636,85 @@ async fn dsql_fast_path_costs() -> Result<()> {
     let store = DsqlFastPathStore::new(node.connection_director_arc());
     let mut fixture = Fixture::new(store).await?;
 
-    let costs = check_by_keys(&pool, &ANALYZE, &|| fixture.statements()).await?;
+    let both = check_by_keys(&pool, &ANALYZE, &|| fixture.statements()).await?;
     let mut report = String::new();
-    for (name, cost) in &costs {
-        writeln!(report, "{cost:.4} DPU for {name}")?;
+    let mut most = 0.0_f64;
+    for (costs, statistics) in both.iter().zip(["as they were", "renewed"]) {
+        writeln!(report, "\nWith the statistics {statistics}:")?;
+        for (name, cost) in costs {
+            writeln!(report, "{cost:.4} DPU for {name}")?;
+        }
+        for pass in [Pass::Many, Pass::One] {
+            let (sum, parts) = one_activity(costs, pass);
+            let title = format!("One activity, with a deletion pass of {pass:?}");
+            writeln!(report, "\n{title}:\n{parts}{sum:.3} DPU in all")?;
+            most = most.max(sum);
+        }
     }
     let times = fixture.times().await?;
-    let (sum, parts) = one_activity(&costs);
     fixture.clean_up().await?;
-    write!(
-        report,
-        "\n{times}\n{parts}{sum:.3} DPU in all, for one activity\n"
-    )?;
+    write!(report, "\n{times}")?;
     keep(&report)?;
-    assert!(sum <= LIMIT, "{report}");
+    assert!(most <= LIMIT, "{report}");
     Ok(())
+}
+
+/// About what the statements cost by the prices that are known.
+fn known_prices() -> BTreeMap<&'static str, f64> {
+    BTreeMap::from([
+        ("a change", 0.047),
+        ("no last run", 0.001),
+        ("with new copies", 0.047 + 0.11 * 55.0),
+        ("runs due", 0.0055),
+        ("one run due", 0.002),
+        ("no run due", 0.001),
+        ("finished runs", 0.02 * 55.0),
+        ("one finished run", 0.026),
+        ("no parts", 0.011),
+        ("no part of one run", 0.0015),
+        ("with runs deleted", 0.047 + 0.03 * 55.0),
+        ("with one run deleted", 0.077),
+        ("the next deletion", 0.0011),
+        ("with a trim", 0.047 + 0.0055 * 100.0),
+        ("with one workflow trimmed", 0.047 + 0.05),
+    ])
 }
 
 #[test]
 fn a_workflow_costs_its_share_of_what_it_shares() {
-    let costs = BTreeMap::from([
-        ("a change", 0.047),
-        ("no last run", 0.001),
-        ("with new copies", 0.047 + 0.11 * 55.0),
-        ("with a trim", 0.047 + 0.0033 * 100.0),
-        ("with runs deleted", 0.047 + 0.03 * 55.0),
-        ("finished runs", 0.02 * 55.0),
-    ]);
-    let (sum, parts) = one_activity(&costs);
+    let costs = known_prices();
     // A change that costs less than the least is charged as the least.
-    let expected = 0.001 + 7.0 * 0.05 + 0.12 + 0.11 + 7.0 * 0.0033 + 0.03 + 0.02;
-    assert!((sum - expected).abs() < 1e-9, "{sum}, not {expected}");
-    assert_eq!(parts.lines().count(), 7);
+    let alike = 0.001 + 7.0 * 0.05 + 0.12 + 0.11;
+    let looks = (0.0055 + 3.0 * 0.001 + 0.011 + 4.0 * 0.0011) / 55.0;
+    let deletion = 0.047 / 55.0 + 0.03 + 0.02;
+    let many = alike + looks + deletion + (7.0 + 1.0 / 55.0) * 0.0055;
+    let looks = 0.002 + 3.0 * 0.001 + 0.0015 + 4.0 * 0.0011;
+    let one = alike + looks + 0.077 + 0.026 + 0.05;
+    for (pass, expected) in [(Pass::Many, many), (Pass::One, one)] {
+        let (sum, parts) = one_activity(&costs, pass);
+        assert!((sum - expected).abs() < 1e-9, "{sum}, not {expected}");
+        assert_eq!(parts.lines().count(), 10);
+    }
+}
+
+// A look that reads what it doesn't need costs as much as one that stores.
+#[test]
+fn a_workflow_costs_too_much_if_a_look_of_its_deletion_does() {
+    let sum = |costs: &_, pass| one_activity(costs, pass).0;
+    let looks = [
+        (Pass::Many, "runs due"),
+        (Pass::Many, "no run due"),
+        (Pass::Many, "no parts"),
+        (Pass::Many, "the next deletion"),
+        (Pass::One, "one run due"),
+        (Pass::One, "no run due"),
+        (Pass::One, "no part of one run"),
+        (Pass::One, "the next deletion"),
+    ];
+    for (pass, look) in looks {
+        let mut costs = known_prices();
+        assert!(sum(&costs, pass) <= LIMIT);
+        costs.insert(look, 10.0);
+        assert!(sum(&costs, pass) > LIMIT, "{look}");
+    }
 }

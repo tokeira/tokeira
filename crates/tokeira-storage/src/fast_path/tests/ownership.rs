@@ -4,12 +4,19 @@
 //! the case says who goes on. A server that isn't polled for a while is one that sleeps, at
 //! whatever step it had come to. The store in memory gives each write a snapshot and a commit,
 //! with DSQL's rule for conflicts, so everything between the two can happen here too.
+//!
+//! A server can also give up on a write. The attempt then stays, at whatever step it had come
+//! to, and is polled like a server of its own. So it can take its snapshot long after the
+//! server has sent the same write again, and has trimmed and deleted what that one wrote.
 
 use std::{
+    cell::RefCell,
     collections::BTreeMap,
-    pin::pin,
+    pin::{Pin, pin},
+    rc::Rc,
     sync::Arc,
     task::{Context, Poll, Waker},
+    vec::IntoIter,
 };
 
 use super::*;
@@ -72,7 +79,7 @@ struct View {
     next: u64,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 struct Known {
     table: RunTable,
     version: u64,
@@ -83,13 +90,20 @@ struct Known {
 enum End {
     /// It has done its work.
     Done,
-    /// It has learnt that another server owns the log.
+    /// It has learnt that another server has the store.
     Replaced,
 }
+
+/// A write that nobody waits for any more.
+type Late = Pin<Box<dyn Future<Output = ()>>>;
 
 struct Server {
     store: InMemoryFastPathStore,
     owner: Uuid,
+    steps: Steps,
+    /// At which of its steps with a write the server gives it up.
+    gives_up: RefCell<IntoIter<bool>>,
+    late: Rc<RefCell<Vec<Late>>>,
     view: View,
 }
 
@@ -103,60 +117,123 @@ async fn answer<T>(ask: impl AsyncFn() -> Result<T>) -> T {
 }
 
 impl Server {
-    fn new(store: InMemoryFastPathStore, owner: u128) -> Self {
-        Self {
-            store,
-            owner: Uuid::from_u128(owner),
-            view: View::default(),
+    /// A handle of the store for one attempt.
+    fn attempt(&self) -> InMemoryFastPathStore {
+        let steps = Steps {
+            sees_the_other: Mutex::new(false),
+            ..self.steps.clone()
+        };
+        self.store.with_faults(Arc::new(steps))
+    }
+
+    /// The outcome of a write, or `None` if the server gives it up.
+    async fn wait<T>(&self, write: impl Future<Output = T> + 'static) -> Option<T> {
+        let mut write = Some(Box::pin(write));
+        std::future::poll_fn(|context| {
+            if self.gives_up.borrow_mut().next().unwrap_or(false) {
+                let write = write.take().expect("it is given up once");
+                self.late.borrow_mut().push(Box::pin(async move {
+                    write.await;
+                }));
+                return Poll::Ready(None);
+            }
+            let write = write.as_mut().expect("nobody polls after the end");
+            write.as_mut().poll(context).map(Some)
+        })
+        .await
+    }
+
+    /// Whether the server still holds the claim of the node.
+    fn holds_the_node(&self) -> bool {
+        self.steps.second || !self.steps.history.lock().unwrap().second_has_come
+    }
+
+    async fn segments(&self, mut from: u64) -> Vec<Segment> {
+        let mut segments = Vec::new();
+        loop {
+            let store = self.attempt();
+            let page = answer(async || store.segments(LOG, from, usize::MAX).await).await;
+            let Some(last) = page.last() else {
+                return segments;
+            };
+            from = last.number + 1;
+            segments.extend(page);
+        }
+    }
+
+    /// Become the owner, and give the log's row and the number of the claim. `None` if another
+    /// server has come.
+    async fn take_over(&self) -> Option<(LogRow, u64)> {
+        let owner = self.owner;
+        'start: loop {
+            let store = self.attempt();
+            let logs = answer(async || store.logs().await).await;
+            // The rows were read before this look, so nobody in them came later. The other way
+            // round, a server could sleep in between and find the later one there.
+            if !self.holds_the_node() {
+                return None;
+            }
+            let previous = logs.first().map(|row| row.owner);
+            let (row, mut number) = loop {
+                let store = self.attempt();
+                let write = async move { store.take_over(LOG, owner, previous).await };
+                if let Some(Ok(taken)) = self.wait(write).await {
+                    break taken;
+                }
+            };
+            if row.owner != owner {
+                continue 'start;
+            }
+            loop {
+                let store = self.attempt();
+                let write = async move { store.claim(LOG, owner, number, owner.as_bytes()).await };
+                match self.wait(write).await {
+                    Some(Ok(())) => return Some((row, number)),
+                    Some(Err(AppendError::NotOwner)) => continue 'start,
+                    Some(Err(AppendError::Taken | AppendError::Unknown(_))) | None => {}
+                    Some(Err(error)) => panic!("the claim failed: {error}"),
+                }
+                let there = self.segments(number).await;
+                if there.first() == Some(&claim(number, owner)) {
+                    return Some((row, number));
+                }
+                number = there.last().map_or(number, |last| last.number + 1);
+            }
         }
     }
 
     /// Become the owner, learn what the one before left, and do `work`.
     async fn run(&mut self, work: &[Work]) -> End {
-        let row = answer(async || self.store.take_over(LOG, self.owner).await).await;
-        let claim = loop {
-            match self.store.claim(LOG, self.owner, b"claim").await {
-                Ok(claim) => break claim,
-                Err(AppendError::Unknown(_)) => {}
-                Err(AppendError::NotOwner) => return End::Replaced,
-                Err(error) => panic!("the claim failed: {error}"),
-            }
+        let Some((row, claim)) = self.take_over().await else {
+            return End::Replaced;
         };
-        let segments = answer(async || {
-            self.store
-                .segments(LOG, row.first_segment, usize::MAX)
-                .await
-        })
-        .await;
+        let segments = self.segments(row.first_segment).await;
         let numbers = segments.iter().map(|segment| segment.number);
         if !numbers.eq(row.first_segment..=claim) {
             // Another one has written or trimmed since.
             return End::Replaced;
         }
 
-        let stored = answer(async || self.store.runs_of(NAMESPACE, usize::MAX).await).await;
+        self.view.first_segment = row.first_segment;
+        self.view.next = claim + 1;
+        let store = self.attempt();
+        for run in (0..RUNS).map(run_key) {
+            if let Some(row) = answer(async || store.run(run).await).await {
+                let parts = row.parts.iter().map(|part| key(part.part, part.version));
+                let known = Known {
+                    table: row.place.table(),
+                    version: row.version,
+                    parts: parts.collect(),
+                };
+                self.view.runs.insert(run, known);
+            }
+        }
         let ids: Vec<_> = (0..IDS).map(id_of).collect();
-        let last_runs = answer(async || self.store.last_runs(&ids).await).await;
-        self.view = View {
-            runs: stored
-                .into_iter()
-                .map(|row| {
-                    let known = Known {
-                        table: row.place.table(),
-                        version: row.version,
-                        parts: row.parts,
-                    };
-                    (row.run, known)
-                })
-                .collect(),
-            last_runs: ids
-                .into_iter()
-                .zip(last_runs)
-                .filter_map(|(id, row)| Some((id, row?.run)))
-                .collect(),
-            first_segment: row.first_segment,
-            next: claim + 1,
-        };
+        let last_runs = answer(async || store.last_runs(&ids).await).await;
+        let last_runs = ids.into_iter().zip(last_runs);
+        self.view.last_runs = last_runs
+            .filter_map(|(id, row)| Some((id, row?.run)))
+            .collect();
         self.work(work).await
     }
 
@@ -174,6 +251,7 @@ impl Server {
             parts: Vec::new(),
             deleted: Vec::new(),
             trim: work.keeps.map(|keeps| Trim {
+                from: view.first_segment,
                 first_segment: first.saturating_sub(keeps).max(view.first_segment),
                 running: first,
                 running_bytes: keeps,
@@ -195,16 +273,21 @@ impl Server {
     }
 
     async fn work(&mut self, work: &[Work]) -> End {
+        let owner = self.owner;
         for work in work {
             let (sent, after) = self.append_for(work);
-            while let Err(error) = self.store.append(sent.append(LOG, self.owner)).await {
-                match error {
-                    AppendError::NotOwner => return End::Replaced,
-                    AppendError::Taken | AppendError::Unknown(_) => {}
-                    error => panic!("the store took a right guess for wrong: {error}"),
+            let sent = Rc::new(sent);
+            loop {
+                let (store, append) = (self.attempt(), Rc::clone(&sent));
+                let write = async move { store.append(append.append(LOG, owner)).await };
+                match self.wait(write).await {
+                    Some(Ok(())) => break,
+                    Some(Err(AppendError::NotOwner)) => return End::Replaced,
+                    Some(Err(AppendError::Taken | AppendError::Unknown(_))) | None => {}
+                    Some(Err(error)) => panic!("the store took a right guess for wrong: {error}"),
                 }
                 // The log says whose bytes are there.
-                let there = answer(async || self.store.segments(LOG, sent.first, 1).await).await;
+                let there = self.segments(sent.first).await;
                 match there.first() {
                     None => {}
                     Some(segment) if *segment == sent.segments[0] => break,
@@ -289,10 +372,20 @@ impl View {
     }
 }
 
+fn claim(number: u64, owner: Uuid) -> Segment {
+    Segment {
+        number,
+        begins: Begins::Claim,
+        body: owner.as_bytes().to_vec(),
+    }
+}
+
 /// What the store has to hold: every write that became durable, one after the other.
 #[derive(Debug, Default)]
 struct Model {
     segments: BTreeMap<u64, Segment>,
+    /// The number after the last one that was ever written.
+    next: u64,
     runs: BTreeMap<RunKey, StoreRun>,
     parts: BTreeMap<(RunKey, PartKey), RunPart>,
     last_runs: BTreeMap<IdHash, LastRunRow>,
@@ -301,22 +394,15 @@ struct Model {
 }
 
 impl Model {
-    fn claim(&mut self) {
-        let number = self
-            .segments
-            .last_key_value()
-            .map_or(1, |(number, _)| number + 1);
-        let segment = Segment {
-            number,
-            begins: Begins::Claim,
-            body: b"claim".to_vec(),
-        };
-        self.segments.insert(number, segment);
+    fn segment(&mut self, segment: Segment) {
+        assert_eq!(segment.number, self.next, "each number is written once");
+        self.next += 1;
+        self.segments.insert(segment.number, segment);
     }
 
     fn append(&mut self, append: Append<'_>) {
         for segment in append.segments {
-            self.segments.insert(segment.number, segment.clone());
+            self.segment(segment.clone());
         }
         if let Some(trim) = append.trim {
             self.segments = self.segments.split_off(&trim.first_segment);
@@ -349,11 +435,7 @@ impl Model {
 
     /// Whether this is what `store` holds, with `owner` in the log's row.
     fn check(&self, store: &InMemoryFastPathStore, owner: Uuid) -> Result<(), TestCaseError> {
-        let start = self.trim.unwrap_or(Trim {
-            first_segment: 1,
-            running: 0,
-            running_bytes: 0,
-        });
+        let start = self.trim.unwrap_or(trim(1, 1));
         let log = LogRow {
             log: LOG,
             logs: LOGS.into(),
@@ -385,17 +467,39 @@ impl Model {
         prop_assert_eq!(now(store.last_runs(&ids)).unwrap(), expected);
         Ok(())
     }
+
+    /// Whether this is what a server believes that the store holds.
+    fn check_view(&self, view: &View) -> Result<(), TestCaseError> {
+        let first_segment = self.trim.map_or(1, |trim| trim.first_segment);
+        let numbers = (view.first_segment, view.next);
+        prop_assert_eq!(numbers, (first_segment, self.next));
+        let runs = self.runs.iter().map(|(run, stored)| {
+            let parts = self.parts.keys().filter(|(of, _)| of == run);
+            let known = Known {
+                table: stored.place.table(),
+                version: stored.version,
+                parts: parts.map(|(_, key)| *key).collect(),
+            };
+            (*run, known)
+        });
+        prop_assert_eq!(&view.runs, &runs.collect());
+        let last_runs = self.last_runs.iter().map(|(id, row)| (*id, row.run));
+        prop_assert_eq!(&view.last_runs, &last_runs.collect());
+        Ok(())
+    }
 }
 
 /// What both servers have done to the store so far.
 #[derive(Debug, Default)]
 struct History {
     model: Model,
-    /// The second server's name is in the log's row.
+    /// The second server has the claim of the node.
+    second_has_come: bool,
+    /// Its name is in the log's row.
     taken_over: bool,
     /// Its claim is in the log.
     claimed: bool,
-    /// How many appends of the first server became durable after that name.
+    /// How many writes of the first server to the log became durable after that name.
     late: usize,
 }
 
@@ -403,10 +507,24 @@ struct History {
 #[derive(Debug)]
 struct Steps {
     second: bool,
-    lost: Mutex<std::vec::IntoIter<bool>>,
+    lost: Arc<Mutex<IntoIter<bool>>>,
+    /// How many rows its pages have.
+    pages: Arc<Mutex<IntoIter<usize>>>,
     history: Arc<Mutex<History>>,
-    /// Whether the append that is under way has seen the second server's name.
+    /// Whether this attempt has seen the second server's name in the log's row.
     sees_the_other: Mutex<bool>,
+}
+
+impl Clone for Steps {
+    fn clone(&self) -> Self {
+        Self {
+            second: self.second,
+            lost: Arc::clone(&self.lost),
+            pages: Arc::clone(&self.pages),
+            history: Arc::clone(&self.history),
+            sees_the_other: Mutex::new(*self.sees_the_other.lock().unwrap()),
+        }
+    }
 }
 
 impl Steps {
@@ -414,18 +532,24 @@ impl Steps {
         let mut history = self.history.lock().unwrap();
         let mut sees_the_other = self.sees_the_other.lock().unwrap();
         match (call, step) {
-            (Call::TakeOver { .. }, Step::Written) => history.taken_over |= self.second,
-            (Call::Claim { .. }, Step::Written) => {
-                history.claimed |= self.second;
-                history.model.claim();
+            (Call::TakeOver { .. }, Step::Written) => {
+                assert!(self.second || !history.taken_over, "it took the log back");
+                history.taken_over |= self.second;
             }
-            (Call::Append(_), Step::Read) => {
+            (Call::Append(_) | Call::Claim { .. }, Step::Read) => {
                 *sees_the_other = !self.second && history.taken_over;
             }
-            (Call::Append(append), Step::Written) => {
+            (Call::Append(_) | Call::Claim { .. }, Step::Written) => {
                 assert!(!*sees_the_other, "it began after the log had a new owner");
                 history.late += usize::from(!self.second && history.taken_over);
-                history.model.append(append);
+                match call {
+                    Call::Append(append) => history.model.append(append),
+                    Call::Claim { number, owner, .. } => {
+                        history.claimed |= self.second;
+                        history.model.segment(claim(number, owner));
+                    }
+                    _ => unreachable!("only these two write segments"),
+                }
             }
             _ => {}
         }
@@ -448,6 +572,10 @@ impl Faults for Steps {
         let lost = self.lost.lock().unwrap().next();
         lost.unwrap_or(false).then_some(Fault::NoAnswer)
     }
+
+    fn page(&self, _: Call<'_>, rows: usize) -> usize {
+        self.pages.lock().unwrap().next().unwrap_or(rows)
+    }
 }
 
 /// What a call gives that nothing delays.
@@ -458,86 +586,149 @@ fn now<T>(call: impl Future<Output = T>) -> T {
     }
 }
 
-/// Which answers of the store are lost.
-fn lost() -> impl Strategy<Value = Vec<bool>> {
-    prop::collection::vec(prop::bool::weighted(0.1), 0..60)
+/// What goes wrong for one server.
+#[derive(Clone, Debug)]
+struct Trouble {
+    lost: Vec<bool>,
+    gives_up: Vec<bool>,
+    pages: Vec<usize>,
+}
+
+fn trouble() -> impl Strategy<Value = Trouble> {
+    (
+        prop::collection::vec(prop::bool::weighted(0.1), 0..60),
+        prop::collection::vec(prop::bool::weighted(0.2), 0..60),
+        prop::collection::vec(0usize..4, 0..30),
+    )
+        .prop_map(|(lost, gives_up, pages)| Trouble {
+            lost,
+            gives_up,
+            pages,
+        })
+}
+
+/// Who goes on.
+#[derive(Clone, Copy, Debug)]
+enum Turn {
+    First,
+    Second,
+    /// One of the attempts that nobody waits for.
+    Late(prop::sample::Index),
+}
+
+fn turn() -> impl Strategy<Value = (Turn, usize)> {
+    let who = prop_oneof![
+        3 => Just(Turn::First),
+        2 => Just(Turn::Second),
+        2 => any::<prop::sample::Index>().prop_map(Turn::Late),
+    ];
+    (who, 1usize..25)
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig::with_cases(1_000))]
+    #![proptest_config(ProptestConfig::with_cases(2_000))]
 
-    // Feature: fast-path, Property 4: once a second server has claimed a log, nothing that the
-    // first one sends changes a row, whenever and however long either of them sleeps.
+    // Feature: fast-path, Property 4: once a second server has claimed a log, neither writes of
+    // the first nor further attempts at an append that is durable change a row, whoever sent
+    // them, and however late they arrive.
     #[test]
     fn a_replaced_server_changes_nothing(
+        log_exists: bool,
         first_work in prop::collection::vec(work(), 1..10),
         second_work in prop::collection::vec(work(), 1..10),
-        first_lost in lost(),
-        second_lost in lost(),
-        turns in prop::collection::vec((any::<bool>(), 1usize..25), 0..30),
+        first_trouble in trouble(),
+        second_trouble in trouble(),
+        turns in prop::collection::vec(turn(), 0..50),
         first_ends_first: bool,
     ) {
         let store = InMemoryFastPathStore::default();
         let history = Arc::new(Mutex::new(History::default()));
-        let server = |second: bool, lost: Vec<bool>| {
-            let steps = Steps {
+        history.lock().unwrap().model.next = 1;
+        if log_exists {
+            let before = Uuid::from_u128(9);
+            now(store.take_over(LOG, before, None)).unwrap();
+            now(store.claim(LOG, before, 1, before.as_bytes())).unwrap();
+            history.lock().unwrap().model.segment(claim(1, before));
+        }
+
+        let late = Rc::new(RefCell::new(Vec::new()));
+        let server = |second: bool, trouble: Trouble| Server {
+            store: store.clone(),
+            owner: Uuid::from_u128(1 + u128::from(second)),
+            steps: Steps {
                 second,
-                lost: Mutex::new(lost.into_iter()),
+                lost: Arc::new(Mutex::new(trouble.lost.into_iter())),
+                pages: Arc::new(Mutex::new(trouble.pages.into_iter())),
                 history: Arc::clone(&history),
                 sees_the_other: Mutex::new(false),
-            };
-            Server::new(store.with_faults(Arc::new(steps)), 1 + u128::from(second))
+            },
+            gives_up: RefCell::new(trouble.gives_up.into_iter()),
+            late: Rc::clone(&late),
+            view: View::default(),
         };
-        let (mut first, mut second) = (server(false, first_lost), server(true, second_lost));
+        let (mut first, mut second) = (server(false, first_trouble), server(true, second_trouble));
         let (first_owner, second_owner) = (first.owner, second.owner);
 
+        let mut context = Context::from_waker(Waker::noop());
         let mut first_end = None;
         let mut second_end = None;
         {
             let mut first = pin!(first.run(&first_work));
             let mut second = pin!(second.run(&second_work));
-            let mut context = Context::from_waker(Waker::noop());
-            // The first server has the log before the second one comes.
-            while !history.lock().unwrap().model.segments.contains_key(&1) {
-                prop_assert!(first.as_mut().poll(&mut context).is_pending());
+            let mut rest = [(Turn::First, 10_000), (Turn::Second, 10_000)];
+            if !first_ends_first {
+                rest.reverse();
             }
-            let rest = [(!first_ends_first, 10_000), (first_ends_first, 10_000)];
-            for (seconds_turn, steps) in turns.into_iter().chain(rest) {
+            for (turn, steps) in turns.into_iter().chain(rest) {
                 for _ in 0..steps {
-                    if seconds_turn {
-                        if second_end.is_none()
-                            && let Poll::Ready(end) = second.as_mut().poll(&mut context)
-                        {
-                            second_end = Some(end);
+                    match turn {
+                        Turn::First if first_end.is_none() => {
+                            let before = history.lock().unwrap().claimed.then(|| store.rows());
+                            if let Poll::Ready(end) = first.as_mut().poll(&mut context) {
+                                let second_has_come = history.lock().unwrap().second_has_come;
+                                prop_assert!(end == End::Done || second_has_come, "it has the log");
+                                first_end = Some(end);
+                            }
+                            if let Some(before) = before {
+                                prop_assert_eq!(before, store.rows());
+                            }
                         }
-                    } else if first_end.is_none() {
-                        let before = history.lock().unwrap().claimed.then(|| store.rows());
-                        if let Poll::Ready(end) = first.as_mut().poll(&mut context) {
-                            let taken_over = history.lock().unwrap().taken_over;
-                            prop_assert!(end == End::Done || taken_over, "it has the log");
-                            first_end = Some(end);
+                        Turn::Second if second_end.is_none() => {
+                            history.lock().unwrap().second_has_come = true;
+                            if let Poll::Ready(end) = second.as_mut().poll(&mut context) {
+                                second_end = Some(end);
+                            }
                         }
-                        if let Some(before) = before {
-                            prop_assert_eq!(before, store.rows());
+                        Turn::Late(which) if !late.borrow().is_empty() => {
+                            let which = which.index(late.borrow().len());
+                            let mut attempt = late.borrow_mut().remove(which);
+                            if attempt.as_mut().poll(&mut context).is_pending() {
+                                late.borrow_mut().insert(which, attempt);
+                            }
                         }
+                        _ => {}
                     }
                 }
             }
         }
         prop_assert!(first_end.is_some(), "the first server never ends");
         prop_assert_eq!(second_end, Some(End::Done));
+        history.lock().unwrap().model.check(&store, second_owner)?;
+        history.lock().unwrap().model.check_view(&second.view)?;
 
+        // Nothing that is still under way changes anything, however late it is.
+        let before = store.rows();
+        for mut attempt in late.take() {
+            while attempt.as_mut().poll(&mut context).is_pending() {}
+        }
+        prop_assert_eq!(before, store.rows());
         let history = history.lock().unwrap();
-        prop_assert!(history.late <= 1, "{} appends came late", history.late);
-        history.model.check(&store, second_owner)?;
+        prop_assert!(history.late <= 1, "{} writes came late", history.late);
 
         // Whatever the first server sends next fails, with a number that is free too.
-        let number = history.model.segments.last_key_value().unwrap().0 + 1;
-        for number in [first.view.next, number] {
-            let segments = [frame(number, b"late")];
-            let sent = Sent { first: number, segments: segments.to_vec(), ..Sent::new() };
+        for number in [first.view.next, history.model.next] {
             prop_assert_eq!(
-                now(store.append(sent.append(LOG, first_owner))),
+                now(store.append(Sent::at(number).append(LOG, first_owner))),
                 Err(AppendError::NotOwner)
             );
         }

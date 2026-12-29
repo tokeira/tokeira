@@ -642,8 +642,8 @@ the same effective Priority from committed state.
 
 Child start publication receives the already-merged Priority from
 `DispatchOp::StartChildWorkflow` and sets `StartRequest.priority` rather than
-`None`. Continue-as-new, retry, and cron helpers retain their existing
-`state.priority` behavior.
+`None`. The continue-as-new helper takes `state.priority`; the retry and cron
+helpers take the Priority of the predecessor's started event.
 
 Workflow priority update reuses the existing logical-sequence fencing pattern used
 for pending deployment-target changes. Activity priority update reuses the

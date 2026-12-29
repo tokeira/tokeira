@@ -101,8 +101,9 @@ This is a follow-on to:
    3 is the effective default.
 2. Activities and child workflows inherit workflow priority field by field unless
    their command supplies non-zero/non-empty overrides.
-3. Continue-as-new, workflow retries, and cron successors retain the predecessor
-   workflow's priority as v1.31.0 does.
+3. Continue-as-new carries the predecessor's current priority; workflow retries and
+   cron successors carry the one that it started with, as v1.32.0 does
+   (`service/history/workflow/retry.go:262 @ v1.32.0`).
 4. Fairness remains disabled under the stock default. A conformance build can enable
    it through the exact `matching.enableFairness` key or exercise
    `matching.autoEnableV2`.

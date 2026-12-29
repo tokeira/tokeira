@@ -5,6 +5,8 @@
 //! whose server holds the call's statement until the test says how it ends. The
 //! clock is paused only while a caller or the settler waits for its limit.
 
+use std::collections::BTreeSet;
+
 use tokeira_types::{
     GenerationCounter, IncarnationId, Memo, Payloads, RunKey, ShardEpoch, ShardId,
     data_version::DATA_VERSION,
@@ -21,6 +23,7 @@ use crate::{
     LeaseRepository, NodeSighting, PairCommitResult, RunRepository, WriteFence,
     atomic_successors_test_support::{pair, start},
     dsql::{DsqlConnectionDirector, DsqlPermit, DsqlRunRepository, MigrationRunner},
+    wakes::contract::Ears,
 };
 
 /// A run repository on a pool of one connection.
@@ -57,6 +60,11 @@ impl Store {
             repository: Arc::new(repository),
             wire,
         }
+    }
+
+    /// The background loops of the server that writes here.
+    fn ears(&self) -> Ears {
+        Ears::new(self.director.wakes(), 1, 1)
     }
 
     async fn acquire(&self) -> anyhow::Result<DsqlPermit> {
@@ -313,10 +321,55 @@ fn continued_run(store: &Store) -> ([uuid::Uuid; 2], Call<PairCommitResult>) {
 #[tokio::test]
 async fn a_pair_dropped_between_its_two_runs_leaves_neither() {
     let store = Store::start().await;
+    let ears = store.ears();
     let (_, commit) = continued_run(&store);
     store.drop_at("INSERT INTO workflow_hot", commit).await;
     store.assert_free_only_once_settled("mid-write").await;
     assert!(store.wire.committed_runs().is_empty());
+    assert_eq!(ears.kinds(), BTreeSet::new());
+}
+
+/// What a pair tells the loops of its server: that there are visibility records and a
+/// workflow task.
+fn told_of_a_pair() -> BTreeSet<String> {
+    ["images", "workflow"].map(String::from).into()
+}
+
+/// A loop hears of a commit unless it is certain that it wrote nothing.
+#[tokio::test]
+async fn a_commit_tells_the_loops_unless_the_server_refused_it() {
+    for outcome in ["applied", "unknown", "refused"] {
+        let store = Store::start().await;
+        let ears = store.ears();
+        let (runs, commit) = continued_run(&store);
+        let commit = store.run_to("COMMIT", commit).await;
+        assert_eq!(ears.kinds(), BTreeSet::new(), "before the server has it");
+        match outcome {
+            "applied" => store.wire.release(),
+            "unknown" => store.wire.close(),
+            _ => {
+                store.wire.refuse_commits();
+                store.wire.release();
+            }
+        }
+        let result = commit.await.unwrap();
+        let told = ears.kinds();
+        match outcome {
+            "applied" => {
+                assert!(matches!(result, Ok(PairCommitResult::Applied { .. })));
+                assert_eq!(store.wire.committed_runs(), runs);
+                assert_eq!(told, told_of_a_pair());
+            }
+            "unknown" => {
+                assert!(result.is_err());
+                assert_eq!(told, told_of_a_pair());
+            }
+            _ => {
+                assert!(matches!(result, Ok(PairCommitResult::Conflict { .. })));
+                assert_eq!(told, BTreeSet::new());
+            }
+        }
+    }
 }
 
 /// How a `COMMIT` ends whose caller is gone.
@@ -337,9 +390,12 @@ enum Ending {
 async fn a_pair_dropped_in_its_commit_leaves_both_runs_or_neither() {
     for ending in [Ending::Answered, Ending::NeverRun, Ending::RunTooLate] {
         let store = Store::start().await;
+        let ears = store.ears();
         let (runs, commit) = continued_run(&store);
         store.drop_at("COMMIT", commit).await;
         let case = format!("{ending:?}");
+        // Nobody is left who could tell later how it ended.
+        assert_eq!(ears.kinds(), told_of_a_pair(), "{case}");
         let expected = match ending {
             Ending::Answered => {
                 store.assert_free_only_once_settled(&case).await;

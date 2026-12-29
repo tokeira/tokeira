@@ -66,9 +66,11 @@ pub(super) fn decode(row: &PgRow) -> Result<ActivityDispatchRow> {
 
 pub(super) async fn upsert(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    written: &mut Written,
     row: &ActivityDispatchRow,
 ) -> Result<()> {
     row.validate()?;
+    written.activity_task(&row.queue, row.dispatch_at);
     // A hash collision must fail the whole transition. The conflict predicate
     // checks raw slot identity even when the colliding row belongs to another
     // run and was therefore absent from the run-local desired-set read.
@@ -149,15 +151,16 @@ pub(super) async fn existing_page(
 /// check, so a slot taken by another run still fails the transition.
 pub(super) async fn maintain(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    written: &mut Written,
     run: RunKey,
     mut wanted: BTreeMap<Uuid, ActivityDispatchRow>,
     may_hold: bool,
 ) -> Result<()> {
     if may_hold {
-        reconcile_existing(tx, run, &mut wanted).await?;
+        reconcile_existing(tx, written, run, &mut wanted).await?;
     }
     for row in wanted.into_values() {
-        upsert(tx, &row).await?;
+        upsert(tx, written, &row).await?;
     }
     Ok(())
 }
@@ -169,6 +172,7 @@ pub(super) async fn maintain(
 /// says why that still clears an input an earlier release wrote.
 async fn reconcile_existing(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    written: &mut Written,
     run: RunKey,
     wanted: &mut BTreeMap<Uuid, ActivityDispatchRow>,
 ) -> Result<()> {
@@ -185,7 +189,7 @@ async fn reconcile_existing(
             );
             if let Some(desired) = wanted.remove(&key) {
                 if decode(&physical).ok().as_ref() != Some(&desired) {
-                    upsert(tx, &desired).await?;
+                    upsert(tx, written, &desired).await?;
                 }
             } else {
                 sqlx::query(

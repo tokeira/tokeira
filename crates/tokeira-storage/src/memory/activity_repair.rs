@@ -123,13 +123,15 @@ impl InMemoryStore {
             examined += 1;
         }
         let changed = changes.len();
+        let mut written = Written::default();
         for (raw, replacement) in changes {
             if let Some(row) = replacement {
-                store.activity_dispatch.insert(raw, row);
+                store.put_activity_task(&mut written, row);
             } else {
                 store.activity_dispatch.remove(&raw);
             }
         }
+        self.finish(store, written);
         Ok(ActivityRepairPage {
             continuation: activity_repair_continuation(cursor, exhausted),
             examined,

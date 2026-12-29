@@ -151,21 +151,15 @@ impl DsqlRunRepository {
                     context_data.len() <= crate::dsql::value_parts::PART_BYTES,
                     "a deletion tombstone must fit in one projection image part"
                 );
-                sqlx::query(
-                    "INSERT INTO projection_log
-                     (partition_id, fanout, run_key, transition_seq, context_data, ops_data, created_at)
-                     VALUES ($1, $2, $3, $4, $5, $6, now())",
+                let mut written = Written::default();
+                super::commit::insert_projection_log(
+                    &mut tx,
+                    &mut written,
+                    run_key,
+                    tombstone_seq,
+                    self.projection_partition_count,
+                    &context_data,
                 )
-                .bind(i32::try_from(tombstone.partition_id)?)
-                .bind(PROJECTION_FANOUT)
-                .bind(run_key.0)
-                .bind(convert::i64_from_u64(
-                    tombstone_seq.0,
-                    "delete tombstone transition_seq",
-                )?)
-                .bind(context_data)
-                .bind(codec::LEGACY_EMPTY_PROJECTION_OPS_DATA)
-                .execute(&mut *tx)
                 .await?;
 
                 let current_key =
@@ -189,7 +183,7 @@ impl DsqlRunRepository {
                     .execute(&mut *tx)
                     .await?;
 
-                tx.commit().await?;
+                commit_and_tell(tx, &self.wakes, written).await?;
                 Ok(DeleteRunResult::Deleted { tombstone })
             })
         }

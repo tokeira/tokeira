@@ -22,7 +22,7 @@ fn block_on<F: std::future::Future>(case: impl FnOnce() -> F) -> F::Output {
         .block_on(crate::pin_case(case))
 }
 
-fn parent(count: usize, id_len: usize, mixed: bool) -> Transition {
+pub(super) fn parent(count: usize, id_len: usize, mixed: bool) -> Transition {
     let mut initial = fresh_transition(RunKey::new());
     let state = &mut initial.next_state;
     for i in 0..count {

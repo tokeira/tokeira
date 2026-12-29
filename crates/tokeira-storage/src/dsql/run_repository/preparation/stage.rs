@@ -49,12 +49,14 @@ impl StageRow<'_> {
     async fn write(
         &self,
         tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        written: &mut Written,
         token: &PreparationToken,
         seq: TransitionSeq,
     ) -> Result<()> {
         match self {
+            // Discovery finds it from this page on, although its run isn't published yet.
             Self::Activity { row, .. } => {
-                super::super::activity_dispatch::upsert(tx, row).await?;
+                super::super::activity_dispatch::upsert(tx, written, row).await?;
             }
             Self::Part {
                 kind,
@@ -209,11 +211,12 @@ impl DsqlRunRepository {
                 record.phase == STAGING,
                 "preparation is not accepting data pages"
             );
+            let mut written = Written::default();
+            let seq = transition.next_state.transition_seq;
             for row in &rows[page] {
-                row.write(&mut tx, token, transition.next_state.transition_seq)
-                    .await?;
+                row.write(&mut tx, &mut written, token, seq).await?;
             }
-            tx.commit().await?;
+            commit_and_tell(tx, &self.wakes, written).await?;
         }
         let mut permit = self.director.acquire(DbClass::Commit).await?;
         let mut tx = permit.begin().await?;

@@ -90,6 +90,8 @@ pub(super) struct Wire {
     /// The row a prepared statement containing the text returns.
     rows: Mutex<Vec<(&'static str, Vec<Column>)>>,
     hot_rows: Mutex<HotRows>,
+    /// Another transaction has won against each one that commits here.
+    conflicting: AtomicBool,
     /// The server is done with the connection.
     ended: AtomicBool,
 }
@@ -109,6 +111,7 @@ impl Default for Wire {
             blocked: Notify::new(),
             rows: Mutex::default(),
             hot_rows: Mutex::default(),
+            conflicting: AtomicBool::new(false),
             ended: AtomicBool::new(false),
         }
     }
@@ -131,6 +134,12 @@ impl Wire {
     /// Have every prepared statement that contains `text` return `row`.
     pub(super) fn answer(&self, text: &'static str, row: Vec<Column>) {
         self.rows.lock().unwrap().push((text, row));
+    }
+
+    /// Refuse every `COMMIT` from now on, as DSQL refuses the later of two transactions that
+    /// wrote the same row.
+    pub(super) fn refuse_commits(&self) {
+        self.conflicting.store(true, Ordering::SeqCst);
     }
 
     /// The runs whose hot rows a committed transaction wrote, in order.
@@ -424,6 +433,11 @@ fn query(reply: &mut Vec<u8>, wire: &Wire, body: &[u8]) {
         wire.in_transaction.store(false, Ordering::SeqCst);
         let mut hot_rows = wire.hot_rows.lock().unwrap();
         let written = std::mem::take(&mut hot_rows.written);
+        if wire.conflicting.load(Ordering::SeqCst) {
+            let refusal = b"SERROR\0VERROR\0C40001\0Mchange conflicts with another transaction\0\0";
+            message(reply, b'E', refusal);
+            return ready_for_query(reply, wire);
+        }
         hot_rows.committed.extend(written);
         "COMMIT"
     } else {

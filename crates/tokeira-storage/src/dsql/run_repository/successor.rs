@@ -89,8 +89,9 @@ impl DsqlRunRepository {
             if current != Some(run.0) || convert::u64_from_i64(seq, "transition_seq")? != closing.expected_seq.0 {
                 return Ok(CommitResult::Conflict { reason: "successor predecessor or current pointer changed".into() });
             }
+            let mut written = Written::default();
             super::commit::write_transition_with_intents(
-                &mut tx, run, home, self.projection_partition_count, &closing, &mut state,
+                &mut tx, &mut written, run, home, self.projection_partition_count, &closing, &mut state,
                 size.unwrap_or(0), parts, super::derived_record::read_record(seq, kinds, kinds_seq),
                 std::slice::from_ref(&intent),
             ).await?;
@@ -101,7 +102,7 @@ impl DsqlRunRepository {
                 .execute(&mut *tx).await?;
             // The smaller transaction may also exceed the database budget. In
             // that case its error rolls back the close, recipe and reservation.
-            tx.commit().await?;
+            commit_and_tell(tx, &self.wakes, written).await?;
             Ok(CommitResult::Applied { new_state: state })
         }.await;
         match result {

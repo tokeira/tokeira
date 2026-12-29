@@ -45,7 +45,7 @@ use tokeira_types::{
     RunKey, ShardEpoch, ShardId, TaskKind, TransitionSeq, WorkflowId, WorkflowRuleRecord,
     data_version::{DataVersion, own_data_version},
 };
-use tokio::sync::{Mutex, watch};
+use tokio::sync::{Mutex, MutexGuard, watch};
 
 #[cfg(test)]
 use crate::DeliveryOrder;
@@ -77,6 +77,8 @@ mod successor;
 #[cfg(test)]
 pub(crate) mod successor_tests;
 mod transition;
+#[cfg(test)]
+mod wakes_tests;
 #[cfg(feature = "test-support")]
 mod witness;
 
@@ -86,8 +88,8 @@ mod activity_dispatch_tests;
 #[cfg(test)]
 mod atomic_successors_tests;
 use crate::{
-    FailedTake, FinishWrite, NodeSighting, PlacementProgress, SharedForms, SharedFormsHandle,
-    SightingWrite, TimerPosition, UpgradeRows,
+    FailedTake, FinishWrite, IntentRow, NodeSighting, OperationRow, PlacementProgress, SharedForms,
+    SharedFormsHandle, SightingWrite, TimerPosition, UpgradeRows,
     api::{
         ActivityDispatchIdentity, AttributedHistoryEvent, BacklogEntry, BacklogPersistError,
         BulkWritePhase, BundleLease, CommitResult, ConflictToken, ConnectionDirector,
@@ -114,6 +116,7 @@ use crate::{
     recovery_index::{
         RecoveryCursor, RecoveryPage, RecoveryPhase, read_candidate_page, recovery_needed,
     },
+    wakes::{StoreWakes, Written},
     workflow_dispatch::{
         WorkflowDiscoveryRange, WorkflowDispatchPage, WorkflowDispatchPosition,
         WorkflowDispatchRow, derive_workflow_dispatch,
@@ -153,6 +156,9 @@ pub struct InMemoryStore {
     /// [`InMemoryStore::with_own_lease_faults`] gives a handle its own, so a
     /// harness can fail the calls of one node of several.
     lease_faults: Arc<lease_faults::LeaseFaults>,
+    /// What this handle's writes tell its process's background loops. Clones share it;
+    /// [`InMemoryStore::with_own_wakes`] gives a handle its own.
+    wakes: Arc<StoreWakes>,
     /// Whether a commit of one run waits, as if the database didn't answer.
     /// Clones share it; see [`InMemoryStore::stall_commits`].
     commit_stall: Arc<watch::Sender<bool>>,
@@ -546,10 +552,36 @@ impl StoreState {
         }
     }
 
-    fn append_projection_record(&mut self, record: ProjectionRecord) {
+    // A background loop looks for each of the rows that the next five methods put. Every
+    // write puts them through these, so that `written` names them all. A restored snapshot
+    // doesn't, because no loop runs yet.
+
+    fn append_projection_record(&mut self, written: &mut Written, record: ProjectionRecord) {
+        written.image(record.partition_id);
         let key = projection_log_key(&record);
         self.latest_projection_keys.insert(record.run_key, key);
         self.projection_log.insert(key, record);
+    }
+
+    fn put_workflow_task(&mut self, written: &mut Written, row: WorkflowDispatchRow) {
+        written.workflow_task(&row);
+        self.workflow_dispatch.insert(row);
+    }
+
+    fn put_activity_task(&mut self, written: &mut Written, row: ActivityDispatchEntry) {
+        written.activity_task(&row.task.queue, row.dispatch_at);
+        let key = (row.task.run_key, row.task.activity_id.clone());
+        self.activity_dispatch.insert(key, row);
+    }
+
+    fn put_operation(&mut self, written: &mut Written, row: OperationRow) {
+        written.operation(&row);
+        self.outbound_operations.insert(row.incarnation.key, row);
+    }
+
+    fn put_intent(&mut self, written: &mut Written, row: IntentRow) {
+        written.intent(&row);
+        self.outbound_intents.insert(row.key, row);
     }
 
     fn rebuild_projection_indexes(&mut self) {
@@ -866,6 +898,7 @@ impl InMemoryStore {
             clock: system_clock(),
             identities: Arc::new(tokeira_types::RandomIdentities),
             lease_faults: Arc::default(),
+            wakes: Arc::default(),
             commit_stall: Arc::new(watch::Sender::new(false)),
             commit_concurrency_ceiling: None,
             shared_forms: SharedFormsHandle::new(SharedForms::Current),
@@ -944,6 +977,27 @@ impl InMemoryStore {
     pub fn with_own_lease_faults(mut self) -> Self {
         self.lease_faults = Arc::default();
         self
+    }
+
+    /// This handle on the same store, with [`InMemoryStore::wakes`] of its own, which hear
+    /// only of what is written through it. A server never hears of another one's commits, so
+    /// where several share a store each needs such a handle.
+    pub fn with_own_wakes(mut self) -> Self {
+        self.wakes = Arc::default();
+        self
+    }
+
+    /// What tells a process's background loops of the rows that are written through this
+    /// handle and its clones.
+    pub fn wakes(&self) -> Arc<StoreWakes> {
+        Arc::clone(&self.wakes)
+    }
+
+    /// End a write: give the lock back, and then tell what was written. A loop that is woken
+    /// finds the rows and doesn't have to wait for the lock.
+    fn finish(&self, store: MutexGuard<'_, StoreState>, written: Written) {
+        drop(store);
+        self.wakes.tell(written);
     }
 
     /// Make every lease renewal through this handle, and its clones, wait
@@ -1229,6 +1283,7 @@ impl InMemoryStore {
             clock: system_clock(),
             identities: Arc::new(tokeira_types::RandomIdentities),
             lease_faults: Arc::default(),
+            wakes: Arc::default(),
             commit_stall: Arc::new(watch::Sender::new(false)),
             commit_concurrency_ceiling: None,
             shared_forms: SharedFormsHandle::new(SharedForms::Current),
@@ -3049,7 +3104,8 @@ impl RunRepository for InMemoryStore {
         // acquisition, as they share DSQL's transaction: no reader can observe
         // the run removed without its anti-resurrection record, and the rows the
         // purge removes later are already unreachable.
-        store.append_projection_record(tombstone.clone());
+        let mut written = Written::default();
+        store.append_projection_record(&mut written, tombstone.clone());
         if store.current_open.get(&workflow_key) == Some(&run_key) {
             store.current_open.remove(&workflow_key);
         }
@@ -3075,6 +3131,7 @@ impl RunRepository for InMemoryStore {
                 phase: BulkWritePhase::Purging,
             },
         );
+        self.finish(store, written);
 
         Ok(DeleteRunResult::Deleted { tombstone })
     }
@@ -3301,6 +3358,7 @@ impl RunRepository for InMemoryStore {
                 model.write(&[cost.bytes, *principals]);
             }
             store.commit_bulk_transaction(&model);
+            let mut written = Written::default();
             for index in page {
                 if let Some(batch) = batches.get(index) {
                     store
@@ -3344,12 +3402,11 @@ impl RunRepository for InMemoryStore {
                 } else {
                     let row = &activities[index - batches.len() - timers.len()];
                     let activity = &successor_state.activities[&row.incarnation.activity_id];
-                    store.activity_dispatch.insert(
-                        (successor_run_key, activity.activity_id.clone()),
-                        ActivityDispatchEntry::from_row(row, activity),
-                    );
+                    let row = ActivityDispatchEntry::from_row(row, activity);
+                    store.put_activity_task(&mut written, row);
                 }
             }
+            self.finish(store, written);
         }
 
         // The final transaction makes the successor visible and current, only
@@ -3382,8 +3439,9 @@ impl RunRepository for InMemoryStore {
         model.write(&[]);
         model.delete(1);
         store.commit_bulk_transaction(&model);
+        let mut written = Written::default();
         if let Some(row) = dispatch {
-            store.workflow_dispatch.insert(row);
+            store.put_workflow_task(&mut written, row);
         } else {
             store.workflow_dispatch.remove(&successor_run_key);
         }
@@ -3412,6 +3470,7 @@ impl RunRepository for InMemoryStore {
         // under this lock so instrumentation never needs a racing follow-up load.
         #[cfg(feature = "test-support")]
         crate::test_hooks::record_read(successor_run_key, Some(successor_state.transition_seq));
+        self.finish(store, written);
 
         Ok(())
     }
@@ -3448,12 +3507,14 @@ impl RunRepository for InMemoryStore {
             }
             None
         };
+        let mut written = Written::default();
         if let Some(row) = row {
             row.validate()?;
-            store.workflow_dispatch.insert(row);
+            store.put_workflow_task(&mut written, row);
         } else {
             store.workflow_dispatch.remove(&run_key);
         }
+        self.finish(store, written);
         Ok(())
     }
 

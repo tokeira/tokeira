@@ -38,6 +38,7 @@ use crate::{
         fill_values, node_number, order_due, read_schedule, wake_bucket,
     },
     value_parts::numbered_parts,
+    wakes::{StoreWakes, Written},
 };
 
 /// How often one write reads the row again after another came first. A schedule's row has
@@ -98,12 +99,17 @@ pub(crate) static SELECT_ASKED: LazyLock<String> = LazyLock::new(|| {
 #[derive(Debug)]
 pub struct DsqlScheduleRepository {
     director: Arc<dyn DsqlConnectionAcquirer>,
+    /// The director's, which every commit tells what it has written.
+    wakes: Arc<StoreWakes>,
 }
 
 impl DsqlScheduleRepository {
     /// Reuse the server's pool and connection budgets.
     pub fn new(director: Arc<DsqlConnectionDirector>) -> Self {
-        Self { director }
+        Self {
+            wakes: director.wakes(),
+            director,
+        }
     }
 
     async fn read(
@@ -165,10 +171,12 @@ impl DsqlScheduleRepository {
 
     async fn write_row(
         connection: &mut PgConnection,
+        written: &mut Written,
         name: &ScheduleName,
         exists: bool,
         write: &RowWrite<'_>,
     ) -> Result<()> {
+        write.name_in(written);
         let columns = ScheduleColumns::encode(&write.head)?;
         let query = if exists {
             // The bucket follows from the name.
@@ -285,6 +293,7 @@ impl DsqlScheduleRepository {
         for _ in 0..WRITE_ATTEMPTS {
             let mut permit = self.director.acquire(class).await?;
             let mut tx = permit.begin().await?;
+            let mut written = Written::default();
             let attempt: Result<Attempt<T>> = async {
                 let row = Self::read(&mut tx, name, read).await?;
                 let key = row.as_ref().map(|row| row.head.key);
@@ -301,7 +310,8 @@ impl DsqlScheduleRepository {
                         Attempt::Unchanged(answer)
                     }
                     (Decision::Write(write, answer), key) => {
-                        Self::write_row(&mut tx, name, key.is_some(), &write).await?;
+                        let exists = key.is_some();
+                        Self::write_row(&mut tx, &mut written, name, exists, &write).await?;
                         Self::write_values(&mut tx, &write).await?;
                         Attempt::Written(answer)
                     }
@@ -312,7 +322,7 @@ impl DsqlScheduleRepository {
                 })
             }
             .await;
-            if let Some(answer) = finish(tx, attempt).await? {
+            if let Some(answer) = finish(tx, attempt, Some((&self.wakes, written))).await? {
                 return Ok(answer);
             }
         }

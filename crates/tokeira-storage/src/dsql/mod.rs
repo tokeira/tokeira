@@ -16,6 +16,7 @@ pub mod aws_http;
 pub mod batch_operation;
 pub mod chasm_node;
 pub mod codec;
+mod commit_wakes;
 pub mod config;
 pub mod connection;
 pub mod connection_factory;

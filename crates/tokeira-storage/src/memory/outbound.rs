@@ -108,10 +108,12 @@ impl InMemoryStore {
         for key in deletes {
             store.outbound_operations.remove(&key);
         }
-        store
-            .outbound_operations
-            .extend(upserts.into_iter().map(|row| (row.incarnation.key, row)));
+        let mut written = Written::default();
+        for row in upserts {
+            store.put_operation(&mut written, row);
+        }
         store.record_outbound_transaction(&model);
+        self.finish(store, written);
         Ok(())
     }
 
@@ -138,10 +140,12 @@ impl InMemoryStore {
         // Publication under this lock is the memory equivalent of the source-
         // fenced DSQL transaction: no observer sees either half of the replacement.
         store.outbound_intents.remove(&key);
-        store
-            .outbound_intents
-            .extend(rows.into_iter().map(|row| (row.key, row)));
+        let mut written = Written::default();
+        for row in rows {
+            store.put_intent(&mut written, row);
+        }
         store.record_outbound_transaction(&model);
+        self.finish(store, written);
         Ok(true)
     }
 
@@ -332,7 +336,9 @@ impl InMemoryStore {
             .as_ref()
             .and_then(|(guard, _)| guard.operation())
             .map(|incarnation| tokeira_kernel::OutboundOrigin { incarnation });
-        let state = transition::write(&mut store, run_key, prepared);
+        let mut written = Written::default();
+        let state = transition::write(&mut store, &mut written, run_key, prepared);
+        self.finish(store, written);
 
         storage_metrics::record_commit_transition_duration(namespace, "applied", started.elapsed());
         storage_metrics::record_storage_operation("commit_transition", "success");

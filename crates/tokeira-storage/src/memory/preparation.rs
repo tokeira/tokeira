@@ -193,11 +193,12 @@ impl InMemoryStore {
         // All encoding, projection and growth checks precede the first mutation.
         // No observer can see the base link without the current termination and
         // complete new run, even if one participant's preparation fails.
+        let mut written = Written::default();
         let participants = prepared
             .into_iter()
-            .map(|(run, prepared)| transition::write(&mut store, run, prepared))
+            .map(|(run, prepared)| transition::write(&mut store, &mut written, run, prepared))
             .collect();
-        let new_run = transition::write(&mut store, token.target_run, new_prepared);
+        let new_run = transition::write(&mut store, &mut written, token.target_run, new_prepared);
         if let Some(key) = publication.successor_intent {
             store.outbound_intents.remove(&key);
             store.successor_reservations.remove(&workflow);
@@ -207,6 +208,8 @@ impl InMemoryStore {
             .get_mut(&token.id)
             .expect("preparation remains under store lock")
             .phase = PreparationPhase::Published;
+        written.publication(token.home);
+        self.finish(store, written);
         Ok(PublicationResult::Applied {
             participants,
             new_run: Box::new(new_run),

@@ -772,6 +772,7 @@ impl DsqlRunRepository {
         super::pause_point::reached(super::pause_point::PauseKey::Page(run_key)).await;
         let mut permit = self.director.acquire(DbClass::Commit).await?;
         let mut tx = permit.begin().await?;
+        let mut written = Written::default();
         if let Some(lost) = Self::check_fence(&mut tx, fence, run_key).await? {
             tx.rollback().await?;
             return Err(lost.into());
@@ -801,7 +802,7 @@ impl DsqlRunRepository {
                     .await?;
                 }
                 CopyItem::Activity(row) => {
-                    super::activity_dispatch::upsert(&mut tx, row).await?;
+                    super::activity_dispatch::upsert(&mut tx, &mut written, row).await?;
                 }
                 CopyItem::Timer(timer) => {
                     commit::upsert_timer(&mut tx, run_key, shard_id, timer).await?;
@@ -822,7 +823,7 @@ impl DsqlRunRepository {
                 }
             }
         }
-        tx.commit().await?;
+        commit_and_tell(tx, &self.wakes, written).await?;
         Ok(())
     }
 
@@ -880,7 +881,8 @@ impl DsqlRunRepository {
             None,
         )
         .await?;
-        super::workflow_dispatch::maintain(&mut tx, state, shard_id).await?;
+        let mut written = Written::default();
+        super::workflow_dispatch::maintain(&mut tx, &mut written, state, shard_id).await?;
         // Bounded cleanup and staging wrote exactly the desired activity set
         // under this same bulk-write guard. No activity fanout belongs in the
         // final visibility transaction, even for a reset with thousands of slots.
@@ -889,7 +891,7 @@ impl DsqlRunRepository {
             .bind(run_key.0)
             .execute(&mut *tx)
             .await?;
-        tx.commit().await?;
+        commit_and_tell(tx, &self.wakes, written).await?;
         Ok(())
     }
 }

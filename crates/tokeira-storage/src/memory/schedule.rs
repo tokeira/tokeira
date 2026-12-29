@@ -28,6 +28,7 @@ use crate::{
         fill_values, node_number, order_due, read_schedule, wake_bucket,
     },
     value_parts::numbered_parts,
+    wakes::Written,
 };
 
 /// A schedule's row.
@@ -79,7 +80,13 @@ impl StoreState {
         values
     }
 
-    fn write_schedule(&mut self, name: &ScheduleName, write: RowWrite<'_>) -> Result<()> {
+    fn write_schedule(
+        &mut self,
+        written: &mut Written,
+        name: &ScheduleName,
+        write: RowWrite<'_>,
+    ) -> Result<()> {
+        write.name_in(written);
         let columns = ScheduleColumns::encode(&write.head)?;
         let key = columns.schedule_key;
         let stored: BTreeSet<Uuid> = if write.changes_values() {
@@ -161,6 +168,21 @@ impl InMemoryStore {
         }
     }
 
+    #[cfg(test)]
+    pub(super) async fn schedule_times(
+        &self,
+        namespace_id: NamespaceId,
+    ) -> Vec<crate::wakes::contract::ScheduleTimes> {
+        let store = self.inner.lock().await;
+        let rows = store.schedules.iter();
+        rows.filter(|(name, _)| name.namespace_id == namespace_id)
+            .map(|(name, StoredRow { columns, .. })| {
+                let times = (columns.wake_at, columns.asked_at);
+                (name.schedule_id.clone(), columns.version, times.0, times.1)
+            })
+            .collect()
+    }
+
     async fn change_schedule<'a, T>(
         &self,
         name: &ScheduleName,
@@ -174,7 +196,9 @@ impl InMemoryStore {
         Ok(match decide(row, now)? {
             Decision::Leave(answer) => answer,
             Decision::Write(write, answer) => {
-                store.write_schedule(name, *write)?;
+                let mut written = Written::default();
+                store.write_schedule(&mut written, name, *write)?;
+                self.finish(store, written);
                 answer
             }
             Decision::Remove(answer) => {

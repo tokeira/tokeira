@@ -24,11 +24,13 @@ pub(super) const SELECT_ROW: &str = "SELECT run_key, shard_id, queue_namespace, 
 /// upserted a row.
 pub(super) async fn maintain(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    written: &mut Written,
     state: &WorkflowState,
     home: ShardId,
 ) -> Result<bool> {
     write(
         tx,
+        written,
         state.run_key,
         home,
         derive_workflow_dispatch(state, home).as_ref(),
@@ -44,6 +46,7 @@ pub(super) async fn maintain(
 /// (`dsql-derived-row-record`). Returns whether it upserted a row.
 pub(super) async fn write(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    written: &mut Written,
     run_key: RunKey,
     home: ShardId,
     wanted: Option<&WorkflowDispatchRow>,
@@ -64,6 +67,7 @@ pub(super) async fn write(
         row.incarnation.run_key
     );
     row.validate()?;
+    written.workflow_task(row);
     let [queue_key, deployment_key, build_key] = row.lookup_keys();
     let (mode, deployment, build_id) = row.routing.coordinates();
     // The complete replacement depends solely on the committed state. A prior
@@ -196,6 +200,7 @@ impl DsqlRunRepository {
         fence.ensure_home(home)?;
         let mut permit = self.director.acquire(DbClass::Maintenance).await?;
         let mut tx = permit.begin().await?;
+        let mut written = Written::default();
         // The lease read must share the repair transaction: takeover/release
         // changes a key column, so even an otherwise uncontended derived write
         // conflicts at commit. Non-key renewal stays compatible.
@@ -228,7 +233,7 @@ impl DsqlRunRepository {
             // differs) must not leave the record claiming the run holds none.
             // A commit landing after this read conflicts with the clear, which
             // writes the hot row (`dsql-derived-row-record` Requirement 3).
-            if maintain(&mut tx, &state, home).await?
+            if maintain(&mut tx, &mut written, &state, home).await?
                 && super::derived_record::must_forget(
                     record,
                     super::derived_record::DerivedKinds::WORKFLOW_DISPATCH,
@@ -252,7 +257,7 @@ impl DsqlRunRepository {
                 .execute(&mut *tx)
                 .await?;
         }
-        tx.commit().await?;
+        commit_and_tell(tx, &self.wakes, written).await?;
         Ok(())
     }
 

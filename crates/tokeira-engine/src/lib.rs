@@ -5280,6 +5280,10 @@ async fn build_dsql_stack(
 ) -> Result<ConstructedStack> {
     let (director, run_repository, projection_log, worker_deployment_repository, _migration_runner) =
         dsql_store.into_parts();
+    #[cfg(feature = "test-support")]
+    director
+        .wakes()
+        .set_hint_gate(construction.hint_gate().cloned());
     // Read before the stack below admits a call or writes a namespace, and
     // shared by everything in it that writes data the release before reads.
     let shared_forms = tokeira_storage::dsql::shared_forms_at_start(&director).await?;
@@ -5445,10 +5449,16 @@ async fn build_in_memory_stack_with_construction(
     #[cfg(test)]
     let clock = extensions.test_clock.clone().unwrap_or(clock);
     // Every handle on the store below is cloned from this one, so the store
-    // judges its deadlines on the node's clock.
+    // judges its deadlines on the node's clock, and the node's loops hear of
+    // the node's own commits only, also if other nodes serve the same store.
     let store = store
         .with_clock(clock.clone())
-        .with_identity_source(construction.identities().clone());
+        .with_identity_source(construction.identities().clone())
+        .with_own_wakes();
+    #[cfg(feature = "test-support")]
+    store
+        .wakes()
+        .set_hint_gate(construction.hint_gate().cloned());
     let visibility_store = InMemoryVisibilityStore::default();
     let chasm_node_repo: Arc<dyn tokeira_storage::ChasmNodeRepository> =
         Arc::new(tokeira_storage::InMemoryChasmNodeStore::new());

@@ -1440,6 +1440,7 @@ async fn outbound_live_current_operation_serializes_external_delivery() -> Resul
                 .await?;
         commit::write_transition(
             &mut tx,
+            &mut Written::default(),
             target.run_key,
             ShardId(0),
             repo.projection_partition_count,

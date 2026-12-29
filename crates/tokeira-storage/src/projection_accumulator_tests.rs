@@ -327,13 +327,14 @@ fn install(durable: &mut StoreState, key: RunKey, write: &PreviousReleaseWrite) 
             timer_ops: Vec::new(),
             dispatch_ops: Vec::new(),
         });
-    durable.append_projection_record(ProjectionRecord {
+    let image = ProjectionRecord {
         partition_id: partition_for(key),
         fanout: 1,
         run_key: key,
         transition_seq: write.image_seq,
         context: crate::codec::decode_projection_context(&write.image).unwrap(),
-    });
+    };
+    durable.append_projection_record(&mut Written::default(), image);
     durable.runs.insert(key, Box::new(state));
 }
 
@@ -488,7 +489,7 @@ proptest! {
                 durable.seed_snapshot_run(state.clone());
                 durable.history_size.insert(key, 99);
                 if image_case != 0 {
-                    durable.append_projection_record(record.clone());
+                    durable.append_projection_record(&mut Written::default(), record.clone());
                     // An invalid stored index/row must not seed a different run.
                     durable.latest_projection_keys.insert(key, projection_log_key(&record));
                 }

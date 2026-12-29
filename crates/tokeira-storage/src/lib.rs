@@ -84,6 +84,7 @@ mod key_size_tests;
 #[cfg(test)]
 mod update_refusals_tests;
 pub mod value_parts;
+pub mod wakes;
 pub mod worker_compute;
 pub mod workflow_dispatch;
 #[cfg(test)]
@@ -107,6 +108,7 @@ pub use recovery_index::*;
 pub use shared_forms::*;
 pub use signals::StorageSignals;
 pub use upgrade_view::*;
+pub use wakes::{DiscoveryRange, OutgoingStream, StoreWakes};
 pub use worker_compute::*;
 pub use workflow_dispatch::*;
 

@@ -24,7 +24,12 @@ fn new_name(schedule_id: &str) -> ScheduleName {
     }
 }
 
-fn new(name: &ScheduleName, request_id: &str, input: usize, memo_bytes: usize) -> NewSchedule {
+pub(crate) fn new(
+    name: &ScheduleName,
+    request_id: &str,
+    input: usize,
+    memo_bytes: usize,
+) -> NewSchedule {
     let definition = definition(spec(), input, "");
     let memo = memo(memo_bytes);
     NewSchedule {

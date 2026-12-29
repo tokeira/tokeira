@@ -124,7 +124,7 @@ impl WorkflowOfferHint {
 }
 
 /// Stored routing coordinates, without freezing a registry-selected target.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum WorkflowDispatchRouting {
     /// Resolve the current run policy through the existing deployment resolver.
     Live,
@@ -154,7 +154,7 @@ impl WorkflowDispatchRouting {
 }
 
 /// One read-only normal-queue scan range, spanning all execution homes.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct WorkflowDiscoveryRange {
     /// Namespace isolation is explicit even when lookup digests collide.
     pub namespace_id: NamespaceId,
@@ -168,10 +168,7 @@ impl WorkflowDiscoveryRange {
     /// Compare raw coordinates after lookup; a digest collision cannot route work.
     #[must_use]
     pub fn matches(&self, row: &WorkflowDispatchRow) -> bool {
-        !row.sticky
-            && self.namespace_id == row.namespace_id
-            && self.queue_name == row.queue_name
-            && self.routing == row.routing
+        row.coordinates() == Some((self.namespace_id, &self.queue_name, &self.routing))
     }
 
     pub(crate) fn lookup_keys(&self) -> [String; 3] {
@@ -245,6 +242,22 @@ pub struct WorkflowDispatchRow {
 }
 
 impl WorkflowDispatchRow {
+    /// What discovery finds the row by. It doesn't look for sticky rows.
+    fn coordinates(&self) -> Option<(NamespaceId, &TaskQueueName, &WorkflowDispatchRouting)> {
+        (!self.sticky).then_some((self.namespace_id, &self.queue_name, &self.routing))
+    }
+
+    /// The one range that [matches](WorkflowDiscoveryRange::matches) the row, if any does.
+    #[must_use]
+    pub fn range(&self) -> Option<WorkflowDiscoveryRange> {
+        let (namespace_id, queue_name, routing) = self.coordinates()?;
+        Some(WorkflowDiscoveryRange {
+            namespace_id,
+            queue_name: queue_name.clone(),
+            routing: routing.clone(),
+        })
+    }
+
     /// Position consumed after examining this row, including a rejected collision.
     #[must_use]
     pub fn position(&self) -> WorkflowDispatchPosition {

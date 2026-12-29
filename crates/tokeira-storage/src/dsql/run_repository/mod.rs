@@ -32,12 +32,17 @@ use crate::{
     DispatchableActivityTask, DispatchableWorkflowTask, DueActivityDispatch, DueTimer,
     LeaseFenceLost, ProjectionRecord, RequestRecord, RunHistoryStats, RunLookup, RunRepository,
     TransitionAuditRecord, WorkerDeploymentVersionKey, WorkflowRuleCreateResult,
-    WorkflowRuleDeleteResult, WriteFence, api::AppliedProjectionSeed,
+    WorkflowRuleDeleteResult, WriteFence,
+    api::AppliedProjectionSeed,
     deleted_workflow_projection_context, dispatchable_workflow_task, metrics,
     prepare_workflow_projection, seed_workflow_projection_accumulator_from_newer,
+    wakes::{StoreWakes, Written},
 };
 
-use super::{DsqlConnectionAcquirer, DsqlConnectionDirector, DsqlPermit, codec, convert};
+use super::{
+    DsqlConnectionAcquirer, DsqlConnectionDirector, DsqlPermit, codec,
+    commit_wakes::commit_and_tell, convert,
+};
 use crate::recovery_index::{
     RecoveryCursor, RecoveryPage, RecoveryPhase, read_candidate_page, recovery_needed,
 };
@@ -262,6 +267,8 @@ mod unreadable_rows;
 #[cfg(all(test, feature = "dsql-integration"))]
 mod update_refusals_tests;
 mod visibility;
+#[cfg(all(test, feature = "dsql-integration"))]
+mod wakes_live_tests;
 mod workflow_dispatch;
 #[cfg(all(test, feature = "dsql-integration"))]
 mod workflow_dispatch_tests;
@@ -411,6 +418,8 @@ pub struct DsqlRunRepository {
     /// The director's measurements, which every commit's time and outcome is
     /// recorded into for the engine's start admission.
     signals: Arc<crate::StorageSignals>,
+    /// The director's, which every commit tells what it has written.
+    wakes: Arc<StoreWakes>,
     /// The unreadable runs that this repository's repeated reads have logged.
     reported: crate::codec::ReportedRuns,
 }
@@ -437,6 +446,7 @@ impl DsqlRunRepository {
             upgrade: leases::LeaseUpgrade::default(),
             lease_columns_ready: std::sync::atomic::AtomicBool::new(false),
             signals: director.signals(),
+            wakes: director.wakes(),
             director: director as Arc<dyn DsqlConnectionAcquirer>,
             shard_count,
             projection_partition_count,
@@ -472,6 +482,7 @@ impl DsqlRunRepository {
             conflict_policy,
             lease_duration,
             signals: Arc::new(crate::StorageSignals::default()),
+            wakes: Arc::default(),
             reported: Default::default(),
         })
     }

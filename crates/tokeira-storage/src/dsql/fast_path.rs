@@ -496,8 +496,9 @@ fn append_error(error: &anyhow::Error) -> AppendError {
 ///
 /// PostgreSQL doesn't promise which of several violations it reports. If the append is durable
 /// already, its copies are there as well as its segment. So a row that exists needs `look`, which
-/// says whether the first segment is there, and whether the log would still take it. After any
-/// other error it isn't asked.
+/// says whether the first segment is there, and whether the log would still take it. If the
+/// segment is there, its number is taken, whoever owns the log by then. After any other error
+/// `look` isn't asked.
 async fn failed_append(
     error: &anyhow::Error,
     look: impl Future<Output = Result<(bool, bool)>>,
@@ -567,6 +568,12 @@ async fn read_segments(
         let ask = room.ask();
         let to = last_asked(from, ask);
         let segments = reads.range(log, from, to).await?;
+        // Another server can have taken the log over since the last range, and trimmed what was
+        // to come next.
+        let gap = |first: &Segment| first.number > from.cast_unsigned();
+        if !page.is_empty() && segments.first().is_some_and(gap) {
+            return Ok(page);
+        }
         let found = segments.len();
         for segment in segments {
             if !room.take(segment.body.len()) {

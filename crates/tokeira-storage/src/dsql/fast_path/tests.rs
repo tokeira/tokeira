@@ -251,27 +251,28 @@ fn a_read_of_the_log_ends_with_the_largest_number() {
     assert_eq!(at_most(usize::MAX), i64::MAX);
 }
 
-/// A log that an append reaches while a page of it is read.
-struct Growing {
-    there: Vec<Segment>,
-    appended: Vec<Segment>,
-    /// How many reads see the log without the append.
+/// A log that changes while a page of it is read.
+struct Changing<'a> {
+    there: &'a [Segment],
+    /// What it has after `before` reads.
+    later: &'a [Segment],
     before: usize,
     reads: usize,
 }
 
-impl Growing {
+impl Changing<'_> {
     fn read(&mut self) -> &[Segment] {
-        if self.reads == self.before {
-            self.there.append(&mut self.appended);
-        }
         self.reads += 1;
         assert!(self.reads < 100, "the page never ends");
-        &self.there
+        if self.reads > self.before {
+            self.later
+        } else {
+            self.there
+        }
     }
 }
 
-impl SegmentReads for Growing {
+impl SegmentReads for Changing<'_> {
     async fn range(&mut self, _: i16, from: i64, to: i64) -> Result<Vec<Segment>> {
         let range = from.cast_unsigned()..=to.cast_unsigned();
         let there = self.read().iter();
@@ -295,18 +296,18 @@ fn numbered(numbers: impl IntoIterator<Item = u64>) -> Vec<Segment> {
     numbers.into_iter().map(segment).collect()
 }
 
-/// The page from `from` on of a log with the segments `there`, if `appended` comes after
-/// `before` reads.
-async fn read_growing(
+/// The page from `from` on of a log that has the segments `there`, and `later` after `before`
+/// reads.
+async fn read_changing(
     there: &[Segment],
-    appended: &[Segment],
+    later: &[Segment],
     before: usize,
     from: i64,
     bytes: usize,
 ) -> Vec<Segment> {
-    let mut log = Growing {
-        there: there.to_vec(),
-        appended: appended.to_vec(),
+    let mut log = Changing {
+        there,
+        later,
         before,
         reads: 0,
     };
@@ -324,19 +325,35 @@ async fn a_page_never_begins_in_the_middle_of_an_append() {
                 let case = format!("{segments} segments, {bytes} bytes, after {before} reads");
                 // The caller has read up to 1, and the append comes meanwhile.
                 let there = numbered([1]);
-                let appended = numbered(2..2 + segments);
-                let page = read_growing(&there, &appended, before, 2, bytes).await;
+                let appended = numbered(1..2 + segments);
+                let page = read_changing(&there, &appended, before, 2, bytes).await;
                 let last = ends(&page).unwrap_or(1);
                 assert_eq!(page, numbered(2..=last), "{case}");
                 assert!(before > 0 || last > 1, "nothing: {case}");
 
                 // It asks from before the log's beginning.
                 let there = numbered([100]);
-                let appended = numbered(101..101 + segments);
-                let page = read_growing(&there, &appended, before, 2, bytes).await;
+                let appended = numbered(100..101 + segments);
+                let page = read_changing(&there, &appended, before, 2, bytes).await;
                 let last = ends(&page).unwrap_or_else(|| panic!("nothing: {case}"));
                 assert_eq!(page, numbered(100..=last), "{case}");
             }
+        }
+    }
+}
+
+// The ranges of this page are 1 to 8, 9 to 40 and what comes after. Meanwhile another server
+// takes the log over with a claim at 41, and its append at 42 trims what is before `first`.
+#[tokio::test]
+async fn a_page_ends_where_the_log_was_trimmed_between_two_ranges() {
+    let there = numbered(1..=40);
+    for first in 2..=42 {
+        let trimmed = numbered(first..=42);
+        for (before, next) in [(1, 9), (2, 41)] {
+            let page = read_changing(&there, &trimmed, before, 1, 8 * VALUE_BYTES).await;
+            let last = if first <= next { 42 } else { next - 1 };
+            let case = format!("trimmed to {first} after {before} ranges");
+            assert_eq!(page, numbered(1..=last), "{case}");
         }
     }
 }
@@ -346,12 +363,12 @@ async fn a_page_ends_at_the_largest_number() {
     let largest = i64::MAX.cast_unsigned();
     let there = numbered([largest - 1, largest]);
     for bytes in [1, VALUE_BYTES, 8 * VALUE_BYTES, usize::MAX] {
-        let from = async |from| read_growing(&there, &[], 0, from, bytes).await;
+        let from = async |from| read_changing(&there, &there, 0, from, bytes).await;
         assert_eq!(from(i64::MAX).await, there[1..], "{bytes}");
         let all = from(i64::MAX - 1).await;
         let expected = if bytes == 1 { &there[..1] } else { &there[..] };
         assert_eq!(all, expected, "{bytes}");
-        let nothing = read_growing(&there[..1], &[], 0, i64::MAX, bytes).await;
+        let nothing = read_changing(&there[..1], &there[..1], 0, i64::MAX, bytes).await;
         assert_eq!(nothing, [], "{bytes}");
     }
 }

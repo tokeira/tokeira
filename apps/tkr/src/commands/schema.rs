@@ -46,6 +46,11 @@ pub(crate) async fn run(action: SchemaAction, ctx: DeploymentRecordContext) -> R
                     SchemaMigrationPolicy::Automatic,
                 )
                 .await?;
+            check_served(&decision, async |version| {
+                let shards = served_shard_count(&server_config)?;
+                Ok(check_store_upgrade(&mut connection, version, shards).await??)
+            })
+            .await?;
             let message = match decision {
                 SchemaDecision::Initialize { .. } | SchemaDecision::Migrate { .. } => {
                     let report = runner
@@ -53,11 +58,7 @@ pub(crate) async fn run(action: SchemaAction, ctx: DeploymentRecordContext) -> R
                         .await?;
                     creation_message(&report)
                 }
-                SchemaDecision::Prepare { current, .. } => {
-                    // No server of this release takes the store before the earlier upgrades are
-                    // finished, so its migrations would lead the operator nowhere.
-                    let shards = served_shard_count(&server_config)?;
-                    check_store_upgrade(&mut connection, current, shards).await??;
+                SchemaDecision::Prepare { .. } => {
                     let prepared = runner
                         .prepare(&mut connection)
                         .await
@@ -120,6 +121,23 @@ pub(crate) async fn run(action: SchemaAction, ctx: DeploymentRecordContext) -> R
         }
     }
     Ok(())
+}
+
+/// Ask `check` about the earlier upgrades of a store that an earlier release has served, with the
+/// version that its schema has.
+///
+/// No server of this release takes the store before they are finished. So migrations for it, or
+/// the word that all of them are prepared, would lead the operator nowhere.
+async fn check_served(
+    decision: &SchemaDecision,
+    check: impl AsyncFnOnce(u32) -> Result<()>,
+) -> Result<()> {
+    match decision {
+        SchemaDecision::Prepare { current, .. } | SchemaDecision::Prepared { current } => {
+            check(*current).await
+        }
+        _ => Ok(()),
+    }
 }
 
 /// The shard count that this deployment's servers route by. A new store keeps it, so it
@@ -217,6 +235,7 @@ mod tests {
     use std::fs;
 
     use tokeira_orchestrator::{PlatformId, StorageKind};
+    use tokeira_storage::dsql::StoreUpgradeRefusal;
 
     use super::*;
     use crate::{
@@ -269,14 +288,39 @@ mod tests {
         );
     }
 
-    // What the command does on a served store takes a cluster. The order of its steps doesn't.
-    #[test]
-    fn a_served_store_is_prepared_only_after_the_check_of_its_earlier_upgrades() {
-        let (_, served) = include_str!("schema.rs")
-            .split_once("SchemaDecision::Prepare { ")
-            .unwrap();
-        let (before, _) = served.split_once(".prepare(&mut connection)").unwrap();
-        assert!(before.contains("check_store_upgrade("), "{before}");
+    #[tokio::test]
+    async fn setup_checks_the_earlier_upgrades_of_a_served_store() {
+        let unfinished = StoreUpgradeRefusal::Unfinished(1);
+        for (decision, asked) in [
+            (
+                SchemaDecision::Prepare {
+                    current: 136,
+                    target: 165,
+                },
+                Some(136),
+            ),
+            // An earlier setup has prepared everything.
+            (SchemaDecision::Prepared { current: 155 }, Some(155)),
+            (SchemaDecision::Initialize { target: 165 }, None),
+            (SchemaDecision::Migrate { from: 2, to: 165 }, None),
+            (
+                SchemaDecision::Compatible {
+                    current: 165,
+                    legacy_backfill: false,
+                },
+                None,
+            ),
+        ] {
+            let mut version = None;
+            let result = check_served(&decision, async |current| {
+                version = Some(current);
+                Err(unfinished.into())
+            })
+            .await;
+            assert_eq!(version, asked, "{decision:?}");
+            let said = result.err().map(|error| error.to_string());
+            assert_eq!(said, asked.map(|_| unfinished.to_string()), "{decision:?}");
+        }
     }
 
     #[test]

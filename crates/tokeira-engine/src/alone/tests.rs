@@ -590,6 +590,18 @@ async fn of_the_release_before(shards: u32) -> InMemoryStore {
 /// What an operator looks for in the log. A fleet's nodes write the same.
 const FINISHED: &str = "the upgrade is finished; shared data now has its new form";
 
+/// The line of an upgrade that brought no new form. The other line begins with it.
+const FINISHED_WITHOUT_FORM: &str = "the upgrade is finished";
+
+/// Every message of the log about the end of the upgrade, whole.
+fn finishes_told(lines: &[String]) -> Vec<&str> {
+    let told = lines.iter().filter_map(|line| {
+        let begins = line.find(FINISHED_WITHOUT_FORM)?;
+        Some(&line[begins..])
+    });
+    told.collect()
+}
+
 fn count(lines: &[String], text: &str) -> usize {
     lines.iter().filter(|line| line.contains(text)).count()
 }
@@ -628,7 +640,7 @@ async fn the_finish_is_recorded_once_every_shard_answers() {
         let answering: Vec<_> = calls.iter().map(|(_, answering)| *answering).collect();
         assert_eq!(answering, [SHARDS as usize], "{node:?}");
         let lines = log.lines();
-        assert_eq!(count(&lines, FINISHED), 1, "{node:?}: {lines:#?}");
+        assert_eq!(finishes_told(&lines), [FINISHED], "{node:?}");
         tokio::time::resume();
         stop(stack).await;
     }
@@ -647,7 +659,7 @@ async fn a_failed_finish_is_tried_again() {
     assert_eq!(times, [0, 5, 10, 15].map(Duration::from_secs));
     let lines = log.lines();
     assert_eq!(count(&lines, " WARN "), 1, "{lines:#?}");
-    assert_eq!(count(&lines, FINISHED), 1, "{lines:#?}");
+    assert_eq!(finishes_told(&lines), [FINISHED]);
 }
 
 /// A connection can hang without an error.
@@ -669,7 +681,7 @@ async fn a_finish_whose_answer_was_lost_is_told_too() {
     for lost in [CallFault::LostAnswer, CallFault::Hang { applied: true }] {
         for (at_start, line) in [
             (SharedForms::Previous, FINISHED),
-            (SharedForms::Current, "the upgrade is finished"),
+            (SharedForms::Current, FINISHED_WITHOUT_FORM),
         ] {
             let log = Log::start();
             let store = of_the_release_before(1).await;
@@ -682,7 +694,8 @@ async fn a_finish_whose_answer_was_lost_is_told_too() {
             assert!(lost.has_hit());
             assert_eq!(finishes.calls().len(), 1, "{lost}");
             let lines = log.lines();
-            assert_eq!(count(&lines, line), 1, "{lost}, {at_start:?}: {lines:#?}");
+            let case = format!("{lost}, {at_start:?}: {lines:#?}");
+            assert_eq!(finishes_told(&lines), [line], "{case}");
         }
     }
 }
@@ -691,7 +704,10 @@ async fn a_finish_whose_answer_was_lost_is_told_too() {
 #[tokio::test(start_paused = true)]
 async fn a_finished_store_is_not_written_again() {
     // Another process can finish the upgrade after this one has read the forms.
-    for (at_start, news) in [(SharedForms::Current, 0), (SharedForms::Previous, 1)] {
+    for (at_start, told) in [
+        (SharedForms::Current, &[][..]),
+        (SharedForms::Previous, &[FINISHED]),
+    ] {
         let log = Log::start();
         // Nothing is left to upgrade in a new store.
         let finishes = Finishes::of(InMemoryStore::default());
@@ -701,7 +717,7 @@ async fn a_finished_store_is_not_written_again() {
         assert_eq!(finishes.start.watch().borrow().answering(), 2);
         assert_eq!(finishes.calls(), []);
         assert_eq!(forms.get(), SharedForms::Current);
-        assert_eq!(count(&log.lines(), "the upgrade is finished"), news);
+        assert_eq!(finishes_told(&log.lines()), told);
     }
 }
 
@@ -727,7 +743,8 @@ async fn an_upgrade_without_a_new_form_is_finished_too() -> Result<()> {
             store.prepare_to_take().await?;
         }
         let mut finish = None;
-        for _start in 0..2 {
+        // How many shards answered at each write: all of them, and a second start writes nothing.
+        for writes in [&[SHARDS as usize][..], &[]] {
             let any = "127.0.0.1:0".parse()?;
             let repository = Arc::new(Repository::new(Arc::new(store.clone())));
             let config = standalone_config(any);
@@ -737,13 +754,17 @@ async fn an_upgrade_without_a_new_form_is_finished_too() -> Result<()> {
             let stack = start_with(node, any, config, repository, stores, start).await?;
             // On this one thread, the process has logged what it was told before this goes on.
             finishes.known.notified().await;
+            let calls = finishes.calls();
+            let answering: Vec<_> = calls.iter().map(|(_, answering)| *answering).collect();
+            assert_eq!(answering, writes, "{case}");
             let at = store.upgrade_time(DATA_VERSION).await;
             assert!(at.is_some(), "{case}: the finish is missing");
             assert_eq!(*finish.get_or_insert(at), at, "{case}");
             stop(stack).await;
         }
         let lines = log.lines();
-        assert_eq!(count(&lines, "the upgrade is finished"), 1, "{lines:#?}");
+        let told = finishes_told(&lines);
+        assert_eq!(told, [FINISHED_WITHOUT_FORM], "{case}: {lines:#?}");
     }
     Ok(())
 }

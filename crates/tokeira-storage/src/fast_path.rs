@@ -168,16 +168,21 @@ pub trait FastPathStore: Send + Sync + Debug {
     /// which number the page has to begin.
     ///
     /// A page can come from more than one look at the store. So this is for the owner of the
-    /// log, at a time when it doesn't trim.
+    /// log, at a time when it doesn't trim. If another server trims the log between two looks,
+    /// the page ends before the gap.
     async fn segments(&self, log: u8, from: u64, bytes: usize) -> Result<Vec<Segment>>;
 
     /// Make everything in `append` durable, or none of it.
     ///
-    /// An append that is durable already and is sent again fails as [`AppendError::Taken`]. So
-    /// after that error, as after [`AppendError::Unknown`], the caller reads the log to learn
-    /// whose bytes are there. This holds as long as the caller is the owner and the log still
-    /// has the segment. After that the answer is [`AppendError::NotOwner`] or
-    /// [`AppendError::Unknown`], and neither says that the append never became durable.
+    /// [`AppendError::Taken`] always means that the number is written. An append that is durable
+    /// already and is sent again fails so, even if another server takes the log over before the
+    /// answer. So after that error, as after [`AppendError::Unknown`], the caller reads the log
+    /// to learn whose bytes are there.
+    ///
+    /// A write that begins after another server has taken the log over, or has trimmed the
+    /// number, fails as [`AppendError::NotOwner`]. [`AppendError::Unknown`] is also the answer if
+    /// a row exists and the number isn't written, and by then the log has another owner or begins
+    /// after the number. Neither of the two says that the append never became durable.
     ///
     /// A caller can give up on this call and send the same append again. If the first one
     /// arrives later, it finds its number taken or trimmed, and changes nothing.

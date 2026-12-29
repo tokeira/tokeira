@@ -25,7 +25,7 @@ use std::{
     fmt,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicU64, Ordering},
     },
     time::{Duration as StdDuration, Instant},
 };
@@ -534,13 +534,16 @@ impl BootInstant {
 #[derive(Debug, Default)]
 pub(crate) struct ConfirmedClaim {
     /// In nanoseconds since the start of [`BootInstant`]'s clock. Zero while no claim is
-    /// confirmed. Nothing else is published with it, so its accesses are relaxed.
+    /// confirmed, and [`GIVEN_UP`](Self::GIVEN_UP) for good once this process gave it up.
+    /// One value says all of it, so no check can put together two that never were true at
+    /// the same time. Nothing else is published with it, so its accesses are relaxed.
     until: AtomicU64,
-    /// Never reset. It stands apart from `until`, which a renewal may still write.
-    given_up: AtomicBool,
 }
 
 impl ConfirmedClaim {
+    /// A nanosecond after the clock's start, which is always past.
+    const GIVEN_UP: u64 = 1;
+
     /// The claim of an acquisition that succeeded and was sent after `sent_at`. It counts
     /// like a renewal. Otherwise memory would answer nothing until the first of those.
     fn acquired(sent_at: BootInstant) -> Arc<Self> {
@@ -556,19 +559,28 @@ impl ConfirmedClaim {
     /// `sent_at`. So nobody else can take the store before `sent_at + lease`. A tenth is
     /// left out, for clocks that run at different speeds.
     fn confirmed(&self, sent_at: BootInstant, lease: StdDuration) {
-        let until = sent_at.0 + (lease - lease / 10);
-        self.until.store(nanos(until), Ordering::Relaxed);
+        self.change(nanos(sent_at.0 + (lease - lease / 10)));
     }
 
     /// The claim is about to be given up, or is lost.
     fn ended(&self) {
-        self.until.store(0, Ordering::Relaxed);
+        self.change(0);
     }
 
     /// This process has given the claim up without a release. Unlike after
     /// [`ended`](Self::ended), no renewal confirms the claim again.
     fn given_up(&self) {
-        self.given_up.store(true, Ordering::Relaxed);
+        self.until.store(Self::GIVEN_UP, Ordering::Relaxed);
+    }
+
+    /// Set `until`, unless the claim was given up. The claim's task can still be in the
+    /// middle of a renewal then.
+    fn change(&self, until: u64) {
+        let _ = self
+            .until
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |now| {
+                (now != Self::GIVEN_UP).then_some(until)
+            });
     }
 
     /// Whether the store is still this process's alone.
@@ -577,7 +589,7 @@ impl ConfirmedClaim {
     }
 
     fn holds_at(&self, now: BootInstant) -> bool {
-        !self.given_up.load(Ordering::Relaxed) && nanos(now.0) < self.until.load(Ordering::Relaxed)
+        nanos(now.0) < self.until.load(Ordering::Relaxed)
     }
 }
 

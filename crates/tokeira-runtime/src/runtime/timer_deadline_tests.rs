@@ -107,17 +107,24 @@ struct Looks {
     fired: tokio::sync::mpsc::UnboundedReceiver<Fired>,
 }
 
+/// How much later than expected a look or a timer may come.
+const MARGIN: std::time::Duration = std::time::Duration::from_millis(5);
+
 impl Looks {
-    /// Wait for the end of the next listing. Returns how many timers it found.
-    async fn next(&mut self) -> usize {
-        self.found.recv().await.expect("the scanner looks")
+    /// Wait for the end of the next listing, which has to come by `by`. Without that bound
+    /// the hourly look would do for one that nobody caused. Returns how many timers it
+    /// found.
+    async fn next(&mut self, by: tokio::time::Instant) -> usize {
+        tokio::time::timeout_at(by + MARGIN, self.found.recv())
+            .await
+            .expect("the scanner looks in time")
+            .expect("the scanner runs")
     }
 
     /// The next timer that fires. It was set at `set`, or after, and is due `after` that
     /// at the latest.
     async fn fired(&mut self, set: tokio::time::Instant, after: std::time::Duration) -> Fired {
-        let margin = std::time::Duration::from_millis(5);
-        tokio::time::timeout_at(set + after + margin, self.fired.recv())
+        tokio::time::timeout_at(set + after + MARGIN, self.fired.recv())
             .await
             .expect("the timer fires soon after it is due")
             .expect("the scanner runs")
@@ -168,7 +175,7 @@ async fn first_look(
 ) -> usize {
     tokio::select! {
         () = scanner => panic!("the scanner ended"),
-        found = looks.next() => found,
+        found = looks.next(tokio::time::Instant::now()) => found,
     }
 }
 
@@ -875,11 +882,13 @@ async fn a_recovered_run_tells_of_its_timers_before_its_cleanup() {
     let store = &given_up.store;
     let check = given_up.beside_a_scanner(async |looks| {
         *store.fail.lock().unwrap() = Some(Point::Publish);
+        let set = tokio::time::Instant::now();
         let reset = given_up.reset(given_up.after).await;
         reset.expect_err("the publication was stopped");
         let stopped = store.stopped_publication.lock().unwrap().take();
         let (token, fence) = stopped.expect("the publication was stopped");
-        assert_eq!(looks.next().await, 0, "the look at the due time");
+        let found = looks.next(set + DELAY).await;
+        assert_eq!(found, 0, "the look at the due time");
 
         let cleanup = LateAnswer(Some(store.pause(Point::Completed)));
         let published = tokio::time::Instant::now();
@@ -888,8 +897,8 @@ async fn a_recovered_run_tells_of_its_timers_before_its_cleanup() {
             .publish_prepared_run(token, fence)
             .await
             .unwrap();
-        // Recovery reads a page that was empty again after a second.
-        let recovered = std::time::Duration::from_secs(2);
+        // With one shard, recovery reads each of its lists every 100 ms, an empty one too.
+        let recovered = std::time::Duration::from_millis(100);
         let run = looks.fired(published, recovered).await.run;
         cleanup.come();
         given_up.assert_timer_fired(run).await;

@@ -2369,12 +2369,26 @@ mod tests {
             "{answer:?}"
         );
         assert!(!registry.contains(state.run_key, "completed"));
+
+        // Only a caller that waits for the completion is left. The acceptance is no news to
+        // it, and passing the entry over must not cost it the completion.
+        registry.learn(&state);
         for waiting in [&mut open, &mut last] {
             assert_eq!(
                 waiting.try_recv().unwrap_err(),
                 oneshot::error::TryRecvError::Empty
             );
         }
+        state.pending_updates.remove("accepted");
+        state.completed_updates.insert("accepted".into());
+        registry.learn(&state);
+        let answer = last.try_recv().unwrap();
+        assert!(
+            matches!(answer, UpdateResolution::Completed { .. }),
+            "{answer:?}"
+        );
+        assert!(!registry.contains(state.run_key, "accepted"));
+        assert!(registry.contains(state.run_key, "admitted"));
     }
 
     // ── Test helpers ────────────────────────────────

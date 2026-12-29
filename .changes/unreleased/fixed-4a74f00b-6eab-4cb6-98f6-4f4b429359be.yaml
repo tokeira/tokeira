@@ -1,5 +1,5 @@
 kind: fixed
-body: A later workflow task or a reset no longer fails an update whose result is stored already, when only the database's answer to that write was lost.
+body: If the database saved an update's result but its answer was lost, a later workflow task or a reset no longer reports the update as unprocessed or cut off.
 time: 2026-12-29T16:00:00+00:00
 custom:
     Slice: 4a74f00b-6eab-4cb6-98f6-4f4b429359be

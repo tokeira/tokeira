@@ -1,5 +1,5 @@
 kind: fixed
-body: The timer scanner hears of a new timer as soon as its write is answered or the answer is lost, also in a run that a reset or the run before it started. Until now it could be later.
+body: Timers fire closer to their time in runs that a reset or the run before them started, and when the database's answer to the write that set them was lost.
 time: 2026-12-29T09:20:00+00:00
 custom:
     Slice: 47649ddc-75d7-4b14-89ee-59f553422361

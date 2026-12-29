@@ -1,6 +1,6 @@
 //! Durable timer deadlines through real lane commits and storage listings.
 
-use std::{future::Future, task::Poll};
+use std::future::Future;
 
 use super::{
     repair_tests::{Point, Repo},
@@ -76,6 +76,73 @@ pub(super) fn start<R: RunRepository + 'static>(
     request
 }
 
+/// One timer that the scanner submitted.
+struct Fired {
+    run: RunKey,
+    due: OffsetDateTime,
+    at: OffsetDateTime,
+}
+
+impl Fired {
+    /// The run, once it is checked that the timer came as soon as it was due. Tokio's
+    /// clock wakes at whole milliseconds.
+    fn on_time(self) -> RunKey {
+        let late = self.at - self.due;
+        assert!(
+            (Duration::ZERO..Duration::milliseconds(2)).contains(&late),
+            "the timer came {late} after it was due"
+        );
+        self.run
+    }
+}
+
+/// A scanner that looks at everything only once an hour, and what it submits. A timer
+/// that it isn't told of is an hour late.
+fn hourly_scanner<'a>(
+    runtime: &'a TokeiraRuntime<Repo>,
+    store: &Arc<Repo>,
+    cancel: &CancellationToken,
+) -> (
+    impl Future<Output = ()> + use<'a>,
+    tokio::sync::mpsc::UnboundedReceiver<Fired>,
+) {
+    let (sent, fired) = tokio::sync::mpsc::unbounded_channel();
+    let scanner = crate::scanner::run_timer_scanner_with_submit(
+        store.clone(),
+        runtime.shard_owner.clone(),
+        TimerScannerConfig {
+            scan_interval: std::time::Duration::from_secs(3600),
+            max_timers_per_scan: 100,
+        },
+        cancel.clone(),
+        runtime.clock.clone(),
+        runtime.lanes.len(),
+        move |timer, at| {
+            let sent = sent.clone();
+            async move {
+                let (run, due) = (timer.run_key, timer.fire_at);
+                runtime
+                    .submit(run, crate::scanner::command_for_due_timer(timer, at))
+                    .await?;
+                sent.send(Fired { run, due, at }).unwrap();
+                Ok(())
+            }
+        },
+    );
+    (scanner, fired)
+}
+
+/// Run the scanner until its first look is over. A timer that is written later is one
+/// that this look can't have seen.
+async fn first_look(scanner: std::pin::Pin<&mut impl Future<Output = ()>>, store: &Repo) {
+    tokio::select! {
+        () = scanner => panic!("the scanner ended"),
+        // The paused clock moves only once nothing else can run.
+        () = tokio::time::sleep(std::time::Duration::from_millis(1)) => {}
+    }
+    assert_eq!(*store.timer_reads.lock().unwrap(), [ShardId(0)]);
+}
+
 async fn timer_deadline(insert_asleep: bool, delayed: bool, lost_answer: bool) {
     let clock: Arc<dyn Clock> = Arc::new(TestClock::new());
     let store = Arc::new(Repo::with_inner(
@@ -126,28 +193,14 @@ async fn timer_deadline(insert_asleep: bool, delayed: bool, lost_answer: bool) {
         install.take().unwrap().await;
     }
     let cancel = CancellationToken::new();
-    let scanner = run_timer_scanner(
-        store.clone(),
-        runtime.lanes.clone(),
-        runtime.lanes.len(),
-        runtime.shard_owner.clone(),
-        TimerScannerConfig {
-            scan_interval: std::time::Duration::from_secs(3600),
-            max_timers_per_scan: 100,
-        },
-        cancel.clone(),
-        runtime.clock.clone(),
-    );
+    let (scanner, mut fired) = hourly_scanner(&runtime, &store, &cancel);
     tokio::pin!(scanner);
-    std::future::poll_fn(|cx| {
-        assert!(scanner.as_mut().poll(cx).is_pending());
-        Poll::Ready(())
-    })
-    .await;
+    first_look(scanner.as_mut(), &store).await;
     let receive = async {
         if let Some(install) = install {
             install.await;
         }
+        assert_eq!(fired.recv().await.unwrap().on_time(), run);
         let task = runtime
             .poll_workflow_task(
                 queue.clone(),
@@ -156,7 +209,7 @@ async fn timer_deadline(insert_asleep: bool, delayed: bool, lost_answer: bool) {
             )
             .await
             .unwrap()
-            .expect("timer must wake the one-hour scanner");
+            .expect("the timer gives the run a task");
         assert_eq!(task.run_key, run);
         let history = store.read_history_to_end(run, 0).await.unwrap();
         if !delayed {
@@ -404,8 +457,46 @@ async fn retry_pause_rule_publishes_nothing() {
     Box::pin(retry_delivery(true)).await;
 }
 
-/// `lost` is where the store does its part and answers with an error, once.
-async fn successor_deadline(kind: u8, prepared: bool, lost_reply: bool, lost: Option<Point>) {
+/// What goes wrong, once each, after the store has done its part.
+#[derive(Clone, Copy, Debug, Default)]
+struct Trouble {
+    /// The publication of a prepared run answers with an error.
+    publication_lost: bool,
+    /// The answer at this point is an error.
+    lost: Option<Point>,
+    /// The answer at this point comes only after the timer has fired.
+    late: Option<Point>,
+}
+
+impl Trouble {
+    /// Set it up. The late answer comes when the returned value is let go of.
+    fn arm(self, store: &Repo) -> LateAnswer {
+        store
+            .lose_publication_reply
+            .store(self.publication_lost, std::sync::atomic::Ordering::SeqCst);
+        *store.fail.lock().unwrap() = self.lost;
+        LateAnswer(self.late.map(|point| store.pause(point)))
+    }
+}
+
+struct LateAnswer(
+    Option<(
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    )>,
+);
+
+impl LateAnswer {
+    /// Let the answer come, once it is checked that it was waited for until now.
+    fn come(self) {
+        if let Some((mut awaited, answer)) = self.0 {
+            awaited.try_recv().expect("the answer is waited for");
+            answer.send(()).expect("the answer is waited for");
+        }
+    }
+}
+
+async fn successor_deadline(kind: u8, prepared: bool, trouble: Trouble) {
     let clock: Arc<dyn Clock> = Arc::new(TestClock::new());
     let store = Arc::new(repair_tests::Repo::with_inner(
         InMemoryStore::default().with_clock(clock.clone()),
@@ -413,9 +504,6 @@ async fn successor_deadline(kind: u8, prepared: bool, lost_reply: bool, lost: Op
     store
         .refuse_pair
         .store(prepared, std::sync::atomic::Ordering::SeqCst);
-    store
-        .lose_publication_reply
-        .store(lost_reply, std::sync::atomic::Ordering::SeqCst);
     let runtime = fixture_on(store.clone(), clock).await;
     let mut request = start(&runtime, false);
     if kind == 1 {
@@ -448,24 +536,9 @@ async fn successor_deadline(kind: u8, prepared: bool, lost_reply: bool, lost: Op
         .unwrap()
         .unwrap();
     let cancel = CancellationToken::new();
-    let scanner = run_timer_scanner(
-        store.clone(),
-        runtime.lanes.clone(),
-        runtime.lanes.len(),
-        runtime.shard_owner.clone(),
-        TimerScannerConfig {
-            scan_interval: std::time::Duration::from_secs(3600),
-            max_timers_per_scan: 100,
-        },
-        cancel.clone(),
-        runtime.clock.clone(),
-    );
+    let (scanner, mut fired) = hourly_scanner(&runtime, &store, &cancel);
     tokio::pin!(scanner);
-    std::future::poll_fn(|cx| {
-        assert!(scanner.as_mut().poll(cx).is_pending());
-        Poll::Ready(())
-    })
-    .await;
+    first_look(scanner.as_mut(), &store).await;
     let check = async {
         let mut complete = completion_inline_tests::completion(&first, false);
         complete.now = runtime.clock.now();
@@ -494,9 +567,12 @@ async fn successor_deadline(kind: u8, prepared: bool, lost_reply: bool, lost: Op
                 result: Payloads::default(),
             },
         }];
-        *store.fail.lock().unwrap() = lost;
+        let late = trouble.arm(&store);
         let completed = runtime.complete_workflow_task(complete).await;
-        assert_eq!(completed.is_err(), lost == Some(Point::Committed));
+        assert_eq!(completed.is_err(), trouble.lost == Some(Point::Committed));
+        let run = fired.recv().await.unwrap().on_time();
+        late.come();
+        assert_ne!(run, first.run_key);
         let next = runtime
             .poll_workflow_task(
                 queue,
@@ -505,8 +581,8 @@ async fn successor_deadline(kind: u8, prepared: bool, lost_reply: bool, lost: Op
             )
             .await
             .unwrap()
-            .expect("successor backoff must wake timer scanner");
-        assert_ne!(next.run_key, first.run_key);
+            .expect("the end of the wait gives the next run a task");
+        assert_eq!(next.run_key, run);
         let LoadedRun::Existing(state) = store.load_run(next.run_key).await.unwrap() else {
             panic!("run")
         };
@@ -522,61 +598,79 @@ async fn successor_deadline(kind: u8, prepared: bool, lost_reply: bool, lost: Op
 #[tokio::test(start_paused = true)]
 async fn successor_backoffs_wake_from_atomic_commits() {
     for kind in 0..3 {
-        Box::pin(successor_deadline(kind, false, false, None)).await;
+        Box::pin(successor_deadline(kind, false, Trouble::default())).await;
     }
 }
 
 #[tokio::test(start_paused = true)]
 async fn prepared_successor_backoffs_wake_after_visibility() {
     for kind in 0..3 {
-        Box::pin(successor_deadline(kind, true, false, None)).await;
+        Box::pin(successor_deadline(kind, true, Trouble::default())).await;
     }
-}
-
-#[tokio::test(start_paused = true)]
-async fn reconciled_preparation_wakes_after_lost_publication_reply() {
-    Box::pin(successor_deadline(0, true, true, None)).await;
 }
 
 #[tokio::test(start_paused = true)]
 async fn successor_backoffs_wake_although_the_closing_commit_answered_with_an_error() {
+    let trouble = Trouble {
+        lost: Some(Point::Committed),
+        ..Trouble::default()
+    };
     for kind in 0..3 {
-        Box::pin(successor_deadline(
-            kind,
-            false,
-            false,
-            Some(Point::Committed),
-        ))
-        .await;
+        Box::pin(successor_deadline(kind, false, trouble)).await;
     }
 }
 
-// The end of a publication removes the last row by which recovery would find the new
-// run. A lost answer to it must not lose the run's timers.
+/// How the publication of a prepared run and its cleanup can go. The timers can be
+/// listed from the publication on, so none of it may make them late.
+fn publication_troubles() -> impl Iterator<Item = Trouble> {
+    [false, true].into_iter().flat_map(|publication_lost| {
+        let trouble = Trouble {
+            publication_lost,
+            ..Trouble::default()
+        };
+        [
+            trouble,
+            Trouble {
+                lost: Some(Point::Completed),
+                ..trouble
+            },
+            Trouble {
+                late: Some(Point::Completed),
+                ..trouble
+            },
+        ]
+    })
+}
+
 #[tokio::test(start_paused = true)]
-async fn prepared_successor_backoffs_wake_although_the_end_answered_with_an_error() {
-    for lost_publication in [false, true] {
-        Box::pin(successor_deadline(
-            0,
-            true,
-            lost_publication,
-            Some(Point::Completed),
-        ))
-        .await;
+async fn prepared_successor_backoffs_wake_however_the_publication_ends() {
+    for trouble in publication_troubles() {
+        Box::pin(successor_deadline(0, true, trouble)).await;
     }
 }
 
 #[tokio::test(start_paused = true)]
-async fn reset_publication_wakes_preserved_timer() {
-    Box::pin(reset_deadline(false)).await;
+async fn a_reset_wakes_its_preserved_timer_however_the_publication_ends() {
+    for trouble in publication_troubles() {
+        Box::pin(reset_deadline(trouble, false)).await;
+    }
 }
 
+// The publication's error came before its commit, so the look at the due time found
+// nothing. Only the recovery of the run can tell the scanner now.
 #[tokio::test(start_paused = true)]
-async fn a_reset_wakes_preserved_timer_although_its_end_answered_with_an_error() {
-    Box::pin(reset_deadline(true)).await;
+async fn a_recovered_run_tells_of_its_timers_before_its_cleanup() {
+    let trouble = Trouble {
+        lost: Some(Point::Publish),
+        late: Some(Point::Completed),
+        ..Trouble::default()
+    };
+    Box::pin(reset_deadline(trouble, true)).await;
 }
 
-async fn reset_deadline(lost_answer: bool) {
+/// `published_later` is whether the publication that `trouble` stops takes place after
+/// the timer was due.
+async fn reset_deadline(trouble: Trouble, published_later: bool) {
     let clock: Arc<dyn Clock> = Arc::new(TestClock::new());
     let store = Arc::new(Repo::with_inner(
         InMemoryStore::default().with_clock(clock.clone()),
@@ -630,93 +724,65 @@ async fn reset_deadline(lost_answer: bool) {
         .timer_wake
         .take_changed();
     let cancel = CancellationToken::new();
-    let (sent, mut received) = tokio::sync::mpsc::unbounded_channel();
-    let scanner = crate::scanner::run_timer_scanner_with_submit(
-        store.clone(),
-        runtime.shard_owner.clone(),
-        TimerScannerConfig {
-            scan_interval: std::time::Duration::from_secs(3600),
-            max_timers_per_scan: 100,
-        },
-        cancel.clone(),
-        runtime.clock.clone(),
-        runtime.lanes.len(),
-        |due, now| {
-            let runtime = &runtime;
-            let sent = sent.clone();
-            async move {
-                let run = due.run_key;
-                runtime
-                    .submit(run, crate::scanner::command_for_due_timer(due, now))
-                    .await?;
-                sent.send(run).unwrap();
-                Ok(())
-            }
-        },
-    );
+    let (scanner, mut fired) = hourly_scanner(&runtime, &store, &cancel);
     tokio::pin!(scanner);
-    std::future::poll_fn(|cx| {
-        assert!(scanner.as_mut().poll(cx).is_pending());
-        Poll::Ready(())
-    })
-    .await;
+    first_look(scanner.as_mut(), &store).await;
     let check = Box::pin(async {
-        *store.fail.lock().unwrap() = lost_answer.then_some(Point::Completed);
-        let reset = runtime
-            .reset_workflow(
-                tokeira_types::ExecutionRef {
-                    namespace_id: request.namespace_id,
-                    workflow_id: request.workflow_id.clone(),
-                    run_id: Some(request.run_id),
-                },
-                tokeira_kernel::ResetRequest {
-                    fork_event_id: second.token.started_event_id,
-                    new_run_id: RunId::new(),
-                    reapply_exclude_signal: false,
-                    reapply_exclude_update: false,
-                    reapply_exclude_nexus: false,
-                    reapply_exclude_all: false,
-                    post_reset_options: Vec::new(),
-                    expected_current_run_key: None,
-                    reason: "reset".into(),
-                    request: RequestContext::unattributed(runtime.clock.now()),
-                    now: runtime.clock.now(),
-                },
-            )
-            .await;
-        assert_eq!(reset.is_err(), lost_answer);
-        let run = store
-            .find_latest_run(request.namespace_id, &request.workflow_id)
-            .await
-            .unwrap()
-            .unwrap();
-        assert_ne!(run, first.run_key);
-        let LoadedRun::Existing(state) = store.load_run(run).await.unwrap() else {
-            panic!("reset run")
-        };
-        assert!(state.timers.contains_key("preserved"));
-        assert!(
-            store
-                .list_due_timers_for_shard(
-                    ShardId(0),
-                    runtime.clock.now() + Duration::seconds(1),
-                    None,
-                    100
-                )
-                .await
-                .unwrap()
-                .iter()
-                .any(|row| row.run_key == run),
-            "reset must publish timer rows reconstructed from its prefix"
+        let late = trouble.arm(&store);
+        let reset = runtime.reset_workflow(
+            tokeira_types::ExecutionRef {
+                namespace_id: request.namespace_id,
+                workflow_id: request.workflow_id.clone(),
+                run_id: Some(request.run_id),
+            },
+            tokeira_kernel::ResetRequest {
+                fork_event_id: second.token.started_event_id,
+                new_run_id: RunId::new(),
+                reapply_exclude_signal: false,
+                reapply_exclude_update: false,
+                reapply_exclude_nexus: false,
+                reapply_exclude_all: false,
+                post_reset_options: Vec::new(),
+                expected_current_run_key: None,
+                reason: "reset".into(),
+                request: RequestContext::unattributed(runtime.clock.now()),
+                now: runtime.clock.now(),
+            },
         );
-        let fired = tokio::time::timeout(std::time::Duration::from_secs(1), received.recv())
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(fired, run);
+        let (reset, run) = tokio::join!(reset, async {
+            let run = if published_later {
+                tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                assert_eq!(
+                    *store.timer_reads.lock().unwrap(),
+                    [ShardId(0); 2],
+                    "the scanner looked at the due time and found nothing"
+                );
+                let stopped = store.stopped_publication.lock().unwrap().take();
+                let (token, fence) = stopped.expect("the publication was stopped");
+                store
+                    .inner
+                    .publish_prepared_run(token, fence)
+                    .await
+                    .unwrap();
+                fired.recv().await.unwrap().run
+            } else {
+                fired.recv().await.unwrap().on_time()
+            };
+            late.come();
+            run
+        });
+        assert_eq!(
+            reset.is_err(),
+            trouble.publication_lost || trouble.lost.is_some()
+        );
+        assert_ne!(run, first.run_key);
+        let latest = store
+            .find_latest_run(request.namespace_id, &request.workflow_id)
+            .await;
+        assert_eq!(latest.unwrap(), Some(run));
         assert!(
             store
-                .read_history_to_end(fired, 0)
+                .read_history_to_end(run, 0)
                 .await
                 .unwrap()
                 .iter()

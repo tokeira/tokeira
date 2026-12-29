@@ -119,6 +119,7 @@ impl<R: RunRepository + 'static> Executor for Recovery<R> {
         transition.growth_limits = Some(crate::run_growth::run_growth_limits());
         let dispatch = transition.dispatch_ops.clone();
         let history = transition.history_events.clone();
+        let timer_due = crate::scanner::earliest_timer_write(&transition.timer_ops);
         let preparation = RunPreparation {
             request_key: format!(
                 "successor:{}:{}",
@@ -160,10 +161,15 @@ impl<R: RunRepository + 'static> Executor for Recovery<R> {
                 let result = repo
                     .publish_prepared_run(token.clone(), attempt.fence.clone())
                     .await;
-                owner
-                    .write()
-                    .expect("shard owner lock poisoned")
-                    .invalidate_published_states();
+                {
+                    let mut owner = owner.write().expect("shard owner lock poisoned");
+                    owner.invalidate_published_states();
+                    // The scanner can list the run's timers from now on, so it hears of
+                    // them before anything below can fail or take long.
+                    owner
+                        .timer_wake
+                        .publication_answered(intent.source_home, timer_due, &result);
+                }
                 let state = match result? {
                     PublicationResult::Applied { new_run, .. }
                     | PublicationResult::AlreadyPublished { new_run } => new_run,
@@ -185,17 +191,7 @@ impl<R: RunRepository + 'static> Executor for Recovery<R> {
                 drop(_exclusive);
                 // A durable publication descriptor remains if the reply is lost or
                 // this bookkeeping fails; retirement of the intent cannot lose it.
-                let completed = repo.complete_run_preparation(token, attempt.fence).await;
-                // Once the descriptor is gone, nobody comes back for this run. So its
-                // timers are announced even if this answer was lost.
-                if crate::errors::may_be_written(&completed) {
-                    owner
-                        .read()
-                        .expect("shard owner lock poisoned")
-                        .timer_wake
-                        .published(intent.source_home, &state);
-                }
-                completed?;
+                repo.complete_run_preparation(token, attempt.fence).await?;
                 publisher
                     .publish(state.run_key, intent.source_home, &dispatch)
                     .await
@@ -214,11 +210,13 @@ impl<R: RunRepository + 'static> Recovery<R> {
         let exclusive = crate::serving_gate::quiesce(&self.owner, &attempt.acquisition).await?;
         attempt.validate(&self.owner)?;
         let loaded = self.repo.load_run(token.target_run).await?;
-        self.owner
-            .write()
-            .expect("shard owner lock poisoned")
-            .invalidate_published_states();
-        let home = token.home;
+        {
+            let mut owner = self.owner.write().expect("shard owner lock poisoned");
+            owner.invalidate_published_states();
+            if let LoadedRun::Existing(state) = &loaded {
+                owner.timer_wake.recovered(token.home, state);
+            }
+        }
         if let LoadedRun::Existing(state) = &loaded {
             let workflow = self
                 .workflow_timeouts
@@ -244,21 +242,9 @@ impl<R: RunRepository + 'static> Recovery<R> {
         }
         drop(exclusive);
         attempt.validate(&self.owner)?;
-        let completed = self
-            .repo
+        self.repo
             .complete_run_preparation(token, attempt.fence)
-            .await;
-        // The descriptor can be gone although this answer was lost.
-        if let LoadedRun::Existing(state) = &loaded
-            && crate::errors::may_be_written(&completed)
-        {
-            self.owner
-                .read()
-                .expect("shard owner lock poisoned")
-                .timer_wake
-                .published(home, state);
-        }
-        completed?;
+            .await?;
         Ok(())
     }
 }

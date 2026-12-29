@@ -35,6 +35,8 @@ pub(crate) enum Point {
     Committed,
     Delete,
     Prepared,
+    /// Before a publication.
+    Publish,
     /// After a publication, also one that found a conflict.
     Published,
     /// After a published run's preparation was removed.
@@ -66,6 +68,14 @@ pub(crate) enum OutboundRead {
 pub(crate) struct Repo {
     pub(crate) refuse_pair: AtomicBool,
     pub(crate) lose_publication_reply: AtomicBool,
+    /// The publication that failed at [`Point::Publish`]. A test can carry it out later,
+    /// as a store does that answers with an error before it commits.
+    pub(crate) stopped_publication: Mutex<
+        Option<(
+            tokeira_storage::PreparationToken,
+            tokeira_storage::WriteFence,
+        )>,
+    >,
     pub(crate) inner: InMemoryStore,
     pub(crate) sticky_gate: Mutex<Option<Arc<StickyPageGate>>>,
     pub(crate) observed_loads: Mutex<Option<Vec<RunKey>>>,
@@ -756,6 +766,10 @@ impl RunRepository for Repo {
         token: tokeira_storage::PreparationToken,
         fence: tokeira_storage::WriteFence,
     ) -> anyhow::Result<tokeira_storage::PublicationResult> {
+        if let Err(error) = self.hit(Point::Publish).await {
+            *self.stopped_publication.lock().unwrap() = Some((token, fence));
+            return Err(error);
+        }
         let result = self.inner.publish_prepared_run(token, fence).await?;
         self.hit(Point::Published).await?;
         if self.lose_publication_reply.swap(false, Ordering::SeqCst) {

@@ -33,7 +33,7 @@ use tokeira_kernel::{
     Command, Reject, TimerDueRequest, WORKFLOW_START_DELAY_TIMER_ID,
     WorkflowStartDelayElapsedRequest,
 };
-use tokeira_storage::{DueTimer, RunRepository, StaleTimer};
+use tokeira_storage::{DueTimer, PublicationResult, RunRepository, StaleTimer};
 use tokeira_types::{RunKey, ShardId, dsql_spread_uuid};
 use tokio_util::sync::CancellationToken;
 
@@ -383,8 +383,8 @@ impl TimerWake {
     }
 
     /// Announce timers that are in the store, or may be because the commit's answer was
-    /// lost. Preparation completion must precede this call because listings hide timers
-    /// belonging to an unfinished publication.
+    /// lost. The listings hide the timers of a prepared run until it is published, so an
+    /// announcement before that finds nothing. The cleanup after it changes nothing here.
     pub(crate) fn changed(&self, shard: ShardId, due: OffsetDateTime) {
         let mut changed = self.changed.lock().expect("timer wake lock poisoned");
         changed
@@ -403,9 +403,26 @@ impl TimerWake {
         std::mem::take(&mut *self.changed.lock().expect("timer wake lock poisoned"))
     }
 
-    /// Reconstruct the wake after a prepared run becomes visible to listings.
-    /// This also repairs a lost publication reply without trusting its dispatch ops.
-    pub(crate) fn published(&self, shard: ShardId, state: &tokeira_kernel::WorkflowState) {
+    /// Announce `due`, the earliest timer of a prepared run, unless the answer to its
+    /// publication says that the run wasn't published.
+    pub(crate) fn publication_answered(
+        &self,
+        shard: ShardId,
+        due: Option<OffsetDateTime>,
+        answer: &Result<PublicationResult>,
+    ) {
+        if let Some(due) = due
+            && crate::errors::may_be_written(answer)
+            && !matches!(answer, Ok(PublicationResult::Conflict { .. }))
+        {
+            self.changed(shard, due);
+        }
+    }
+
+    /// Announce the timers of a published run that recovery has found. Its publication
+    /// can have been committed after the error that hid it, and after the look that the
+    /// error led to.
+    pub(crate) fn recovered(&self, shard: ShardId, state: &tokeira_kernel::WorkflowState) {
         if let Some(due) = state.timers.values().map(|timer| timer.fire_at).min() {
             self.changed(shard, due);
         }

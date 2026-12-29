@@ -21,7 +21,11 @@ use tokio_util::sync::CancellationToken;
 struct Observe(tokio::sync::mpsc::UnboundedSender<(ExecutionKey, i64)>);
 #[async_trait]
 impl TimeoutEvaluator for Observe {
-    async fn evaluate_timeouts(&self, key: &ExecutionKey, now: i64) -> anyhow::Result<Option<i64>> {
+    async fn evaluate_timeouts(
+        &self,
+        key: &ExecutionKey,
+        now: i64,
+    ) -> anyhow::Result<Option<(VersionedTransition, Option<i64>)>> {
         self.0.send((key.clone(), now)).unwrap();
         Ok(None)
     }
@@ -166,7 +170,8 @@ async fn an_older_announcement_leaves_a_newer_timer_alone() {
                     Late::Rebuild => {
                         let sink = ts::sink();
                         let rebuild = OutboxRebuildScanner::new(repo.clone(), engine.clone(), sink);
-                        assert_eq!(rebuild.rebuild_once().await.unwrap().scanned, 1);
+                        let stats = rebuild.rebuild_once().await.unwrap();
+                        assert_eq!((stats.scanned, stats.timers_armed), (1, 0), "{older:?}");
                     }
                     Late::Sweep => assert_eq!(sweeper.sweep_once().await, 1),
                 }
@@ -195,7 +200,11 @@ async fn an_older_announcement_leaves_a_newer_timer_alone() {
 struct Failing(tokio::sync::mpsc::UnboundedSender<String>);
 #[async_trait]
 impl TimeoutEvaluator for Failing {
-    async fn evaluate_timeouts(&self, key: &ExecutionKey, _: i64) -> anyhow::Result<Option<i64>> {
+    async fn evaluate_timeouts(
+        &self,
+        key: &ExecutionKey,
+        _: i64,
+    ) -> anyhow::Result<Option<(VersionedTransition, Option<i64>)>> {
         self.0.send(key.business_id.clone()).unwrap();
         if key.business_id == "failed" {
             anyhow::bail!("evaluation unavailable");

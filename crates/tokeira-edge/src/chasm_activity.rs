@@ -2020,21 +2020,23 @@ impl ActivityBridge {
         )
     }
 
-    /// Read the live [`ActivityState`] for `key`, or `None` if the execution does not
-    /// exist (a deleted/never-created activity). Shared by the timeout sweeper path.
-    async fn load_state(&self, key: &ExecutionKey) -> EdgeResult<Option<ActivityState>> {
+    /// Read the live [`ActivityState`] for `key` and its version, or `None` if the
+    /// execution does not exist (a deleted/never-created activity). Shared by the timeout
+    /// sweeper path. An execution without data reads as an empty state, which has no
+    /// deadline.
+    async fn load_state(
+        &self,
+        key: &ExecutionKey,
+    ) -> EdgeResult<Option<(VersionedTransition, ActivityState)>> {
         match self.engine.read_component(key).await {
-            Ok(snapshot) => match snapshot.data {
-                Some(bytes) => {
-                    let state = ActivityState::decode(bytes.as_slice())
-                        .map_err(|e| EdgeError::history_data_loss(&e))?;
-                    if state.status().is_terminal() {
-                        self.forget_dispatch(key);
-                    }
-                    Ok(Some(state))
+            Ok(snapshot) => {
+                let state = ActivityState::decode(snapshot.data.unwrap_or_default().as_slice())
+                    .map_err(|e| EdgeError::history_data_loss(&e))?;
+                if state.status().is_terminal() {
+                    self.forget_dispatch(key);
                 }
-                None => Ok(None),
-            },
+                Ok(Some((snapshot.execution_vt, state)))
+            }
             Err(ChasmError::ExecutionNotFound) => {
                 self.forget_dispatch(key);
                 Ok(None)
@@ -2044,7 +2046,8 @@ impl ActivityBridge {
     }
 
     /// Fire due activity timeouts and callback retries, returning their next
-    /// deadline (`None` when gone or no deadline remains). This is the edge
+    /// deadline (`None` when no deadline remains) with the version of the state that
+    /// it was read from, or `None` when the execution is gone. This is the edge
     /// half of the runtime timer sweeper (`chasm-activity-timeouts-and-retry`): it
     /// re-derives the due timeout from durable state (history is authority; the armed
     /// timer is a derived hint), then applies it under one fenced transition with
@@ -2061,14 +2064,18 @@ impl ActivityBridge {
     /// timeout that is no longer due (a heartbeat raced in, the attempt advanced) is a
     /// validate-then-drop no-op. The fenced update is issued only when a timeout is
     /// or callback retry is due, so a not-due sweep does not churn the execution's VT.
-    pub async fn evaluate_timeouts(&self, key: &ExecutionKey, now: i64) -> EdgeResult<Option<i64>> {
+    pub async fn evaluate_timeouts(
+        &self,
+        key: &ExecutionKey,
+        now: i64,
+    ) -> EdgeResult<Option<(VersionedTransition, Option<i64>)>> {
         self.ensure_enabled()?;
-        let Some(state) = self.load_state(key).await? else {
+        let Some((version, state)) = self.load_state(key).await? else {
             return Ok(None);
         };
         // Nothing due yet: re-arm to the earliest future deadline without a commit.
         if due_timeout(&state, now).is_none() && due_callback_retries(&state, now).is_empty() {
-            return Ok(activity_and_callback_deadline(&state));
+            return Ok(Some((version, activity_and_callback_deadline(&state))));
         }
 
         let reference = self.activity_ref(key.clone());
@@ -2116,12 +2123,10 @@ impl ActivityBridge {
         }
 
         // Re-arm to the post-transition next deadline (a retry's new attempt, or
-        // `None` once terminal).
-        let next = self
-            .load_state(key)
-            .await?
-            .and_then(|s| activity_and_callback_deadline(&s));
-        Ok(next)
+        // `None` once terminal). The state can be newer than the commit above, and then
+        // its version has to say so.
+        let next = self.load_state(key).await?;
+        Ok(next.map(|(version, state)| (version, activity_and_callback_deadline(&state))))
     }
 }
 
@@ -2564,7 +2569,11 @@ fn classify_worker_failure(failure_payload: &[u8], retry_policy_bytes: &[u8]) ->
 /// [`evaluate_timeouts`](ActivityBridge::evaluate_timeouts).
 #[async_trait::async_trait]
 impl TimeoutEvaluator for ActivityBridge {
-    async fn evaluate_timeouts(&self, key: &ExecutionKey, now: i64) -> anyhow::Result<Option<i64>> {
+    async fn evaluate_timeouts(
+        &self,
+        key: &ExecutionKey,
+        now: i64,
+    ) -> anyhow::Result<Option<(VersionedTransition, Option<i64>)>> {
         ActivityBridge::evaluate_timeouts(self, key, now)
             .await
             .map_err(|e| anyhow::anyhow!("evaluate activity timeouts: {e}"))
@@ -2631,7 +2640,8 @@ mod tests {
     mod extension_properties;
     mod worker_failure;
     use super::*;
-    use tokeira_chasm::{Library, Registry};
+    use std::sync::atomic::AtomicI64;
+    use tokeira_chasm::{DispatchableTask, Library, Registry};
 
     #[test]
     fn a_damaged_activity_fails_the_call_without_naming_the_run() {
@@ -2691,8 +2701,8 @@ mod tests {
         VisibilityApi, VisibilityQueryService, VisibilitySink as ProjStoreSink,
     };
     use tokeira_runtime::chasm::{
-        ChasmEngineConfig, CollectingDispatchSink, CollectingVisibilitySink, DispatchMultiplexer,
-        ProjectionVisibilitySink,
+        ChasmEngineConfig, ChasmTimerSweeper, CollectingDispatchSink, CollectingVisibilitySink,
+        DispatchMultiplexer, DispatchSink, ProjectionVisibilitySink,
     };
     use tokeira_storage::{
         ChasmNodeRepository, InMemoryChasmNodeStore,
@@ -2762,6 +2772,86 @@ mod tests {
             sweeper.run(std::time::Duration::from_secs(3600), cancel.clone()),
             wait
         );
+    }
+
+    /// Gives the next attempt that is handed out to a worker of another node at once, and
+    /// lets the clock go on by a second before.
+    #[derive(Default)]
+    struct TakenElsewhere(Mutex<Option<ActivityBridge>>, Arc<AtomicI64>);
+    #[async_trait::async_trait]
+    impl DispatchSink for TakenElsewhere {
+        async fn dispatch(
+            &self,
+            key: &ExecutionKey,
+            _: Vec<DispatchableTask>,
+        ) -> anyhow::Result<()> {
+            let node = self.0.lock().unwrap().take();
+            if let Some(node) = node {
+                let started = self.1.fetch_add(SEC, Ordering::SeqCst) + SEC;
+                node.record_started(key.clone(), started, "worker".into())
+                    .await
+                    .unwrap();
+            }
+            Ok(())
+        }
+    }
+
+    // A sweep times an attempt out and hands out the next one. A worker takes that before
+    // the sweep reads the next deadline, and the answer to the worker's commit is late.
+    // Nothing but the sweep can time the new attempt then. A second node on the same store
+    // stands for the late answer here, because the first one never hears of its commits.
+    #[tokio::test]
+    async fn a_sweep_times_an_attempt_that_began_while_it_ran() {
+        let store: Arc<dyn ChasmNodeRepository> = Arc::new(InMemoryChasmNodeStore::new());
+        let clock = Arc::new(AtomicI64::new(100 * SEC));
+        let node = |dispatch: Arc<dyn DispatchSink>| {
+            let mut registry = Registry::builder();
+            ActivityLibrary::register(&mut registry).unwrap();
+            let clock = clock.clone();
+            let engine = ChasmEngine::new(
+                store.clone(),
+                Arc::new(registry.build()),
+                dispatch,
+                Arc::new(CollectingVisibilitySink::default()),
+            )
+            .with_clock(Arc::new(move || clock.load(Ordering::SeqCst)));
+            let config = ActivityConfig {
+                enable_standalone: true,
+                ..Default::default()
+            };
+            ActivityBridge::new(Arc::new(engine), config, 1000)
+        };
+        let dispatch = Arc::new(TakenElsewhere(Mutex::default(), clock.clone()));
+        let bridge = Arc::new(node(dispatch.clone()));
+        let sweeper = ChasmTimerSweeper::new(bridge.engine.clone())
+            .with_evaluator(bridge.archetype_id, bridge.clone());
+
+        let mut request = start_request();
+        request.schedule_to_start_nanos = 6 * SEC;
+        request.schedule_to_close_nanos = 6 * SEC;
+        request.start_to_close_nanos = SEC;
+        request.maximum_attempts = 3;
+        let key = key_of(&request);
+        bridge.start(request).await.unwrap();
+        bridge
+            .record_started(key.clone(), bridge.now(), "worker".into())
+            .await
+            .unwrap();
+
+        *dispatch.0.lock().unwrap() = Some(node(Arc::new(CollectingDispatchSink::default())));
+        clock.store(101 * SEC, Ordering::SeqCst);
+        assert_eq!(sweeper.sweep_once().await, 1);
+        let second = bridge.describe(key.clone()).await.unwrap();
+        assert_eq!(second.status, ActivityStatus::Started);
+        assert_eq!((second.attempt, bridge.now()), (2, 102 * SEC));
+
+        // The third attempt comes two seconds after the timeout. If that fired at 104, the
+        // third would come too late for the activity, which ends at 106.
+        clock.store(103 * SEC, Ordering::SeqCst);
+        sweeper.sweep_once().await;
+        let third = bridge.describe(key).await.unwrap();
+        assert_eq!(third.status, ActivityStatus::Scheduled);
+        assert_eq!(third.attempt, 3);
     }
 
     fn bridge(enabled: bool) -> ActivityBridge {

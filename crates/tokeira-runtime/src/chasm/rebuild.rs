@@ -50,7 +50,8 @@ impl std::fmt::Display for RebuildFailure {
 pub struct RebuildStats {
     /// Current executions visited in storage's deterministic order.
     pub scanned: usize,
-    /// Roots with a pending pure deadline installed in the armed map.
+    /// Roots with a pending pure deadline installed in the armed map. A deadline that gave
+    /// way to a newer state's isn't counted.
     pub timers_armed: usize,
     /// Valid pending effects handed to the sink, including idempotent repeats.
     pub effects_dispatched: usize,
@@ -214,8 +215,8 @@ impl OutboxRebuildScanner {
                     continue;
                 }
                 let deadline = root.metadata.outbox.earliest_pure_deadline();
-                self.engine.arm_timer(&key, version, deadline);
-                stats.timers_armed += usize::from(deadline.is_some());
+                let armed = self.engine.arm_timer(&key, version, deadline);
+                stats.timers_armed += usize::from(armed && deadline.is_some());
                 stats.effects_dispatched += tasks.len();
                 if !tasks.is_empty()
                     && let Err(error) = self.sink.dispatch(&key, tasks).await

@@ -702,11 +702,15 @@ impl ChasmEngine {
     /// one fenced transition. Validation is repeated against each preceding
     /// handler's result, and tasks resolved by an earlier handler are skipped.
     /// Newly staged tasks wait for a later pass, bounding each transition's work.
+    ///
+    /// Returns the earliest deadline that is left, with the version of the state that has
+    /// it: the committed one, or the one that was read if nothing was due. `None` if there
+    /// is no such execution.
     pub async fn execute_due_pure_tasks(
         &self,
         key: &ExecutionKey,
         now: i64,
-    ) -> Result<Option<i64>, ChasmError> {
+    ) -> Result<Option<(VersionedTransition, Option<i64>)>, ChasmError> {
         let attempts = self.config.max_commit_retries.max(1);
         for _ in 0..attempts {
             let (mut tree, baseline) = self.load_tree(key).await?;
@@ -731,7 +735,8 @@ impl ChasmEngine {
                 )
             });
             if due.is_empty() {
-                return Ok(root.metadata.outbox.earliest_pure_deadline());
+                let next = root.metadata.outbox.earliest_pure_deadline();
+                return Ok(Some((tree.execution_vt(), next)));
             }
             // A closed root cannot legitimately hold work. Preserve an empty
             // stale wake as a no-op, but surface a held-task lifecycle anomaly.
@@ -782,7 +787,7 @@ impl ChasmEngine {
             }
             self.post_commit(key, result, archetype_id, vt, visibility)
                 .await?;
-            return Ok(next);
+            return Ok(Some((vt, next)));
         }
         Err(ChasmError::RetriesExhausted { attempts })
     }
@@ -1140,46 +1145,48 @@ impl ChasmEngine {
 
     /// Arm at most one physical timer per execution at `deadline`, or none (Requirement
     /// 7.6). Replacing the entry is what enforces "at most one armed timer". `version` is
-    /// that of the state which has this deadline.
+    /// that of the state which has this deadline. Returns whether it counts from now on.
     ///
     /// A commit is announced once the store has answered, and a rebuild and a sweep go by
     /// a root that they read before. Meanwhile another commit can be announced, whose
     /// deadline may be an earlier one. So an older version changes nothing here. The same
-    /// version may replace itself: a sweep that finds nothing due has its deadline from the
-    /// state itself, and that one counts more than the timer tasks'.
+    /// version may replace itself: a sweep may have its deadline from the state itself, and
+    /// that one counts more than the timer tasks'.
     pub(crate) fn arm_timer(
         &self,
         key: &ExecutionKey,
         version: VersionedTransition,
         deadline: Option<i64>,
-    ) {
-        if let Ok(mut timers) = self.timers.lock() {
-            // Compared under the lock, so that nothing newer comes in between.
-            if timers
-                .get(key)
-                .is_some_and(|armed| version.staleness_check(&armed.version) == Staleness::Behind)
-            {
-                return;
-            }
-            timers.insert(
-                key.clone(),
-                ArmedTimer {
-                    version,
-                    deadline,
-                    attempted: false,
-                },
-            );
-            // Mutation precedes the wake lock, as in the other deadline indexes.
-            // Every i64 Unix-nanosecond timestamp fits OffsetDateTime's range.
-            self.timer_wake.changed(
-                deadline.map(|at| {
-                    time::OffsetDateTime::from_unix_timestamp_nanos(i128::from(at))
-                        .expect("i64 nanoseconds are representable")
-                }),
-                #[cfg(any(test, feature = "test-support"))]
-                || vec![execution_hint_resource(key)],
-            );
+    ) -> bool {
+        let Ok(mut timers) = self.timers.lock() else {
+            return false;
+        };
+        // Compared under the lock, so that nothing newer comes in between.
+        if timers
+            .get(key)
+            .is_some_and(|armed| version.staleness_check(&armed.version) == Staleness::Behind)
+        {
+            return false;
         }
+        timers.insert(
+            key.clone(),
+            ArmedTimer {
+                version,
+                deadline,
+                attempted: false,
+            },
+        );
+        // Mutation precedes the wake lock, as in the other deadline indexes.
+        // Every i64 Unix-nanosecond timestamp fits OffsetDateTime's range.
+        self.timer_wake.changed(
+            deadline.map(|at| {
+                time::OffsetDateTime::from_unix_timestamp_nanos(i128::from(at))
+                    .expect("i64 nanoseconds are representable")
+            }),
+            #[cfg(any(test, feature = "test-support"))]
+            || vec![execution_hint_resource(key)],
+        );
+        true
     }
 
     /// Drop the timer of an execution that the store no longer has, whatever its version.
@@ -2220,7 +2227,9 @@ mod tests {
                     }],
                 )
                 .await;
-                assert_eq!(engine.execute_due_pure_tasks(&key, 1).await.unwrap(), None);
+                let left = engine.execute_due_pure_tasks(&key, 1).await.unwrap();
+                let root = engine.root_node(&key).await.unwrap().unwrap();
+                assert_eq!(left, Some((root.metadata.versioned_transition, None)));
             }
             let root = engine.root_node(&key).await.unwrap().unwrap();
             assert_eq!(

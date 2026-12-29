@@ -25,7 +25,7 @@ use std::{
     fmt,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration as StdDuration, Instant},
 };
@@ -536,6 +536,8 @@ pub(crate) struct ConfirmedClaim {
     /// In nanoseconds since the start of [`BootInstant`]'s clock. Zero while no claim is
     /// confirmed. Nothing else is published with it, so its accesses are relaxed.
     until: AtomicU64,
+    /// Never reset. It stands apart from `until`, which a renewal may still write.
+    given_up: AtomicBool,
 }
 
 impl ConfirmedClaim {
@@ -563,13 +565,19 @@ impl ConfirmedClaim {
         self.until.store(0, Ordering::Relaxed);
     }
 
+    /// This process has given the claim up without a release. Unlike after
+    /// [`ended`](Self::ended), no renewal confirms the claim again.
+    fn given_up(&self) {
+        self.given_up.store(true, Ordering::Relaxed);
+    }
+
     /// Whether the store is still this process's alone.
     pub(crate) fn holds(&self) -> bool {
         self.holds_at(BootInstant::now())
     }
 
     fn holds_at(&self, now: BootInstant) -> bool {
-        nanos(now.0) < self.until.load(Ordering::Relaxed)
+        !self.given_up.load(Ordering::Relaxed) && nanos(now.0) < self.until.load(Ordering::Relaxed)
     }
 }
 
@@ -1144,6 +1152,9 @@ impl NodeClaim {
     /// Stop renewal without releasing. Embedded drop is a crash, including
     /// when startup or shutdown is cancelled before cleanup finishes.
     pub(crate) fn abandon(&mut self) {
+        // First of all, because aborting the task doesn't wait for it: a renewal that is
+        // succeeding right now still confirms the claim afterwards.
+        self.confirmed.given_up();
         if let Some(task) = self.task.take() {
             task.abort();
         }

@@ -22,12 +22,14 @@ fn open_gate() -> OwnershipAdmissionGate {
     OwnershipAdmissionGate::new(OwnershipAdmissionState::Open)
 }
 
-/// Let the paused clock go on by `time`, and the claim's task do what is due then.
-async fn pass(time: StdDuration) {
-    // The task has to run once before its first renewal has a time.
-    tokio::task::yield_now().await;
-    tokio::time::advance(time).await;
-    tokio::task::yield_now().await;
+/// Wait until the claim's task has sent `count` renewals and has dealt with the last one's
+/// answer, after which it always publishes its phase.
+///
+/// The paused clock goes from each moment that the task waits for to the next one
+/// meanwhile, so a renewal that comes too early is noted with its own time.
+async fn renewals(count: usize, node: &mut NodeClaim, row: &TestRow) {
+    let sent = |_: &Phase| row.renewals_sent().len() >= count;
+    node.phase.wait_for(sent).await.expect("the task goes on");
 }
 
 /// When the last request was sent that `claim` counts from.
@@ -134,17 +136,19 @@ proptest! {
 async fn each_renewal_that_worked_counts_from_before_it_was_sent() {
     let row = TestRow::default();
     let started = BootInstant::now();
-    let node = row.claim(&open_gate());
+    let began = tokio::time::Instant::now();
+    let mut node = row.claim(&open_gate());
     let acquired = counted_from(&node.confirmed).expect("the acquisition counts");
     assert!((started..=BootInstant::now()).contains(&acquired));
 
     let mut last = acquired;
+    let mut due = Vec::new();
     for renewed in 1..=3 {
-        pass(OWNER_RENEW_INTERVAL.unsigned_abs()).await;
-        let sent = row.renewals_sent();
-        assert_eq!(sent.len(), renewed);
+        renewals(renewed, &mut node, &row).await;
+        due.push(OWNER_RENEW_INTERVAL.unsigned_abs() * renewed as u32);
+        assert_eq!(row.renewals_since(began), due);
         let counted = counted_from(&node.confirmed).expect("the claim is held");
-        assert!(last < counted && counted <= sent[renewed - 1]);
+        assert!(last < counted && counted <= row.renewals_sent()[renewed - 1]);
         last = counted;
     }
     node.shut_down().await.unwrap();
@@ -153,13 +157,16 @@ async fn each_renewal_that_worked_counts_from_before_it_was_sent() {
 #[tokio::test(start_paused = true)]
 async fn a_renewal_that_failed_leaves_the_claim_to_run_out() {
     let row = TestRow::default();
-    let node = row.claim(&open_gate());
+    let began = tokio::time::Instant::now();
+    let mut node = row.claim(&open_gate());
     let acquired = counted_from(&node.confirmed);
     row.lose_renewals();
-    pass(OWNER_RENEW_INTERVAL.unsigned_abs()).await;
-    assert_eq!(row.renewals_sent().len(), 1);
-    pass(RENEW_RETRY_INTERVAL).await;
-    assert_eq!(row.renewals_sent().len(), 2);
+    renewals(2, &mut node, &row).await;
+    let first = OWNER_RENEW_INTERVAL.unsigned_abs();
+    assert_eq!(
+        row.renewals_since(began),
+        [first, first + RENEW_RETRY_INTERVAL]
+    );
     assert_eq!(counted_from(&node.confirmed), acquired);
 }
 
@@ -182,6 +189,43 @@ async fn a_claim_that_another_process_took_holds_no_more() {
     row.give_away();
     assert_eq!(node.lost().await, Loss::Fenced);
     assert_eq!(counted_from(&node.confirmed), None);
+}
+
+/// The claim's task is told to stop, but it can be in the middle of a renewal that
+/// succeeds. Whoever gave the claim up answers nothing from memory any more, whatever that
+/// renewal says.
+#[tokio::test(start_paused = true)]
+async fn a_claim_that_was_abandoned_holds_no_more() {
+    let row = TestRow::default();
+    let mut node = row.claim(&open_gate());
+    let confirmed = Arc::clone(&node.confirmed);
+    assert!(confirmed.holds());
+    node.abandon();
+    assert!(!confirmed.holds(), "right after it, before the task runs");
+    confirmed.confirmed(BootInstant::now(), LEASE);
+    assert!(!confirmed.holds(), "a renewal was on its way");
+}
+
+/// Nobody can take the store while this process still renews its claim, so memory answers
+/// until the work that was admitted has ended.
+#[tokio::test(start_paused = true)]
+async fn a_claim_holds_while_an_ordinary_drain_goes_on() {
+    let row = TestRow::default();
+    let gate = open_gate();
+    let mut node = row.claim(&gate);
+    let confirmed = Arc::clone(&node.confirmed);
+    row.watch(&confirmed);
+    let acquired = counted_from(&confirmed);
+    let work = gate.admit().expect("the node serves");
+    node.stop.cancel();
+    renewals(1, &mut node, &row).await;
+    assert_eq!(node.phase(), Phase::Draining);
+    assert!(confirmed.holds());
+    assert!(counted_from(&confirmed) > acquired);
+    drop(work);
+    node.shut_down().await.unwrap();
+    assert_eq!(row.held_at_release(), [false]);
+    assert!(!confirmed.holds());
 }
 
 /// The next process may have the store before the answer to a release comes, and also if

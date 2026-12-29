@@ -2420,7 +2420,8 @@ impl NexusTaskBroker {
     /// its own ([`NexusDeliveryAuthority`]). The headers say what is left of that. At the
     /// instant that comes with the ID the time is over: no poll gets the task from then
     /// on, and an answer finds nothing ([`Self::consume`]). The broker keeps the task
-    /// until the caller takes it back ([`Self::withdraw_call`]). What that returns says
+    /// until the caller takes it back ([`Self::withdraw_call`]), unless the run or the
+    /// operation is removed first ([`Self::remove_run`]). What taking it back returns says
     /// whether the caller records the failure.
     pub async fn publish_call(
         &self,
@@ -2482,11 +2483,12 @@ impl NexusTaskBroker {
     /// Take back a task of [`Self::publish_call`], whether or not a worker has it. An
     /// answer that comes later is refused like one to an unknown task.
     ///
-    /// Returns whether the task was still there. If it wasn't, an answer was first, and
-    /// may still be on its way to the run. The attempt is that answer's to decide then,
-    /// so the caller must record nothing. An answer and a withdrawal take the task under
-    /// one lock, so exactly one of them gets it.
-    #[must_use = "an answer may have decided the attempt already"]
+    /// Returns whether the task was still there. If it wasn't, the caller must record
+    /// nothing, whoever took it. Either an answer was first. It decides the attempt, and
+    /// may still be on its way to the run. Or the run or the operation was removed while
+    /// the task waited for a worker, and nobody waits for the attempt any more. All of
+    /// them take the task under one lock, so exactly one gets it.
+    #[must_use = "the attempt is the caller's to record only if the task was still there"]
     pub async fn withdraw_call(&self, task_id: &str) -> bool {
         let mut inner = self.inner.lock().await;
         let was_there = inner.outstanding.contains_key(task_id);
@@ -2571,18 +2573,27 @@ impl NexusTaskBroker {
             inner.take_route(id);
         }
         for key in queues {
-            if let Some(ready) = inner.ready.get_mut(&key) {
-                ready.retain(|waiting| {
-                    if ids.contains(&waiting.task.token.task_id) {
-                        self.record_removal(&key);
-                        false
-                    } else {
-                        true
-                    }
-                });
-                if ready.is_empty() {
-                    inner.ready.remove(&key);
+            self.drop_waiting(inner, &key, |id| ids.contains(id));
+        }
+    }
+
+    fn drop_waiting(
+        &self,
+        inner: &mut NexusBrokerState,
+        key: &NexusQueueKey,
+        gone: impl Fn(&str) -> bool,
+    ) {
+        if let Some(ready) = inner.ready.get_mut(key) {
+            ready.retain(|waiting| {
+                if gone(&waiting.task.token.task_id) {
+                    self.record_removal(key);
+                    false
+                } else {
+                    true
                 }
+            });
+            if ready.is_empty() {
+                inner.ready.remove(key);
             }
         }
     }
@@ -2944,6 +2955,10 @@ impl NexusTaskBroker {
     ///
     /// Unknown, expired, and repeated responses return `None` without touching
     /// any other outstanding task.
+    ///
+    /// This is for tasks that were handed out, since no worker knows the ID before that.
+    /// If a run's task still waits all the same, it leaves the queue with its route. The
+    /// task of an HTTP request or of a compute attempt would stay there without one.
     pub async fn consume(&self, task_id: &str) -> Option<NexusTaskCorrelation> {
         let mut inner = self.inner.lock().await;
         // Poll, reply and expiry share this lock. A late reply may not
@@ -2962,7 +2977,9 @@ impl NexusTaskBroker {
         {
             delivery.attempt.hold_nexus_reply(delivery.expires_at);
         }
-        inner.unqueue(task_id);
+        if let Some(queue) = inner.unqueue(task_id) {
+            self.drop_waiting(&mut inner, &queue, |id| id == task_id);
+        }
         inner.take_route(task_id)
     }
 
@@ -5034,6 +5051,44 @@ mod tests {
                 assert!(broker.consume(&task_id).await.is_none());
             }
         }
+    }
+
+    // The end of a run or of an operation takes the calls that still wait. Nobody has
+    // answered them, and yet there is nothing to take back.
+    #[tokio::test(start_paused = true)]
+    async fn a_call_that_went_with_its_run_or_operation_is_not_withdrawn() {
+        let calls = Calls::default();
+        let broker = &calls.broker;
+        for whole_run in [true, false] {
+            let (gone, _) = calls.publish_cancel().await;
+            let Some(NexusTaskCorrelation::Workflow { run_key, .. }) =
+                broker.correlation(&gone).await
+            else {
+                panic!("the call has a route");
+            };
+            if whole_run {
+                broker.remove_run(run_key).await;
+            } else {
+                broker.remove_operation(run_key, 7).await;
+            }
+            assert!(!broker.withdraw_call(&gone).await, "{whole_run}");
+            assert!(calls.poll().await.is_none());
+            assert_eq!(broker.route_counts().await, (0, 0));
+        }
+    }
+
+    // No worker can know the ID yet, but the queue and the routes have to agree.
+    #[tokio::test(start_paused = true)]
+    async fn an_answer_to_a_waiting_call_takes_it_out_of_the_queue() {
+        let calls = Calls::default();
+        let broker = &calls.broker;
+        let (answered, _) = calls.publish_cancel().await;
+        let (waiting, _) = calls.publish_cancel().await;
+        assert!(broker.consume(&answered).await.is_some());
+        assert_eq!(broker.route_counts().await, (1, 1));
+        let task = calls.poll().await.expect("the other call");
+        assert_eq!(task.token.task_id, waiting);
+        assert!(calls.poll().await.is_none());
     }
 
     #[tokio::test]

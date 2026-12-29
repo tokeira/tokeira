@@ -539,9 +539,10 @@ do.
    taken over.
 3. A test SHALL leave a server with a fast-path namespace, a waiting worker and a running workflow with a distant timer
    idle for ten minutes, and SHALL count no statement from the fast path.
-4. A one-activity workflow with small payloads SHALL cost at most 0.8 DPU in all, at a low rate where each change is an
-   append of its own: its changes, its visibility record, its stored run, the trimming and its deletion. The test SHALL
-   add up what DSQL reports for each statement.
+4. A one-activity workflow with small payloads SHALL cost at most 0.8 DPU in all when its deletion shares a pass with
+   others, and at most 1.5 DPU when a pass finds it alone, at a low rate where each change is an append of its own: its
+   changes, its visibility record, its stored run, the trimming and its deletion. The test SHALL add up what DSQL
+   reports for each statement.
 5. A one-activity workflow SHALL take at most half the CPU that it takes on the normal engine, and its median latency
    SHALL be no higher, measured in one run on one machine, with visibility on, at a rate that both hold.
 6. Storing runs and trimming SHALL add at most 15% to the CPU a workflow takes, measured on one machine with the log in

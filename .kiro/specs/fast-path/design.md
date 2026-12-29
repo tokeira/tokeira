@@ -890,8 +890,27 @@ version if it writes a newer one. A release reads all earlier versions.
 Finished runs that aren't stored yet are in memory too. Their changes are all in the tail, so the bound of the tail
 bounds them.
 
-**Expected cost.** A one-activity workflow at a low rate should cost 0.74 to 0.77 DPU in all, its deletion included.
-That is an estimate from the prices in the requirements. The limit is 0.8, so the test on DSQL comes early in the plan.
+**Expected cost.** What a one-activity workflow costs at a low rate, its deletion included, measured on DSQL before and
+after the tables' statistics were renewed:
+
+| Its deletion | Before | After | Limit |
+|---|---|---|---|
+| Shares a pass with 54 others | 0.706 DPU | 0.749 DPU | 0.8 DPU |
+| Is alone in its pass | 0.867 DPU | 1.232 DPU | 1.5 DPU |
+
+The visibility record is in these sums with the 0.12 DPU of the prototype. Its removal hasn't been measured and isn't in
+them. A run that is deleted alone costs more for two reasons:
+
+- **It pays for the whole pass.** The pass makes an append of its own, and it looks for the next deletion in each of the
+  four logs. Each of these looks reads a page of 100 index entries to find one time, for 0.019 DPU.
+- **It usually pays for reading the statistics.** After `ANALYZE`, the first statement on a connection that needs the
+  statistics of a table reads them: 0.16 DPU for the segments, 0.18 for the parts of runs and 0.04 for the finished
+  runs. That happens once for each connection and table. A connection lives 50 minutes and there is at most one pass in
+  50 minutes, so a pass usually meets connections that haven't read them. Large bodies don't add to it, because
+  `ANALYZE` keeps no sample over 1 KiB.
+
+From one machine far from the database, a change took 23 ms with its commit, a segment of 230 KiB took 39 ms, and one
+that also moved 55 stored runs took 75 ms.
 
 The tail's bounds are starting values, and the measured start decides them before the release. In the prototype a start
 took 15 to 17 µs for each record on one core, DSQL's reads included. Four tails of 32 MiB, all at twice their bound,

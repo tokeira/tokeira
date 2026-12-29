@@ -1480,13 +1480,13 @@ its deletion. It does so twice for each of the two measurements: for a deletion 
 finds 55 runs, and for one that finds only this run and has nothing else to write. All
 statements of the pass are for the same runs: the look for those that are due, the reads of
 their rows, the look for their parts, and the append that deletes them. The store reads 55
-rows of this size in three statements, and the sum has the cost of each. It fails if a sum
-is over 0.8 DPU. The visibility record is counted with the 0.12 DPU that were
-measured before, because that store isn't in this crate. Its removal isn't counted, because
-nobody has measured it. Last, the test times five appends of each of three sizes with their
-commits, the largest with 55 runs that move from one table to the other. Set
-`TOKEIRA_LOOK_PLAN_OUTPUT` to a file to keep the plans, both costs of each statement, the
-sums and the times.
+rows of this size in three statements, and the sum has the cost of each. It fails if the
+sum is over 0.8 DPU for the pass with 55 runs, or over 1.5 DPU for the pass with one. The
+visibility record is counted with the 0.12 DPU that were measured before, because that
+store isn't in this crate. Its removal isn't counted, because nobody has measured it. Last,
+the test times five appends of each of three sizes with their commits, the largest with 55
+runs that move from one table to the other. Set `TOKEIRA_LOOK_PLAN_OUTPUT` to a file to keep
+the plans, both costs of each statement, the sums and the times.
 
 ```bash
 cargo nextest run -p tokeira-storage --features dsql-integration --locked --profile dsql-live --run-ignored all --no-tests fail -E 'test(dsql_fast_path_)'

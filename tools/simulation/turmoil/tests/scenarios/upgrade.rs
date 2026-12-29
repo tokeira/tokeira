@@ -7,10 +7,11 @@
 //! [`turmoil_sim::oracle::upgrade`] are judged on every tick and every message,
 //! so a run that returns has kept all of them.
 //!
-//! There are two upgrades: the one from 0.9.1 to this release, and the one from
-//! this release to the next. In the second the old nodes run this release's code,
-//! which nobody can change any more by the time it matters. The tests are in
-//! [`from_0_9_1`] and [`to_the_next_release`], and most scenarios are in both.
+//! There are three upgrades, one for each step between data versions: from 0.9.1 to
+//! 0.10.0, from 0.10.0 to this release, and from this release to the next. In the
+//! last two the old nodes run this release's code. Nobody can change that code any
+//! more by the time the last one comes. The tests are in [`from_0_9_1`],
+//! [`from_0_10_0`] and [`to_the_next_release`], and most scenarios are in all three.
 //!
 //! The first scenarios have one thing go wrong each, at the moment at which it
 //! costs most. [`random_faults_never_strand_a_shard`] draws a schedule from the
@@ -121,6 +122,44 @@ mod from_0_9_1 {
         a_release_that_clears_the_owner_is_caught,
         // The next upgrade is the first in which this one goes wrong.
         counting_any_mark_is_no_defect_yet,
+    }
+}
+
+/// The upgrade from 0.10.0, which has the first data version, to this release. The old
+/// nodes run the code here, and only their data version is 0.10.0's.
+mod from_0_10_0 {
+    use super::{DATA_VERSION, DataVersion, Pair};
+
+    const PAIR: Pair = Pair {
+        old: DataVersion(1),
+        new: DATA_VERSION,
+        module: "from_0_10_0",
+    };
+
+    tests! { PAIR:
+        old_nodes_on_one_controller_and_new_ones_on_the_other,
+        the_new_nodes_controller_goes_silent_in_the_middle,
+        every_take_fails_on_one_node,
+        one_shard_fails_on_every_node_before_its_mark,
+        one_shard_fails_on_every_node_after_its_mark,
+        a_new_node_drains_in_a_take,
+        the_last_new_node_is_lost_and_comes_back,
+        old_nodes_take_back_what_no_new_one_could,
+        one_new_node_takes_over_every_shard,
+        random_faults_never_strand_a_shard,
+        the_same_seed_replays_the_same_upgrade,
+        a_plan_that_ignores_the_places_in_the_store_is_caught,
+        random_faults_catch_a_plan_that_ignores_the_places,
+        a_take_that_is_not_counted_while_it_lasts_is_caught,
+        a_stream_that_ends_when_a_take_fails_is_caught,
+        a_failing_shard_offered_again_at_once_is_caught,
+        // A node of 0.9.1 can do or show none of these.
+        an_old_node_starts_again_until_the_migrations_are_recorded,
+        an_old_node_refuses_what_an_older_controller_offers,
+        an_old_node_fails_every_take,
+        an_older_controller_runs_on,
+        an_old_stream_that_ends_when_a_take_fails_is_caught,
+        a_plan_that_counts_any_mark_is_caught,
     }
 }
 

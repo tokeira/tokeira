@@ -70,7 +70,7 @@ The order follows two risks:
   - [x] 4.1 Create `crates/tokeira-fastpath` as a member of the workspace, with module docs and the lint wall. It has no
     cargo feature and reads no environment variable.
     - _Requirements: 1.6_
-  - [ ] 4.2 Write the records and frames of format version 1 (`record.rs`), with the mark at each segment that says how
+  - [x] 4.2 Write the records and frames of format version 1 (`record.rs`), with the mark at each segment that says how
     it begins. Keep recorded files of every record, byte for byte.
     - _Requirements: 15.3_
   - [ ] 4.3 Write the writer (`writer.rs`): changes over 8 MiB, reading back after an unclear answer, growing pauses,

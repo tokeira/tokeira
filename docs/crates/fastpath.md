@@ -11,6 +11,12 @@ The crate belongs to the authoritative runtime and storage plane, beside
 which has the tables and their statements. No other crate uses it yet, so no
 namespace runs on it.
 
+## Surface map
+
+| Module | Contract |
+|---|---|
+| `record` | What a log says about a run (`Record`), how records lie in the segments (`Layout`, `FrameReader`), the claim of a new owner, and the log of a workflow ID (`log_for`) |
+
 ## Contracts
 
 - A change counts once its append is durable. Before that it can't be seen,
@@ -21,6 +27,8 @@ namespace runs on it.
   another owner stops all of them.
 - A start reads what the logs still hold, which has a bound, and nothing that
   grows with the number of workflows.
+- Each record says its form. A release reads what the ones before it wrote, and
+  `testdata/` has a recorded file of each kind of record to prove it.
 
 ## It does not own
 

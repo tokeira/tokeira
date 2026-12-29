@@ -287,10 +287,12 @@ pub(crate) fn exhausted_reason_to_retry_state(reason: RetryExhaustedReason) -> R
 
 /// Whether a failed or timed-out activity attempt retries, and if not, why.
 #[derive(Debug)]
-pub(crate) enum ActivityRetryDecision {
+pub enum ActivityRetryDecision {
     /// Settle pause before the budget; the commit must revalidate its durable target.
     Retry {
+        /// The number of the attempt after this one.
         next_attempt: u32,
+        /// When it may start, or why only a paused activity may have it.
         backoff: ActivityRetryBackoff,
     },
     /// Resolve through the caller's original failure or timeout path.
@@ -299,7 +301,7 @@ pub(crate) enum ActivityRetryDecision {
 
 /// A retry budget is provisional until failure-time pause rules have been evaluated.
 #[derive(Clone, Copy, Debug)]
-pub(crate) enum ActivityRetryBackoff {
+pub enum ActivityRetryBackoff {
     /// An unpaused attempt may retry after this delay.
     Delay(Duration),
     /// Only a paused attempt may advance; otherwise retain this terminal reason.

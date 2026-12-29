@@ -29,7 +29,7 @@ The order follows two risks:
     `ChasmEngine::update_and_start`. Implement it for the store in memory. `tokeira-kernel` and `tokeira-chasm` don't
     change.
     - _Requirements: 6.5_
-  - [ ] 1.4 Make the shared rules usable from the new crate: `effective_priority` and its ready queue,
+  - [x] 1.4 Make the shared rules usable from the new crate: `effective_priority` and its ready queue,
     `DispatchRateLimits`, the circuit breaker, `run_growth_limits`, and the builders of next runs, workflow tasks and
     outgoing calls that the prototype uses. Take from the prototype's changes to `tokeira-runtime`, `tokeira-edge` and
     `tokeira-storage` only what the new crate needs, and document each item that becomes public.

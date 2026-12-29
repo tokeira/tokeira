@@ -371,7 +371,7 @@ fn completion_version_error(
 /// Only a refusal needs a dry run. Let the kernel's task match and pause
 /// checks take precedence over a version fault without running commands
 /// (service/history/api/respondworkflowtaskcompleted/api.go:202-283 @ v1.32.0).
-pub(crate) fn validate_completion_version(
+pub fn validate_completion_version(
     loaded: &LoadedRun,
     req: &WorkflowTaskCompletedRequest,
     deployment: CompletionDeployment,
@@ -432,7 +432,7 @@ fn committed_task_failure(
 
 /// Whether the kernel found the completion's task and refused what the completion
 /// asks for.
-fn refuses_the_commands(error: &anyhow::Error) -> bool {
+pub fn refuses_the_commands(error: &anyhow::Error) -> bool {
     matches!(
         error.downcast_ref::<crate::KernelRejected>(),
         Some(crate::KernelRejected(
@@ -472,7 +472,11 @@ fn completion_outcome(result: std::result::Result<&CommitResult, &anyhow::Error>
     }
 }
 
-fn validate_completion_task(
+/// Whether the completion's token still names the run's started task and the run
+/// may complete it, judged without the completion's commands. A refusal that rests
+/// on the request itself asks this first, so that a completion which comes too late
+/// is told that its task is gone.
+pub fn validate_completion_task(
     loaded: LoadedRun,
     mut req: WorkflowTaskCompletedRequest,
 ) -> Result<()> {
@@ -490,6 +494,72 @@ fn validate_completion_task(
             })
         })?;
     Ok(())
+}
+
+/// Prepare the refusal of a completion whose close command, at `index`, is a
+/// continue-as-new with a fault: one that the edge found (`successor_error`), or a
+/// workflow type that is too long. `None` if there is no fault, or the close is not
+/// a continue-as-new; the request is then unchanged.
+///
+/// The request keeps the commands up to the close, so the kernel still judges what
+/// comes before it. The returned plan makes [`crate::decisions::successor_start_after`]
+/// refuse the tentative close with the fault.
+pub fn refuse_continue_as_new(
+    req: &mut WorkflowTaskCompletedRequest,
+    index: usize,
+    inherited_type: &str,
+    successor_error: Option<ContinueAsNewError>,
+) -> Option<SuccessorPlan> {
+    let command = &mut req.commands[index];
+    let WorkflowCommand::ContinueAsNew {
+        workflow_type,
+        task_queue,
+        search_attributes,
+        inherit_build_id,
+        ..
+    } = command.semantic_command_mut()
+    else {
+        return None;
+    };
+    let error = continue_as_new_error(&workflow_type.0, inherited_type, successor_error)?;
+    // Keep the close in command order so an earlier timer cancellation can
+    // consume the last buffered event. A preflight read could miss
+    // both that cancellation and a signal racing the completion
+    // (service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go:934-944,1047-1078 @ v1.32.0).
+    // Build ID and size checks follow all attribute failures
+    // (service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go:1081-1112 @ v1.32.0).
+    *inherit_build_id = false;
+    match &error {
+        ContinueAsNewError::Mapping(_) | ContinueAsNewError::WorkflowType(_) => {
+            // Both refusals already carry their full text. Inherit safe
+            // names and omit search values so neither queue validation
+            // nor a NUL storage check can mask the earlier refusal
+            // (service/history/api/command_attr_validator.go:402-453 @ v1.32.0).
+            workflow_type.0.clear();
+            *task_queue = Default::default();
+            *search_attributes = Default::default();
+        }
+        ContinueAsNewError::Timing(message)
+            if !tokeira_kernel::is_internal_per_ns_task_queue(&task_queue.0) =>
+        {
+            // Only a reserved queue still needs the parent's exemption
+            // check. Otherwise the kernel's duration refusal checks the
+            // buffer, inherits names and quotes the queue before any
+            // storage check (service/history/api/command_attr_validator.go:402-448 @ v1.32.0).
+            *command = WorkflowCommand::InvalidDuration {
+                cause: tokeira_kernel::WorkflowTaskFailedCause::BadContinueAsNewAttributes,
+                // The kernel replaces the separator before the context.
+                // Preserve any punctuation in the retry error itself.
+                message: format!("{message}."),
+                workflow_type: std::mem::take(&mut workflow_type.0),
+                task_queue: std::mem::take(&mut task_queue.0),
+            };
+        }
+        ContinueAsNewError::Timing(_) | ContinueAsNewError::Validation(_) => {}
+    }
+    req.command_sizes.truncate(index);
+    req.commands.truncate(index + 1);
+    Some(SuccessorPlan::RefusedContinueAsNew(error))
 }
 
 // A run's workflow type is immutable, so the same effective name applies on
@@ -515,7 +585,9 @@ fn continue_as_new_error(
     error
 }
 
-fn workflow_task_completion_limits() -> WorkflowTaskCompletionLimits {
+/// The size and count limits on the commands of one completion, which the kernel
+/// applies. A conformance run may change them, so ask for each completion.
+pub fn workflow_task_completion_limits() -> WorkflowTaskCompletionLimits {
     use tokeira_kernel::limits;
     WorkflowTaskCompletionLimits {
         pending_child_workflows: pending_command_limit("limit.numPendingChildExecutions.error"),
@@ -672,11 +744,13 @@ pub(crate) fn directive_target_with_revision(
     )
 }
 
+/// The run timeout and the workflow task timeout of the run that a continue-as-new
+/// command asks for.
 // Validate only a new command. A recorded close already owns both values,
 // including an absent run timeout, so rebuilding its successor must never
 // apply these defaults again (service/history/api/command_attr_validator.go:435-445,
 // service/history/historybuilder/event_factory.go:489-490 @ v1.32.0).
-fn resolve_continue_as_new_timeouts(
+pub fn resolve_continue_as_new_timeouts(
     predecessor: &WorkflowState,
     requested_run: Option<Duration>,
     requested_task: Duration,
@@ -2126,57 +2200,12 @@ where
         else {
             return Ok((None, None, None));
         };
-        let command = &mut req.commands[index];
-        let close = command.semantic_command_mut();
-        if let WorkflowCommand::ContinueAsNew {
-            workflow_type,
-            task_queue,
-            search_attributes,
-            inherit_build_id,
-            ..
-        } = close
-            && let Some(error) =
-                continue_as_new_error(&workflow_type.0, &state.workflow_type.0, successor_error)
+        if let Some(refused) =
+            refuse_continue_as_new(req, index, &state.workflow_type.0, successor_error)
         {
-            // Keep the close in command order so an earlier timer cancellation can
-            // consume the last buffered event. A preflight read could miss
-            // both that cancellation and a signal racing the completion
-            // (service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go:934-944,1047-1078 @ v1.32.0).
-            // Build ID and size checks follow all attribute failures
-            // (service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go:1081-1112 @ v1.32.0).
-            *inherit_build_id = false;
-            match &error {
-                ContinueAsNewError::Mapping(_) | ContinueAsNewError::WorkflowType(_) => {
-                    // Both refusals already carry their full text. Inherit safe
-                    // names and omit search values so neither queue validation
-                    // nor a NUL storage check can mask the earlier refusal
-                    // (service/history/api/command_attr_validator.go:402-453 @ v1.32.0).
-                    workflow_type.0.clear();
-                    *task_queue = Default::default();
-                    *search_attributes = Default::default();
-                }
-                ContinueAsNewError::Timing(message)
-                    if !tokeira_kernel::is_internal_per_ns_task_queue(&task_queue.0) =>
-                {
-                    // Only a reserved queue still needs the parent's exemption
-                    // check. Otherwise the kernel's duration refusal checks the
-                    // buffer, inherits names and quotes the queue before any
-                    // storage check (service/history/api/command_attr_validator.go:402-448 @ v1.32.0).
-                    *command = WorkflowCommand::InvalidDuration {
-                        cause: tokeira_kernel::WorkflowTaskFailedCause::BadContinueAsNewAttributes,
-                        // The kernel replaces the separator before the context.
-                        // Preserve any punctuation in the retry error itself.
-                        message: format!("{message}."),
-                        workflow_type: std::mem::take(&mut workflow_type.0),
-                        task_queue: std::mem::take(&mut task_queue.0),
-                    };
-                }
-                ContinueAsNewError::Timing(_) | ContinueAsNewError::Validation(_) => {}
-            }
-            req.command_sizes.truncate(index);
-            req.commands.truncate(index + 1);
-            return Ok((None, None, Some(SuccessorPlan::RefusedContinueAsNew(error))));
+            return Ok((None, None, Some(refused)));
         }
+        let close = req.commands[index].semantic_command_mut();
         let started = Box::new(load_started_event_inputs(&*self.repo, run_key).await?);
         if matches!(close, WorkflowCommand::ContinueAsNew { .. }) {
             // Resolve queue membership and timeouts before the pure transition.
@@ -3011,7 +3040,7 @@ fn requested_retry_delay(failure: &Payload) -> Option<Duration> {
 /// The answer depends on the clock, so it is given once, before the close commits. The
 /// kernel records the outcome and the new run's start carries the delay; neither replay
 /// nor recovery asks again.
-pub(crate) fn workflow_retry(
+pub fn workflow_retry(
     state: &WorkflowState,
     failure: &Payload,
     recorded_expiration: Option<time::OffsetDateTime>,
@@ -3045,7 +3074,7 @@ pub(crate) fn workflow_retry(
 /// non-retryable false (`failure.NewServerFailure(wtFailedCause.Message(),
 /// false)` in `failWorkflowTask`, respondworkflowtaskcompleted/api.go:1131-1141
 /// @ v1.32.0).
-fn server_failure_payload(message: &str) -> Payload {
+pub fn server_failure_payload(message: &str) -> Payload {
     tokeira_proto::conversions::common::failure_to_payload(&Failure {
         message: message.to_string(),
         failure_info: Some(FailureInfo::ServerFailureInfo(
@@ -3279,7 +3308,7 @@ fn retry_successor_versioning_info(
 /// SDK's `GetLastError` renders `"workflow timeout (type: StartToClose)"`. A
 /// workflow run timeout surfaces to the workflow-failure layer as
 /// `TIMEOUT_TYPE_START_TO_CLOSE` (retry.go / mutable_state_impl.go @ v1.32.0).
-pub(crate) fn workflow_run_timeout_failure() -> tokeira_types::Payload {
+pub fn workflow_run_timeout_failure() -> tokeira_types::Payload {
     tokeira_proto::conversions::common::failure_to_payload(&Failure {
         message: "workflow timeout".to_string(),
         // Retry and cron successors receive NewTimeoutFailure's server origin

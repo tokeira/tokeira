@@ -275,7 +275,7 @@ impl NexusEndpointRegistry {
 
     /// Where calls to the endpoint with this ID go, whatever its name is now, or
     /// `None` if there is none.
-    pub(crate) async fn resolve_id(
+    pub async fn resolve_id(
         &self,
         id: &str,
     ) -> Result<Option<NexusEndpointConfig>, NexusEndpointLookupError> {

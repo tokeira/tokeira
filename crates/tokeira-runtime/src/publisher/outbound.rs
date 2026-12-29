@@ -24,11 +24,11 @@ use crate::{
 
 mod child;
 mod close;
-mod delivery;
+pub(super) mod delivery;
 #[cfg(test)]
 mod exact_tests;
 mod external;
-mod nexus;
+pub(super) mod nexus;
 mod system_nexus;
 
 impl<R: RunRepository + 'static> RuntimeDispatchPublisher<R> {

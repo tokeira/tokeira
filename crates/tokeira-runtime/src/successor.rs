@@ -21,7 +21,7 @@ use crate::runtime::workflow_task::{
 /// (`service/history/workflow/retry.go:274-301 @ v1.32.0`).
 #[derive(Clone, Debug)]
 #[cfg_attr(test, derive(Default))]
-pub(crate) struct SuccessorStartedEvent {
+pub struct SuccessorStartedEvent {
     /// The exact timestamp survives successive hops after a reset.
     pub recorded_expiration: Option<OffsetDateTime>,
     /// The timer projection drops zeros. Retry and cron copy the two fields
@@ -31,16 +31,24 @@ pub(crate) struct SuccessorStartedEvent {
     pub workflow_execution_timeout: Option<Duration>,
     /// Includes the zero materialized for an unlimited command.
     pub workflow_run_timeout: Option<Duration>,
+    /// The input that the workflow was started with.
     pub input: Payloads,
+    /// The headers that came with that input.
     pub header: Option<Headers>,
+    /// The memo at the start, without what the run changed in it since.
     pub memo: Memo,
+    /// The search attributes at the start, without what the run changed in them since.
     pub search_attributes: SearchAttributes,
+    /// The start's links, which a continue-as-new hands on.
     pub links: Vec<Link>,
     /// Not the one that an options update may have set since
     /// (`service/history/workflow/retry.go:262 @ v1.32.0`).
     pub priority: Option<Priority>,
+    /// The schedule that the next cron run keeps.
     pub cron_schedule: Option<String>,
+    /// The last successful run's result, which a failed run hands on unchanged.
     pub last_completion_result: Option<Payloads>,
+    /// The versioning that the start inherited or was given.
     pub versioning_info: Option<WorkflowVersioningInfo>,
     /// The original assignment survives later changes to the routing target.
     pub inherited_build_id: Option<BuildId>,
@@ -90,8 +98,10 @@ impl LegacyInheritance {
     }
 }
 
+/// What the next run takes from its predecessor's first event.
+///
 /// Legacy starts preserve the durations but have no recorded deadline.
-pub(crate) fn started_event_inputs(event: &HistoryEvent) -> Result<SuccessorStartedEvent> {
+pub fn started_event_inputs(event: &HistoryEvent) -> Result<SuccessorStartedEvent> {
     match &event.kind {
         HistoryEventKind::WorkflowExecutionStarted {
             workflow_execution_timeout,
@@ -169,8 +179,10 @@ pub(crate) async fn load_started_event_inputs<R: RunRepository>(
 
 /// A selected delay and evaluation instant are immutable for one lane submission.
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct SuccessorTiming {
+pub struct SuccessorTiming {
+    /// The instant that the delay was chosen at, before the close commits.
     pub now: OffsetDateTime,
+    /// How long the next run waits before its first workflow task.
     pub backoff: Duration,
 }
 
@@ -184,39 +196,57 @@ impl SuccessorTiming {
 
 /// Timeout and workflow-task successors deliberately carry different prior results.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum SuccessorCause {
+pub enum SuccessorCause {
+    /// The run closed in a workflow task's completion.
     WorkflowTask,
+    /// The run timed out.
     RunTimeout,
 }
 
 /// Prepared reads and decisions; boxing keeps payload metadata out of every lane future's stack.
 #[derive(Clone, Debug)]
-pub(crate) enum SuccessorPlan {
+pub enum SuccessorPlan {
+    /// The continue-as-new has this fault, so the close is refused and nothing starts.
     RefusedContinueAsNew(crate::ContinueAsNewError),
+    /// The next run is the one that a continue-as-new command asks for. The close event
+    /// carries all but these fields, which come from the run's own start.
     ContinueAsNew {
+        /// The start's links.
         links: Vec<Link>,
+        /// The chain's deadline.
         recorded_expiration: Option<OffsetDateTime>,
+        /// Whether the start gave a zero for the chain's timeout, not nothing.
         // The close carries the chain duration. Only the start distinguishes
         // the two unlimited forms (service/history/workflow/mutable_state_impl.go:2744-2746 @ v1.32.0).
         zero_execution_timeout: bool,
     },
+    /// The next run is another attempt under the retry policy.
     Retry {
+        /// What it takes from the run's start.
         started: Box<SuccessorStartedEvent>,
+        /// When it was chosen, and how long it waits.
         timing: SuccessorTiming,
+        /// How the run closed. It must match the close event.
         cause: SuccessorCause,
     },
+    /// The next run is the cron schedule's.
     Cron {
+        /// What it takes from the run's start.
         started: Box<SuccessorStartedEvent>,
+        /// When it was chosen, and how long it waits.
         timing: SuccessorTiming,
+        /// How the run closed. It must match the close event.
         cause: SuccessorCause,
     },
 }
 
 impl SuccessorPlan {
+    /// The chain's deadline as the run's start recorded it.
+    ///
     /// The lane combines this immutable input with its own fenced state.
     /// A reset must use the refreshed clock even if its copied event has
     /// an earlier expiration (service/history/workflow/mutable_state_impl.go:9081-9097 @ v1.32.0).
-    pub(crate) fn recorded_expiration(&self) -> Option<OffsetDateTime> {
+    pub fn recorded_expiration(&self) -> Option<OffsetDateTime> {
         match self {
             Self::ContinueAsNew {
                 recorded_expiration,
@@ -235,20 +265,33 @@ pub(crate) fn build_successor_start(
     plan: Option<&SuccessorPlan>,
     successor_now: OffsetDateTime,
 ) -> Result<Option<StartRequest>> {
-    let state = &transition.next_state;
-    if let Some((workflow_type, task_queue)) =
-        transition
-            .history_events
-            .iter()
-            .find_map(|e| match &e.kind {
-                HistoryEventKind::WorkflowExecutionContinuedAsNew {
-                    workflow_type,
-                    task_queue,
-                    ..
-                } => Some((workflow_type, task_queue)),
-                _ => None,
-            })
-    {
+    successor_start_after(
+        &transition.next_state,
+        &transition.history_events,
+        plan,
+        successor_now,
+    )
+}
+
+/// The start of the run that follows `state`, from the events of its close and the plan
+/// that was made before it. `None` if the close names no next run.
+///
+/// For a caller that holds the closed state and those events, and no longer the
+/// transition that made them.
+pub fn successor_start_after(
+    state: &WorkflowState,
+    close_events: &[HistoryEvent],
+    plan: Option<&SuccessorPlan>,
+    successor_now: OffsetDateTime,
+) -> Result<Option<StartRequest>> {
+    if let Some((workflow_type, task_queue)) = close_events.iter().find_map(|e| match &e.kind {
+        HistoryEventKind::WorkflowExecutionContinuedAsNew {
+            workflow_type,
+            task_queue,
+            ..
+        } => Some((workflow_type, task_queue)),
+        _ => None,
+    }) {
         // The event is still tentative. Its inherited defaults and the
         // buffered-event check came from the same lane attempt. Rejecting
         // here discards the entire transition before either run is written
@@ -302,47 +345,44 @@ pub(crate) fn build_successor_start(
         };
         return Ok(build_continue_as_new_start(
             state,
-            &transition.history_events,
+            close_events,
             successor_now,
             links.clone(),
             *zero_execution_timeout,
         ));
     }
-    let close = transition
-        .history_events
-        .iter()
-        .find_map(|event| match &event.kind {
-            HistoryEventKind::WorkflowExecutionFailed {
-                new_execution_run_id: Some(id),
-                failure,
-                ..
-            } => Some((
-                *id,
-                SuccessorCause::WorkflowTask,
-                Some(failure.clone()),
-                None,
-            )),
-            HistoryEventKind::WorkflowExecutionCompleted {
-                new_execution_run_id: Some(id),
-                result,
-                ..
-            } => Some((
-                *id,
-                SuccessorCause::WorkflowTask,
-                None,
-                Some(result.clone()),
-            )),
-            HistoryEventKind::WorkflowExecutionTimedOut {
-                new_execution_run_id: Some(id),
-                ..
-            } => Some((
-                *id,
-                SuccessorCause::RunTimeout,
-                Some(workflow_run_timeout_failure()),
-                None,
-            )),
-            _ => None,
-        });
+    let close = close_events.iter().find_map(|event| match &event.kind {
+        HistoryEventKind::WorkflowExecutionFailed {
+            new_execution_run_id: Some(id),
+            failure,
+            ..
+        } => Some((
+            *id,
+            SuccessorCause::WorkflowTask,
+            Some(failure.clone()),
+            None,
+        )),
+        HistoryEventKind::WorkflowExecutionCompleted {
+            new_execution_run_id: Some(id),
+            result,
+            ..
+        } => Some((
+            *id,
+            SuccessorCause::WorkflowTask,
+            None,
+            Some(result.clone()),
+        )),
+        HistoryEventKind::WorkflowExecutionTimedOut {
+            new_execution_run_id: Some(id),
+            ..
+        } => Some((
+            *id,
+            SuccessorCause::RunTimeout,
+            Some(workflow_run_timeout_failure()),
+            None,
+        )),
+        _ => None,
+    });
     let Some((id, actual_cause, failure, result)) = close else {
         return Ok(None);
     };

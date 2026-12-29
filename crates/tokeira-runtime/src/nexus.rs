@@ -321,7 +321,7 @@ pub struct NexusStartCallback {
 /// The cancellation failure and timeout counter both use TimeoutType.String()
 /// (components/nexusoperations/executors.go:45-47,502-510 @ v1.32.0 and
 /// enums/v1/workflow.pb.go:726-735 in API v1.63.5).
-pub(crate) fn nexus_timeout_name(kind: NexusTimeoutType) -> &'static str {
+pub fn nexus_timeout_name(kind: NexusTimeoutType) -> &'static str {
     match kind {
         NexusTimeoutType::ScheduleToClose => "ScheduleToClose",
         NexusTimeoutType::ScheduleToStart => "ScheduleToStart",
@@ -2396,6 +2396,74 @@ impl NexusTaskBroker {
             BTreeMap::new(),
         )
         .await;
+    }
+
+    /// Give this node's workers a call of a run whose operations the outbound driver
+    /// doesn't keep, and return the task's ID.
+    ///
+    /// The workers get `budget` for their answer, less the second that matching keeps for
+    /// its own ([`NexusDeliveryAuthority`]). The headers say what is left of that. The
+    /// broker doesn't end the call: when the time is over, at the instant that comes with
+    /// the ID, the caller takes the task back ([`Self::withdraw_call`]) and records the
+    /// failure.
+    pub async fn publish_call(
+        &self,
+        namespace_id: NamespaceId,
+        task_queue: TaskQueueName,
+        run_key: RunKey,
+        operation_id: String,
+        scheduled_event_id: i64,
+        attempt: NexusWorkflowAttempt,
+        request: NexusTaskRequest,
+        header: BTreeMap<String, String>,
+        budget: std::time::Duration,
+    ) -> Result<(String, tokio::time::Instant)> {
+        let task_kind = match &request {
+            NexusTaskRequest::CancelOperation { .. } => NexusWorkflowTaskKind::CancelOperation,
+            _ => NexusWorkflowTaskKind::StartOperation,
+        };
+        let window = dispatch::Window::of_call(budget);
+        let NexusDispatch { key, snapshot, .. } = self.own_queue(namespace_id, task_queue).await?;
+        let mut inner = self.inner.lock().await;
+        let task_id = self.identities.next_uuid().to_string();
+        inner.outstanding.insert(
+            task_id.clone(),
+            NexusTaskCorrelation::Workflow {
+                run_key,
+                operation_id,
+                scheduled_event_id,
+                attempt,
+                authority: None,
+                task_kind,
+                origin: key.worker_task_origin(),
+            },
+        );
+        let task = NexusTask {
+            header,
+            token: NexusTaskToken {
+                namespace_id: key.namespace_id.0.to_string(),
+                task_queue: key.task_queue.0.clone(),
+                task_id: task_id.clone(),
+            },
+            request,
+            origin: key.worker_task_origin(),
+        };
+        let (key, wake, recent_poll) = self.enqueue(
+            &mut inner,
+            key,
+            WaitingNexusTask::new(task, snapshot).within(Some(window)),
+        );
+        drop(inner);
+        self.record_publication(&key, recent_poll);
+        wake.notify_waiters();
+        Ok((task_id, window.ends))
+    }
+
+    /// Take back a task of [`Self::publish_call`], whether or not a worker has it. An
+    /// answer that comes later is refused like one to an unknown task.
+    pub async fn withdraw_call(&self, task_id: &str) {
+        let mut inner = self.inner.lock().await;
+        self.remove_routes(&mut inner, &HashSet::from([task_id.to_owned()]));
     }
 
     // A handout removes the queue entry, but the incarnation continues
@@ -4818,6 +4886,60 @@ mod tests {
                 .await,
             Some(-1)
         );
+    }
+
+    // The worker gets what is left of the caller's budget less matching's second,
+    // and neither a waiting nor a taken call can be answered once it is withdrawn.
+    #[tokio::test(start_paused = true)]
+    async fn a_published_call_has_the_caller_s_budget_and_can_be_withdrawn() {
+        let namespace_id = NamespaceId::new();
+        let task_queue = TaskQueueName("nexus".to_owned());
+        let broker = NexusTaskBroker::default();
+        let publish = async || {
+            broker
+                .publish_call(
+                    namespace_id,
+                    task_queue.clone(),
+                    RunKey::new(),
+                    "operation".to_owned(),
+                    7,
+                    Default::default(),
+                    cancel_request("operation"),
+                    BTreeMap::from([("tenant".to_owned(), "acme".to_owned())]),
+                    std::time::Duration::from_secs(10),
+                )
+                .await
+                .expect("published")
+        };
+        let poll = || {
+            broker.poll(
+                namespace_id,
+                task_queue.clone(),
+                tokio::time::Duration::ZERO,
+            )
+        };
+        let began = tokio::time::Instant::now();
+        let (taken, ends) = publish().await;
+        assert_eq!(ends - began, std::time::Duration::from_secs(9));
+        tokio::time::advance(std::time::Duration::from_secs(2)).await;
+        let task = poll().await.expect("the call waits for a worker");
+        assert_eq!(task.token.task_id, taken);
+        assert_eq!(task.header["tenant"], "acme");
+        assert_eq!(task.header["request-timeout"], "7s");
+        assert!(matches!(
+            broker.correlation(&taken).await,
+            Some(NexusTaskCorrelation::Workflow {
+                scheduled_event_id: 7,
+                task_kind: NexusWorkflowTaskKind::CancelOperation,
+                ..
+            })
+        ));
+        broker.withdraw_call(&taken).await;
+        assert!(broker.correlation(&taken).await.is_none());
+
+        let (waiting, _) = publish().await;
+        broker.withdraw_call(&waiting).await;
+        assert!(poll().await.is_none());
     }
 
     #[tokio::test]

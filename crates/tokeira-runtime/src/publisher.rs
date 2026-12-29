@@ -79,6 +79,18 @@ use tracing_opentelemetry::OpenTelemetrySpanExt;
 mod outbound;
 mod temporal_failure;
 
+// What an engine that keeps its runs elsewhere decides about its own outgoing calls. The
+// loop that sends the calls of this engine's runs stays private: it reads and records
+// through this engine's store.
+pub use outbound::{
+    delivery::{child_result_command, external_command},
+    nexus::{
+        callback_template, cancel_down, cancel_request_timeout, render_callback,
+        set_operation_timeout, start_down, start_outcome, start_request_timeout, start_resolution,
+        transport_outcome,
+    },
+};
+
 /// Invoke a Nexus completion with the workflow plane's header and local-listener
 /// rules (`components/callbacks/nexus_invocation.go @ v1.32.0`). Classification and
 /// attempt persistence remain with the calling state machine.
@@ -128,7 +140,9 @@ pub async fn invoke_nexus_callback(
         .await
 }
 
-fn callback_down(delivery: &Result<CompletionDeliveryOutcome>) -> bool {
+/// Whether this delivery counts against its destination in the circuit breaker
+/// ([`crate::circuit_breaker::Permit::finish`]).
+pub fn callback_down(delivery: &Result<CompletionDeliveryOutcome>) -> bool {
     matches!(
         delivery,
         Err(_) | Ok(CompletionDeliveryOutcome::RetryableError { .. })
@@ -675,61 +689,6 @@ where
         ))
     }
 
-    // Closing flushes buffered updates, so their event IDs give registration
-    // order. Count backwards from the final list to distinguish identical
-    // registrations, including requests attaching zero or several callbacks
-    // (service/history/workflow/mutable_state_impl.go:881-912 @ v1.32.0).
-    async fn callback_attachments(&self, state: &WorkflowState) -> Result<Vec<Option<Arc<str>>>> {
-        let mut attachments = vec![None; state.completion_callbacks.len()];
-        let mut updates: Vec<_> = state
-            .request_id_infos
-            .iter()
-            .filter(|(_, info)| {
-                !info.buffered
-                    && info.event_type
-                        == tokeira_proto::enums::EventType::WorkflowExecutionOptionsUpdated as i32
-            })
-            .collect();
-        updates.sort_unstable_by_key(|(_, info)| std::cmp::Reverse(info.event_id));
-        let mut end = state.completion_callbacks.len();
-        for (request_id, info) in updates {
-            let Some(event) = self
-                .repo
-                .read_history_event(state.run_key, info.event_id)
-                .await?
-            else {
-                anyhow::bail!("missing callback attachment event {}", info.event_id);
-            };
-            let tokeira_kernel::HistoryEventKind::WorkflowExecutionOptionsUpdated {
-                attached_completion_callbacks,
-                completion_callbacks,
-                ..
-            } = event.kind
-            else {
-                continue;
-            };
-            let Some(first) = end.checked_sub(attached_completion_callbacks.len()) else {
-                // A replacement can detach registrations from older updates.
-                break;
-            };
-            let request: Arc<str> = Arc::from(request_id.as_str());
-            for (index, original) in (first..end).zip(attached_completion_callbacks) {
-                let callback = &state.completion_callbacks[index];
-                if original.spec == callback.spec
-                    && original.registration_time == callback.registration_time
-                {
-                    attachments[index] = Some(request.clone());
-                }
-            }
-            if first == 0 || !matches!(completion_callbacks, tokeira_kernel::FieldChange::Unchanged)
-            {
-                break;
-            }
-            end = first;
-        }
-        Ok(attachments)
-    }
-
     async fn callback_link(
         &self,
         state: &WorkflowState,
@@ -747,24 +706,17 @@ where
         // No tracker lock spans storage I/O. Concurrent first deliveries share
         // one lookup, and an interrupted reconstruction never publishes a prefix.
         let attachments = index
-            .get_or_try_init(|| self.callback_attachments(state))
+            .get_or_try_init(|| {
+                callback_attachments(state, |event_id| {
+                    self.repo.read_history_event(state.run_key, event_id)
+                })
+            })
             .await?;
-        let reference = match &attachments[callback_index] {
-            Some(request_id) => tokeira_kernel::LinkWorkflowEventReference::RequestId {
-                request_id: request_id.to_string(),
-                event_type: tokeira_proto::enums::EventType::WorkflowExecutionOptionsUpdated as i32,
-            },
-            None => tokeira_kernel::LinkWorkflowEventReference::Event {
-                event_id: 1,
-                event_type: tokeira_proto::enums::EventType::WorkflowExecutionStarted as i32,
-            },
-        };
-        Ok(Some(Link::WorkflowEvent {
+        Ok(Some(callback_link(
+            state,
             namespace,
-            workflow_id: state.workflow_id.0.clone(),
-            run_id: state.run_id.0.to_string(),
-            reference: Some(reference),
-        }))
+            attachments[callback_index].as_deref(),
+        )))
     }
 
     fn callback_admission(
@@ -1099,9 +1051,10 @@ where
     }
 }
 
+/// The operation has failed for good, because of `cause`.
 // Only a terminal start wraps the cause in the operation identity
 // (components/nexusoperations/executors.go:579-604 @ v1.32.0).
-fn terminal_nexus_failure(
+pub fn terminal_nexus_failure(
     pending: &PendingNexusOperation,
     cause: failure_proto::Failure,
 ) -> tokeira_kernel::NexusResolution {
@@ -1137,7 +1090,7 @@ fn wrapped_operation_failure(
 /// Attempt state and cancellation events store a direct failure. A terminal
 /// operation event wraps it in `NexusOperationFailureInfo`
 /// (components/nexusoperations/executors.go:579-596,864-878,1081-1089 @ v1.32.0).
-pub(crate) fn call_error_failure(message: String, non_retryable: bool) -> failure_proto::Failure {
+pub fn call_error_failure(message: String, non_retryable: bool) -> failure_proto::Failure {
     failure_proto::Failure {
         message,
         failure_info: Some(failure_proto::failure::FailureInfo::ApplicationFailureInfo(
@@ -1151,9 +1104,10 @@ pub(crate) fn call_error_failure(message: String, non_retryable: bool) -> failur
     }
 }
 
+/// A handler error that this process gives for a call that never reached a handler.
 // Locally generated frontend errors carry their own message and no cause
 // (common/nexus/nexusrpc/failure_converter.go:67-96 @ v1.32.0).
-pub(crate) fn handler_failure(error_type: &str, message: &str) -> failure_proto::Failure {
+pub fn handler_failure(error_type: &str, message: &str) -> failure_proto::Failure {
     failure_proto::Failure {
         message: message.to_owned(),
         failure_info: Some(
@@ -1168,11 +1122,12 @@ pub(crate) fn handler_failure(error_type: &str, message: &str) -> failure_proto:
     }
 }
 
+/// The failure that an external handler's error leaves in history.
 // A typed failure carries its own message. A status-derived handler
 // error wraps the response body as its cause and has no message itself
 // (common/nexus/nexusrpc/client.go:98-133, common/nexus/failure.go:192-205,231-288
 // and components/nexusoperations/executors.go:1062-1079 @ v1.32.0).
-fn external_handler_failure(
+pub fn external_handler_failure(
     error_type: &str,
     failure: Option<&NexusHttpFailureBody>,
 ) -> Result<failure_proto::Failure> {
@@ -1362,9 +1317,90 @@ pub fn cancellation_failure_outcome(
     NexusCancellationAttemptOutcome::NonRetryableFailure { failure }
 }
 
+/// For each of a closed run's completion callbacks, the request that attached it to the
+/// running workflow, or `None` for one that came with the start.
+///
+/// `read_event` reads one event of the run by its ID.
+// Closing flushes buffered updates, so their event IDs give registration
+// order. Count backwards from the final list to distinguish identical
+// registrations, including requests attaching zero or several callbacks
+// (service/history/workflow/mutable_state_impl.go:881-912 @ v1.32.0).
+pub async fn callback_attachments<F>(
+    state: &WorkflowState,
+    read_event: impl Fn(i64) -> F,
+) -> Result<Vec<Option<Arc<str>>>>
+where
+    F: Future<Output = Result<Option<tokeira_kernel::HistoryEvent>>>,
+{
+    let mut attachments = vec![None; state.completion_callbacks.len()];
+    let mut updates: Vec<_> = state
+        .request_id_infos
+        .iter()
+        .filter(|(_, info)| {
+            !info.buffered
+                && info.event_type
+                    == tokeira_proto::enums::EventType::WorkflowExecutionOptionsUpdated as i32
+        })
+        .collect();
+    updates.sort_unstable_by_key(|(_, info)| std::cmp::Reverse(info.event_id));
+    let mut end = state.completion_callbacks.len();
+    for (request_id, info) in updates {
+        let Some(event) = read_event(info.event_id).await? else {
+            anyhow::bail!("missing callback attachment event {}", info.event_id);
+        };
+        let tokeira_kernel::HistoryEventKind::WorkflowExecutionOptionsUpdated {
+            attached_completion_callbacks,
+            completion_callbacks,
+            ..
+        } = event.kind
+        else {
+            continue;
+        };
+        let Some(first) = end.checked_sub(attached_completion_callbacks.len()) else {
+            // A replacement can detach registrations from older updates.
+            break;
+        };
+        let request: Arc<str> = Arc::from(request_id.as_str());
+        for (index, original) in (first..end).zip(attached_completion_callbacks) {
+            let callback = &state.completion_callbacks[index];
+            if original.spec == callback.spec
+                && original.registration_time == callback.registration_time
+            {
+                attachments[index] = Some(request.clone());
+            }
+        }
+        if first == 0 || !matches!(completion_callbacks, tokeira_kernel::FieldChange::Unchanged) {
+            break;
+        }
+        end = first;
+    }
+    Ok(attachments)
+}
+
+/// The link that a completion names the closed workflow by: the event that attached the
+/// callback, or the start (see [`callback_attachments`]).
+pub fn callback_link(state: &WorkflowState, namespace: String, attached_by: Option<&str>) -> Link {
+    let reference = match attached_by {
+        Some(request_id) => tokeira_kernel::LinkWorkflowEventReference::RequestId {
+            request_id: request_id.to_owned(),
+            event_type: tokeira_proto::enums::EventType::WorkflowExecutionOptionsUpdated as i32,
+        },
+        None => tokeira_kernel::LinkWorkflowEventReference::Event {
+            event_id: 1,
+            event_type: tokeira_proto::enums::EventType::WorkflowExecutionStarted as i32,
+        },
+    };
+    Link::WorkflowEvent {
+        namespace,
+        workflow_id: state.workflow_id.0.clone(),
+        run_id: state.run_id.0.to_string(),
+        reference: Some(reference),
+    }
+}
+
 /// A small application failure recording why a delivery attempt failed (carried on the
 /// callback's `last_attempt_failure` for the Describe surface; not the operation outcome).
-fn attempt_failure_payload(detail: &str, non_retryable: bool) -> Payload {
+pub fn attempt_failure_payload(detail: &str, non_retryable: bool) -> Payload {
     failure_to_payload(&failure_proto::Failure {
         message: detail.to_string(),
         failure_info: Some(failure_proto::failure::FailureInfo::ApplicationFailureInfo(
@@ -1384,7 +1420,7 @@ fn attempt_failure_payload(detail: &str, non_retryable: bool) -> Payload {
 /// synthesis — kernel `transition.rs` `CallbackCompletionOutcome` doc). Mirrors
 /// `GetNexusCompletion @ v1.32.0`. See [`completion_failure_body`] for `url` and
 /// `upgrade_unfinished`.
-fn nexus_completion(
+pub fn nexus_completion(
     outcome: &CallbackCompletionOutcome,
     url: &str,
     upgrade_unfinished: bool,

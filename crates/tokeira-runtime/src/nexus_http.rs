@@ -28,7 +28,7 @@ pub use failure::{
 pub(crate) use failure_json::only_this_release_takes;
 pub use failure_json::{completion_failure_body, nexus_failure_details};
 pub use media_type::parse_media_type;
-pub(crate) use post_url::post_error;
+pub use post_url::post_error;
 
 use anyhow::{Result, anyhow, bail};
 use async_trait::async_trait;
@@ -76,13 +76,12 @@ const HEADER_REQUEST_TIMEOUT: &str = "Request-Timeout";
 /// Temporal copies the key directly (common/nexus/nexusrpc/api.go:122-126 @ v1.32.0).
 pub(crate) const HEADER_OPERATION_TIMEOUT: &str = "operation-timeout";
 
+/// The headers as an HTTP client sends them, or the error of one that it can't send.
 // Commands check disallowed keys and total size. HTTP syntax is checked
 // at send time, including on the path through the frontend to a worker
 // (components/nexusoperations/workflow/commands.go:162-181 @ v1.32.0,
 // net/http/transport.go:573-585,607-610 in Go 1.26.8). Never echo the value.
-pub(crate) fn http_headers(
-    headers: &BTreeMap<String, String>,
-) -> Result<HeaderMap, NexusTransportError> {
+pub fn http_headers(headers: &BTreeMap<String, String>) -> Result<HeaderMap, NexusTransportError> {
     let mut result = HeaderMap::new();
     for (name, value) in headers {
         let (key, value) = http_field(name, value.as_bytes())?;
@@ -118,11 +117,12 @@ fn http_field(name: &str, bytes: &[u8]) -> Result<(HeaderName, HeaderValue), Nex
     Ok((key, value))
 }
 
+/// Add what the server itself says to the handler of a start.
 // Both destinations use the same client defaults. User fields replace
 // defaults, except for failure negotiation which the executor sets last
 // (common/nexus/nexusrpc/client.go:37,276-284, handle.go:30-33 and
 // components/nexusoperations/executors.go:248-251,773 @ v1.32.0).
-pub(crate) fn start_headers(headers: &mut BTreeMap<String, String>, id: &str, link: Option<&Link>) {
+pub fn start_headers(headers: &mut BTreeMap<String, String>, id: &str, link: Option<&Link>) {
     headers
         .entry(HEADER_REQUEST_ID.into())
         .or_insert_with(|| id.into());
@@ -135,7 +135,8 @@ pub(crate) fn start_headers(headers: &mut BTreeMap<String, String>, id: &str, li
     headers.insert("temporal-nexus-failure-support".into(), "true".into());
 }
 
-pub(crate) fn cancel_headers(headers: &mut BTreeMap<String, String>, token: &str) {
+/// [`start_headers`] for the handler of a cancellation.
+pub fn cancel_headers(headers: &mut BTreeMap<String, String>, token: &str) {
     headers
         .entry("user-agent".into())
         .or_insert_with(|| NEXUS_USER_AGENT.into());
@@ -1088,9 +1089,10 @@ fn content_http_headers(content: &NexusContentHeaders) -> Result<HeaderMap, Nexu
     Ok(headers)
 }
 
+/// Refuse an input that an HTTP client couldn't send as a request body.
 // Local dispatch bypasses HTTP, but a rejected POST must still back off
 // before publishing anything to a worker (chasm/lib/nexusoperation/fx.go:155-172 @ v1.32.0).
-pub(crate) fn validate_worker_content(input: &Payloads) -> Result<(), NexusTransportError> {
+pub fn validate_worker_content(input: &Payloads) -> Result<(), NexusTransportError> {
     if input.0.first().is_some_and(|p| {
         p.metadata.get("encoding").map(Vec::as_slice) == Some(b"unknown/nexus-content")
     }) {

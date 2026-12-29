@@ -3,9 +3,13 @@
 //! whether it is due and whether its result can commit.
 //!
 //! Work also waits here for a Nexus endpoint that an upgrade from 0.9.1 left
-//! behind ([`Destination::missing_endpoint`]). A destination that is down and an
+//! behind (`Destination::missing_endpoint`). A destination that is down and an
 //! endpoint that isn't there yet need the same: the rows wait without a write,
 //! one of them looks now and then, and all go on once it has found something.
+//!
+//! An engine that keeps its runs elsewhere has no operation rows to hold here. It
+//! uses the admission alone, with a [`Breakers`] of its own: it asks
+//! [`Breakers::admit`] before each call and tells the [`Permit`] how the call ended.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -35,15 +39,18 @@ const MISSING_ENDPOINT: &str = "nexus_endpoint";
 /// How long a node waits before it looks for a missing endpoint again.
 const LOOK_AGAIN: Duration = Duration::seconds(30);
 
+/// What fails or answers as one: the calls of one kind that a namespace sends to one
+/// place.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) struct Destination {
+pub struct Destination {
     namespace: NamespaceId,
     task: &'static str,
     name: Arc<[u8]>,
 }
 
 impl Destination {
-    pub(crate) fn nexus(namespace: NamespaceId, endpoint: &str, cancel: bool) -> Self {
+    /// The starts of operations at a Nexus endpoint, or their cancellations.
+    pub fn nexus(namespace: NamespaceId, endpoint: &str, cancel: bool) -> Self {
         // Cancellation and invocation have independent streaks even when
         // the endpoint is the same (components/nexusoperations/tasks.go:19-22,94-96,175-177
         // and service/history/circuitbreakerpool/fx.go:26-39 @ v1.32.0).
@@ -78,7 +85,8 @@ impl Destination {
         }
     }
 
-    pub(crate) fn callback(namespace: NamespaceId, url: &str) -> Self {
+    /// The completion callbacks to the host of `url`.
+    pub fn callback(namespace: NamespaceId, url: &str) -> Self {
         // Go decodes host escapes but keeps case and explicit default ports
         // (net/url/url.go:455,549-637 in Go 1.26.8).
         // Paths, userinfo and query strings cannot split a failing destination
@@ -314,11 +322,15 @@ impl Pool {
     }
 }
 
+/// One circuit breaker for each destination. Clones share them.
 #[derive(Debug, Default, Clone)]
-pub(crate) struct Breakers {
+pub struct Breakers {
     pool: Arc<Mutex<Pool>>,
-    pub(crate) wake: Arc<Notify>,
-    pub(crate) callback_wake: Arc<Notify>,
+    /// Notified once when the probe of a Nexus destination has ended. Whoever waits for
+    /// one that [`Blocked`] gave no time for asks again then.
+    pub wake: Arc<Notify>,
+    /// [`Self::wake`] for the probe of a callback's destination.
+    pub callback_wake: Arc<Notify>,
     // Expiry takes only the overflow lock. Writers that need both take
     // the pool first, so admission and Describe can still wait behind a
     // writer blocked on one bounded expiry sweep.
@@ -435,13 +447,17 @@ impl Overflow {
     }
 }
 
+/// The destination takes no call now. The call may be tried at the time given here.
+///
 /// A rejected probe has no known next deadline until the current one returns.
 #[derive(Debug, thiserror::Error)]
 #[error("The circuit breaker is open.")]
-pub(crate) struct Blocked(pub(crate) Option<OffsetDateTime>);
+pub struct Blocked(pub Option<OffsetDateTime>);
 
 impl Breakers {
-    pub(crate) fn blocked(&self, key: &Destination) -> bool {
+    /// Whether calls to this destination are held back, or one is being tried. For
+    /// Describe: it admits nothing.
+    pub fn blocked(&self, key: &Destination) -> bool {
         self.pool
             .lock()
             .expect("breaker lock")
@@ -450,7 +466,9 @@ impl Breakers {
             .is_some_and(|entry| !matches!(entry.state, State::Closed { .. }))
     }
 
-    pub(crate) fn admit(&self, key: Destination, now: OffsetDateTime) -> Result<Permit, Blocked> {
+    /// Ask to make one call. After an open interval the first who asks makes the only
+    /// call, and its outcome decides for all.
+    pub fn admit(&self, key: Destination, now: OffsetDateTime) -> Result<Permit, Blocked> {
         let mut pool = self.pool.lock().expect("breaker lock");
         self.admit_locked(&mut pool, key, now)
     }
@@ -718,7 +736,7 @@ impl Breakers {
 /// One admission. A lost caller releases its probe without inventing an
 /// outcome. A pool-wide generation also fences replies across LRU eviction.
 #[derive(Debug)]
-pub(crate) struct Permit {
+pub struct Permit {
     pool: Weak<Mutex<Pool>>,
     wake: Arc<Notify>,
     key: Destination,
@@ -748,7 +766,9 @@ impl Permit {
         self.key.task == MISSING_ENDPOINT
     }
 
-    pub(crate) fn finish(mut self, down: bool, now: OffsetDateTime) {
+    /// Record how the call ended. `down` says that the destination, and not this one
+    /// call, was at fault.
+    pub fn finish(mut self, down: bool, now: OffsetDateTime) {
         self.settle(Some((down, now)));
     }
 

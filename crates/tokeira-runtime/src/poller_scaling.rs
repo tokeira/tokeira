@@ -68,7 +68,7 @@ pub struct ReadyBacklog([(usize, Duration); PRIORITY_LEVELS as usize]);
 
 impl ReadyBacklog {
     /// Add `count` tasks of band `key`, the oldest of which waited `age`.
-    pub(crate) fn add(&mut self, key: i16, count: usize, age: Duration) {
+    pub fn add(&mut self, key: i16, count: usize, age: Duration) {
         let band = &mut self.0[band_index(key)];
         band.0 += count;
         band.1 = band.1.max(age);
@@ -82,7 +82,7 @@ impl ReadyBacklog {
     }
 
     /// These tasks with the add and dispatch rates of the queue they wait on.
-    fn with_rates(&self, mut rates: PriorityBacklogStats) -> PriorityBacklogStats {
+    pub fn with_rates(&self, mut rates: PriorityBacklogStats) -> PriorityBacklogStats {
         for (key, &(count, oldest_age)) in (1..).zip(&self.0) {
             if count > 0 {
                 rates.entry(key).or_default().merge(BrokerBacklogStats {
@@ -162,8 +162,10 @@ struct PriorityEvents {
     dispatched: TaskEventWindow,
 }
 
+/// One queue's add and dispatch counts, its rate-limit delays, and its budget of
+/// scaling decisions.
 #[derive(Debug)]
-pub(crate) struct QueueScaling {
+pub struct QueueScaling {
     tokens: f64,
     filled: Instant,
     used: Instant,
@@ -191,17 +193,20 @@ impl QueueScaling {
         })
     }
 
-    pub(crate) fn added(&mut self, key: i32, at: Instant) {
+    /// Count a task of band `key` that arrived at `at`.
+    pub fn added(&mut self, key: i32, at: Instant) {
         let now = at.duration_since(self.origin);
         self.band(key, now).added.inc(now, 1);
     }
 
-    pub(crate) fn dispatched(&mut self, key: i32, at: Instant) {
+    /// Count a task of band `key` that a poll took at `at`.
+    pub fn dispatched(&mut self, key: i32, at: Instant) {
         let now = at.duration_since(self.origin);
         self.band(key, now).dispatched.inc(now, 1);
     }
 
-    pub(crate) fn limited(&mut self, at: Instant) {
+    /// Count a match that a rate limit delayed at `at`.
+    pub fn limited(&mut self, at: Instant) {
         // A delay belongs to the queue. Creating a priority here would
         // start its rate window before the first add or dispatch
         // (service/matching/physical_task_queue_manager.go:551-555,687-701 @ v1.32.0).
@@ -291,7 +296,7 @@ fn scale_for_rates(stats: BrokerBacklogStats) -> Option<i32> {
 /// A broker owns one book per physical queue kind. Keeping the counters
 /// outside the ready list retains drained bands and sync matches.
 #[derive(Debug)]
-pub(crate) struct ScalingBook<K> {
+pub struct ScalingBook<K> {
     queues: HashMap<K, QueueScaling>,
     swept: Option<Instant>,
 }
@@ -306,7 +311,8 @@ impl<K> Default for ScalingBook<K> {
 }
 
 impl<K: Clone + Eq + Hash> ScalingBook<K> {
-    pub(crate) fn queue(&mut self, queue: &K, now: Instant) -> &mut QueueScaling {
+    /// The counts of `queue`, which begin with this call if it has none.
+    pub fn queue(&mut self, queue: &K, now: Instant) -> &mut QueueScaling {
         self.sweep(now);
         if !self.queues.contains_key(queue) {
             self.queues.insert(queue.clone(), QueueScaling::new(now));
@@ -319,8 +325,27 @@ impl<K: Clone + Eq + Hash> ScalingBook<K> {
         state
     }
 
-    pub(crate) fn snapshot(&mut self, queue: &K, now: Instant) -> PriorityBacklogStats {
+    /// The add and dispatch rates of `queue` by priority, with no backlog.
+    pub fn snapshot(&mut self, queue: &K, now: Instant) -> PriorityBacklogStats {
         self.snapshot_with_limit(queue, now).0
+    }
+
+    /// Whether a poll that `matched` on a queue without deployment versions should have
+    /// one more poller beside it. All of such a queue's work is its own, so nothing is
+    /// divided between versions. `None` also when the budget is spent.
+    pub fn decide_unversioned(
+        &mut self,
+        queue: &K,
+        matched: &PollMatch,
+        now: Instant,
+        recent_pollers: usize,
+    ) -> Option<i32> {
+        decide_by_share(
+            matched,
+            self.admit_decision(queue, queue, now, recent_pollers)?,
+            &Versions::default(),
+            &PolledVersion::Default,
+        )
     }
 
     /// Spend one decision of `polled`'s budget and read the rates it needs.
@@ -405,11 +430,7 @@ pub async fn scope_poll_match<F: Future>(
 /// so this match's wait runs from `began`. `backlog` runs only for a poll with
 /// a slot. Call this under the take's lock, so that a competing poll can't
 /// change what it reads.
-pub(crate) fn record_poll_match(
-    began: Instant,
-    at: Instant,
-    backlog: impl FnOnce() -> MatchBacklog,
-) {
+pub fn record_poll_match(began: Instant, at: Instant, backlog: impl FnOnce() -> MatchBacklog) {
     let _ = POLL_MATCH.try_with(|slot| {
         let retried_at = slot.get().is_some().then_some(began);
         slot.set(Some(PollMatch {
@@ -448,12 +469,7 @@ mod tests {
             retried_at: None,
             backlog,
         };
-        decide_by_share(
-            &matched,
-            book.admit_decision(&1, &1, now, recent_pollers)?,
-            &Versions::default(),
-            &PolledVersion::Default,
-        )
+        book.decide_unversioned(&1, &matched, now, recent_pollers)
     }
 
     #[tokio::test(start_paused = true)]

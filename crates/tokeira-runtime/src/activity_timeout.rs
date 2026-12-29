@@ -1282,6 +1282,33 @@ fn terminal_timeout_failure(
     })
 }
 
+/// The failure that a timed-out attempt leaves for the retry after it.
+///
+/// This and [`final_timeout_failure`] give the scanner's failures to an engine that keeps
+/// its runs elsewhere (see [`crate::decisions`], also for why they are functions of their
+/// own).
+pub fn retried_timeout_failure(violation: TimeoutViolation) -> Payload {
+    timeout_failure_payload(violation)
+}
+
+/// The failure on the `ActivityTaskTimedOut` event of an activity that isn't tried
+/// again. `converted_to_schedule_to_close` says that no time was left for another
+/// attempt, which v1.32.0 records as a schedule-to-close timeout
+/// (`timer_queue_active_task_executor.go:312-350 @ v1.32.0`).
+pub fn final_timeout_failure(
+    violation: TimeoutViolation,
+    converted_to_schedule_to_close: bool,
+    last_heartbeat_details: Option<&Payloads>,
+    last_failure: Option<&Payload>,
+) -> Payload {
+    terminal_timeout_failure(
+        violation,
+        converted_to_schedule_to_close,
+        last_heartbeat_details,
+        last_failure,
+    )
+}
+
 /// Wake at the earliest timeout or retry deadline, with a full reconciliation
 /// every `scan_interval` as a backstop for stale caches.
 ///

@@ -53,7 +53,7 @@ fn update_limit(key: &str, default: usize) -> usize {
 /// The update limits the runtime puts on each update command, and whose total
 /// it puts on a workflow task's completion. The in-flight payload limit has no
 /// override: no corpus test lowers it.
-pub(crate) fn update_limits() -> UpdateLimits {
+pub fn update_limits() -> UpdateLimits {
     UpdateLimits {
         in_flight: update_limit("history.maxInFlightUpdates", limits::MAX_IN_FLIGHT_UPDATES),
         in_flight_payloads: limits::MAX_IN_FLIGHT_UPDATE_PAYLOADS,

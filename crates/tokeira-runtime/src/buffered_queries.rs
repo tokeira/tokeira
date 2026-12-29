@@ -152,7 +152,7 @@ impl BufferedQueryRegistry {
     /// open run's queries wait for its first task. A run that closed before gets no
     /// task any more, so its queries are dropped. That tells their callers to ask
     /// again, and the run's state then answers them.
-    pub(crate) fn settle(
+    pub fn settle(
         &self,
         committed: &WorkflowState,
         answers: Option<&QueryAnswers>,

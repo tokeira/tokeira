@@ -37,7 +37,7 @@ fn growth_limit(key: &str, default: usize) -> usize {
 }
 
 /// The limits the runtime puts on each commit it makes.
-pub(crate) fn run_growth_limits() -> RunGrowthLimits {
+pub fn run_growth_limits() -> RunGrowthLimits {
     RunGrowthLimits {
         history_size_error: growth_limit(
             "limit.historySize.error",
@@ -101,7 +101,7 @@ pub(crate) fn stored_activity_failure(failure: Payload, limit: usize) -> Payload
 /// Whether `command` completes a workflow task, whose refused history batch
 /// terminates the run (`respondworkflowtaskcompleted/api.go:681-710 @
 /// v1.32.0`).
-pub(crate) fn completes_workflow_task(command: &Command) -> bool {
+pub fn completes_workflow_task(command: &Command) -> bool {
     matches!(
         command,
         Command::WorkflowTaskCompleted(_)
@@ -113,7 +113,7 @@ pub(crate) fn completes_workflow_task(command: &Command) -> bool {
 /// The breach in a commit's error when it terminates the run: a breach of the
 /// history size, count or state size limit, or of the transaction size limit
 /// by a workflow task's completion (`context.go:1288-1403 @ v1.32.0`).
-pub(crate) fn terminating_breach(
+pub fn terminating_breach(
     error: &anyhow::Error,
     completes_workflow_task: bool,
 ) -> Option<RunLimitExceeded> {
@@ -130,7 +130,7 @@ pub(crate) fn terminating_breach(
 /// `history-service` identity (`forceTerminateWorkflow`, context.go:1405-1445;
 /// `respondworkflowtaskcompleted/api.go:691-698 @ v1.32.0`). A run is
 /// terminated once, so its key makes the request id.
-pub(crate) fn terminate_command(
+pub fn terminate_command(
     run_key: RunKey,
     breach: &RunLimitExceeded,
     now: OffsetDateTime,

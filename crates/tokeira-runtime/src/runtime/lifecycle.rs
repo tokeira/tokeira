@@ -407,7 +407,9 @@ fn update_only_closing_abort(error: &anyhow::Error) -> bool {
         if source.is::<crate::UpdateAbortedByClosingWorkflow>())
 }
 
-async fn retry_closing_update<T, F, Fut>(mut operation: F) -> Result<T>
+/// Run an update-with-start, and run it once more if its update met a run that was
+/// closing and the operation started none.
+pub async fn retry_closing_update<T, F, Fut>(mut operation: F) -> Result<T>
 where
     F: FnMut() -> Fut,
     Fut: std::future::Future<Output = Result<T>>,
@@ -2886,7 +2888,7 @@ pub(crate) async fn run_records_request<R: RunRepository>(
 /// A signal-with-start whose create loses a race passes `None`, as a start
 /// does: v1.32.0 then reads the winning run's whole request-ID map and answers
 /// `started = false` for an ID found there (`:291-305`).
-pub(super) fn recorded_request(
+pub fn recorded_request(
     state: &tokeira_kernel::WorkflowState,
     start_request_id: &str,
     request_id: &str,
@@ -3030,7 +3032,11 @@ fn asks_lane_for_poller(request: &StartRequest) -> bool {
             .is_some_and(|delay| delay > Duration::ZERO)
 }
 
-fn prepare_start_request(request: &mut StartRequest, allow_eager_response: bool) -> Result<()> {
+/// Settle what a client's start decides at admission, before any workflow is looked
+/// up: its links without those that a callback carries, the delay that its cron
+/// schedule gives the first workflow task, and whether that task may go back in the
+/// answer. `allow_eager_response` is false for a call whose answer can't carry one.
+pub fn prepare_start_request(request: &mut StartRequest, allow_eager_response: bool) -> Result<()> {
     // Callback links already carry their correlation onto the started event's
     // callback attributes. Temporal removes equal outer links at admission,
     // before retries/continue-as-new inherit the accepted original inputs

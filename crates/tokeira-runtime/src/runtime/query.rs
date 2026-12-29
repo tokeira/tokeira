@@ -315,10 +315,12 @@ impl DirectQueries {
     }
 }
 
-// Only the two named conditions opt into a rejection. Unrecognized wire
-// values and the default admit every status except pause
-// (service/history/api/queryworkflow/api.go:88-119 @ v1.32.0).
-fn rejects_query(status: ExecutionStatus, condition: QueryRejectCondition) -> bool {
+/// Whether a query with this condition is refused by a run in this status.
+///
+/// Only the two named conditions opt into a rejection. Unrecognized wire
+/// values and the default admit every status except pause
+/// (service/history/api/queryworkflow/api.go:88-119 @ v1.32.0).
+pub fn rejects_query(status: ExecutionStatus, condition: QueryRejectCondition) -> bool {
     match status {
         ExecutionStatus::Running => false,
         ExecutionStatus::Paused => true,

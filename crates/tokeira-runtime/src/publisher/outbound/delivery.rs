@@ -408,7 +408,13 @@ fn internal_request(id: String, now: OffsetDateTime) -> RequestContext {
     }
 }
 
-pub(super) fn external_command(
+/// The target of a signal or cancel that the run `source` initiated at `event`, and
+/// the command that the target gets.
+///
+/// Its request ID names the source run and the event, so a repeated delivery finds the
+/// first one's record on the target. An event that initiates neither, or not the one
+/// that `signal` asks for, is refused as obsolete.
+pub fn external_command(
     source: &WorkflowState,
     event: &HistoryEvent,
     signal: bool,
@@ -502,7 +508,12 @@ pub(super) fn external_command(
     }
 }
 
-pub(super) fn child_result_command(
+/// The command that tells a parent how its child `source` ended, from the child's close
+/// `event`.
+///
+/// A close that names a next run doesn't end the child, so it is refused as obsolete:
+/// the last run of the chain reports.
+pub fn child_result_command(
     source: &WorkflowState,
     identity: tokeira_kernel::ChildOutcomeIdentity,
     event: &HistoryEvent,

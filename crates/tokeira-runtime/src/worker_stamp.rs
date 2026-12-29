@@ -24,12 +24,14 @@ pub fn worker_stamp() -> Option<WorkerVersionStamp> {
     WORKER_STAMP.try_with(Clone::clone).ok().flatten()
 }
 
-// Matching strips version-set builds. With version-set writes disabled,
-// a bare build on a matched queue is a legacy versioned worker. A named
-// deployment contributes no stamp, even if capabilities were also sent
-// (service/matching/matching_engine.go:775-783,1002-1010 and
-// common/worker_versioning/worker_versioning.go:546-561 @ v1.32.0).
-pub(crate) fn poll_stamp(queue: &QueueKey) -> Option<WorkerVersionStamp> {
+/// The stamp that a task start on `queue` records for the worker of this poll.
+///
+/// Matching strips version-set builds. With version-set writes disabled,
+/// a bare build on a matched queue is a legacy versioned worker. A named
+/// deployment contributes no stamp, even if capabilities were also sent
+/// (service/matching/matching_engine.go:775-783,1002-1010 and
+/// common/worker_versioning/worker_versioning.go:546-561 @ v1.32.0).
+pub fn poll_stamp(queue: &QueueKey) -> Option<WorkerVersionStamp> {
     if queue.deployment.is_some() {
         return None;
     }

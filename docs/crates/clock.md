@@ -16,6 +16,7 @@ and leaving this crate out of its dependencies means it has no clock to read.
 | `Clock` | A source of the current UTC time, shared as `Arc<dyn Clock>` |
 | `SystemClock` | The host's UTC clock, which production uses everywhere |
 | `system_clock()` | A shared `SystemClock`, for constructors that default to it |
+| `look_times::LookTimes` | When a background loop looks at one part of its work again |
 
 ## Contracts
 
@@ -26,6 +27,8 @@ and leaving this crate out of its dependencies means it has no clock to read.
 - Times are `time::OffsetDateTime`, the type every stored deadline and every
   kernel command carries.
 - A clock makes no promise that time moves forward between two readings.
+- `LookTimes` reads no clock. The loop that holds one gives it the times, all from
+  one clock, which can be a wall clock or a monotonic one.
 
 ## Who reads it
 
@@ -75,7 +78,8 @@ owning node wrote with a clock of its own.
 The crate does not schedule anything, sleep, or measure elapsed time.
 Monotonic waits and durations use tokio's clock, which a simulation drives on
 its own. The crate does not decide what is due; the code holding the clock
-does.
+does. `LookTimes` only says when a loop looks next, and the loop does the
+waiting.
 
 ## Pointers
 

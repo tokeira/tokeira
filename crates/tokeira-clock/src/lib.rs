@@ -20,6 +20,9 @@
 //! Times are [`time::OffsetDateTime`], the type every stored deadline and
 //! every kernel command already carries.
 //!
+//! [`look_times`] has the rule by which a background loop looks for work less
+//! often while there is none. It reads no clock, neither this one nor another.
+//!
 //! # Example
 //!
 //! A test that needs time to stand still can supply its own clock:
@@ -46,6 +49,8 @@
 use std::{fmt, sync::Arc};
 
 use time::OffsetDateTime;
+
+pub mod look_times;
 
 /// A source of the current wall-clock time.
 ///

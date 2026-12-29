@@ -9153,6 +9153,7 @@ dependencies = [
 name = "tokeira-clock"
 version = "0.10.0"
 dependencies = [
+ "proptest",
  "time",
 ]
 

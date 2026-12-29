@@ -33,9 +33,9 @@ The order follows the risk:
     - _Requirements: 2.1, 2.2_
 
 - [ ] 2. The shared parts
-  - [ ] 2.1 Add `LookTimes` to `crates/tokeira-clock/src/look_times.rs`.
+  - [x] 2.1 Add `LookTimes` to `crates/tokeira-clock/src/look_times.rs`.
     - _Requirements: 1.1, 1.2, 1.3, 2.2, 2.3_
-  - [ ] 2.2 Write the property test for Property 1, against a model that keeps the whole sequence
+  - [x] 2.2 Write the property test for Property 1, against a model that keeps the whole sequence
     - **Property 1: When the next look is**
     - **Validates: Requirements 1.1, 1.2, 1.3, 2.2, 2.3**
   - [ ] 2.3 Add `StoreWakes` and `Written` to `crates/tokeira-storage/src/wakes.rs`. Every wait and every notice goes

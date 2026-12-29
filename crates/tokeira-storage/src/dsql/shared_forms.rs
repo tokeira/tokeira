@@ -36,8 +36,8 @@ const RETRIES: usize = 3;
 
 /// Read which forms of shared data this process may write.
 ///
-/// A store that was created with [`NEWEST_FORM`] or later, or has finished the
-/// upgrade to it, allows every form. A store without a finished row may still
+/// A store that was created by a release with every form, or has finished the
+/// upgrade to one, allows every form. A store without a finished row may still
 /// serve nodes that can't read them all, and so may one that has no table for it
 /// on any session that was asked. That is logged, because the migrations of this
 /// start create the table.

@@ -1,6 +1,6 @@
 //! The fast path's store in Aurora DSQL.
 //!
-//! An append is one statement in a transaction of its own ([`append`] says how it is written),
+//! An append is one statement in a transaction of its own (`append.rs` says how it is written),
 //! so it costs one round trip and holds a connection no longer than that. Everything else here
 //! happens at a start, when a run or a workflow ID isn't in memory, or in a deletion pass.
 //!
@@ -10,7 +10,7 @@
 //!
 //! Nobody knows how large the rows are before they are read. A page therefore asks for as many
 //! as fit if each has the largest size there is, and then for more, going by the largest that it
-//! has seen ([`Room`]).
+//! has seen.
 
 use std::{collections::HashMap, sync::Arc};
 

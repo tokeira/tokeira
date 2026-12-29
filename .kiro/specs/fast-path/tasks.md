@@ -43,18 +43,18 @@ The order follows two risks:
     next free number on. Move the schema contract, the baseline lock, the build information and the counts in tests, and
     name the migrations in `crates/tokeira-storage/AGENTS.md`.
     - _Requirements: 14.7, 15.1_
-  - [ ] 2.2 Add `crates/tokeira-storage/src/fast_path.rs`: `FastPathStore`, `Append`, `AppendError` and the row types,
+  - [x] 2.2 Add `crates/tokeira-storage/src/fast_path.rs`: `FastPathStore`, `Append`, `AppendError` and the row types,
     with the limits on bytes and rows.
     - _Requirements: 7.1, 8.4, 9.2, 14.7_
   - [ ] 2.3 Implement it for DSQL in `src/dsql/fast_path.rs` by the design's rules for statements: owner check inside
     the key arrays, no `RETURNING`, plain inserts, trimming by range, each row named once, and a unique violation told
     apart by its constraint.
     - _Requirements: 7.1, 7.2, 7.3, 9.2, 9.7_
-  - [ ] 2.4 Implement it in memory. It fails on an update or deletion that finds no row and on an insert that finds one.
+  - [x] 2.4 Implement it in memory. It fails on an update or deletion that finds no row and on an insert that finds one.
     For tests it can lose an answer, fail before or after the write, refuse content, stop at a named point, and let
     another owner in between any two steps.
     - _Requirements: 1.8, 17.1_
-  - [ ] 2.5 Write the property test for Property 4, with a small model of DSQL's snapshots for the steps of a statement
+  - [x] 2.5 Write the property test for Property 4, with a small model of DSQL's snapshots for the steps of a statement
     - **Property 4: Only the owner writes**
     - **Validates: Requirements 7.1, 7.2, 7.3**
   - [ ] 2.6 Add the DSQL tests of the statements: each with its cost and time, the sum for a one-activity workflow, a

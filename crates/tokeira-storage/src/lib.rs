@@ -39,6 +39,7 @@ mod contract_tests;
 mod dispatch_key;
 #[cfg(feature = "dsql")]
 pub mod dsql;
+pub mod fast_path;
 mod growth;
 #[cfg(test)]
 mod history_event_tests;

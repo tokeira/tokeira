@@ -1,0 +1,5 @@
+kind: fixed
+body: The start of a child workflow with a cron schedule names the schedule as its initiator, and a child's start names no identity, as in v1.32.0.
+time: 2026-12-28T22:18:37+00:00
+custom:
+    Slice: d82c3c5d-c7f0-45f0-94b8-4dd2d718bf38

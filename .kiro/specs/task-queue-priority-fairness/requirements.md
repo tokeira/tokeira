@@ -101,8 +101,9 @@ This is a follow-on to:
    3 is the effective default.
 2. Activities and child workflows inherit workflow priority field by field unless
    their command supplies non-zero/non-empty overrides.
-3. Continue-as-new, workflow retries, and cron successors retain the predecessor
-   workflow's priority as v1.31.0 does.
+3. Continue-as-new carries the predecessor's current priority; workflow retries and
+   cron successors carry the one that it started with, as v1.32.0 does
+   (`service/history/workflow/retry.go:262 @ v1.32.0`).
 4. Fairness remains disabled under the stock default. A conformance build can enable
    it through the exact `matching.enableFairness` key or exercise
    `matching.autoEnableV2`.
@@ -223,7 +224,8 @@ The following boundaries remain explicit:
 | Surface | Target policy | Error if invalid | Persistence / side effect |
 |---|---|---|---|
 | Start / SignalWithStart | Validate and retain workflow raw priority | Priority validation error → `INVALID_ARGUMENT` | Workflow start history/state; WFT dispatch inherits it |
-| Continue-as-new / retry / cron | Retain predecessor workflow priority | Not applicable | Successor start history/state |
+| Continue-as-new | Take the predecessor's current priority, with every options update of it | Not applicable | Successor start history/state |
+| Retry / cron | Take the priority that the predecessor started with, without any later options update | Not applicable | Successor start history/state |
 | ScheduleActivity command | Retain raw activity override; merge it with workflow priority for dispatch | Priority validation error fails the WFT command with the v1.31.0 bad-schedule-attributes path | Activity schedule history/state; effective activity dispatch |
 | StartChildWorkflow command | Retain raw child override; merge it with parent priority for the child start | Priority validation error fails the WFT command with v1.31.0 command validation | Child initiated history; effective child start |
 | UpdateWorkflowExecutionOptions | Support whole `priority` and its field-mask subpaths according to v1.31.0 merge rules | Unsupported/invalid mask or resulting priority → `INVALID_ARGUMENT` | Options-updated history/state; replacement WFT dispatch when pending and unstarted |
@@ -292,11 +294,11 @@ transition, so that successors do not silently lose dispatch policy.
 2. WHEN a signal-with-start creates a workflow, THE kernel SHALL apply the same
    Priority behavior as an ordinary start.
 3. WHEN a workflow continues as new, THE runtime SHALL supply the predecessor
-   workflow's Priority to the successor start.
+   workflow's current Priority to the successor start.
 4. WHEN a workflow retry successor is created, THE runtime SHALL supply the
-   predecessor workflow's Priority to the successor start.
-5. WHEN a cron successor is created, THE runtime SHALL supply the predecessor
-   workflow's Priority to the successor start.
+   Priority that the predecessor workflow started with to the successor start.
+5. WHEN a cron successor is created, THE runtime SHALL supply the Priority that the
+   predecessor workflow started with to the successor start.
 6. WHEN an unstarted workflow task is dispatched, THE kernel SHALL stamp the
    workflow's effective Priority onto the declarative dispatch effect.
 7. WHEN a workflow task poll succeeds, THE Edge SHALL return the workflow's Priority

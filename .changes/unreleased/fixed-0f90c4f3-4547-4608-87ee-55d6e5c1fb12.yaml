@@ -1,0 +1,5 @@
+kind: fixed
+body: A workflow retry or cron run gets the priority that the run before it started with, as in v1.32.0, and not one that was set on that run later.
+time: 2026-12-28T22:18:36+00:00
+custom:
+    Slice: 0f90c4f3-4547-4608-87ee-55d6e5c1fb12

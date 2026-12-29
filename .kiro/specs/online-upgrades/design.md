@@ -2119,7 +2119,9 @@ and the same outcome of a closed standalone activity as before. The named cases 
 *For any* graph of runs, any order in which their shards move, and any choice of forms that an old node can't read or
 declines, every child start, child result, signal and cancel takes effect exactly once. Once both shards have moved, it
 is due within 5 seconds if the store answers each look within 2, also when its last failure had another cause than the
-receiving shard, and takes effect with the first try that this shard answers.
+receiving shard, and takes effect with the first try that this shard answers. The one exception is the release of a child
+that an operator has terminated before it was released: once the parent has recorded that end, it owes no release any
+more, and the shard refuses the try as obsolete.
 
 **Validates: Requirements 10.1, 10.2, 10.3**
 

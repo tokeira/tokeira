@@ -18,7 +18,7 @@ use tokeira_kernel::{
     CallbackSpec, CallbackState, CallbackTrigger, CompletionCallback, HistoryEvent,
     HistoryEventKind, Link, LinkWorkflowEventReference, NexusCompletionOutcome, NexusResolution,
     NexusTimeoutType, OnConflictOptions, PendingNexusOperation, ResetRequest, SignalRequest,
-    StartRequest, WorkflowCommand, WorkflowTaskCompletedRequest,
+    StartRequest, TerminateRequest, WorkflowCommand, WorkflowTaskCompletedRequest,
 };
 use tokeira_runtime::{
     ActivityTimeoutScannerConfig, COMPLETION_TOKEN_VERSION, CompletionCallbackScannerConfig,
@@ -5153,6 +5153,67 @@ async fn completion_callback_scanner_dispatches_due_retries_concurrently() -> Re
             .iter()
             .all(|callback| callback.attempt == 2)
     );
+    Ok(())
+}
+
+/// The caller waits for one completion, and the first run's close is that one
+/// (service/history/workflow/retry.go:191-197 @ v1.32.0).
+#[tokio::test]
+async fn a_cron_workflow_completes_its_callback_with_its_first_run_only() -> Result<()> {
+    let store = Arc::new(InMemoryStore::default());
+    let client = Arc::new(RecordingCompletionClient::new(
+        Vec::new(),
+        CompletionDeliveryOutcome::Delivered,
+    ));
+    let runtime = runtime_with_completion_client(store.clone(), Default::default(), client.clone());
+    let namespace_id = NamespaceId::new();
+    let workflow_id = WorkflowId("nightly-report".into());
+    let mut start = start_request(namespace_id, workflow_id.clone(), "req-start");
+    start.cron_schedule = Some("0 0 1 1 *".into());
+    start.completion_callbacks = vec![system_completion_callback("caller")];
+    let first = applied_state(&runtime.start_workflow(start).await?).run_key;
+    let complete = WorkflowCommand::CompleteWorkflow {
+        result: payloads("ok"),
+    };
+    finish_task(&runtime, namespace_id, vec![complete]).await?;
+    let answered = |state: &tokeira_kernel::WorkflowState| {
+        let mut callbacks = state.completion_callbacks.iter();
+        !state.is_open() && callbacks.all(|callback| callback.state == CallbackState::Succeeded)
+    };
+    wait_for_run(&store, first, answered).await?;
+    assert_eq!(client.calls().len(), 1);
+
+    let next = store.find_latest_run(namespace_id, &workflow_id).await?;
+    let next = next.unwrap();
+    assert_ne!(next, first);
+    let now = OffsetDateTime::now_utc();
+    runtime
+        .terminate_workflow(
+            ExecutionRef {
+                namespace_id,
+                workflow_id,
+                run_id: None,
+            },
+            TerminateRequest {
+                first_execution_run_id: None,
+                reason: "no more reports".into(),
+                details: None,
+                identity: "operator".into(),
+                links: Vec::new(),
+                request: RequestContext::unattributed(now),
+                now,
+            },
+        )
+        .await?;
+    // A server that takes the shard sends again whatever a closed run still owes.
+    drop(runtime);
+    let restarted =
+        runtime_with_completion_client(store.clone(), Default::default(), client.clone());
+    restarted
+        .recover_self_assigned_shard(ShardId(0), tokeira_types::ShardEpoch::ZERO)
+        .await?;
+    wait_for_run(&store, next, answered).await?;
+    assert_eq!(client.calls().len(), 1);
     Ok(())
 }
 

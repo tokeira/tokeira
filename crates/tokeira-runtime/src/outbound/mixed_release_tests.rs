@@ -242,6 +242,9 @@ struct Try {
     /// The node that got it, and whether it served the shard then.
     receiver: Option<(usize, bool)>,
     outcome: Option<OutboundDeliveryOutcome>,
+    /// It asked to release a child. When it was answered, an operator had ended the
+    /// child, which nobody had released, and its parent had recorded that end.
+    ended_unreleased: bool,
 }
 
 #[derive(Debug, Default)]
@@ -316,6 +319,7 @@ impl OutboundDeliveryTransport for Wire {
                 ended: None,
                 receiver: None,
                 outcome: None,
+                ended_unreleased: false,
             });
             tries.len() - 1
         };
@@ -776,6 +780,7 @@ impl World {
             Fault::Late(by) => sleep(by).await,
         }
         let home = reference.destination_home;
+        let key = reference.authority.into();
         let owner = self.owners.lock().unwrap().get(&home).copied();
         let owner = owner.context("the shard has no owner")?;
         let node = &self.nodes[owner];
@@ -787,13 +792,49 @@ impl World {
         } else {
             node.deliver_outbound_reference(reference).await
         };
+        let ended_unreleased = self.ended_unreleased(key).await;
         {
             let attempt = &mut self.tries.lock().unwrap()[number];
             attempt.receiver = Some((owner, serves));
             attempt.outcome = Some(outcome.clone());
+            attempt.ended_unreleased = ended_unreleased;
         }
         ensure!(fault != Fault::LostAnswer, "the connection broke");
         Ok(outcome)
+    }
+
+    /// Whether the work is the release of a child that an operator had ended before
+    /// anyone released it, and whose end its parent has recorded.
+    async fn ended_unreleased(&self, key: Key) -> bool {
+        let Key::Operation(OperationKey {
+            source_run,
+            kind: OperationKind::ChildRelease,
+            initiating_event,
+        }) = key
+        else {
+            return false;
+        };
+        let parent = self.store.read_history_to_end(source_run, 0).await;
+        let parent = parent.unwrap();
+        let child = parent.iter().find_map(|event| match &event.kind {
+            HistoryEventKind::ChildWorkflowExecutionTerminated {
+                child_workflow_id,
+                initiated_event_id,
+                ..
+            }
+            | HistoryEventKind::ChildWorkflowExecutionTerminatedV2 {
+                child_workflow_id,
+                initiated_event_id,
+                ..
+            } if *initiated_event_id == initiating_event => Some(child_workflow_id),
+            _ => None,
+        });
+        let Some(child) = child else { return false };
+        let mut starts = self.starts.iter();
+        let index = starts.position(|start| start.workflow_id == *child);
+        let child = self.state(index.expect("a run of the case")).await.unwrap();
+        let gate = child.outbound.as_ref().and_then(|o| o.child_gate.as_ref());
+        !child.is_open() && gate.is_some_and(|gate| !gate.released)
     }
 
     async fn run_key(&self, index: usize) -> Option<RunKey> {
@@ -930,6 +971,15 @@ impl World {
         ensure!(runs.len() == self.case.runs.len(), "runs: {runs:?}");
         for (index, run) in self.case.runs.iter().enumerate() {
             let history = self.history(index).await;
+            let state = self.state(index).await.context("the run is stored")?;
+            let outbound = state.outbound.as_ref();
+            let gate = outbound.and_then(|outbound| outbound.child_gate.as_ref());
+            // Its worker gets no task before that, so this child would wait for
+            // ever. A child without work of its own shows it nowhere else.
+            ensure!(
+                !state.is_open() || gate.is_none_or(|gate| gate.released),
+                "run {index} was never released"
+            );
             let once = |what: &str, is: &dyn Fn(&Kind) -> bool| {
                 let times = history.iter().filter(|event| is(&event.kind)).count();
                 ensure!(times == 1, "run {index} has {times} times: {what}");
@@ -1034,6 +1084,12 @@ impl World {
 
     /// The first request from a node of this release that nothing disturbed, to
     /// a node of this release that served the shard, settled the work.
+    ///
+    /// Settled means applied, with one exception. An operator can end a child
+    /// before its parent has released it. Once the parent has recorded that end, it
+    /// owes no release any more, and the owner refuses one that is still on its
+    /// way as obsolete. The exception holds for no other work and no other answer,
+    /// and not for a child that is still open or whose end its parent doesn't know.
     fn asked_no_more_once_answered(&self) -> Result<()> {
         let tries = self.tries.lock().unwrap();
         let applied = |attempt: &Try| {
@@ -1059,8 +1115,10 @@ impl World {
                     let mut earlier = tries.iter().filter(|t| t.began < attempt.began);
                     earlier.any(|t| t.key == attempt.key && applied(t))
                 };
+                let nothing_to_release = attempt.ended_unreleased
+                    && matches!(attempt.outcome, Some(OutboundDeliveryOutcome::Obsolete));
                 ensure!(
-                    applied(attempt) || done_before(),
+                    applied(attempt) || done_before() || nothing_to_release,
                     "a serving node refused {attempt:?}"
                 );
                 settled.insert(attempt.key);
@@ -1360,6 +1418,56 @@ async fn a_shard_that_recovers_for_twenty_seconds_gets_its_work_once() {
         applied >= seconds(70) && applied <= seconds(95),
         "{applied:?}"
     );
+}
+
+/// The request to release the child is on its way when an operator ends the
+/// child. The parent records that end first, so the request finds nothing that is
+/// owed. The child must end once, without a task for its worker, and nothing may
+/// stay behind.
+#[tokio::test(start_paused = true)]
+async fn a_child_that_an_operator_ends_before_its_release_ends_once() {
+    let parent = Run {
+        home: SENDER.0,
+        works_at: seconds(10),
+        ..Run::default()
+    };
+    let child = Run {
+        home: RECEIVER.0,
+        parent: Some(0),
+        works_at: seconds(11),
+        ends: Some(End::Terminated),
+        ..Run::default()
+    };
+    let case = Case {
+        runs: vec![parent, child],
+        moves: moves_at(1, 2),
+        // The start meets nothing, and the release comes three seconds late.
+        faults: vec![Vec::new(), vec![Fault::Late(seconds(3))]],
+    };
+    let world = World::begin(case).await;
+    world.finish().await.unwrap();
+    let tries = world.tries.lock().unwrap().clone();
+    let releases: Vec<_> = tries
+        .iter()
+        .filter(|attempt| {
+            matches!(attempt.key, Key::Operation(key) if key.kind == OperationKind::ChildRelease)
+        })
+        .collect();
+    assert!(
+        matches!(
+            releases[..],
+            [Try {
+                outcome: Some(OutboundDeliveryOutcome::Obsolete),
+                ended_unreleased: true,
+                ..
+            }]
+        ),
+        "{releases:?}"
+    );
+    let offered = world.count(1, |event| {
+        matches!(event, HistoryEventKind::WorkflowTaskScheduled { .. })
+    });
+    assert_eq!(offered.await, 0);
 }
 
 /// The first request arrives when the sender has given it up and has sent

@@ -4,6 +4,7 @@
 //! The clock is paused, so a test says itself when a second is over.
 
 use std::{
+    io,
     sync::{Arc, Mutex, atomic::Ordering},
     time::Duration,
 };
@@ -13,7 +14,7 @@ use metrics_util::debugging::DebuggingRecorder;
 use proptest::prelude::*;
 use tokeira_observability::{LatencyHistogram, WorkTimes};
 use tokeira_storage::StorageSignals;
-use tokio::time::Instant;
+use tokio::{sync::mpsc, time::Instant};
 use tokio_util::sync::CancellationToken;
 use tracing_subscriber::fmt::MakeWriter as _;
 
@@ -224,8 +225,29 @@ fn the_fast_path_reports_in_the_log_alone() {
     );
 }
 
+/// Sends on each line that is logged.
+struct Lines(mpsc::UnboundedSender<String>);
+
+impl io::Write for Lines {
+    fn write(&mut self, line: &[u8]) -> io::Result<usize> {
+        let text = String::from_utf8_lossy(line).into_owned();
+        self.0.send(text).map_err(io::Error::other)?;
+        Ok(line.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn the_loop_ticks_once_a_second_and_stops_on_shutdown() {
+    let (sent, mut lines) = mpsc::unbounded_channel();
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(move || Lines(sent.clone()))
+        .with_ansi(false)
+        .finish();
+    let _logging = tracing::dispatcher::set_default(&tracing::Dispatch::new(subscriber));
     let limit = Arc::new(StartLimit::new(true));
     limit.set_for_test(limit.now(), 50.0);
     let shutdown = CancellationToken::new();
@@ -235,15 +257,14 @@ async fn the_loop_ticks_once_a_second_and_stops_on_shutdown() {
         Arc::default(),
         shutdown.clone(),
     );
-    // The loop has to run before its first tick has a time.
-    tokio::task::yield_now().await;
-    // The 60th quiet tick opens the limit. Each second comes by itself, because the loop
-    // makes one tick of several that are due.
-    for ticks in 0..60 {
-        assert_eq!(limit.limit(), Some(50.0), "after {ticks} ticks");
-        tokio::time::advance(Duration::from_secs(1)).await;
-        tokio::task::yield_now().await;
-    }
+    // The 60th quiet tick opens the limit, and the log says so. Until then the paused
+    // clock goes from each moment that the loop waits for to the next one. So the line
+    // comes after a minute only if no tick was early, late or left out.
+    let began = Instant::now();
+    let opened = tokio::time::timeout(Duration::from_secs(120), lines.recv()).await;
+    let line = opened.expect("the limit opens").expect("a line");
+    assert!(line.contains("fast path: start limit opened"), "{line}");
+    assert_eq!(began.elapsed(), Duration::from_secs(60));
     assert_eq!(limit.limit(), None);
     shutdown.cancel();
     handle.await.expect("the loop ends on shutdown");

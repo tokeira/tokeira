@@ -1,0 +1,523 @@
+# Design Document: Background scanners rest when there is nothing to do
+
+## Overview
+
+Today each background loop looks at the store on a clock. With this design a loop looks at a part of its work when there
+is a reason to: a commit wrote something there, a time has come, or the last look found work. Without a reason it only
+makes a safety look, which most loops do once a minute at most.
+
+The design in five sentences:
+
+1. **One small rule says when to look next.** The loops share one type for it, which does no I/O and can be tested by
+   itself.
+2. **The store says what was written.** It knows exactly which rows a commit wrote, so it wakes the loops concerned, and
+   no caller can forget to.
+3. **A part rests only after a look that found no work at all.** Work that waits, fails or is under way keeps the part
+   at today's pace.
+4. **A wake-up brings the next look forward and nothing else.** A lost one costs time, never work.
+5. **What another server may have written is looked for as today.**
+
+Sources. The present behaviour is taken from the code on `main` after release 0.10.0. How a server finds its own work
+isn't part of Temporal's API, so v1.32.0 doesn't decide it. What a client can see, such as when a timer fires, stays as
+it is.
+
+## Dependencies and Non-Goals
+
+### Owning relationships
+
+- [durable-deadlines-immediate-serving](../durable-deadlines-immediate-serving/requirements.md) owns the claim of a
+  process running alone and the CHASM loops. This design reads whether the process is alone, and changes neither.
+- [online-upgrades](../online-upgrades/requirements.md) owns the moment from which no process of an earlier release can
+  be serving on the store. This design waits for it.
+- [fast-path](../fast-path/requirements.md) has no loops on a clock. Its changes don't write the rows that these loops
+  look for.
+
+### Non-goals
+
+- The CHASM loops, the claim, the leases, a fleet's look at the progress of an upgrade, and the upkeep of database
+  connections. A connection is checked with a protocol message that carries no statement.
+- Removal of old rows: finished batches every ten minutes, expired records of worker tasks every 30 seconds. Together
+  they send about two statements a minute, and a wake-up for each written record would cost more.
+- Worker compute. It is off unless an operator turns it on, and then its loops keep today's pace.
+- Ticks that only read memory, such as those of the start limit. They cost no statement.
+- Fewer statements for work itself, such as those that write a visibility record.
+
+## Architecture
+
+```mermaid
+flowchart LR
+    Call[Client call] --> Run[Runtime] --> Store[Store]
+    Store -- commit --> DB[(DSQL)]
+    Store -- "what was written" --> Wakes[Wake-ups in memory]
+    Wakes --> Loop[Background loop]
+    Run -- "a timer's due time" --> Loop
+    Time[Due time or safety look] --> Loop
+    Loop -- "look at one part" --> Store
+    Loop -- work --> Run
+```
+
+A commit goes to DSQL as before. When it is done, the store notes in memory which parts it wrote rows into: a partition
+of visibility records, a stream of outgoing work, a shard's sticky tasks, a task queue, the schedules. The loop of each
+such part hears of it and looks. Timers keep the wake-up they have.
+
+From this follows one rule that is easy to check: **while a part has a row that its loop could work on, the part doesn't
+rest.** A new row wakes it, and a look that sees a row keeps it at today's pace until the row is gone. A row that is
+only due later is remembered by its time.
+
+### When a loop looks again
+
+| What the last look at the part brought | The next look |
+|---|---|
+| It found work, failed, or was given up | As today: at the loop's pace, or by its back-off rule |
+| It found nothing | One second later, or after the loop's pace if that is longer |
+| It found nothing again | Twice as long after as the time before, up to one minute |
+
+Two things bring the next look forward: a wake-up, and the next due time if the loop knows one. After such a look the
+waiting times start again at one second.
+
+A wake-up doesn't always mean "this instant". A workflow of a few steps makes about seven commits within a moment, and a
+pass over the visibility records for each of them would cost more than today. So most loops keep their pace as the
+shortest distance between two looks, also when they are woken. A part that has rested for longer than its pace is looked
+at instantly. Timers and outgoing work have no such distance, as today.
+
+| Loop | Pace | Shortest distance after a wake-up | A look finds nothing when |
+|---|---|---|---|
+| Timer scanner | 200 ms | None | No timer of the shard is due |
+| Outbound driver | 100 ms for 16 streams, so 1.6 s for each of 256 | None | A scan of the stream from its start has no row |
+| Sticky sweep | 1 s | 1 s after the commit, as today | The shard has no pending sticky task |
+| Projectors | 1 s | 1 s | The partition has no record and none waits for a retry |
+| Schedule driver | 1 s | 1 s | No schedule is due and none held here has a new request |
+| Workflow and activity discovery | 1 s for each queue | 1 s after the commit | The queue has no task that is due, whatever its version |
+
+Three small loops get a simpler rule: task-queue settings, abandoned batches and namespaces. Each sends one or two
+statements every second or two. Where they may rest, they look every ten seconds, and after a failed look at today's
+pace. They need no wake-up, so none can be lost.
+
+### Who may rest
+
+| The process | Loops that rest |
+|---|---|
+| Runs alone, with its store in memory | All in the table |
+| Runs alone on DSQL, once it has recorded this release's migrations | All in the table |
+| Runs alone on DSQL, before that | Timers, outgoing work, sticky sweep |
+| Runs with a controller | Timers, outgoing work, sticky sweep |
+
+A process that runs alone holds the claim on its store. Another one waits for that claim before it writes, and the first
+stops before it gives the claim up. The one exception is an upgrade, during which a process of an earlier release may
+still be serving. The server already has a signal that fires when none can be left, because its writing loops wait for
+the same thing.
+
+The three loops of the last two rows look for rows that only the shard's owner writes. When a shard changes hands, its
+new owner looks at everything first.
+
+### Availability
+
+Nothing stops answering at any time, at start or later. Serving never waits for these loops, so the first call after a
+quiet night takes as long as any other. No work here grows with what is stored.
+
+Three things can get slower, each only after a fault:
+
+- **A lost wake-up.** The work it stood for is found by the next safety look: after a second or two if the part was busy
+  shortly before, and after at most a minute if it had rested for long. Today it takes one or two seconds. A wake-up is
+  a note within the process. It can be lost through a defect, not through a failing network or store.
+- **A crash during a batch operation.** The next process goes on with the batch up to ten seconds after the old lease of
+  30 seconds has ended. Today it is one second. After a planned stop it goes on at once, as today.
+- **A change of settings or of a namespace whose answer was lost.** If the store has it, this process follows within ten
+  seconds. Today it takes one or two.
+
+If somebody changes the tables by hand while a server runs alone, that server can take up to a minute to notice, where
+it takes one or two seconds today.
+
+### What an idle server sends
+
+One server, 32 shards, one worker that waits for workflow tasks and activities of one queue. A statement that begins or
+ends a transaction counts too.
+
+| Loop | Parts | Looks today, a minute | Statements today | Statements at rest |
+|---|---|---|---|---|
+| Timer scanner | 32 shards | 9,600 | 9,600 | 32 |
+| Outbound driver | 256 streams | 9,600 | 28,800 | 256 |
+| Sticky sweep | 32 shards | 1,920 | 1,920 | 32 |
+| Projectors | 4 partitions | 240 | 240 | 4 |
+| Schedule driver | 1 | 60 | 120 | 2 |
+| Discovery | 3 queues, the worker's sticky queue included | 180 | 420 | 3 |
+| Task-queue settings, batches, namespaces | 3 | 150 | 150 | 18 |
+| Old rows, the claim | - | 5 | 5 | 5 |
+| **Sum** | | **about 21,800** | **about 41,300** | **about 350** |
+
+At rest every look is one plain statement, except for schedules, where it is two. For that, the outbound driver and
+workflow discovery stop opening a transaction for a look that finds nothing.
+
+The figures are calculated from the code. A measurement on DSQL had 21,409 transactions and 120 DPU a minute. That
+agrees with the first four rows and the task-queue settings, 21,420 together. The other rows didn't show in it. By the
+average of that measurement, 350 looks cost about 2 DPU. Requirement 5.4 has the new figures measured.
+
+Under the light load of Requirement 1.7, six workflows a minute, a part that had work makes about six more looks before
+it is back at one a minute. For each workflow these are at most a few parts: one partition, up to three queues, one
+shard's sticky tasks. Together with the passes that write the visibility records that is about 50 statements a workflow,
+so about 650 a minute, well below 2,000.
+
+## Components and Interfaces
+
+### When to look next (`crates/tokeira-clock/src/look_times.rs`)
+
+All the loops' crates can use `tokeira-clock`, which has no other dependency than `time`. `tokeira-projection` gets it
+as a new dependency within the workspace.
+
+```rust
+/// When a loop looks at one part of its work again. It knows no store and no clock.
+#[derive(Clone, Debug)]
+pub struct LookTimes<T> { /* private */ }
+
+impl<T: Copy + Ord + Add<Duration, Output = T>> LookTimes<T> {
+    /// A part that nobody has looked at. It is due at `now`.
+    pub fn new(pace: Duration, distance: Duration, now: T) -> Self;
+    /// When to look next.
+    pub fn next(&self) -> T;
+    /// How far ahead `next` can be at most. A loop that reads a wall clock never waits longer,
+    /// so a clock that is put back can't make a rest longer than a minute.
+    pub fn longest_wait(&self) -> Duration;
+    /// Whether the last look found nothing.
+    pub fn rests(&self) -> bool;
+    /// A look begins. It sees all that was committed before.
+    pub fn begin(&mut self, now: T);
+    /// The look found work, failed or was given up. The loop's own rule says when the next one is.
+    pub fn busy(&mut self, next: T);
+    /// The look found nothing. `due` is the next time at which there will be work, if known.
+    pub fn nothing(&mut self, now: T, due: Option<T>);
+    /// There is something that a look at `at` or later finds.
+    pub fn wake(&mut self, at: T);
+}
+```
+
+`begin` forgets the wake-ups whose time has come, since this look answers them. One that arrives during the look is
+kept, and `nothing` obeys it. That closes the gap between a look that saw nothing and a commit just after it. A wake-up
+for a later time is kept too.
+
+Two wake-ups for one part can be merged into the earlier one. If the later one's row is committed after that look
+begins, it wakes the part again. If it is committed before, the look sees the row, and the part stays busy. If the look
+passes over it because it isn't due yet, the look reports its due time. This is why each look at work that can lie in
+the future also returns the next due time: timers, schedules and activities.
+
+### What the store tells (`crates/tokeira-storage/src/wakes.rs`)
+
+```rust
+/// Tells this process's loops what this process's commits have written.
+#[derive(Debug)]
+pub struct StoreWakes { /* private */ }
+
+/// The parts that one transaction has written rows into. The functions that write the rows fill it.
+#[derive(Debug, Default)]
+pub(crate) struct Written { /* private */ }
+
+impl StoreWakes {
+    /// Called once the transaction is over, unless it certainly wrote nothing.
+    pub(crate) fn tell(&self, written: Written);
+    /// Wait until a visibility record was written into `partition`.
+    pub async fn image(&self, partition: u32);
+    /// Wait until a sticky task was written for a run of `home`.
+    pub async fn sticky(&self, home: ShardId);
+    /// Wait until a schedule was written.
+    pub async fn schedule(&self);
+    /// Wait until rows of outgoing work were written, and take the names of their streams.
+    pub async fn outgoing(&self) -> BTreeSet<(ShardId, OutgoingStream)>;
+    /// Wait until tasks were written, and take their queues, each with the time from which
+    /// the first of them can be found.
+    pub async fn queues(&self) -> HashMap<DiscoveryRange, OffsetDateTime>;
+}
+```
+
+| Row | Written by | Part |
+|---|---|---|
+| Visibility record | `insert_projection_log`, the deletion of a run | Its partition |
+| Workflow task | `workflow_dispatch::write` | Its queue. For a sticky task, the shard |
+| Activity task | `activity_dispatch::upsert` | Its queue, from the time when the task is due |
+| Outgoing operation | `write_operation_row` | The shard and the kind of operation |
+| What a closed run leaves behind | `insert_intent`, the splitting of a large batch | The shard's stream of these |
+| A prepared run that is published | The publication of a preparation | The shard's stream of these |
+| Schedule | Every statement that sets when a schedule is due | The schedules |
+
+- **Why the store.** The runtime commits runs from more than ten places. If each had to wake the loops, one would be
+  forgotten some day, and the only sign would be work that is a minute late. The store writes each kind of row in one or
+  two places.
+- **When it tells.** After the commit has succeeded, and also when its outcome is unknown, because the rows may be
+  there. A commit that lost against another one has written nothing and tells nothing.
+- **Nothing is lost between two looks.** Tokio's `Notify` keeps one permit if nobody waits, and the streams stay in the
+  set until they are taken. A loop that is busy doesn't have to listen. It hears of it when it begins to rest, at the
+  price of one more look.
+- **Both stores.** The store in memory tells the same. Where a test runs several servers on one store in memory, each
+  gets a handle with its own `StoreWakes`, because a real server never hears of another one's commits.
+- **Cost.** A commit adds one or two atomic operations, and a short lock if it wrote a task or outgoing work. Where a
+  loop can never rest, as most can't in a fleet, nothing is noted for it.
+
+A renewed claim or lease and a change on the fast path write none of these rows, so they wake nothing.
+
+### Timer scanner (`crates/tokeira-runtime/src/scanner.rs`)
+
+- Each shard gets a `LookTimes`. The common full pass every 200 ms goes away.
+- A look reads the timers that are due within 200 ms, at most 100, as today. The same statement also returns the time of
+  the first timer after those, from the same index with `LIMIT 1`. The loop waits for exactly that time. So a safety
+  look is only there for a lost wake-up, however far away the next timer is.
+- `TimerWake` stays. A committed timer that is due before the planned look moves it. One that is due later is only
+  remembered and costs no look.
+- Today a timer is announced only if the commit's answer arrives. It must be announced also if the outcome is unknown,
+  because the timer may be stored. If it isn't, the announcement costs one look.
+- A shard with a full page, or with a timer whose command failed, keeps today's pace. Failed timers are tried again
+  after 200 ms, as today.
+
+### Outbound driver (`crates/tokeira-runtime/src/outbound/driver.rs`)
+
+- Each stream gets a `LookTimes` next to its place in the scan. A round goes through the streams in today's order,
+  passes over those that aren't due, and visits at most 16. The next round comes when the next stream is due, but not
+  sooner than 100 ms after the last.
+- A stream with work is visited as often as today, once in a full circle over all streams. That is 1.6 s with 256.
+- A stream rests after a scan from its start to its end has found no row. The scan begins with a statement that asks for
+  the last row. It becomes a plain one, and a transaction is opened only if there is a row. So an empty stream takes one
+  statement instead of three. The last row only says how far the scan goes, and later pages are read in transactions of
+  their own already.
+- A row whose call failed waits in the store for its next attempt. It keeps its stream at today's pace, so Requirement
+  3.1 holds without a rule of its own. However many such rows there are, a stream sends no more than today.
+- After a commit, a round visits only the streams that the store names. Today each commit that hands out a task is
+  followed by a round over the next 16 streams, whatever it wrote. A server with much work saves those too.
+- What a commit announces is still tried at once and without a read. Retries, circuit breakers and moved shards work as
+  today.
+
+The model of the driver's order (`spec/tla/42_outbound_discovery.tla`) gets resting streams and wake-ups. It must show
+that a row in a resting stream always has a wake-up under way, and that the longest wait of a busy stream stays the
+same.
+
+### Sticky sweep (`crates/tokeira-runtime/src/workflow_delivery/sweep.rs`)
+
+Each shard's task rests by a `LookTimes`. A committed sticky task wakes it for one second later, because the sweep
+leaves younger tasks to the ordinary delivery. While a sticky task is pending, the sweep keeps its pace.
+
+Every sticky task wakes it, not only one that couldn't be handed over. Another server can accept a task and then crash.
+The first server never learns of that, and only its own sweep finds the task again.
+
+### Projectors (`crates/tokeira-projection/src/projector.rs`)
+
+A pass that found nothing and has no failed record to retry lets the partition rest. After any other pass the pauses are
+those of today. A written record starts a pass, but not within a second after the last one ended. A record committed
+just after an idle pass is therefore written within a second, as today, and one that ends a long rest is written at
+once.
+
+In a fleet a record can come from another server, so the projectors keep today's pace there.
+
+### Schedule driver (`crates/tokeira-runtime/src/schedule/driver.rs`, `crates/tokeira-storage/src/schedule.rs`)
+
+```rust
+/// What a look has found.
+pub struct DueSchedules {
+    pub found: Vec<FoundSchedule>,
+    /// How long until the next one is due, by the store's clock.
+    pub next_in: Option<Duration>,
+}
+
+async fn due_schedules(&self, owner: &str) -> Result<DueSchedules>;
+```
+
+The statement that finds the due schedules also returns, for each of the 16 buckets, the first time after now. It reads
+it from the same index with `LIMIT 1`, so a look still sends two statements and its cost doesn't depend on how many
+schedules there are. No migration is needed.
+
+The loop measures the wait on its own monotonic clock, as it does for all times of schedules. The time of a schedule
+that this server holds is the end of its lease. A look at that time finds nothing, because the lease was renewed.
+
+### Discovery (`crates/tokeira-runtime/src/discovery.rs`, `activity_discovery.rs`)
+
+- The registered queue keeps a `LookTimes` in place of the time of its next pass. The rules for reading on while polls
+  want more tasks stay as they are.
+- A queue rests only if the whole pass saw no row. A task that is offered already, or that belongs to a version nobody
+  polls for, keeps the queue at today's pace. So a change of the current version is noticed as fast as today.
+- A committed task wakes its queue for one second later, or for one second after its due time. The row carries the same
+  namespace, queue and version that discovery looks by, so the store can name the queue. In the ordinary case the task
+  is long gone by then, because it was handed over directly.
+- This also covers a task that was never offered: after a reset, after a failure on the way to the task queue, and after
+  a commit whose answer was lost. Discovery finds these today as well, within about a second.
+- An activity that waits for its next attempt is stored with its due time, and the wake-up carries that time. A look at
+  activities also returns the next due time after now, from the same index with `LIMIT 1`.
+- The first page of workflow tasks is read by one plain statement, as those of sticky tasks and activities are already.
+- A queue without a waiting poll isn't looked at, as today. Its next look stays due, so the first poll that comes gets
+  it at once. A name that no poll has registered is dropped when the loop takes it.
+
+### Settings, namespaces and abandoned batches
+
+- All three look every ten seconds where they may rest, and at today's pace after a failed look and everywhere else.
+- **Task-queue settings and namespaces.** Where nobody else writes, the copy in memory is right already, because this
+  process's own writes change it. The look is there for a write whose answer was lost.
+- **An old copy must not win.** A refresh of the settings that read before a local write and ends after it puts the old
+  settings back today, until the next refresh a second later. With ten seconds that would be worse, so the copy gets
+  what the one of the namespaces has already: a number that each local write raises. A refresh that finds it raised is
+  thrown away, and the next one follows at today's pace.
+- **Abandoned batches.** The first look is at the start of the process, as today.
+
+### Who may rest (`crates/tokeira-engine/src/lib.rs`)
+
+The loops that rest only in a process running alone get a token, `may_rest`. For a process with a controller it never
+fires. For one that runs alone it is the token that fires once this release's migrations are recorded, and for a store
+in memory that one has fired from the beginning. Until it has fired, such a loop calls `busy` with its pace after every
+look, and the three small loops keep their pace.
+
+### Metrics
+
+| Name | Labels | Meaning |
+|---|---|---|
+| `tokeira_background_looks_total` | `loop` | Looks that a loop has made |
+| `tokeira_background_parts_resting` | `loop` | Parts of a loop that rest now |
+
+`loop` is one of `timers`, `outgoing`, `sticky`, `visibility`, `schedules`, `workflow_tasks`, `activity_tasks`,
+`task_queue_settings`, `batches` and `namespaces`. The names are in `tokeira-observability`. A part that goes away, with
+its shard for example, no longer counts as resting.
+
+## Data Models
+
+Nothing new is stored, and no stored form changes. In memory:
+
+| What | Where | Size |
+|---|---|---|
+| `LookTimes` | One for each part of each loop | A few times and durations |
+| `StoreWakes` | One for each process | One notifier for each partition and each shard, and at most one entry for each stream and for each queue written to since the loop last looked |
+
+All of it is gone when the process ends. The next one begins with a look at everything.
+
+## Feature Interactions
+
+- **Workflow pause and activity pause:** not affected. What a paused run may do is decided by its state. When it is
+  resumed, the commit writes the rows, and the store wakes the loops.
+- **Sticky queues:** see the sticky sweep. When a commit moves a sticky task to the normal queue, it writes the row
+  anew, and that wakes the normal queue.
+- **Transient and speculative workflow tasks:** a speculative task has no row, so no loop looks for it. A transient task
+  is stored like any other.
+- **Buffered events:** a call or signal that waits behind a started workflow task gets its row with the commit that ends
+  the wait, and that commit wakes the stream.
+- **Reset:** the new run's rows are written by the commits that prepare and publish it, and wake their parts. Its first
+  workflow task is offered to nobody today and is found by discovery. That stays so, and takes no longer. Its timers are
+  announced after the publication, as today.
+- **Continue-as-new, retries and cron:** the next run is written with the close or right after it. Both are commits of
+  this store.
+- **Closed runs:** what a close leaves for other workflows is written with the close and wakes its stream. Kept runs
+  leave no row that a loop looks for.
+- **Worker deployments:** see discovery. A task of a version without workers keeps its queue at today's pace.
+- **Shard takeover:** the new owner starts with new `LookTimes`, so every part is due at once.
+- **In-process upgrade:** until this release's migrations are recorded, only the three loops of the fleet's column rest.
+- **Fast path:** its changes wake nothing. A server whose workflows all run there is idle for these loops.
+
+## Correctness Properties
+
+*A property is a statement that holds across all valid executions: the bridge between a specification people can read
+and a guarantee a machine can check.*
+
+### Property 1: When the next look is
+
+*For any* sequence of looks, their outcomes, wake-ups and due times, the next look SHALL be the one that the table under
+"When a loop looks again" gives. It SHALL never be later than the known due time or a pending wake-up allows, nor more
+than a minute after the last look, nor nearer to it than the loop's shortest distance, unless the loop's own rule for
+work says so. A wake-up that arrives during a look SHALL lead to another look.
+
+**Validates: Requirements 1.1, 1.2, 1.3, 2.2, 2.3**
+
+### Property 2: What is written wakes its part, and nothing else
+
+*For any* sequence of commits on either store, each row that a loop could find after a commit and not before it, or that
+becomes due later, SHALL belong to a part that the commit named, with a time at most one second after the row can be
+worked on. Each named part SHALL have such a row or a changed one. The same SHALL hold for a commit whose outcome is
+unknown to the caller, if it was applied. A renewed claim or lease and a change on the fast path SHALL name nothing.
+
+**Validates: Requirements 1.4, 1.5, 2.1**
+
+### Property 3: Nothing is later than today
+
+*For any* workload, run twice in simulated time, once with resting loops and once with loops that never rest, each timer
+SHALL fire, each schedule SHALL run, each task SHALL be found, each outgoing call SHALL be tried and each visibility
+record SHALL be written no later in the first run than today's bound for that kind of work. The same SHALL hold if
+commits are applied and their answers are lost.
+
+**Validates: Requirements 2.1, 2.2, 2.4, 2.5**
+
+### Property 4: Trouble keeps the pace
+
+*For any* loop and any sequence of failing looks, failing calls and refused tasks, the part concerned SHALL be looked at
+by today's pace and back-off rules until a look succeeds and finds nothing. The other parts SHALL go on resting.
+
+**Validates: Requirements 1.4, 3.1**
+
+### Property 5: A new owner looks at everything first
+
+*For any* point at which a process is stopped or a shard changes hands, the process that follows SHALL look at every
+part before that part rests, and all work that was committed SHALL be done.
+
+**Validates: Requirements 3.2, 3.4**
+
+### Property 6: Lost wake-ups cost time only
+
+*For any* set of dropped wake-ups, on one server and in a fleet, all work SHALL be done. A piece of work whose wake-up
+was dropped SHALL be found by the next safety look at its part.
+
+**Validates: Requirements 3.3, 5.3**
+
+### Property 7: Only what may rest does
+
+*For any* process with a controller, and any process alone that hasn't recorded its release's migrations, the time
+between two looks of a loop that the fleet's column doesn't mark SHALL never exceed today's pace. What another server
+wrote SHALL be found within that time.
+
+**Validates: Requirements 4.1, 4.2**
+
+### Property 8: A quiet server sends little
+
+*For any* number of stored runs, open and closed, an idle server with 32 shards and one waiting worker SHALL send fewer
+than 500 statements a minute, and the same number for few runs as for many. With one workflow of one activity every ten
+seconds, its loops SHALL send fewer than 2,000.
+
+**Validates: Requirements 1.6, 1.7, 1.8, 5.2**
+
+### Property 9: The metrics tell the truth
+
+*For any* run of the loops, the exported number of looks SHALL equal the looks that the store received, and the exported
+number of resting parts SHALL equal the parts whose last look found nothing. One of the three small loops SHALL count as
+resting while it looks every ten seconds.
+
+**Validates: Requirements 5.1**
+
+## Error Handling
+
+No error of this feature reaches a client.
+
+| Condition | What happens |
+|---|---|
+| A look fails or takes too long | The part keeps today's pace or back-off. The failure is logged and counted as today |
+| The store is down | Every look fails, so each part that is looked at goes back to today's pace. A part that rests finds out at its next look |
+| A commit's outcome is unknown | Its parts are woken and its timers announced. If it wrote nothing, that costs a look |
+| A wake-up is lost | The next safety look finds the work |
+| An outgoing call or a handover fails | Its row stays and keeps its part at today's pace |
+| The wall clock is put back | No wait gets longer than `longest_wait` |
+| The wall clock is put forward | Timers are due earlier, as today |
+| The process is stopped | The loops end at once, whether they rest or not |
+
+When a store that was down answers again, a resting part is not behind: it had no work when it went to rest, and every
+commit since then has woken it.
+
+## Testing Strategy
+
+- **Property tests, at least 100 cases each.** Property 1 in `tokeira-clock`, against a model that keeps the whole
+  sequence. Property 2 in `tokeira-storage`: it compares what each loop's read returns before and after a commit, for
+  the store in memory in every test run and for DSQL in the live tests with a few dozen commits. Properties 4 and 7 in
+  the crate of each loop, with a clock that the test moves.
+- **Simulation.** Properties 3, 5 and 6 in `tools/simulation`, on one server and in a fleet. Wake-ups go through the
+  hint gate that the tests have (`tokeira_storage::test_hooks::HintGate`), which can drop or delay each of them. The
+  tests fail if a wake-up exists that the gate doesn't see.
+- **Counting.** Property 8 with the store in memory and ten simulated minutes, idle and under the light load, with no
+  run stored and with 10,000. The store's test hook sees each call. A table gives the number of statements behind it,
+  those that begin and end a transaction included, and a live test compares that table with what DSQL receives. Property
+  9 in the same tests.
+- **The model of the driver's order** in `spec/tla`, checked as part of the ordinary run.
+- **Plans.** The three statements that also return the next due time join the tests that check how DSQL reads each look
+  (`crates/tokeira-storage/src/dsql/look_plan_tests.rs`).
+- **Examples.** A timer that is due in the 59th second of a rest. A schedule that comes due while the loop rests, and
+  one created for the next second. A task that is offered while no worker waits, with a poll 20 seconds later. A reset
+  on a queue that has rested for a minute. A commit that is applied and answers with an error, once with a timer, once
+  with a workflow task and once with an activity that is due later. A refresh of the settings that overlaps a local
+  write. A batch whose lease lapses.
+- **Measurement on DSQL.** One idle server for ten minutes on a build without this feature and ten minutes on one with
+  it, with the server's own count of statements (`tokeira-observability`, `statement_accounting`) and DSQL's count of
+  DPU. It is run once, with its cost estimated beforehand.

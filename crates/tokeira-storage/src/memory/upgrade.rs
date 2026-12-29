@@ -268,16 +268,22 @@ impl LeaseRepository for PreviousLeases {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 impl InMemoryStore {
-    pub(crate) async fn open_upgrade(&self, version: DataVersion) {
+    /// Give a simulated older store the row of an upgrade to `version` that hasn't
+    /// finished.
+    ///
+    /// # Panics
+    ///
+    /// Unless [`Self::make_store_of`] has made the store one of an older release.
+    pub async fn open_upgrade(&self, version: DataVersion) {
         self.inner
             .lock()
             .await
             .upgrade
             .finishes
             .as_mut()
-            .unwrap()
+            .expect("the store is one of an older release")
             .insert(version, None);
     }
 }

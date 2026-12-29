@@ -995,8 +995,11 @@ async fn watch_placement(
     }
 }
 
-/// Count every shard as an older node's, unless the upgrade was finished when this
-/// node started.
+/// Count every shard as an older node's, unless every node read the newest form of shared
+/// data when this node started.
+///
+/// The set holds back only what a node of 0.9.1 would alter or refuse for good. A store that
+/// has finished the upgrade to that form has no such node, whatever upgrade runs there now.
 ///
 /// A node that will [watch](NodeUpgrade::watch) the upgrade calls this before it
 /// answers or sends anything, because its first look comes later and a node that

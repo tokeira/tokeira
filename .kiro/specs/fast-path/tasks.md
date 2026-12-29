@@ -73,7 +73,7 @@ The order follows two risks:
   - [x] 4.2 Write the records and frames of format version 1 (`record.rs`), with the mark at each segment that says how
     it begins. Keep recorded files of every record, byte for byte.
     - _Requirements: 15.3_
-  - [ ] 4.3 Write the writer (`writer.rs`): changes over 8 MiB, reading back after an unclear answer, growing pauses,
+  - [x] 4.3 Write the writer (`writer.rs`): changes over 8 MiB, reading back after an unclear answer, growing pauses,
     refusal after 5 seconds, content that DSQL refuses, a row that exists already, and being replaced.
     - _Requirements: 5.2, 5.3, 5.4, 5.5, 5.6, 6.1, 6.4, 7.2_
   - [x] 4.4 Write the table of runs in memory (`residents.rs`) with its stages and pins, and 65,536 locks.

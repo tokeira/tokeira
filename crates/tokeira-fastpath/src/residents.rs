@@ -582,8 +582,7 @@ impl Table {
             .runs
             .entry(run)
             .or_insert_with(|| Resident::cut(before));
-        resident.had(run, before)?;
-        if resident.version >= version {
+        if resident.had(run, before).is_err() || resident.version >= version {
             return Err(resident.other_than(run, version));
         }
         if let Stage::Cut { changes } = &mut resident.stage {

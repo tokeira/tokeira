@@ -347,12 +347,12 @@ fn a_record_that_does_not_fit_is_refused() {
         found,
     };
     // A change that is missing, the same one twice, and a second beginning.
-    assert_eq!(refused(&frames[..2], &frames[3]), other(3, 2));
+    assert_eq!(refused(&frames[..2], &frames[3]), other(4, 2));
     assert_eq!(refused(&frames[..2], &frames[1]), other(2, 2));
     assert_eq!(refused(&frames[..2], &frames[0]), other(1, 2));
     // The same for a run that is cut.
     assert_eq!(refused(&frames[2..4], &frames[2]), other(3, 4));
-    assert_eq!(refused(&frames[2..3], &frames[4]), other(4, 3));
+    assert_eq!(refused(&frames[2..3], &frames[4]), other(5, 3));
     // Copies of what never was.
     let early = stored(run, copy(4), false, false);
     assert_eq!(refused(&frames[..2], &early), other(4, 2));

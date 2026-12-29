@@ -22,5 +22,10 @@
 
 pub mod record;
 pub mod residents;
+#[cfg_attr(not(test), expect(dead_code))]
+pub mod serving;
 #[cfg(test)]
 mod testing;
+// Only the start of the server begins the writers, and that isn't here yet.
+#[cfg_attr(not(test), expect(dead_code))]
+pub mod writer;

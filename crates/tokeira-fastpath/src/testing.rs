@@ -19,7 +19,7 @@ use tokeira_chasm::{
 };
 use tokeira_storage::{
     ExpectedVersion, NodeWrite,
-    fast_path::{Call, Fault, Faults, Step as At},
+    fast_path::{Begins, Call, Fault, Faults, Segment, Step as At},
 };
 use tokeira_types::RunKey;
 use uuid::Uuid;
@@ -285,4 +285,30 @@ impl<F: Fn(Call<'_>, At) -> Turn + Send + Sync> Faults for Script<F> {
 /// The turn that does `fault` at once.
 pub(crate) fn now(fault: Option<Fault>) -> Turn {
     Box::pin(future::ready(fault))
+}
+
+/// The whole frames in `segments`, found by putting the segments together and not by the
+/// reader that the crate has.
+pub(crate) fn frames_of(segments: &[Segment]) -> Vec<Bytes> {
+    let mut stretches: Vec<Vec<u8>> = Vec::new();
+    for segment in segments {
+        match segment.begins {
+            Begins::Claim => stretches.push(Vec::new()),
+            Begins::Frame => stretches.push(segment.body.clone()),
+            Begins::Rest => stretches.last_mut().unwrap().extend(&segment.body),
+        }
+    }
+    let mut frames = Vec::new();
+    for stretch in stretches {
+        let mut rest = stretch.as_slice();
+        while let Some((length, _)) = rest.split_first_chunk::<4>() {
+            let length = 4 + u32::from_le_bytes(*length) as usize;
+            let Some((frame, after)) = rest.split_at_checked(length) else {
+                break;
+            };
+            frames.push(Bytes::copy_from_slice(frame));
+            rest = after;
+        }
+    }
+    frames
 }

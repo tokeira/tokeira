@@ -69,6 +69,38 @@ impl<R: ChasmNodeRepository + ?Sized> ChasmNodeRepository for HookedRepository<A
         )
         .await
     }
+    async fn persist_continuation(
+        &self,
+        key: &ExecutionKey,
+        archetype_id: u32,
+        close: Vec<NodeWrite>,
+        batch: Vec<NodeWrite>,
+        current: CurrentRun,
+        closing: CurrentRun,
+    ) -> Result<NodePersistOutcome> {
+        let closed = ExecutionKey::new(&key.namespace_id, &key.business_id, &closing.run_id);
+        let mut resources = execution_key(key);
+        resources.extend(execution_key(&closed));
+        resources.push(current_key(
+            &key.namespace_id,
+            archetype_id,
+            &key.business_id,
+        ));
+        let call = self.call(
+            "ChasmNodeRepository",
+            "persist_continuation",
+            StoreAccess::Write(vec![WriteDomain::RunState]),
+            resources,
+        )?;
+        self.invoke(
+            call,
+            self.inner
+                .persist_continuation(key, archetype_id, close, batch, current, closing),
+            node_outcome,
+            faults::node,
+        )
+        .await
+    }
     async fn current_run(
         &self,
         namespace_id: &str,

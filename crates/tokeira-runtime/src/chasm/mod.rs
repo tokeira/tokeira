@@ -30,6 +30,8 @@
 //! seam explicit. This is a deliberate, documented MVP boundary (`AGENTS §9`).
 
 mod callback_sender;
+#[cfg(test)]
+mod continuation_tests;
 mod engine;
 mod executor;
 mod rebuild;
@@ -152,6 +154,23 @@ pub struct UpdateRequest {
     /// if it contributes nothing. Forwarded to the visibility sink post-commit
     /// (Requirement 10.2), off the correctness path. Supersedes the string
     /// `search_attributes` above as the typed visibility migration completes.
+    pub visibility: Option<VisibilitySnapshot>,
+}
+
+/// The execution that follows another of the same business ID, created with that one's
+/// close by [`ChasmEngine::update_and_start`]. It has the archetype of the one it follows,
+/// and it starts as [`LifecycleState::Running`].
+#[derive(Debug, Clone)]
+pub struct NewExecution {
+    /// The execution to create.
+    pub key: ExecutionKey,
+    /// The serialized initial root-component data.
+    pub data: Vec<u8>,
+    /// The request ID by which a repeated start finds this run ([`StartRequest`]).
+    pub request_id: Option<String>,
+    /// Tasks scheduled by the start.
+    pub tasks: Vec<StagedTask>,
+    /// The component's typed visibility contribution, as in [`StartRequest`].
     pub visibility: Option<VisibilitySnapshot>,
 }
 

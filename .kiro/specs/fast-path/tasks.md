@@ -25,7 +25,7 @@ The order follows two risks:
     (`CLOCK_BOOTTIME` on Linux). Each renewal that worked reports the moment before it was sent. Turn on the feature
     `time` of `rustix`.
     - _Requirements: 7.4, 7.5_
-  - [ ] 1.3 Add `ChasmNodeRepository::persist_continuation`, by default unsupported, and
+  - [x] 1.3 Add `ChasmNodeRepository::persist_continuation`, by default unsupported, and
     `ChasmEngine::update_and_start`. Implement it for the store in memory. `tokeira-kernel` and `tokeira-chasm` don't
     change.
     - _Requirements: 6.5_

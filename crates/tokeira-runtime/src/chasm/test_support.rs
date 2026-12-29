@@ -354,6 +354,30 @@ impl ChasmNodeRepository for ConflictingStore {
             .persist_new_execution(key, archetype_id, batch, current, expected_current)
             .await
     }
+    async fn persist_continuation(
+        &self,
+        key: &ExecutionKey,
+        archetype_id: u32,
+        close: Vec<NodeWrite>,
+        batch: Vec<NodeWrite>,
+        current: CurrentRun,
+        closing: CurrentRun,
+    ) -> anyhow::Result<NodePersistOutcome> {
+        if self
+            .conflicts
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |count| {
+                count.checked_sub(1)
+            })
+            .is_ok()
+        {
+            return Ok(NodePersistOutcome::Conflict {
+                reason: "injected contention".into(),
+            });
+        }
+        self.inner
+            .persist_continuation(key, archetype_id, close, batch, current, closing)
+            .await
+    }
     async fn current_run(
         &self,
         namespace_id: &str,

@@ -34,8 +34,8 @@ use tokio::sync::Notify;
 use uuid::Uuid;
 
 use super::{
-    CommitOutcome, Engine, NotifyEvent, PollRequest, ReadOutcome, StagedTask, StartOutcome,
-    StartRequest, UpdateOutcome, UpdateRequest,
+    CommitOutcome, Engine, NewExecution, NotifyEvent, PollRequest, ReadOutcome, StagedTask,
+    StartOutcome, StartRequest, UpdateOutcome, UpdateRequest,
 };
 
 /// The encoded path of an execution's root component node. The MVP materializes a
@@ -896,22 +896,158 @@ impl ChasmEngine {
         baseline: &HashMap<Vec<u8>, VersionedTransition>,
         result: &TransitionResult,
     ) -> Result<NodePersistOutcome, ChasmError> {
-        let batch: Vec<NodeWrite> = result
-            .dirty_nodes
-            .iter()
-            .map(|(path, node)| NodeWrite {
-                encoded_path: path.clone(),
-                node: node.clone(),
-                expected: match baseline.get(path) {
-                    Some(vt) => ExpectedVersion::Vt(*vt),
-                    None => ExpectedVersion::Absent,
-                },
-            })
-            .collect();
         self.repo
-            .persist_dirty(key, batch)
+            .persist_dirty(key, node_writes(baseline, result))
             .await
             .map_err(|error| store_error("persist dirty nodes", &error))
+    }
+
+    /// Apply `req` to the execution loaded as `tree`, at the logical time `now`. `None`
+    /// if the execution has moved on since the mutation was computed.
+    fn apply_update(
+        &self,
+        tree: &mut NodeTree,
+        req: UpdateRequest,
+        now: i64,
+    ) -> Result<Option<(TransitionResult, UpdateOutcome)>, ChasmError> {
+        let root = tree.node(ROOT_PATH).ok_or(ChasmError::ExecutionNotFound)?;
+        // Reject any mutating transition on a closed execution (Requirement 2.4).
+        if root
+            .metadata
+            .lifecycle_state
+            .is_some_and(LifecycleState::is_closed)
+        {
+            return Err(ChasmError::ExecutionClosed);
+        }
+        let archetype_id = root.metadata.component_type_id;
+        let initial_vt = root.metadata.initial_versioned_transition;
+
+        // Fence: if the live clock has moved past what the mutation was computed
+        // against, reject so the caller reloads and recomputes (Requirement 9.5).
+        if tree.execution_vt() != req.expected_execution_vt {
+            return Ok(None);
+        }
+
+        tree.set_data(ROOT_PATH, Some(req.new_root_data))?;
+        tree.set_lifecycle(ROOT_PATH, req.new_lifecycle)?;
+        let mut ctx = TransitionContext::new(req.key, tree.execution_vt(), now);
+        ctx.staged_tasks = req.tasks;
+        ctx.resolved = req.resolved;
+        self.apply_context(tree, &mut ctx)?;
+
+        let committed_vt = next_vt(tree.execution_vt());
+        let result = self.close_root(tree, committed_vt, &ctx)?;
+        let outcome = UpdateOutcome {
+            reference: self.root_ref(&ctx.key, archetype_id, committed_vt, initial_vt),
+            execution_vt: committed_vt,
+            closed: req.new_lifecycle.is_closed(),
+        };
+        Ok(Some((result, outcome)))
+    }
+
+    /// Commit `close` on one execution and create `next`, which follows it under the same
+    /// business ID, in one durable step.
+    ///
+    /// So a crash can't leave the one without the other, and nobody finds the business ID
+    /// without a run in between. Both have the same logical time, and `next` becomes the
+    /// current run. The closed one may still owe work to others
+    /// ([`persist_continuation`](ChasmNodeRepository::persist_continuation)).
+    ///
+    /// Returns what [`update_component`](Engine::update_component) returns for `close`.
+    /// After a conflict nothing is written, and the caller reloads and computes both
+    /// again. That can't help once another run has the business ID, which is
+    /// [`ChasmError::BusinessIdConflict`].
+    pub async fn update_and_start(
+        &self,
+        mut close: UpdateRequest,
+        next: NewExecution,
+    ) -> Result<CommitOutcome, ChasmError> {
+        let closing_key = close.key.clone();
+        let ExecutionKey {
+            namespace_id,
+            business_id,
+            run_id,
+        } = &closing_key;
+        if next.key.namespace_id != *namespace_id
+            || next.key.business_id != *business_id
+            || next.key.run_id == *run_id
+        {
+            return Err(ChasmError::Internal(format!(
+                "{:?} can't follow {closing_key:?}",
+                next.key
+            )));
+        }
+        let now = self.now();
+        let (mut tree, baseline) = self.load_tree(&closing_key).await?;
+        let close_visibility = close.visibility.take();
+        let Some((closed, outcome)) = self.apply_update(&mut tree, close, now)? else {
+            return Ok(CommitOutcome::Conflict);
+        };
+        let archetype_id = outcome.reference.archetype_id;
+        let closing = self
+            .current_run(namespace_id, archetype_id, business_id)
+            .await?
+            .filter(|current| current.run_id == *run_id)
+            .ok_or_else(|| {
+                ChasmError::BusinessIdConflict(format!(
+                    "run id `{run_id}` is not the current one of business id `{business_id}`, \
+                     so no run can follow it",
+                ))
+            })?;
+
+        let mut tree = NodeTree::new();
+        let mut ctx = TransitionContext::new(next.key.clone(), tree.execution_vt(), now);
+        ctx.staged_tasks = next.tasks;
+        let lifecycle = LifecycleState::Running;
+        tree.create_node(
+            ROOT_PATH.to_vec(),
+            archetype_id,
+            Some(lifecycle),
+            Some(next.data),
+        )?;
+        self.apply_context(&mut tree, &mut ctx)?;
+        let started_vt = next_vt(tree.execution_vt());
+        let started = self.close_root(&mut tree, started_vt, &ctx)?;
+        let current = CurrentRun {
+            run_id: next.key.run_id.clone(),
+            request_id: next.request_id.unwrap_or_default(),
+            status: lifecycle,
+            vt_epoch: started_vt,
+        };
+        let persisted = self
+            .repo
+            .persist_continuation(
+                &next.key,
+                archetype_id,
+                node_writes(&baseline, &closed),
+                node_writes(&HashMap::new(), &started),
+                current,
+                closing,
+            )
+            .await
+            .map_err(|error| store_error("persist continuation", &error))?;
+        if matches!(persisted, NodePersistOutcome::Conflict { .. }) {
+            return Ok(CommitOutcome::Conflict);
+        }
+        // Side by side, because an executor may take long over what the close staged, and
+        // the next run's timer and first tasks shouldn't wait for that.
+        tokio::try_join!(
+            self.post_commit(
+                &closing_key,
+                closed,
+                archetype_id,
+                outcome.execution_vt,
+                close_visibility,
+            ),
+            self.post_commit(
+                &next.key,
+                started,
+                archetype_id,
+                started_vt,
+                next.visibility,
+            ),
+        )?;
+        Ok(CommitOutcome::Applied(outcome))
     }
 
     /// Apply the derived effects of a committed transition (Requirement 7.6, 7.8,
@@ -1230,18 +1366,7 @@ impl ChasmEngine {
             self.apply_context(&mut tree, &mut ctx)?;
             let committed_vt = next_vt(tree.execution_vt());
             let result = self.close_root(&mut tree, committed_vt, &ctx)?;
-            let batch: Vec<NodeWrite> = result
-                .dirty_nodes
-                .iter()
-                .map(|(path, node)| NodeWrite {
-                    encoded_path: path.clone(),
-                    node: node.clone(),
-                    expected: match baseline.get(path) {
-                        Some(vt) => ExpectedVersion::Vt(*vt),
-                        None => ExpectedVersion::Absent,
-                    },
-                })
-                .collect();
+            let batch = node_writes(&baseline, &result);
             let current = CurrentRun {
                 run_id: req.key.run_id.clone(),
                 // The create request id pins id-reuse idempotency and the AlreadyStarted
@@ -1290,6 +1415,25 @@ fn already_started(current: &CurrentRun) -> ChasmError {
     }
 }
 
+/// What a transition writes, each node fenced on the version it was loaded at.
+fn node_writes(
+    baseline: &HashMap<Vec<u8>, VersionedTransition>,
+    result: &TransitionResult,
+) -> Vec<NodeWrite> {
+    result
+        .dirty_nodes
+        .iter()
+        .map(|(path, node)| NodeWrite {
+            encoded_path: path.clone(),
+            node: node.clone(),
+            expected: match baseline.get(path) {
+                Some(vt) => ExpectedVersion::Vt(*vt),
+                None => ExpectedVersion::Absent,
+            },
+        })
+        .collect()
+}
+
 /// Compute the next execution VT: same failover version, transition count + 1. The
 /// MVP keeps `namespace_failover_version` constant; namespace-failover bumps ride
 /// the same clock when wired (Requirement 5.4).
@@ -1316,57 +1460,21 @@ impl Engine for ChasmEngine {
             .await
     }
 
-    async fn update_component(&self, req: UpdateRequest) -> Result<CommitOutcome, ChasmError> {
+    async fn update_component(&self, mut req: UpdateRequest) -> Result<CommitOutcome, ChasmError> {
         let (mut tree, baseline) = self.load_tree(&req.key).await?;
-        let root = tree.node(ROOT_PATH).ok_or(ChasmError::ExecutionNotFound)?;
-        // Reject any mutating transition on a closed execution (Requirement 2.4).
-        if root
-            .metadata
-            .lifecycle_state
-            .is_some_and(LifecycleState::is_closed)
-        {
-            return Err(ChasmError::ExecutionClosed);
-        }
-        let archetype_id = root.metadata.component_type_id;
-        let initial_vt = root.metadata.initial_versioned_transition;
-
-        // Fence: if the live clock has moved past what the mutation was computed
-        // against, reject so the caller reloads and recomputes (Requirement 9.5).
-        if tree.execution_vt() != req.expected_execution_vt {
+        let visibility = req.visibility.take();
+        let Some((result, outcome)) = self.apply_update(&mut tree, req, self.now())? else {
             return Ok(CommitOutcome::Conflict);
-        }
-
-        tree.set_data(ROOT_PATH, Some(req.new_root_data))?;
-        tree.set_lifecycle(ROOT_PATH, req.new_lifecycle)?;
-        for task in req.tasks {
-            tree.add_task(
-                ROOT_PATH,
-                task.kind,
-                task.task_type_id,
-                task.payload,
-                task.fire_at_unix_nanos,
-            )?;
-        }
-
-        for id in req.resolved {
-            tree.resolve_task(ROOT_PATH, id)?;
-        }
-
-        let committed_vt = next_vt(tree.execution_vt());
-        let ctx = TransitionContext::new(req.key.clone(), tree.execution_vt(), self.now());
-        let result = self.close_root(&mut tree, committed_vt, &ctx)?;
-        match self.commit(&req.key, &baseline, &result).await? {
+        };
+        let key = &outcome.reference.execution_key;
+        match self.commit(key, &baseline, &result).await? {
             NodePersistOutcome::Applied => {}
             NodePersistOutcome::Conflict { .. } => return Ok(CommitOutcome::Conflict),
         }
-        let closed = req.new_lifecycle.is_closed();
-        self.post_commit(&req.key, result, archetype_id, committed_vt, req.visibility)
+        let archetype_id = outcome.reference.archetype_id;
+        self.post_commit(key, result, archetype_id, outcome.execution_vt, visibility)
             .await?;
-        Ok(CommitOutcome::Applied(UpdateOutcome {
-            reference: self.root_ref(&req.key, archetype_id, committed_vt, initial_vt),
-            execution_vt: committed_vt,
-            closed,
-        }))
+        Ok(CommitOutcome::Applied(outcome))
     }
 
     async fn read_component(&self, key: &ExecutionKey) -> Result<ReadOutcome, ChasmError> {

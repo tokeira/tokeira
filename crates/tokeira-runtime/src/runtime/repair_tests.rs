@@ -34,9 +34,15 @@ pub(crate) enum Point {
     Commit,
     Committed,
     Delete,
+    /// Before a prepared run is staged.
+    Prepare,
     Prepared,
+    /// Before a publication.
+    Publish,
     /// After a publication, also one that found a conflict.
     Published,
+    /// After a published run's preparation was removed.
+    Completed,
     ActivityObservation,
 }
 
@@ -64,13 +70,25 @@ pub(crate) enum OutboundRead {
 pub(crate) struct Repo {
     pub(crate) refuse_pair: AtomicBool,
     pub(crate) lose_publication_reply: AtomicBool,
+    /// The publication that failed at [`Point::Publish`]. A test can carry it out later,
+    /// as a store does that answers with an error before it commits.
+    pub(crate) stopped_publication: Mutex<
+        Option<(
+            tokeira_storage::PreparationToken,
+            tokeira_storage::WriteFence,
+        )>,
+    >,
     pub(crate) inner: InMemoryStore,
     pub(crate) sticky_gate: Mutex<Option<Arc<StickyPageGate>>>,
     pub(crate) observed_loads: Mutex<Option<Vec<RunKey>>>,
     pub(crate) fail_run_load: Mutex<Option<RunKey>>,
     pub(crate) fail_outbound_reads: AtomicBool,
+    /// While this is set, recovery can't list the published runs that wait for it.
+    pub(crate) hold_recovery: AtomicBool,
     pub(crate) outbound_reads: Mutex<Vec<OutboundRead>>,
     pub(crate) timer_reads: Mutex<Vec<ShardId>>,
+    /// Gets the number of timers that each listing of a shard found, once it is read.
+    pub(crate) timers_found: Mutex<Option<tokio::sync::mpsc::UnboundedSender<usize>>>,
     pub(crate) timer_fixture: Mutex<Option<BTreeMap<ShardId, Vec<DueTimer>>>>,
     pub(crate) timer_deletes: Mutex<Vec<DueTimer>>,
     pub(crate) outbound_read: tokio::sync::Notify,
@@ -702,6 +720,10 @@ impl RunRepository for Repo {
             .unwrap()
             .push(OutboundRead::Publication);
         self.outbound_read.notify_one();
+        anyhow::ensure!(
+            !self.hold_recovery.load(Ordering::SeqCst),
+            "injected failure to list the published runs"
+        );
         self.inner
             .read_published_preparations(home, bound, after, limit)
             .await
@@ -712,7 +734,9 @@ impl RunRepository for Repo {
         token: tokeira_storage::PreparationToken,
         fence: tokeira_storage::WriteFence,
     ) -> anyhow::Result<bool> {
-        self.inner.complete_run_preparation(token, fence).await
+        let completed = self.inner.complete_run_preparation(token, fence).await?;
+        self.hit(Point::Completed).await?;
+        Ok(completed)
     }
 
     async fn commit_successor_fallback(
@@ -739,6 +763,7 @@ impl RunRepository for Repo {
         preparation: Box<tokeira_storage::RunPreparation>,
         fence: tokeira_storage::WriteFence,
     ) -> anyhow::Result<tokeira_storage::PreparationToken> {
+        self.hit(Point::Prepare).await?;
         let token = self
             .inner
             .prepare_run_publication(preparation, fence)
@@ -752,6 +777,10 @@ impl RunRepository for Repo {
         token: tokeira_storage::PreparationToken,
         fence: tokeira_storage::WriteFence,
     ) -> anyhow::Result<tokeira_storage::PublicationResult> {
+        if let Err(error) = self.hit(Point::Publish).await {
+            *self.stopped_publication.lock().unwrap() = Some((token, fence));
+            return Err(error);
+        }
         let result = self.inner.publish_prepared_run(token, fence).await?;
         self.hit(Point::Published).await?;
         if self.lose_publication_reply.swap(false, Ordering::SeqCst) {
@@ -881,9 +910,12 @@ impl RunRepository for Repo {
                 reason: "injected lost race".into(),
             });
         }
-        self.inner
+        let result = self
+            .inner
             .commit_transition_pair(run_key, closing, successor_run_key, successor, fence)
-            .await
+            .await?;
+        self.hit(Point::Committed).await?;
+        Ok(result)
     }
 
     fn recovery_is_empty(&self) -> bool {
@@ -1415,9 +1447,15 @@ impl RunRepository for Repo {
             rows.truncate(limit);
             return Ok(rows);
         }
-        self.inner
+        let found = self
+            .inner
             .list_due_timers_for_shard(shard_id, now, after, limit)
-            .await
+            .await?;
+        if let Some(looks) = self.timers_found.lock().unwrap().as_ref() {
+            // The test that listens may be over.
+            let _ = looks.send(found.len());
+        }
+        Ok(found)
     }
 
     async fn delete_due_timer_if_matches(

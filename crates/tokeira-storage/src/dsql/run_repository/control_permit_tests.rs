@@ -10,7 +10,7 @@
 
 use std::{
     collections::HashMap,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, OnceLock},
     time::{Duration, Instant},
 };
 
@@ -170,14 +170,16 @@ pub(in crate::dsql) enum Fault {
     PurgeConflict(Box<[Vec<u8>; 12]>),
     /// The store holds the rows of these answers and no others. Every write
     /// succeeds, and changes none of them. Only a DELETE with an answer of its
-    /// own removes as many rows as that has.
+    /// own removes as many rows as that has. The test itself changes them with
+    /// [`Script::commit_elsewhere`].
     Answers(Vec<Answer>),
 }
 
 /// The columns of a row in PostgreSQL's binary format.
 pub(super) type StoredRow = Vec<Option<Vec<u8>>>;
 
-/// The answer to every statement that contains a text.
+/// The answer to every statement that contains a text. The script records such a
+/// statement under that text.
 pub(in crate::dsql) struct Answer {
     pub(super) statement: &'static str,
     /// The name and the type id of each column.
@@ -189,6 +191,7 @@ pub(in crate::dsql) struct Answer {
 #[derive(Default)]
 pub(in crate::dsql) struct Script {
     fault: Fault,
+    committed_elsewhere: OnceLock<Vec<Answer>>,
     events: Mutex<Vec<&'static str>>,
     deletes: Mutex<Vec<Bound>>,
     began: Notify,
@@ -251,12 +254,18 @@ impl Script {
         })
     }
 
-    /// The first of [`Fault::Answers`] that is for this statement.
-    fn answer_to(&self, sql: &str) -> Option<&Answer> {
-        let Fault::Answers(answers) = &self.fault else {
-            return None;
-        };
-        answers.iter().find(|answer| sql.contains(answer.statement))
+    /// Put `answers` in the place of [`Fault::Answers`], once, as a commit on
+    /// another connection does: a transaction that has begun doesn't see it.
+    pub(super) fn commit_elsewhere(&self, answers: Vec<Answer>) {
+        assert!(self.committed_elsewhere.set(answers).is_ok());
+    }
+
+    /// What a statement or a transaction reads that begins now.
+    fn stored(&self) -> &[Answer] {
+        match (&self.fault, self.committed_elsewhere.get()) {
+            (_, Some(answers)) | (Fault::Answers(answers), None) => answers,
+            _ => &[],
+        }
     }
 
     /// The statements refused by [`Fault::SchemaChanges`], on all sessions.
@@ -803,6 +812,8 @@ async fn serve(mut socket: TcpStream, script: Arc<Script>) {
     let mut injected = matches!(script.fault, Fault::Recorded | Fault::Taken(_));
     let mut refused = 0;
     let mut skip_to_sync = false;
+    // What the open transaction reads. DSQL has no weaker isolation than this.
+    let mut snapshot: Option<&[Answer]> = None;
     loop {
         let Ok(tag) = socket.read_u8().await else {
             return;
@@ -818,6 +829,7 @@ async fn serve(mut socket: TcpStream, script: Arc<Script>) {
         if skip_to_sync && tag != b'S' {
             continue;
         }
+        let stored = snapshot.unwrap_or_else(|| script.stored());
         match tag {
             b'Q' => {
                 let query = std::str::from_utf8(cstring(&body).0)
@@ -841,6 +853,7 @@ async fn serve(mut socket: TcpStream, script: Arc<Script>) {
                     | "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY" => {
                         script.event("BEGIN");
                         status = b'T';
+                        snapshot = Some(script.stored());
                         if matches!(script.fault, Fault::HoldBegin) {
                             script.began.notify_one();
                             script.resume.notified().await;
@@ -849,6 +862,7 @@ async fn serve(mut socket: TcpStream, script: Arc<Script>) {
                     "ROLLBACK" => {
                         script.event("ROLLBACK");
                         status = b'I';
+                        snapshot = None;
                     }
                     "COMMIT"
                         if !injected
@@ -872,6 +886,7 @@ async fn serve(mut socket: TcpStream, script: Arc<Script>) {
                         assert_eq!(status, b'T');
                         script.event("COMMIT");
                         status = b'I';
+                        snapshot = None;
                         if matches!(script.fault, Fault::SilentCommit) {
                             script.began.notify_one();
                             std::future::pending::<()>().await;
@@ -906,7 +921,7 @@ async fn serve(mut socket: TcpStream, script: Arc<Script>) {
                 let (name, _) = cstring(&body[1..]);
                 let statement = &statements[name];
                 message(&mut reply, b't', &statement.parameter_types);
-                match script.answer_to(&statement.query) {
+                match answer_to(stored, &statement.query) {
                     Some(answer) => describe_columns(&mut reply, answer.columns),
                     None => describe(&mut reply, &statement.query),
                 }
@@ -928,10 +943,7 @@ async fn serve(mut socket: TcpStream, script: Arc<Script>) {
                 }
                 message(&mut reply, b'E', SCHEMA_CONFLICT);
             }
-            b'E' if script
-                .answer_to(&portal)
-                .is_some_and(|answer| answer.rows.is_none()) =>
-            {
+            b'E' if answer_to(stored, &portal).is_some_and(|answer| answer.rows.is_none()) => {
                 skip_to_sync = true;
                 if status == b'T' {
                     status = b'E';
@@ -1010,7 +1022,7 @@ async fn serve(mut socket: TcpStream, script: Arc<Script>) {
                         operation,
                         "home_fence" | "run_lock" | "node_root" | "owner_look"
                     ) {
-                        answer(&mut reply, &portal, &parameters, &script, injected);
+                        answer(&mut reply, &portal, &parameters, &script, stored, injected);
                     } else if matches!(
                         operation,
                         "renew"
@@ -1047,7 +1059,10 @@ async fn serve(mut socket: TcpStream, script: Arc<Script>) {
                         message(&mut reply, b'C', b"INSERT 0 1\0");
                     }
                 } else {
-                    answer(&mut reply, &portal, &parameters, &script, injected);
+                    if let Some(answer) = answer_to(stored, &portal) {
+                        script.event(answer.statement);
+                    }
+                    answer(&mut reply, &portal, &parameters, &script, stored, injected);
                 }
             }
             b'C' => message(&mut reply, b'3', &[]),
@@ -1254,9 +1269,20 @@ fn page_of<'a>(answer: &'a Answer, sql: &str, parameters: &[Vec<u8>]) -> Vec<&'a
     first_of(found, order)
 }
 
-/// The rows that [`Fault::Answers`] has for a statement, or the count of a write.
-fn stored_rows(reply: &mut Vec<u8>, sql: &str, parameters: &[Vec<u8>], script: &Script) {
-    let answer = script.answer_to(sql);
+/// The first of the stored answers that is for this statement.
+fn answer_to<'a>(stored: &'a [Answer], sql: &str) -> Option<&'a Answer> {
+    stored.iter().find(|answer| sql.contains(answer.statement))
+}
+
+/// The rows that are stored for a statement, or the count of a write.
+fn stored_rows(
+    reply: &mut Vec<u8>,
+    sql: &str,
+    parameters: &[Vec<u8>],
+    script: &Script,
+    stored: &[Answer],
+) {
+    let answer = answer_to(stored, sql);
     let rows = answer
         .map(|answer| page_of(answer, sql, parameters))
         .unwrap_or_default();
@@ -1289,9 +1315,16 @@ fn stored_rows(reply: &mut Vec<u8>, sql: &str, parameters: &[Vec<u8>], script: &
     message(reply, b'C', tag.as_bytes());
 }
 
-fn answer(reply: &mut Vec<u8>, sql: &str, parameters: &[Vec<u8>], script: &Script, injected: bool) {
+fn answer(
+    reply: &mut Vec<u8>,
+    sql: &str,
+    parameters: &[Vec<u8>],
+    script: &Script,
+    stored: &[Answer],
+    injected: bool,
+) {
     if matches!(script.fault, Fault::Answers(_)) {
-        return stored_rows(reply, sql, parameters, script);
+        return stored_rows(reply, sql, parameters, script, stored);
     }
     if let Fault::PurgeConflict(record) = &script.fault {
         if sql == super::FENCE_READ {

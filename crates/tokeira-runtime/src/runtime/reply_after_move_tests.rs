@@ -1467,6 +1467,84 @@ async fn an_admitted_update_outlives_its_caller() {
     }
 }
 
+/// A commit can be applied and still answer with an error. Then nobody tells the callers
+/// what it did with their update, until the next command reads the run again. A task
+/// after that which doesn't mention the update must not end it as one that the worker
+/// ignored.
+#[tokio::test]
+async fn callers_learn_what_a_commit_did_although_its_answer_was_lost() {
+    for completed in [true, false] {
+        let case = format!("completed {completed}");
+        let repo = Arc::new(Repo::with_inner(InMemoryStore::default()));
+        let (node, queue, run) = idle_run_on(&repo).await;
+        let lost_and_ignored = Box::pin(async {
+            until_callers_wait(&node, &run, 2).await;
+            let task = workflow_task(&node, &queue).await;
+            let mut reply = completion(&task, false);
+            reply.commands = vec![update_accepted()];
+            if completed {
+                reply.commands.push(update_completed());
+            }
+            *repo.fail.lock().unwrap() = Some(Point::Committed);
+            node.complete_workflow_task(reply).await.unwrap_err();
+
+            node.submit(run.run_key, signal()).await.unwrap();
+            let task = workflow_task(&node, &queue).await;
+            node.complete_workflow_task(completion(&task, false))
+                .await
+                .unwrap();
+        });
+        let until_accepted = Box::pin(async {
+            let first = Box::pin(update_until(&node, &run, UpdateWaitPolicy::Accepted));
+            let (first, ()) = tokio::join!(first, lost_and_ignored);
+            if !completed {
+                let mut again = signal_request();
+                again.request.request_id = RequestId("again".into());
+                let again = Command::Signal(again);
+                node.submit(run.run_key, again).await.unwrap();
+                reply_with(&node, &queue, update_completed()).await;
+            }
+            first.unwrap()
+        });
+        let last = Box::pin(send_update(&node, &run));
+        let both = async { tokio::join!(last, until_accepted) };
+        let (last, first) = in_time(&case, both).await;
+        if completed {
+            assert_update_completed(&first.outcome.expect(&case), &case);
+        } else {
+            assert_eq!(first.stage, UpdateLifecycleStage::Accepted);
+        }
+        assert_update_completed(&last.unwrap().outcome.expect(&case), &case);
+        assert!(
+            !node.update_registry.contains(run.run_key, "update"),
+            "{case}"
+        );
+    }
+}
+
+/// A reset ends its base run without a lane, right after a commit whose answer was lost.
+/// The commit completed an update, so its caller gets the result and not the message that
+/// the workflow closed.
+#[tokio::test]
+async fn a_reset_answers_the_caller_of_an_update_that_the_run_had_completed() {
+    let repo = Arc::new(Repo::with_inner(InMemoryStore::default()));
+    let (node, queue, run) = idle_run_on(&repo).await;
+    let steps = Box::pin(async {
+        until_callers_wait(&node, &run, 1).await;
+        let task = workflow_task(&node, &queue).await;
+        let mut reply = completion(&task, false);
+        reply.commands = vec![update_accepted(), update_completed()];
+        *repo.fail.lock().unwrap() = Some(Point::Committed);
+        node.complete_workflow_task(reply).await.unwrap_err();
+        reset_past_the_first_task(&node, &run).await
+    });
+    let call = Box::pin(send_update(&node, &run));
+    let both = async { tokio::join!(call, steps) };
+    let (answer, _) = in_time("the reset", both).await;
+    assert_update_completed(&answer.unwrap().outcome.expect("an outcome"), "the reset");
+    assert!(!node.update_registry.contains(run.run_key, "update"));
+}
+
 /// The run can get an update between a caller's look at it and the caller's own
 /// command, which the lane then refuses as a duplicate. The entry stays: when
 /// the home has left and come back since, the request in it is the only one.

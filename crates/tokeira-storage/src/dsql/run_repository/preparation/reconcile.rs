@@ -66,19 +66,22 @@ impl DsqlRunRepository {
     ) -> Result<OutboundPage<Uuid, PreparationToken>> {
         crate::outbound::validate_page_limit(limit)?;
         let mut permit = self.director.acquire(DbClass::Read).await?;
-        let mut tx = permit.begin_read_only().await?;
+        // Outside the page's transaction, as for a page of operations.
         let through = match bound {
             ScanBound::Through(id) => Some(id),
             ScanBound::Capture => sqlx::query_scalar::<_, Uuid>("SELECT preparation_id FROM run_preparation WHERE source_home=$1 AND phase=4 ORDER BY preparation_id DESC LIMIT 1")
-                .bind(Self::shard_id_to_uuid(home)).fetch_optional(&mut *tx).await?,
+                .bind(Self::shard_id_to_uuid(home)).fetch_optional(permit.connection()?).await?,
         };
-        let rows = if let Some(through) = through {
-            let query = |after, limit| Self::published_page_query(home, after, through, limit);
-            let page = self.filled_page(&mut tx, &PUBLISHED_RUNS, after, limit, query);
-            page.await?
-        } else {
-            Vec::new()
+        let Some(end) = through else {
+            return Ok(OutboundPage {
+                through,
+                rows: Vec::new(),
+            });
         };
+        let mut tx = permit.begin_read_only().await?;
+        let query = |after, limit| Self::published_page_query(home, after, end, limit);
+        let page = self.filled_page(&mut tx, &PUBLISHED_RUNS, after, limit, query);
+        let rows = page.await?;
         tx.commit().await?;
         Ok(OutboundPage { through, rows })
     }

@@ -345,10 +345,11 @@ that this server holds is the end of its lease. A look at that time finds nothin
 - All three look every ten seconds where they may rest, and at today's pace after a failed look and everywhere else.
 - **Task-queue settings and namespaces.** Where nobody else writes, the copy in memory is right already, because this
   process's own writes change it. The look is there for a write whose answer was lost.
-- **An old copy must not win.** A refresh of the settings that read before a local write and ends after it puts the old
-  settings back today, until the next refresh a second later. With ten seconds that would be worse, so the copy gets
-  what the one of the namespaces has already: a number that each local write raises. A refresh that finds it raised is
-  thrown away, and the next one follows at today's pace.
+- **An old copy must not win.** A refresh of the settings can read before a local write and end after it, and the
+  answers to two local writes can come in another order than their commits. So the copy goes by the revision that is
+  stored with each queue's settings. A local write and a refresh both put an entry in only if its revision is newer than
+  the one that is there. An entry that the refresh doesn't find is removed only if no local write put it there since the
+  refresh began. Each queue is judged by itself, so a write to one of them never costs another its refresh.
 - **Abandoned batches.** The first look is at the start of the process, as today.
 
 ### Who may rest (`crates/tokeira-engine/src/lib.rs`)

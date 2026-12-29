@@ -265,11 +265,10 @@ impl DsqlRunRepository {
         // DescribeTaskQueue reads this page as well as discovery, and a refused
         // page would leave its tasks out of the answer's backlog.
         let rows: Vec<PgRow> = repeat_read!(self.director, |permit| {
+            // The page of keys and the rows they name are one statement, so they share
+            // a snapshot without a transaction.
             let mut query = queue_page_query(range, after, limit);
-            let mut tx = permit.begin().await?;
-            let rows = query.build().fetch_all(&mut *tx).await?;
-            tx.commit().await?;
-            Ok(rows)
+            Ok(query.build().fetch_all(permit.connection()?).await?)
         })?;
         Ok(WorkflowDispatchPage {
             last_examined: rows.last().map(TASKS.place).transpose()?,

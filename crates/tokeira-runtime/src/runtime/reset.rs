@@ -331,6 +331,7 @@ impl<R: RunRepository + 'static> TokeiraRuntime<R> {
                 &self.shard_owner,
             ));
         }
+        let timer_due = crate::scanner::earliest_timer_write(&successor.timer_ops);
         let preparation = RunPreparation {
             request_key,
             expected_current: current_key,
@@ -344,7 +345,7 @@ impl<R: RunRepository + 'static> TokeiraRuntime<R> {
             .prepare_run_publication(Box::new(preparation), attempt.fence.clone())
             .await
             .map_err(|error| crate::errors::lease_loss(error, &self.shard_owner))?;
-        self.publish_reset(token, attempt, added).await
+        self.publish_reset(token, attempt, added, timer_due).await
     }
 
     async fn reset_state(&self, key: RunKey) -> Result<WorkflowState> {
@@ -391,6 +392,7 @@ impl<R: RunRepository + 'static> TokeiraRuntime<R> {
         token: PreparationToken,
         attempt: Attempt,
         added: Vec<Work>,
+        timer_due: Option<OffsetDateTime>,
     ) -> Result<ResetWorkflowResult> {
         let exclusive =
             crate::serving_gate::quiesce(&self.shard_owner, &attempt.acquisition).await?;
@@ -414,12 +416,18 @@ impl<R: RunRepository + 'static> TokeiraRuntime<R> {
                     .invalidate_published_states();
                 let result = repo
                     .publish_prepared_run(token.clone(), attempt.fence.clone())
-                    .await
-                    .map_err(|error| crate::errors::lease_loss(error, &owner));
-                owner
-                    .write()
-                    .expect("shard owner lock poisoned")
-                    .invalidate_published_states();
+                    .await;
+                let timer_due = crate::scanner::published_timer(timer_due, &result);
+                {
+                    let mut owner = owner.write().expect("shard owner lock poisoned");
+                    owner.invalidate_published_states();
+                    // The scanner can list the run's timers from now on, so it hears of
+                    // them before anything below can fail or take long.
+                    if let Some(due) = timer_due {
+                        owner.timer_wake.changed(token.home, due);
+                    }
+                }
+                let result = result.map_err(|error| crate::errors::lease_loss(error, &owner));
                 let (participants, state) = match result? {
                     PublicationResult::Applied {
                         participants,
@@ -439,6 +447,9 @@ impl<R: RunRepository + 'static> TokeiraRuntime<R> {
                     if !participant.is_open() {
                         workflow.remove(participant.run_key);
                         wft.remove(participant.run_key);
+                        // An update that the run completed can still be waited for here,
+                        // if the answer to that commit was lost. It isn't cut off.
+                        updates.learn(&participant);
                         updates.drain_for_run(participant.run_key, false);
                         // No lane commits this close, so none settles the queries that
                         // waited for the run's next workflow task.
@@ -467,11 +478,6 @@ impl<R: RunRepository + 'static> TokeiraRuntime<R> {
                 repo.complete_run_preparation(token.clone(), attempt.fence)
                     .await
                     .map_err(|error| crate::errors::lease_loss(error, &owner))?;
-                owner
-                    .read()
-                    .expect("shard owner lock poisoned")
-                    .timer_wake
-                    .published(token.home, &state);
                 publisher.publish(state.run_key, token.home, &[]).await?;
                 Ok(reset_result(&state))
             })

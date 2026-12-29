@@ -31,9 +31,9 @@ use time::OffsetDateTime;
 use tokeira_clock::Clock;
 use tokeira_kernel::{
     Command, Reject, TimerDueRequest, WORKFLOW_START_DELAY_TIMER_ID,
-    WorkflowStartDelayElapsedRequest,
+    WorkflowStartDelayElapsedRequest, WorkflowState,
 };
-use tokeira_storage::{DueTimer, RunRepository, StaleTimer};
+use tokeira_storage::{DueTimer, PublicationResult, RunRepository, StaleTimer};
 use tokeira_types::{RunKey, ShardId, dsql_spread_uuid};
 use tokio_util::sync::CancellationToken;
 
@@ -382,8 +382,9 @@ impl TimerWake {
             .set_hint_gate(gate, "timer_deadline", "TimerPass::run_once");
     }
 
-    /// Announce only visible, committed timers. Preparation completion must precede
-    /// this call because listings hide timers belonging to an unfinished publication.
+    /// Announce timers that are in the store, or may be because the commit's answer was
+    /// lost. The listings hide the timers of a prepared run until it is published, so an
+    /// announcement before that finds nothing. The cleanup after it changes nothing here.
     pub(crate) fn changed(&self, shard: ShardId, due: OffsetDateTime) {
         let mut changed = self.changed.lock().expect("timer wake lock poisoned");
         changed
@@ -397,16 +398,40 @@ impl TimerWake {
         );
     }
 
-    /// Reconstruct the wake after a prepared run becomes visible to listings.
-    /// This also repairs a lost publication reply without trusting its dispatch ops.
-    pub(crate) fn published(&self, shard: ShardId, state: &tokeira_kernel::WorkflowState) {
-        if let Some(due) = state.timers.values().map(|timer| timer.fire_at).min() {
-            self.changed(shard, due);
-        }
+    /// Take what was announced since the scanner last did.
+    pub(crate) fn take_changed(&self) -> BTreeMap<ShardId, OffsetDateTime> {
+        std::mem::take(&mut *self.changed.lock().expect("timer wake lock poisoned"))
     }
 }
 
-/// Capture timer hints before consuming a transition; announce them only on Applied.
+/// When the first timer of a stored run is due. This looks at all of the run's timers,
+/// so ask before you take a lock that other runs wait for.
+pub(crate) fn earliest_timer(state: &WorkflowState) -> Option<OffsetDateTime> {
+    state.timers.values().map(|timer| timer.fire_at).min()
+}
+
+/// What to announce once the publication of a prepared run is answered, if anything.
+///
+/// The store keeps one run for each request, the first that was prepared. The answer has
+/// that run, and `proposed`, the first timer of the run that this call prepared, can
+/// belong to another. After an error `proposed` is all that the call knows. If another
+/// run was published then, recovery finds it and announces its timers.
+pub(crate) fn published_timer(
+    proposed: Option<OffsetDateTime>,
+    answer: &Result<PublicationResult>,
+) -> Option<OffsetDateTime> {
+    match answer {
+        Ok(
+            PublicationResult::Applied { new_run, .. }
+            | PublicationResult::AlreadyPublished { new_run },
+        ) => earliest_timer(new_run),
+        Ok(PublicationResult::Conflict { .. }) => None,
+        Err(_) => proposed.filter(|_| crate::errors::may_be_written(answer)),
+    }
+}
+
+/// Capture timer hints before consuming a transition; announce them on every answer but
+/// one that says that nothing was written.
 pub(crate) fn earliest_timer_write(ops: &[tokeira_kernel::TimerOp]) -> Option<OffsetDateTime> {
     ops.iter()
         .filter_map(|op| match op {
@@ -547,9 +572,7 @@ impl TimerPass {
                     failed: BTreeSet::new(),
                 });
             }
-            for (shard, due) in
-                std::mem::take(&mut *wake.changed.lock().expect("timer wake lock poisoned"))
-            {
+            for (shard, due) in wake.take_changed() {
                 if let Some(scan) = self.scans.get_mut(&shard) {
                     scan.restart = Some(scan.restart.map_or(due, |old| old.min(due)));
                 }

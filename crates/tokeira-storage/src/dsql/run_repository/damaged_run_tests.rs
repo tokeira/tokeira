@@ -444,7 +444,7 @@ const OPERATION_COLUMNS: &[(&str, i32)] = &[
 ];
 
 /// The kind of [`operation_row`].
-const SIGNAL: OperationKind = OperationKind::ExternalSignal;
+pub(super) const SIGNAL: OperationKind = OperationKind::ExternalSignal;
 
 /// The columns of an operation's row that the tests damage.
 const KIND: usize = 1;
@@ -790,7 +790,7 @@ fn arrangements() -> Vec<Vec<bool>> {
 
 /// Go through a scan as the driver does, in pages of `limit`, and return the key of every
 /// row found. The driver takes an empty page for the end, and starts over.
-async fn scan<K: Copy + Debug + Ord, V>(
+pub(super) async fn scan<K: Copy + Debug + Ord, V>(
     limit: usize,
     read: impl AsyncFn(ScanBound<K>, Option<K>, usize) -> anyhow::Result<OutboundPage<K, V>>,
     key: fn(&V) -> K,
@@ -811,7 +811,7 @@ async fn scan<K: Copy + Debug + Ord, V>(
 
 /// The answers to a scan of one arrangement, the last of them the page's, and the keys of
 /// its sound rows.
-type Scanned<K> = (Vec<Answer>, Vec<K>);
+pub(super) type Scanned<K> = (Vec<Answer>, Vec<K>);
 
 async fn finds_the_sound_rows<K: Copy + Debug + Ord, V>(
     stored: fn(&[bool]) -> Scanned<K>,
@@ -845,14 +845,14 @@ async fn finds_the_sound_rows<K: Copy + Debug + Ord, V>(
 }
 
 /// The home whose rows a scan reads.
-const HOME: ShardId = ShardId(3);
+pub(super) const HOME: ShardId = ShardId(3);
 
 /// The run of a scan's row: two rows of each. Their numbers start again in every run.
 fn run_at(at: usize) -> RunKey {
     RunKey(Uuid::from_u128(1 + at as u128 / 2))
 }
 
-fn stored_operations(damaged: &[bool]) -> Scanned<OperationKey> {
+pub(super) fn stored_operations(damaged: &[bool]) -> Scanned<OperationKey> {
     let mut sound = Vec::new();
     let mut rows = Vec::new();
     for (at, damaged) in damaged.iter().enumerate() {
@@ -884,7 +884,7 @@ fn stored_operations(damaged: &[bool]) -> Scanned<OperationKey> {
     (vec![bound, page], sound)
 }
 
-async fn read_operations(
+pub(super) async fn read_operations(
     repo: &DsqlRunRepository,
     bound: ScanBound<OperationKey>,
     after: Option<OperationKey>,
@@ -900,7 +900,7 @@ async fn an_outbound_scan_finds_the_operations_between_damaged_rows() {
     finds_the_sound_rows(stored_operations, read_operations, key).await;
 }
 
-fn stored_intents(damaged: &[bool]) -> Scanned<IntentKey> {
+pub(super) fn stored_intents(damaged: &[bool]) -> Scanned<IntentKey> {
     const COLUMNS: &[(&str, i32)] = &[
         ("source_run_key", UUID),
         ("intent_id", TEXT),
@@ -950,7 +950,7 @@ fn stored_intents(damaged: &[bool]) -> Scanned<IntentKey> {
     (vec![bound, page], sound)
 }
 
-async fn read_intents(
+pub(super) async fn read_intents(
     repo: &DsqlRunRepository,
     bound: ScanBound<IntentKey>,
     after: Option<IntentKey>,
@@ -1041,7 +1041,7 @@ async fn a_page_of_close_intents_has_those_between_its_place_and_the_end() {
     finds_what_is_between_two_places(stored, 2, places, read_intents, key).await;
 }
 
-fn stored_publications(damaged: &[bool]) -> Scanned<Uuid> {
+pub(super) fn stored_publications(damaged: &[bool]) -> Scanned<Uuid> {
     let mut sound = Vec::new();
     let mut rows = Vec::new();
     for (at, damaged) in damaged.iter().enumerate() {

@@ -4,12 +4,13 @@
 
 use super::{bulk_write_tests::Fixture, *};
 use crate::{
-    DefinitiveOutcome, DeliveryGuard, ExecutionHomeFence, IntentKind, IntentRetirement,
+    DefinitiveOutcome, DeliveryGuard, ExecutionHomeFence, IntentKey, IntentKind, IntentRetirement,
     PublicationResult, RecoveryError, RunPreparation, ScanBound,
     bulk_write_tests::{Backend, OwnedRows},
     dsql::{schema_state_for_tests::fixture_statement, value_parts},
     memory::projection_accumulator_tests::{applied, fresh_transition},
 };
+use sqlx::PgPool;
 use tokeira_kernel::{
     BasicKernel, Command, CurrentRunSeen, HistoryEventKind, Kernel, OperationKind,
     PendingExternalSignal, TerminateRequest,
@@ -46,6 +47,86 @@ async fn delete_and_purge(repo: &dyn RunRepository, state: &WorkflowState) -> Re
     .await?;
     repo.purge_run(state.run_key).await?;
     assert_eq!(repo.load_run(state.run_key).await?, LoadedRun::Absent);
+    Ok(())
+}
+
+async fn insert_intent(pool: &PgPool, home: Uuid, key: IntentKey) -> Result<()> {
+    fixture_statement(pool, async |db| {
+        sqlx::query(
+            "INSERT INTO run_intent (source_run_key, intent_id, source_home, close_seq, \
+             kind, created_at, payload, payload_parts) \
+             VALUES ($1, $2, $3, 1, $4, now(), $5, 1)",
+        )
+        .bind(key.source_run.0)
+        .bind(key.storage_id())
+        .bind(home)
+        .bind(key.kind as i16)
+        .bind(&[] as &[u8])
+        .execute(db)
+        .await
+    })
+    .await?;
+    Ok(())
+}
+
+async fn delete_intents(pool: &PgPool, home: Uuid, first_run: RunKey) -> Result<()> {
+    fixture_statement(pool, async |db| {
+        sqlx::query("DELETE FROM run_intent WHERE source_home = $1 AND source_run_key >= $2")
+            .bind(home)
+            .bind(first_run.0)
+            .execute(db)
+            .await
+    })
+    .await?;
+    Ok(())
+}
+
+/// The scripted server of `look_statement_tests` knows no indexes, and its snapshots are a
+/// model. On DSQL, the same looks cost the same, and rows that are written between the two
+/// statements of one are found.
+///
+/// The look's thread stands still while another one writes, so the runtime needs a thread
+/// of its own for the connections.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires an ephemeral DSQL cluster selected by TOKEIRA_DSQL_TEST_DATABASE_URL"]
+async fn outbound_live_looks_are_one_statement_and_miss_nothing() -> Result<()> {
+    /// A shard that no other live test uses.
+    const HOME: ShardId = ShardId(700_003);
+    let fixture = Fixture::connect().await?;
+    let fixture = fixture.context("TOKEIRA_DSQL_TEST_DATABASE_URL selects no cluster")?;
+    let repo = fixture.store.run_repository();
+    let home = DsqlRunRepository::shard_id_to_uuid(HOME);
+    let clear = async || delete_intents(&fixture.pool, home, RunKey(Uuid::nil())).await;
+    clear().await?;
+    for (look, round_trips) in look_statement_tests::empty_looks(repo, HOME).await {
+        assert_eq!(round_trips, look_statement_tests::one_statement(), "{look}");
+    }
+
+    let mut runs = [(); 4].map(|()| RunKey::new());
+    runs.sort();
+    let keys = runs.map(|source_run| IntentKey {
+        source_run,
+        close_seq: TransitionSeq(1),
+        kind: IntentKind::ParentClose,
+        ordinal: 0,
+    });
+    insert_intent(&fixture.pool, home, keys[0]).await?;
+    insert_intent(&fixture.pool, home, keys[2]).await?;
+    let (pool, runtime) = (fixture.pool.clone(), tokio::runtime::Handle::current());
+    let change = move || {
+        let writer = std::thread::spawn(move || {
+            runtime.block_on(async {
+                delete_intents(&pool, home, keys[2].source_run).await?;
+                insert_intent(&pool, home, keys[1]).await?;
+                insert_intent(&pool, home, keys[3]).await
+            })
+        });
+        writer.join().unwrap().unwrap();
+    };
+    look_statement_tests::a_held_look_reads_what_is_there_by_its_page(repo, HOME, keys, change)
+        .await;
+    clear().await?;
+    fixture.store.shutdown().await?;
     Ok(())
 }
 

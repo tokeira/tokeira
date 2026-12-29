@@ -15,19 +15,20 @@ The order follows the risk:
 
 ## Tasks
 
-- [ ] 1. Cheaper looks and two repairs
-  - [ ] 1.1 Read the last row of a stream of outgoing work with one plain statement, and open a transaction only if
+- [x] 1. Cheaper looks and two repairs
+  - [x] 1.1 Read the last row of a stream of outgoing work with one plain statement, and open a transaction only if
     there is a row: `do_read_operation_page` and `do_read_intent_page` in `run_repository/outbound.rs`,
     `do_published_preparations` in `run_repository/preparation/reconcile.rs`.
     - _Requirements: 1.6_
-  - [ ] 1.2 Read a page of workflow tasks with one plain statement: `do_list_workflow_dispatch_page` in
+  - [x] 1.2 Read a page of workflow tasks with one plain statement: `do_list_workflow_dispatch_page` in
     `run_repository/workflow_dispatch.rs`.
     - _Requirements: 1.6_
-  - [ ] 1.3 Give the copy of the task-queue settings a number that each local write raises
-    (`crates/tokeira-runtime/src/task_queue_config.rs`). A refresh that finds it raised is thrown away. Test a refresh
-    that overlaps a local write, a removal included.
+  - [x] 1.3 Let the copy of the task-queue settings take an entry, from a local write or a refresh, only if its stored
+    revision is newer than the one it holds (`crates/tokeira-runtime/src/task_queue_config.rs`). An entry that a refresh
+    doesn't find goes only if no local write put it there since the refresh began. Test a refresh that overlaps a local
+    write, a removal included, and two local writes whose answers come in the other order.
     - _Requirements: 2.1_
-  - [ ] 1.4 Announce a commit's timers on every answer but a certain conflict (`crates/tokeira-runtime/src/lane.rs`),
+  - [x] 1.4 Announce a commit's timers on every answer but a certain conflict (`crates/tokeira-runtime/src/lane.rs`),
     those of the next run included. Test a commit that is applied and answers with an error.
     - _Requirements: 2.1, 2.2_
 

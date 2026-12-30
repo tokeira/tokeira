@@ -1,4 +1,7 @@
-//! What the two metrics of the background loops say, for the tests of each loop.
+//! How often a background loop looks, for the tests of each loop: what its two metrics say, and
+//! when it looks at a part without work.
+
+use std::time::Duration;
 
 use metrics_util::debugging::{DebugValue, DebuggingRecorder};
 use tokeira_observability::{
@@ -10,6 +13,20 @@ use tokeira_observability::{
 pub(crate) struct LoopCounts {
     pub(crate) looks: usize,
     pub(crate) resting: usize,
+}
+
+/// When the looks at a part are that nobody asks for, from the first one up to `until`.
+pub(crate) fn at_rest(until: Duration) -> Vec<Duration> {
+    let mut rest = Duration::from_secs(1);
+    let mut looks = vec![Duration::ZERO];
+    loop {
+        let next = looks[looks.len() - 1] + rest;
+        if next > until {
+            return looks;
+        }
+        looks.push(next);
+        rest = (rest * 2).min(Duration::from_secs(60));
+    }
 }
 
 /// Read both from `recorder`, which has to be the current thread's.

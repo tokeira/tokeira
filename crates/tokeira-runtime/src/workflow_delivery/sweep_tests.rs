@@ -49,7 +49,7 @@ fn counter(recorder: &DebuggingRecorder, name: &str, reason: Option<&str>) -> u6
         .sum()
 }
 
-async fn stop<R: RunRepository + 'static>(node: &WorkflowDelivery<R>) {
+pub(super) async fn stop<R: RunRepository + 'static>(node: &WorkflowDelivery<R>) {
     node.shutdown.begin_shutdown();
     node.shutdown
         .wait(std::time::Instant::now() + Duration::from_secs(2))
@@ -57,7 +57,12 @@ async fn stop<R: RunRepository + 'static>(node: &WorkflowDelivery<R>) {
         .unwrap();
 }
 
-async fn seed(repo: &InMemoryStore, key: u128, clock: &dyn Clock, age: Duration) -> WorkflowOffer {
+pub(super) async fn seed(
+    repo: &InMemoryStore,
+    key: u128,
+    clock: &dyn Clock,
+    age: Duration,
+) -> WorkflowOffer {
     let normal = queue(0);
     let mut item = crate::discovery::tests::transition(&normal, key as usize);
     let state = &mut item.next_state;
@@ -732,11 +737,12 @@ async fn manual_sticky_iteration_keeps_the_next_page_cursor() {
         },
     );
     let before = repo.snapshot().await.unwrap();
-    let mut pass = HomeSweep::default();
-    assert_eq!(pass.run_once(&delivery, &acquisition).await, Some(PERIOD));
-    assert_eq!(pass.cursor, Some(RunKey(uuid::Uuid::from_u128(163))));
-    assert_eq!(pass.run_once(&delivery, &acquisition).await, Some(PERIOD));
-    assert_eq!(pass.cursor, None);
+    let mut pass = HomeSweep::new(Instant::now());
+    for cursor in [Some(RunKey(uuid::Uuid::from_u128(163))), None] {
+        assert!(pass.run_once(&delivery, &acquisition).await);
+        assert_eq!(pass.cursor, cursor);
+        assert_eq!(pass.next(), Instant::now() + PERIOD);
+    }
     assert_eq!(repo.snapshot().await.unwrap(), before);
     stop(&delivery).await;
 }

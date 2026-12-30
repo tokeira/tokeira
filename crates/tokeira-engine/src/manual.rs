@@ -231,8 +231,9 @@ pub struct ManualPasses {
     /// Outbound: 100 ms fallback plus hints, completions, row and retry deadlines.
     /// Attempts have a 60 s deadline; retry gates back off through 64 s.
     pub outbound: ManualPass,
-    /// Sticky recovery: 1 s completion pacing, with failure backoff through 32 s.
-    /// Each storage read has a 1 s deadline; a full page is not timed out.
+    /// Sticky recovery: 1 s completion pacing at a shard with a sticky task, else 1 s to 60 s,
+    /// cut short 1 s after such a task is written. Failure backoff goes through 32 s. Each
+    /// storage read has a 1 s deadline; a full page is not timed out. A pass reads every shard.
     pub sticky: ManualPass,
     /// Projection: immediate while productive, 1 s idle, 100 ms–1 s failure backoff.
     /// Production's supervisor checks ownership every second.

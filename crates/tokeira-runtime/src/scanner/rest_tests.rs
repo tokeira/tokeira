@@ -9,7 +9,7 @@ use tokio::time::Instant;
 
 use super::*;
 use crate::{
-    loop_counts::loop_counts,
+    loop_counts::{at_rest, loop_counts},
     runtime::repair_tests::{Point, Repo},
     test_clock::TestClock,
 };
@@ -19,9 +19,6 @@ const SECOND: Duration = Duration::from_secs(1);
 const BUSY: ShardId = ShardId(0);
 /// Few enough that a test can have more due timers than this.
 const PAGE: usize = 2;
-
-/// When the looks at a shard are that nobody asks for, from the first one on.
-const AT_REST: [u64; 9] = [0, 1, 3, 7, 15, 31, 63, 123, 183];
 
 /// A wall clock that goes with tokio's until a test sets it.
 #[derive(Debug, Default)]
@@ -104,7 +101,7 @@ impl Scanner {
     /// One round of the loop, at the shards that are due.
     async fn look(&mut self) {
         let (repo, fired, refuse) = (&self.repo, &self.fired, self.refuse);
-        let unlisted = !repo.unlisted_timers.lock().unwrap().is_empty();
+        let unlisted = !repo.unlisted.lock().unwrap().is_empty();
         let now = self.clock.now();
         let due = rows(repo, |rows| rows.iter().any(|row| row.fire_at <= now));
         let at = self.start.elapsed();
@@ -185,11 +182,6 @@ fn rows<T>(repo: &Repo, change: impl FnOnce(&mut Vec<DueTimer>) -> T) -> T {
     change(fixture.as_mut().unwrap().get_mut(&BUSY).unwrap())
 }
 
-fn at_rest(until: Duration) -> Vec<Duration> {
-    let looks = AT_REST.map(Duration::from_secs).into_iter();
-    looks.take_while(|at| *at <= until).collect()
-}
-
 /// What keeps a shard from resting.
 #[derive(Clone, Copy, Debug)]
 enum Trouble {
@@ -236,7 +228,7 @@ proptest! {
                 scanner.go_on(quiet).await;
                 match trouble {
                     Trouble::Unlisted => {
-                        scanner.repo.unlisted_timers.lock().unwrap().insert(BUSY);
+                        scanner.repo.unlisted.lock().unwrap().insert(BUSY);
                     }
                     Trouble::Refused { timers, announced } => {
                         scanner.refuse = true;
@@ -261,7 +253,7 @@ proptest! {
                     scanner.go_on(SECOND).await;
                 }
                 scanner.go_on(lasts).await;
-                scanner.repo.unlisted_timers.lock().unwrap().clear();
+                scanner.repo.unlisted.lock().unwrap().clear();
                 scanner.refuse = false;
                 scanner.go_on(PACE).await;
                 prop_assert_eq!(scanner.fired().len(), written, "they fire when they can");
@@ -270,11 +262,7 @@ proptest! {
 
             let end = scanner.start.elapsed();
             for quiet in [ShardId(1), ShardId(2)] {
-                let rests = scanner.looks_at(quiet);
-                let expected = at_rest(end);
-                let compared = expected.len().min(rests.len());
-                prop_assert_eq!(&rests[..compared], &expected[..compared]);
-                prop_assert!(compared == AT_REST.len() || rests.len() == compared);
+                prop_assert_eq!(scanner.looks_at(quiet), at_rest(end));
             }
             let looks: Vec<_> = scanner.looks.iter().filter(|look| look.shard == BUSY).collect();
             for (index, look) in looks.iter().enumerate() {

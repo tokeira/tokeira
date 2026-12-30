@@ -92,8 +92,8 @@ pub(crate) struct Repo {
     /// Gets the number of timers that each listing of a shard found, once it is read.
     pub(crate) timers_found: Mutex<Option<tokio::sync::mpsc::UnboundedSender<usize>>>,
     pub(crate) timer_fixture: Mutex<Option<BTreeMap<ShardId, Vec<DueTimer>>>>,
-    /// The shards whose timers can't be listed.
-    pub(crate) unlisted_timers: Mutex<BTreeSet<ShardId>>,
+    /// The shards whose timers and sticky tasks can't be listed.
+    pub(crate) unlisted: Mutex<BTreeSet<ShardId>>,
     pub(crate) timer_deletes: Mutex<Vec<DueTimer>>,
     pub(crate) outbound_read: tokio::sync::Notify,
     pub(crate) history_reads: AtomicUsize,
@@ -1302,6 +1302,10 @@ impl RunRepository for Repo {
             None => None,
         };
         self.hit(Point::StickyPage).await?;
+        anyhow::ensure!(
+            !self.unlisted.lock().unwrap().contains(&home),
+            "injected failure to list the sticky tasks of a shard"
+        );
         let page = self
             .inner
             .list_sticky_workflow_dispatch(home, after, limit)
@@ -1443,7 +1447,7 @@ impl RunRepository for Repo {
         self.timer_reads.lock().unwrap().push(shard_id);
         self.hit(Point::TimerPage).await?;
         anyhow::ensure!(
-            !self.unlisted_timers.lock().unwrap().contains(&shard_id),
+            !self.unlisted.lock().unwrap().contains(&shard_id),
             "injected failure to list the timers of a shard"
         );
         let fixture = self.timer_fixture.lock().unwrap().clone();

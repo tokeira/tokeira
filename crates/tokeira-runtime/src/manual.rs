@@ -284,8 +284,11 @@ impl<R: RunRepository + 'static> TokeiraRuntime<R> {
             ),
             sticky: wrap(
                 State::Sticky(StickyPass::new(self.workflow_delivery.clone())),
-                second,
-                &[],
+                longest_rest,
+                &[
+                    "a sticky task that was written a second ago",
+                    "a shard with a sticky task",
+                ],
                 Some(std::time::Duration::from_secs(32)),
             ),
         }

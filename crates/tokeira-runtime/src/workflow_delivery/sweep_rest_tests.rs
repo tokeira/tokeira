@@ -1,0 +1,371 @@
+//! When a home's sticky tasks are read again: at rest, in trouble, and after a commit.
+
+use metrics_util::debugging::DebuggingRecorder;
+use proptest::prelude::*;
+use time::OffsetDateTime;
+use tokeira_kernel::{BasicKernel, Command, Kernel, ResetStickyRequest};
+use tokeira_storage::{InMemoryStore, WriteFence};
+use tokeira_types::ShardEpoch;
+use tokio::sync::{mpsc, oneshot};
+
+use super::{
+    tests::{seed, stop},
+    *,
+};
+use crate::{
+    loop_counts::{at_rest, loop_counts},
+    runtime::repair_tests::{Point, Repo, StickyPageGate},
+    workflow_delivery::tests::{clock, home, node, queue, runtime},
+};
+
+/// The home that [`seed`] writes its tasks for, and that has the trouble.
+const BUSY: ShardId = ShardId(0);
+
+/// A clock that is ahead of another, as on a server that then writes tasks from the future.
+#[derive(Debug)]
+struct Ahead(Arc<dyn Clock>, Duration);
+
+impl Clock for Ahead {
+    fn now(&self) -> OffsetDateTime {
+        self.0.now() + self.1
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Met {
+    Nothing,
+    Task,
+    Failure,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Look {
+    /// Since the start.
+    at: Duration,
+    home: ShardId,
+    met: Met,
+}
+
+/// A node whose sweeps run, with a test that holds each read until it has noted it.
+struct Sweeping {
+    repo: Arc<Repo>,
+    delivery: Arc<WorkflowDelivery<Repo>>,
+    clock: Arc<dyn Clock>,
+    reads: mpsc::UnboundedReceiver<(ShardId, Option<RunKey>, u32, Instant, oneshot::Sender<()>)>,
+    start: Instant,
+    looks: Vec<Look>,
+    tasks: u128,
+}
+
+impl Sweeping {
+    /// `homes` and no other belong to the node.
+    fn new(homes: impl IntoIterator<Item = ShardId>) -> Self {
+        let (entered, reads) = mpsc::unbounded_channel();
+        let repo = Arc::new(Repo::with_inner(InMemoryStore::default()));
+        *repo.sticky_gate.lock().unwrap() = Some(Arc::new(StickyPageGate {
+            entered,
+            active: Default::default(),
+        }));
+        let clock = clock();
+        let homes: Vec<_> = homes.into_iter().collect();
+        let delivery = node(repo.clone(), &homes, clock.clone());
+        let sweeping = Self {
+            repo,
+            delivery,
+            clock,
+            reads,
+            start: Instant::now(),
+            looks: Vec::new(),
+            tasks: 0,
+        };
+        for home in homes {
+            sweeping.sweep(home);
+        }
+        sweeping
+    }
+
+    fn sweep(&self, home: ShardId) {
+        let acquisition = self.delivery.acquisition(home).unwrap();
+        self.delivery.start_sticky_sweep(acquisition);
+    }
+
+    /// Go on for `time`, with the looks that begin meanwhile.
+    async fn go_on(&mut self, time: Duration) {
+        let end = Instant::now() + time;
+        while let Ok(read) = tokio::time::timeout_at(end, self.reads.recv()).await {
+            self.note(read.unwrap()).await;
+        }
+    }
+
+    /// Wait for the next look, and note it before it reads.
+    async fn next_look(&mut self) -> Look {
+        let read = self.reads.recv().await.unwrap();
+        self.note(read).await
+    }
+
+    async fn note(
+        &mut self,
+        (home, after, _, at, go_on): (ShardId, Option<RunKey>, u32, Instant, oneshot::Sender<()>),
+    ) -> Look {
+        assert_eq!(after, None, "no test here has more than a page");
+        let met = if self.repo.unlisted.lock().unwrap().contains(&home) {
+            Met::Failure
+        } else {
+            let first = NonZeroU32::MIN;
+            let tasks = self
+                .repo
+                .inner
+                .list_sticky_workflow_dispatch(home, None, first);
+            match tasks.await.unwrap().last_examined {
+                Some(_) => Met::Task,
+                None => Met::Nothing,
+            }
+        };
+        let look = Look {
+            at: at - self.start,
+            home,
+            met,
+        };
+        self.looks.push(look);
+        // The home may have gone away meanwhile, and its sweep with it.
+        let _ = go_on.send(());
+        look
+    }
+
+    /// Commit a sticky task, which is `ahead` of this node's clock.
+    async fn write(&mut self, ahead: Duration) -> RunKey {
+        self.tasks += 1;
+        let clock = Ahead(self.clock.clone(), ahead);
+        let offer = seed(&self.repo.inner, self.tasks, &clock, Duration::ZERO).await;
+        offer.hint.task.run_key
+    }
+
+    /// Commit that the run's task isn't sticky any more.
+    async fn clear(&self, run: RunKey) {
+        let loaded = self.repo.inner.load_run(run).await.unwrap();
+        let now = self.clock.now() + Duration::from_secs(60);
+        let command = Command::ResetSticky(ResetStickyRequest { now });
+        let transition = BasicKernel.apply(loaded, command).unwrap();
+        let cleared = self
+            .repo
+            .inner
+            .commit_transition(run, transition, WriteFence::Unfenced);
+        cleared.await.unwrap();
+    }
+
+    fn looks_at(&self, home: ShardId) -> Vec<Look> {
+        let looks = self.looks.iter().copied();
+        looks.filter(|look| look.home == home).collect()
+    }
+
+    fn times_at(&self, home: ShardId) -> Vec<Duration> {
+        self.looks_at(home).iter().map(|look| look.at).collect()
+    }
+}
+
+/// What keeps a home from resting, and for how many looks.
+#[derive(Clone, Copy, Debug)]
+enum Trouble {
+    /// Its tasks can't be listed.
+    Unlisted { looks: usize },
+    /// A task that is too young for so long, and that nobody accepts afterwards.
+    Task { young: Duration, looks: usize },
+}
+
+fn trouble() -> impl Strategy<Value = Trouble> {
+    prop_oneof![
+        (1..7_usize).prop_map(|looks| Trouble::Unlisted { looks }),
+        (millis(0..4_000), 1..7_usize).prop_map(|(young, looks)| Trouble::Task { young, looks }),
+    ]
+}
+
+fn millis(range: std::ops::Range<u64>) -> impl Strategy<Value = Duration> {
+    range.prop_map(Duration::from_millis)
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(200))]
+
+    // Feature: quiet-scanners, Property 4: a home in trouble is read by today's pace and back-off
+    // until a read succeeds and finds nothing, and the others go on resting
+    #[test]
+    fn trouble_keeps_the_pace_of_a_home(
+        phases in prop::collection::vec((millis(0..70_000), trouble()), 1..4),
+        rest in millis(0..70_000),
+    ) {
+        runtime().block_on(async {
+            // Nobody accepts a task here, because its queue has another home.
+            let others = [ShardId(1), ShardId(2), ShardId(3)];
+            let others = others.into_iter().filter(|other| *other != home(&queue(0))).take(2);
+            let others: Vec<_> = others.collect();
+            let mut sweeping = Sweeping::new([vec![BUSY], others.clone()].concat());
+            let mut written = Vec::new();
+            for (quiet, trouble) in phases {
+                sweeping.go_on(quiet).await;
+                let known = sweeping.looks.len();
+                let met = |looks: &[Look]| {
+                    looks[known..].iter().filter(|look| look.met != Met::Nothing).count()
+                };
+                match trouble {
+                    Trouble::Unlisted { looks } => {
+                        sweeping.repo.unlisted.lock().unwrap().insert(BUSY);
+                        while met(&sweeping.looks) < looks {
+                            sweeping.next_look().await;
+                        }
+                        // The read under way still has to fail.
+                        tokio::task::yield_now().await;
+                        sweeping.repo.unlisted.lock().unwrap().clear();
+                    }
+                    Trouble::Task { young, looks } => {
+                        written.push(sweeping.start.elapsed());
+                        let run = sweeping.write(young).await;
+                        while met(&sweeping.looks) < looks {
+                            sweeping.next_look().await;
+                        }
+                        sweeping.clear(run).await;
+                    }
+                }
+            }
+            sweeping.go_on(rest).await;
+
+            let end = sweeping.start.elapsed();
+            for other in others {
+                prop_assert_eq!(sweeping.times_at(other), at_rest(end));
+            }
+            let looks = sweeping.looks_at(BUSY);
+            // When the next read is, by today's rule.
+            let mut failures = 0;
+            let pauses_end: Vec<_> = looks.iter().map(|look| {
+                failures = if look.met == Met::Failure { (failures + 1).min(5) } else { 0 };
+                look.at + PERIOD * (1 << failures)
+            }).collect();
+            for (index, look) in looks.iter().enumerate() {
+                let next = looks.get(index + 1).map(|next| next.at);
+                if look.met == Met::Nothing {
+                    prop_assert!(next.is_none_or(|next| next >= pauses_end[index]));
+                } else if next.is_some() || end > pauses_end[index] {
+                    prop_assert_eq!(next, Some(pauses_end[index]), "after {:?}", look);
+                }
+            }
+            for at in written {
+                let first = looks.iter().position(|look| look.at >= at + PERIOD).unwrap();
+                prop_assert_eq!(looks[first].at, pauses_end[first - 1].max(at + PERIOD));
+            }
+            stop(&sweeping.delivery).await;
+            Ok(())
+        })?;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_idle_minute_costs_one_read_for_each_home() {
+    let recorder = DebuggingRecorder::new();
+    let _guard = metrics::set_default_local_recorder(&recorder);
+    let mut sweeping = Sweeping::new((0..32).map(ShardId));
+    // The rests have grown to a minute.
+    sweeping.go_on(Duration::from_millis(63_500)).await;
+    let before = loop_counts(&recorder, BackgroundLoopLabel::Sticky);
+    assert_eq!(before.looks, sweeping.looks.len());
+    sweeping.go_on(Duration::from_secs(60)).await;
+    let after = loop_counts(&recorder, BackgroundLoopLabel::Sticky);
+    assert_eq!(after.looks, sweeping.looks.len());
+    assert_eq!(after.looks - before.looks, 32);
+    assert_eq!(after.resting, 32);
+    // A home at rest ends at once.
+    let stopped = Instant::now();
+    stop(&sweeping.delivery).await;
+    assert_eq!(stopped.elapsed(), Duration::ZERO);
+    assert_eq!(
+        loop_counts(&recorder, BackgroundLoopLabel::Sticky).resting,
+        0
+    );
+}
+
+// A read a moment after the commit would leave the task alone, and it would have to be read
+// again. The other home isn't woken.
+#[tokio::test(start_paused = true)]
+async fn a_committed_task_is_read_one_second_later() {
+    let mut sweeping = Sweeping::new([BUSY, ShardId(1)]);
+    sweeping.go_on(Duration::from_millis(70_250)).await;
+    let known = sweeping.looks.len();
+    let committed = sweeping.start.elapsed();
+    sweeping.write(Duration::ZERO).await;
+    let look = sweeping.next_look().await;
+    assert_eq!(
+        (look.at, look.home, look.met),
+        (committed + PERIOD, BUSY, Met::Task)
+    );
+    assert_eq!(sweeping.looks.len(), known + 1);
+    stop(&sweeping.delivery).await;
+}
+
+// The read has its rows before the commit, so it can't answer for it.
+#[tokio::test(start_paused = true)]
+async fn a_task_that_is_committed_during_a_read_leads_to_another() {
+    let mut sweeping = Sweeping::new([BUSY]);
+    sweeping.go_on(Duration::from_secs(70)).await;
+    let (read, answer) = sweeping.repo.pause(Point::StickyRead);
+    let look = sweeping.next_look().await;
+    assert_eq!(look.at, Duration::from_secs(123));
+    read.await.unwrap();
+    sweeping.write(Duration::ZERO).await;
+    answer.send(()).unwrap();
+    let next = sweeping.next_look().await;
+    assert_eq!((next.at, next.met), (look.at + PERIOD, Met::Task));
+    stop(&sweeping.delivery).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_home_that_goes_away_leaves_the_gauge_and_comes_back_due() {
+    let recorder = DebuggingRecorder::new();
+    let _guard = metrics::set_default_local_recorder(&recorder);
+    let resting = || loop_counts(&recorder, BackgroundLoopLabel::Sticky).resting;
+    let mut sweeping = Sweeping::new([BUSY, ShardId(1)]);
+    sweeping.go_on(Duration::from_secs(10)).await;
+    assert_eq!(resting(), 2);
+
+    let lose = |sweeping: &Sweeping| {
+        let mut owner = sweeping.delivery.homes.owner.write().unwrap();
+        owner.remove(BUSY);
+    };
+    let take = |sweeping: &Sweeping| {
+        let mut owner = sweeping.delivery.homes.owner.write().unwrap();
+        owner.record_acquired(BUSY, ShardEpoch(2));
+        owner.mark_active(BUSY);
+        drop(owner);
+        sweeping.sweep(BUSY);
+    };
+    lose(&sweeping);
+    sweeping.go_on(Duration::from_millis(1)).await;
+    assert_eq!(resting(), 1);
+
+    // It comes back, and goes away again while the first page is read.
+    take(&sweeping);
+    let taken = sweeping.start.elapsed();
+    let (read, answer) = sweeping.repo.pause(Point::StickyRead);
+    assert_eq!(sweeping.next_look().await.at, taken);
+    read.await.unwrap();
+    lose(&sweeping);
+    sweeping.go_on(Duration::from_millis(1)).await;
+    let _ = answer.send(());
+    sweeping.go_on(Duration::from_millis(1)).await;
+    assert_eq!(resting(), 1, "the read doesn't bring the home back");
+
+    // It keeps its distance from the last read also across owners.
+    take(&sweeping);
+    assert_eq!(sweeping.next_look().await.at, taken + PERIOD);
+    sweeping.go_on(Duration::from_millis(1)).await;
+    assert_eq!(resting(), 2);
+    stop(&sweeping.delivery).await;
+    assert_eq!(resting(), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_home_that_never_rests_is_read_every_second() {
+    let mut sweeping = Sweeping::new([BUSY]);
+    sweeping.repo.inner.wakes().never_rest();
+    sweeping.go_on(Duration::from_millis(9_500)).await;
+    let expected: Vec<_> = (0..10).map(Duration::from_secs).collect();
+    assert_eq!(sweeping.times_at(BUSY), expected);
+    stop(&sweeping.delivery).await;
+}

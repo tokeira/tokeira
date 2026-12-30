@@ -4,11 +4,19 @@
 //! cursor only in this task, and releases its permit before its next period.
 //! Completed rows advance the cursor even within a page; an incomplete read
 //! retries only the unhandled suffix. Nothing here writes durable state.
+//!
+//! A home without a pending sticky task rests: it is read a second after such a
+//! task was committed, and otherwise for safety only. Every sticky task ends the
+//! rest, also one that a worker's server has accepted. That server can crash
+//! afterwards, and nobody would tell this one. Only the shard's owner writes the
+//! tasks of a home, so this holds in a fleet too.
 
 use std::{collections::BTreeMap, num::NonZeroU32, sync::Mutex};
 
 use super::*;
 use crate::discovery::QueueHome;
+use tokeira_clock::look_times::LookTimes;
+use tokeira_observability::{BackgroundLoopLabel, LoopPart};
 use tokeira_storage::{WorkflowDispatchRow, codec::ReportedRuns};
 use tokeira_types::RunKey;
 use tokio::{
@@ -16,6 +24,8 @@ use tokio::{
     time::{Duration, Instant},
 };
 
+/// How far apart the reads of a home with a pending sticky task are, and how long after its
+/// commit a task is first of use to a read: until then its own delivery is under way.
 const PERIOD: Duration = Duration::from_secs(1);
 const CONCURRENCY: usize = 8;
 const PAGE_SIZE: u32 = 64;
@@ -23,6 +33,10 @@ const PAGE_SIZE: u32 = 64;
 #[cfg(test)]
 #[path = "sweep_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "sweep_rest_tests.rs"]
+mod rest_tests;
 
 /// Node-wide fair page capacity and per-home registration/rate limits.
 #[derive(Debug)]
@@ -273,14 +287,17 @@ async fn examine<R: RunRepository + 'static>(
     Ok(())
 }
 
+/// Read a page and offer its tasks again. Whether the home has none at all.
+///
+/// A row counts whatever becomes of it: one that is too young, that nobody accepts or that
+/// can't be read has to be met again a second later.
 async fn page<R: RunRepository + 'static>(
     delivery: &WorkflowDelivery<R>,
     acquisition: &ShardAcquisition,
     cursor: &mut Option<RunKey>,
-) -> Result<()> {
-    if !delivery.active(acquisition) {
-        anyhow::bail!("sticky recovery acquisition ended");
-    }
+) -> Result<bool> {
+    // The end of a longer scan says nothing of the rows before it.
+    let from_the_start = cursor.is_none();
     let page = tokio::time::timeout(
         PERIOD,
         delivery.repo.list_sticky_workflow_dispatch(
@@ -290,6 +307,7 @@ async fn page<R: RunRepository + 'static>(
         ),
     )
     .await??;
+    let empty = from_the_start && page.last_examined.is_none();
     for candidate in page.candidates {
         examine(delivery, acquisition, &candidate).await?;
         // The repository's continuation is exclusive. Leave it before a failed
@@ -301,7 +319,7 @@ async fn page<R: RunRepository + 'static>(
     } else {
         page.last_examined
     };
-    Ok(())
+    Ok(empty)
 }
 
 async fn run<R: RunRepository + 'static>(
@@ -320,33 +338,65 @@ async fn run<R: RunRepository + 'static>(
         _ = shutdown.cancelled() => {},
         _ = home.retired() => {},
         _ = async {
-            let mut pass = HomeSweep::default();
+            let wakes = delivery.repo.wakes();
+            // Replacement restarts traversal, but does not reset the home's
+            // query rate. Keep pacing even across rapid reacquisitions.
+            let last_query = delivery.sweeps.started.lock().expect("sticky sweep lock poisoned")
+                .get(&acquisition.shard_id).and_then(|home| home.last_query);
+            let first = last_query.map_or_else(Instant::now, |at| at + PERIOD);
+            let mut pass = HomeSweep::new(first);
             loop {
-                // Replacement restarts traversal, but does not reset the home's
-                // query rate. Keep pacing even across rapid reacquisitions.
-                let last_query = delivery.sweeps.started.lock().expect("sticky sweep lock poisoned")
-                    .get(&acquisition.shard_id).and_then(|home| home.last_query);
-                if let Some(at) = last_query { tokio::time::sleep_until(at + PERIOD).await; }
-                let Some(pause) = pass.run_once(&delivery, &acquisition).await else { return; };
-                tokio::time::sleep(pause).await;
+                tokio::select! {
+                    // Listen before the first read begins, so that it can miss no commit.
+                    biased;
+                    () = wakes.sticky(acquisition.shard_id) => pass.written(Instant::now()),
+                    () = tokio::time::sleep_until(pass.next()) => {},
+                }
+                if Instant::now() < pass.next() { continue; }
+                if !pass.run_once(&delivery, &acquisition).await { return; }
             }
         } => {},
     }
 }
 
 /// Page progress survives incomplete reads; backoff belongs to the same home.
-#[derive(Default)]
 struct HomeSweep {
     cursor: Option<RunKey>,
     failures: u32,
+    times: LookTimes<Instant>,
+    /// When the pause after the last read ends. A task that is written meanwhile doesn't
+    /// shorten it, not even the long one after failures.
+    pause_ends: Instant,
+    part: LoopPart,
 }
 
 impl HomeSweep {
+    /// A home that nobody has read yet. It is read at `first`.
+    fn new(first: Instant) -> Self {
+        Self {
+            cursor: None,
+            failures: 0,
+            times: LookTimes::new(PERIOD, PERIOD, first),
+            pause_ends: first,
+            part: LoopPart::new(BackgroundLoopLabel::Sticky),
+        }
+    }
+
+    fn next(&self) -> Instant {
+        self.times.next().max(self.pause_ends)
+    }
+
+    /// A sticky task was committed. A read before a second has passed would leave it alone.
+    fn written(&mut self, now: Instant) {
+        self.times.wake(now + PERIOD);
+    }
+
+    /// Read one page. Whether the home still belongs to this sweep.
     async fn run_once<R: RunRepository + 'static>(
         &mut self,
         delivery: &WorkflowDelivery<R>,
         acquisition: &ShardAcquisition,
-    ) -> Option<Duration> {
+    ) -> bool {
         let permit = delivery
             .sweeps
             .capacity
@@ -361,26 +411,42 @@ impl HomeSweep {
             .get_mut(&acquisition.shard_id)
         {
             if home.generation != acquisition.generation {
-                return None;
+                return false;
             }
             home.last_query = Some(Instant::now());
         }
+        self.times.begin(Instant::now());
         // Individual reads are bounded, but a whole page may take longer
         // than one second. Timing out the whole page could starve its tail.
-        let result = page(delivery, acquisition, &mut self.cursor).await;
+        let result = if delivery.active(acquisition) {
+            self.part.look();
+            page(delivery, acquisition, &mut self.cursor).await
+        } else {
+            Err(anyhow::anyhow!("sticky recovery acquisition ended"))
+        };
         drop(permit);
-        match result {
-            Ok(()) => {
+        let empty = match result {
+            Ok(empty) => {
                 self.failures = 0;
+                empty
             }
-            _ => {
+            Err(_) => {
                 self.failures = (self.failures + 1).min(5);
                 skipped("incomplete");
+                false
             }
-        }
+        };
         // Completion-based pacing is conservative: never two page
         // queries within a second, even after a slow or refused page.
-        Some(PERIOD * (1 << self.failures))
+        let ended = Instant::now();
+        self.pause_ends = ended + PERIOD * (1 << self.failures);
+        if empty && delivery.repo.wakes().may_rest() {
+            self.times.nothing(ended, None);
+        } else {
+            self.times.busy(self.pause_ends);
+        }
+        self.part.set_resting(self.times.rests());
+        true
     }
 }
 
@@ -402,6 +468,8 @@ impl<R: RunRepository + 'static> StickyPass<R> {
     }
 
     /// Advance one page per active acquisition, forgetting progress only on replacement.
+    ///
+    /// The caller decides when, so a home that rests is read as well.
     pub(crate) async fn run_once(&mut self) {
         let acquisitions = {
             let owner = self
@@ -424,7 +492,7 @@ impl<R: RunRepository + 'static> StickyPass<R> {
             let (_, pass) = self
                 .homes
                 .entry(acquisition.shard_id)
-                .or_insert_with(|| (acquisition.generation, HomeSweep::default()));
+                .or_insert_with(|| (acquisition.generation, HomeSweep::new(Instant::now())));
             pass.run_once(&self.delivery, &acquisition).await;
         }
     }

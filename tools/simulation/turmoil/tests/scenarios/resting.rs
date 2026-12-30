@@ -73,8 +73,12 @@ impl Fleet {
             // A round visits 16 streams, and a shard has eight. The place where a shard begins
             // moves, which can cost six visits more. At rest the driver looks at once. But if
             // the commit isn't answered it hears of the work with the next telling, and if
-            // others have work it waits for the next round, or for the stream's turn.
-            Work::ChildStart | Work::ChildResult => ROUND * (self.shards() * 8 + 6).div_ceil(16),
+            // others have work it waits for the next round, or for the stream's turn. And if a
+            // scan of the stream is under way, that turn only ends it, and one more finds what
+            // was written since.
+            Work::ChildStart | Work::ChildResult => {
+                2 * ROUND * (self.shards() * 8 + 6).div_ceil(16)
+            }
             // At rest the sweep looks as soon as the task is old enough. But two looks are a
             // second apart, and one that comes just before finds the task too young.
             Work::StickyTask => Duration::from_secs(1),

@@ -332,10 +332,11 @@ A renewed claim or lease and a change on the fast path write none of these rows,
   turn. They must take nothing from a stream whose turn comes soon. So none is visited before its turn whose shard has a
   stream with work, because the streams of a shard share its eight places for attempts. And none is if fewer than 16 of
   the 32 places for all shards are free, so that eight are left for a shard after the visit. The wake-up of such a
-  stream stays, and it is visited at its turn, within a full circle.
+  stream stays, and it is visited at its turn, within a full circle. As today, a scan ends at what was the last row as
+  it began. If one is under way in the stream, that visit only ends it, and the next one finds what was written since.
 - Today each commit that hands out a task is followed at once by a round over the next 16 streams, whatever it wrote. A
   server with one or two shards has no more than 16, so it reads a new row at once. From now on it can take up to 100 ms
-  while another stream has work. A server with more shards reads the row at its stream's turn, today and from now on.
+  longer while a stream has work. A server with more shards reads the row at its stream's turn, today and from now on.
   Today the rounds after commits bring that turn forward when there are many of them, below the 1.6 s with 32 shards.
   From now on nothing does. In return no commit starts a round that reads what nobody has written.
 

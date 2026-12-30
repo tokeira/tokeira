@@ -221,6 +221,16 @@ impl Driving {
             .collect()
     }
 
+    /// How many turns of `stream` it takes to find a row that is written now. A scan ends at
+    /// what was the last row as it began. If one is under way, the next turn only ends it.
+    fn turns_to_find(&self, stream: Named) -> u32 {
+        let mut looks = self.scans_of(stream).into_iter().rev();
+        let under_way = looks
+            .find_map(|look| look.rows)
+            .is_some_and(|rows| rows > 0);
+        1 + u32::from(under_way)
+    }
+
     fn streams(&self) -> BTreeSet<Named> {
         self.looks.iter().map(|look| look.stream).collect()
     }
@@ -261,7 +271,11 @@ proptest! {
     // rows are tried by today's back-off, until a read finds it empty, and the others go on resting
     #[test]
     fn trouble_keeps_the_pace_of_a_stream(
-        phases in prop::collection::vec((millis(0..70_000), trouble()), 1..4),
+        phases in prop::collection::vec(
+            // Often so soon after the last trouble that its scan is still under way.
+            (prop_oneof![millis(0..70_000), millis(0..400)], trouble()),
+            1..4,
+        ),
         rest in millis(1_000..70_000),
     ) {
         runtime().block_on(async {
@@ -280,9 +294,10 @@ proptest! {
                     Trouble::Failing(times) => {
                         let at = Instant::now();
                         written.push((SIGNAL, at));
+                        let found = CIRCLE * driving.turns_to_find((BUSY, SIGNAL));
                         let run = driving.write((BUSY, SIGNAL), Duration::ZERO).await;
                         let mut last = driving.next_attempt().await;
-                        prop_assert!(last <= at + CIRCLE);
+                        prop_assert!(last <= at + found);
                         for failures in 1..times {
                             let next = driving.next_attempt().await;
                             prop_assert_eq!(next - last, Duration::from_secs(1 << failures));
@@ -293,9 +308,10 @@ proptest! {
                     Trouble::Later(time) => {
                         let at = Instant::now();
                         written.push((CALL, at));
+                        let found = CIRCLE * driving.turns_to_find((BUSY, CALL));
                         let run = driving.write((BUSY, CALL), time).await;
                         let tried = driving.next_attempt().await;
-                        prop_assert!(tried >= at + time && tried <= at + time.max(CIRCLE));
+                        prop_assert!(tried >= at + time && tried <= at + time.max(found));
                         driving.clear(run).await;
                         // If a scan has seen it before, a read of its own has found it now.
                         driving.go_on(Duration::ZERO).await;

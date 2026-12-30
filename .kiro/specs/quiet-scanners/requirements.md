@@ -66,7 +66,8 @@ two after the part was last busy, and at most a minute after a long rest. Today 
 batch operation that a crash interrupted goes on up to ten seconds after its lease has ended, instead of one. A change
 of settings or of a namespace whose answer was lost takes effect within ten seconds, instead of one or two. Besides,
 outgoing work that isn't announced to the driver can wait for its turn while other outgoing work is waiting. That takes
-up to a tenth of a second on a small server and up to 1.6 seconds with 32 shards.
+up to a tenth of a second on a small server and up to 1.6 seconds with 32 shards, or twice as long if a scan of its
+stream is under way.
 
 ## Evidence From Current Code
 

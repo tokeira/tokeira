@@ -1505,11 +1505,11 @@ look for due ones must read two ranges of `idx_schedule_wake` for each of the 16
 one for those that are due and one for the next time within two minutes, and the look for a
 node's own requests one range of `idx_schedule_asked`. No step of either plan may filter,
 or return more rows than its limit: 16 for the due ones of a bucket, one for its next time
-and 64 for the node. Two buckets have nothing within the two minutes. Each of them is
-checked by itself: its range may not read a single entry. DSQL's lowest step, the B-tree
-scan, reads an index in pages of 100 entries. It may read one page of each range, although
-one bucket has more than 1,000 schedules that are due. The test deletes the 11,000
-schedules again.
+and 64 for the node. Each bucket is checked by itself and must have both ranges. Two buckets
+have nothing within the two minutes, and there the second range may not read a single entry.
+DSQL's lowest step, the B-tree scan, reads an index in pages of 100 entries. It may read one
+page of each range, although one bucket has more than 1,000 schedules that are due. The test
+deletes the 11,000 schedules again.
 
 Then the contract creates, loads, claims, renews, commits and deletes schedules, and
 checks that a write naming an earlier life, version or claim is refused each time. It
@@ -1549,9 +1549,10 @@ shard's timers come half a second earlier. `activity_dispatch_live_query_plans` 
 the look at a queue with 8,192 tasks from four places, beside its other checks. The part of
 a plan that finds the next time must read one index alone and return one row. For timers
 that may be `idx_timer_bucket_shard_fire` or the primary key, since both begin with the
-shard and the time. The test prints which one it was. Where nothing comes due within two
-minutes, every step of that part must be in the plan and say that it read nothing. Rows
-count for all the times that a step ran. No step may sort more than a page. The plans are
+shard and the time. The test prints which one it was. Each step of that part must be in the
+plan and have run once. Where nothing comes due within two minutes, each must say that it
+read nothing. What is due must come from exactly one other range of such an index, which
+ends at the present and has no filter. No step may sort more than a page. The plans are
 checked before and after `ANALYZE`, and `TOKEIRA_LOOK_PLAN_OUTPUT` keeps them.
 
 `dsql_what_is_written_wakes_its_part_and_nothing_else` makes every kind of write that a

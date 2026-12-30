@@ -41,9 +41,11 @@ pub(crate) struct Look<'a> {
 }
 
 /// The parts of a look that find the time at which its next work is due. Each is a range of an
-/// index from the present to a short while ahead, and ends after one entry.
+/// index from the present to a short while ahead, and ends after one entry. In the same place
+/// the look has a range that ends at the present, for the work that is due.
 pub(crate) struct NextTime<'a> {
-    /// The indexes that they may read. Each part reads one of them, and nothing else.
+    /// The indexes that both ranges may read. The one for the next time reads one of them, and
+    /// nothing else.
     pub(crate) indexes: &'a [&'a str],
     /// The column that has the time.
     pub(crate) column: &'a str,
@@ -59,43 +61,47 @@ pub(crate) struct NextPart {
 }
 
 impl NextTime<'_> {
-    /// The scans of `plan` that look for the next time, each with the lines below it.
-    fn scans<'p>(&self, plan: &'p [String]) -> Vec<&'p [String]> {
-        let indent = |line: &String| line.len() - line.trim_start().len();
+    /// The scans of `plan` that look for the next time, and those that read one of the indexes
+    /// for anything else, which can only be what is due.
+    fn scans<'p>(&self, plan: &'p [String]) -> [Vec<&'p [String]>; 2] {
         let begins = format!("({} > ", self.column);
-        let scans = plan.iter().enumerate().filter_map(|(at, line)| {
-            let starts = line.contains(" Scan using ");
-            let below = plan[at + 1..].iter();
-            let lines = below.take_while(|below| indent(below) > indent(line));
-            starts.then(|| &plan[at..=at + lines.count()])
-        });
-        let of_next = |scan: &&[String]| conditions(scan).any(|line| line.contains(&begins));
-        scans.filter(of_next).collect()
+        let (next, others): (Vec<_>, Vec<_>) =
+            scans(plan).partition(|scan| conditions(scan).any(|line| line.contains(&begins)));
+        let known =
+            |scan: &&[String]| source(scan).is_some_and(|name| self.indexes.contains(&name));
+        [next, others.into_iter().filter(known).collect()]
     }
 
     /// The indexes by which `plan` finds the next time.
     fn sources<'p>(&self, plan: &'p [String]) -> BTreeSet<&'p str> {
-        let name = |scan: &'p [String]| scan[0].split_once(" using ")?.1.split(' ').next();
-        self.scans(plan).into_iter().filter_map(name).collect()
+        let [next, _] = self.scans(plan);
+        next.into_iter().filter_map(source).collect()
     }
 
-    /// Why `plan` finds the next time in another way, or sorts more than a page of `limit` rows
-    /// and these times. The rows found may be put in order at the end, but no step may sort all
-    /// that wait.
+    /// Why `plan` finds the next time or what is due in another way, or sorts more than a page
+    /// of `limit` rows and these times. The rows found may be put in order at the end, but no
+    /// step may sort all that wait.
     fn fault(&self, plan: &[String], limit: usize) -> Option<String> {
-        let scans = self.scans(plan);
-        if scans.len() != self.parts.len() {
+        let [next, due] = self.scans(plan);
+        if next.len() != self.parts.len() {
             return Some("the next time has other parts than expected".to_owned());
+        }
+        if due.len() != self.parts.len() {
+            return Some("what is due has other ranges than expected".to_owned());
         }
         for part in &self.parts {
             let place = &part.place;
-            let here = |line: &String| place.iter().all(|bound| line.contains(bound));
-            let mut own = scans.iter().filter(|scan| conditions(scan).any(here));
-            let (Some(scan), None) = (own.next(), own.next()) else {
+            let Some(scan) = only_scan(&next, place) else {
                 return Some(format!("{place:?} hasn't one part for the next time"));
             };
             if let Some(fault) = self.part_fault(part, scan) {
                 return Some(format!("the part for the next time in {place:?} {fault}"));
+            }
+            let Some(scan) = only_scan(&due, place) else {
+                return Some(format!("{place:?} hasn't one range for what is due"));
+            };
+            if let Some(fault) = self.due_fault(part, scan) {
+                return Some(format!("the range for what is due in {place:?} {fault}"));
             }
         }
         // The step that a sort reads from is the first one below it.
@@ -107,16 +113,34 @@ impl NextTime<'_> {
             .then(|| "it sorts more than a page".to_owned())
     }
 
-    /// Why `scan` isn't what `part` may do. A live cluster gave all these lines for a range
-    /// with entries and for one without any.
-    fn part_fault(&self, part: &NextPart, scan: &[String]) -> Option<String> {
-        let ends = [" > ", " <= "].map(|end| format!("({}{end}", self.column));
+    /// Whether `scan` stays in the place of `part` and within `ends` of its time. DSQL names the
+    /// condition at the scan and again at the lowest step, and both must have all of it.
+    fn is_bounded(&self, part: &NextPart, scan: &[String], ends: &[&str]) -> bool {
+        let ends: Vec<_> = ends
+            .iter()
+            .map(|end| format!("({} {end} ", self.column))
+            .collect();
         let bounded = |line: &String| {
             let mut bounds = part.place.iter().chain(&ends);
             bounds.all(|bound| line.contains(bound))
         };
-        // DSQL names the condition at the scan and again at the lowest step.
-        if conditions(scan).count() != 2 || !conditions(scan).all(bounded) {
+        conditions(scan).count() == 2 && conditions(scan).all(bounded)
+    }
+
+    /// Why `scan` doesn't read what is due in the place of `part`, and nothing else. A step
+    /// above it may still leave rows out, as the timers' look does for runs in preparation.
+    fn due_fault(&self, part: &NextPart, scan: &[String]) -> Option<&'static str> {
+        if !self.is_bounded(part, scan, &["<="]) {
+            return Some("is an open range");
+        }
+        let filtered = scan.iter().any(|line| line.contains("Filter"));
+        filtered.then_some("has a filter")
+    }
+
+    /// Why `scan` isn't what `part` may do. A live cluster gave all these lines for a range
+    /// with entries and for one without any.
+    fn part_fault(&self, part: &NextPart, scan: &[String]) -> Option<String> {
+        if !self.is_bounded(part, scan, &[">", "<="]) {
             return Some("is an open range".to_owned());
         }
         let steps: Vec<_> = scan
@@ -141,8 +165,13 @@ impl NextTime<'_> {
             return Some("has other steps than those of one index".to_owned());
         }
         for (step, most) in steps.iter().zip([1, 1, BTREE_PAGE_ENTRIES]) {
+            // Two short reads look like one longer one, and two that find nothing like none.
+            let loops = actual_loops(step);
+            if loops != Some(1) {
+                return Some(format!("runs a step {loops:?} times, not once"));
+            }
             let right = if part.finds { 1..=most } else { 0..=0 };
-            let rows = all_rows(step);
+            let rows = actual_rows(step);
             if !rows.is_some_and(|rows| right.contains(&rows)) {
                 return Some(format!("reads {rows:?} rows in a step, not {right:?}"));
             }
@@ -151,29 +180,58 @@ impl NextTime<'_> {
     }
 }
 
+/// The scans of a plan, each with the lines below it.
+fn scans(plan: &[String]) -> impl Iterator<Item = &[String]> {
+    let indent = |line: &String| line.len() - line.trim_start().len();
+    let starts = plan.iter().enumerate();
+    let starts = starts.filter(|(_, line)| line.contains(" Scan using "));
+    starts.map(move |(at, line)| {
+        let below = plan[at + 1..].iter();
+        let lines = below.take_while(|below| indent(below) > indent(line));
+        &plan[at..=at + lines.count()]
+    })
+}
+
+/// The index that a scan reads.
+fn source(scan: &[String]) -> Option<&str> {
+    scan[0].split_once(" using ")?.1.split(' ').next()
+}
+
+/// The one of `scans` that reads `place`, unless another does too.
+fn only_scan<'p>(scans: &[&'p [String]], place: &[String]) -> Option<&'p [String]> {
+    let here = |line: &String| place.iter().all(|bound| line.contains(bound));
+    let mut own = scans.iter().filter(|scan| conditions(scan).any(here));
+    let scan = own.next()?;
+    own.next().is_none().then_some(*scan)
+}
+
 /// The lines of a plan that say which range of an index is read.
 fn conditions(plan: &[String]) -> impl Iterator<Item = &String> {
     plan.iter().filter(|line| line.contains("Index Cond:"))
 }
 
+/// The number at the beginning of `text`.
+fn number(text: &str) -> Option<usize> {
+    let digits = text.split(|c: char| !c.is_ascii_digit()).next()?;
+    digits.parse().ok()
+}
+
 /// The rows that a line of a plan says its step returned each time it ran.
 fn actual_rows(line: &str) -> Option<usize> {
-    let (_, rows) = line.split_once("(actual ")?.1.split_once("rows=")?;
-    let digits = rows.split(|c: char| !c.is_ascii_digit()).next()?;
-    digits.parse().ok()
+    number(line.split_once("(actual ")?.1.split_once("rows=")?.1)
+}
+
+/// How often a line of a plan says that its step ran.
+fn actual_loops(line: &str) -> Option<usize> {
+    number(line.split_once("(actual ")?.1.split_once("loops=")?.1)
 }
 
 /// The rows that a line of a plan says its step returned or left out, all its loops together.
 fn all_rows(line: &str) -> Option<usize> {
-    let number = |text: &str| {
-        let digits = text.split(|c: char| !c.is_ascii_digit()).next()?;
-        digits.parse::<usize>().ok()
-    };
     if let Some((_, removed)) = line.split_once("Rows Removed by Filter: ") {
         return number(removed);
     }
-    let (_, loops) = line.split_once("(actual ")?.1.split_once("loops=")?;
-    Some(actual_rows(line)? * number(loops)?)
+    Some(actual_rows(line)? * actual_loops(line)?)
 }
 
 impl Look<'_> {
@@ -435,12 +493,7 @@ pub(crate) async fn check_pages(
 
 /// How often the step of `plan` ran that ran most often.
 fn most_loops(plan: &[String]) -> Option<usize> {
-    let loops = |line: &String| {
-        let (_, loops) = line.split_once("(actual ")?.1.split_once("loops=")?;
-        let digits = loops.split(|c: char| !c.is_ascii_digit()).next()?;
-        digits.parse::<usize>().ok()
-    };
-    plan.iter().filter_map(loops).max()
+    plan.iter().filter_map(|line| actual_loops(line)).max()
 }
 
 /// What DSQL says that a statement costs, in the units that it bills. It ends a plan with the
@@ -853,15 +906,19 @@ fn a_next_time_that_costs_more_than_one_entry_is_a_fault() {
     refused(true, &two(storage), "reads Some(2) rows");
     let further = |now| changed(&live, lowest, "rows=100 loops=1)", now);
     refused(true, &further("rows=101 loops=1)"), "reads Some(101) rows");
-    // A step that runs twice reads twice as much.
-    refused(true, &further("rows=100 loops=2)"), "reads Some(200) rows");
+    // Fewer than a page in two runs are two reads as well.
+    let twice = "runs a step Some(2) times";
+    refused(true, &further("rows=100 loops=2)"), twice);
+    refused(true, &further("rows=3 loops=2)"), twice);
+    let again = changed(&nothing, scan, "rows=0 loops=1)", "rows=0 loops=2)");
+    refused(false, &again, twice);
     let never = changed(
         &live,
         lowest,
         "(actual rows=100 loops=1)",
         "(never executed)",
     );
-    refused(true, &never, "reads None rows");
+    refused(true, &never, "runs a step None times");
 
     // Where nothing is due soon, every step has to say that it read nothing.
     refused(false, &live, "reads Some(1) rows");
@@ -882,6 +939,70 @@ fn a_next_time_that_costs_more_than_one_entry_is_a_fault() {
     let mut all = live.clone();
     all[22] = all[22].replace("rows=1 loops", "rows=2000 loops");
     refused(true, &all, "sorts more than a page");
+}
+
+// A look that passes over what is due can still find the next time, and return as many rows as
+// it should.
+#[test]
+fn what_is_due_has_to_come_from_one_range_in_each_place() {
+    let live = plan_lines(TIMERS_AND_THE_NEXT);
+    let nothing = plan_lines(NO_TIMER_NEAR);
+    let fault = |finds: bool, plan: &[String]| next_timer(finds).fault(plan, 100).unwrap();
+    // The scan of what is due, its condition, that of its lowest step, and what comes next.
+    let (scan, condition, lowest, behind) = (4, 5, 9, 10);
+
+    // The whole part is missing where there is nothing to find.
+    let missing = [&nothing[..2], &nothing[19..]].concat();
+    let other_ranges = "what is due has other ranges than expected";
+    assert_eq!(fault(false, &missing), other_ranges);
+    let twice = [&live[..behind], &live[scan..]].concat();
+    assert_eq!(fault(true, &twice), other_ranges);
+    let elsewhere = changed(&live[..behind], scan, "bucket_a_pkey", "other");
+    let elsewhere = [&elsewhere[..], &live[behind..]].concat();
+    assert_eq!(fault(true, &elsewhere), other_ranges);
+
+    // The end is only tested on the rows that were read.
+    let end = " AND (due <= '2020-01-01 00:16:39+00'::timestamp with time zone)";
+    let mut filtered = live.clone();
+    for line in [condition, lowest] {
+        filtered[line] = filtered[line].replace(end, "");
+    }
+    assert_ne!(filtered, live);
+    filtered.insert(
+        condition + 1,
+        live[condition].replace("Index Cond", "Filter"),
+    );
+    assert!(fault(true, &filtered).ends_with("is an open range"));
+    let mut open_below = live.clone();
+    open_below[lowest] = open_below[lowest].replace(end, "");
+    assert!(fault(true, &open_below).ends_with("is an open range"));
+    let mut filtered = live.clone();
+    filtered.insert(
+        condition + 1,
+        "                    Filter: (name <> ''::text)".to_owned(),
+    );
+    assert!(fault(true, &filtered).ends_with("has a filter"));
+
+    // Either index of the timers may have it.
+    let by_index = changed(
+        &live[..behind],
+        scan,
+        "bucket_a_pkey",
+        "idx_bucket_a_part_due",
+    );
+    let by_index = [&by_index[..], &live[behind..]].concat();
+    assert_eq!(next_timer(true).fault(&by_index, 100), None);
+
+    // One bucket is read twice, and the other not at all.
+    let plan = plan_lines(SCHEDULES_NEAR_AND_FAR);
+    let look = schedule_look([(0, true), (9, false)]);
+    let next_of_the_other = 25;
+    let wrong = changed(&plan[..next_of_the_other], 17, "'9'", "'0'");
+    let wrong = [&wrong[..], &plan[next_of_the_other..]].concat();
+    assert_eq!(look.fault(&wrong), None);
+    let fault = look.next.unwrap().fault(&wrong, look.limit).unwrap();
+    let expected = "hasn't one range for what is due";
+    assert!(fault.ends_with(expected), "{fault}");
 }
 
 // Among 16 buckets a sum would hide that one has a next time in place of another.

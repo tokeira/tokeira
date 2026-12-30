@@ -172,9 +172,9 @@ fn the_log_keeps_what_says_that_visibility_is_owed() {
 /// count of what ran before them. Nobody loads the run, and what it had is gone in the end.
 #[test]
 fn the_runs_are_counted_rightly_before_one_of_them_is_loaded() {
-    let root = |state, fill| ChasmNode {
+    let root = |state, fill, bytes| ChasmNode {
         metadata: NodeMetadata::new(ARCHETYPE, Some(state), VersionedTransition::default()),
-        data: Some(vec![fill; 100]),
+        data: Some(vec![fill; bytes]),
     };
     let write = |path: &[u8], node| NodeWrite {
         encoded_path: path.to_vec(),
@@ -182,18 +182,19 @@ fn the_runs_are_counted_rightly_before_one_of_them_is_loaded() {
         expected: ExpectedVersion::Absent,
     };
     let (began, ended) = (
-        root(LifecycleState::Running, 1),
-        write(ROOT, root(LifecycleState::Completed, 2)),
+        root(LifecycleState::Running, 1, 100),
+        write(ROOT, root(LifecycleState::Completed, 2, 100)),
     );
-    let ended_again = write(ROOT, root(LifecycleState::Completed, 3));
+    // Its root has another length than before, so it adds nothing only because the run has ended.
+    let ended_again = write(ROOT, root(LifecycleState::Completed, 3, 170));
     let runs = [1, 2].map(|number| RunKey(Uuid::from_u128(number)));
     let key = ExecutionKey::new(NAMESPACE, "a", "r");
-    let change = |version, closes, node| {
+    let change = |version, closes, before, node| {
         Record::Change(Change {
             run: runs[0],
             version,
             closes,
-            nodes: vec![NodeChange::new(node, Some(&began)).unwrap()],
+            nodes: vec![NodeChange::new(node, Some(before)).unwrap()],
         })
     };
 
@@ -204,9 +205,8 @@ fn the_runs_are_counted_rightly_before_one_of_them_is_loaded() {
     let mut suffixes = Vec::new();
     for (children, left) in [([900, 100], 200), ([100, 900], 1_000)] {
         let nodes = children.map(|bytes| {
-            let mut child = root(LifecycleState::Running, 1);
+            let mut child = root(LifecycleState::Running, 1, bytes);
             child.metadata.lifecycle_state = None;
-            child.data = Some(vec![1; bytes]);
             [write(ROOT, began.clone()), write(b"child", child)]
         });
         let trimmed = [0, 1].map(|of: usize| {
@@ -224,9 +224,9 @@ fn the_runs_are_counted_rightly_before_one_of_them_is_loaded() {
         assert_eq!(row, (2, 1_200));
         let had = 100 + children[0] as u64;
         let tail = [
-            change(2, Some(had), &ended),
+            change(2, Some(had), &began, &ended),
             // It can change once more after its end, which takes nothing away again.
-            change(3, None, &ended_again),
+            change(3, None, &ended.node, &ended_again),
             Record::Deleted {
                 run: runs[0],
                 ran: None,
@@ -243,7 +243,10 @@ fn the_runs_are_counted_rightly_before_one_of_them_is_loaded() {
                 .collect();
             table(1, &frames);
         }
-        suffixes.push([change(2, None, &ended), change(3, None, &ended_again)]);
+        suffixes.push([
+            change(2, None, &began, &ended),
+            change(3, None, &ended.node, &ended_again),
+        ]);
     }
     assert_eq!(suffixes[0], suffixes[1]);
 }

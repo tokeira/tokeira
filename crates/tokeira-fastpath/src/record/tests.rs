@@ -5,6 +5,7 @@ use tokeira_chasm::{LifecycleState, ScheduledTask, TaskId, TaskKind, VersionedTr
 use tokeira_storage::{ExpectedVersion, fast_path::APPEND_BYTES};
 
 use super::*;
+use crate::residents::Table;
 
 fn version(count: i64) -> VersionedTransition {
     VersionedTransition {
@@ -92,10 +93,11 @@ fn with_each_record(mut each: impl FnMut(&str, &Record<'_>)) {
             NodeChange::new(&child, None).unwrap(),
         ],
     };
+    let had = [&began, &child].map(|write| write.node.data.as_ref().map_or(0, Vec::len));
     let change = Change {
         run: run(1),
         version: 2,
-        closes: Some(32),
+        closes: Some(had.iter().sum::<usize>() as u64),
         nodes: vec![NodeChange::new(&closed, Some(&began.node)).unwrap()],
     };
     let copy = StoredCopy {
@@ -200,6 +202,17 @@ fn the_recorded_files_are_what_this_release_writes_and_reads() {
     assert_eq!(Claim::read(&file), Ok(claim()));
 }
 
+/// The recorded files are of one run, and the changes that close it say how many bytes it had.
+#[test]
+fn the_recorded_ends_fit_the_recorded_beginning() {
+    let read = |name| Bytes::from(fs::read(recorded(name)).unwrap());
+    for end in ["change", "close-and-start"] {
+        let mut table = Table::default();
+        table.apply(1, &read("create")).unwrap();
+        assert_eq!(table.apply(2, &read(end)), Ok(()), "{end}");
+    }
+}
+
 /// Records what isn't recorded yet. A file that is there is what a release wrote, and stays.
 #[test]
 #[ignore = "writes the recorded files that are missing"]
@@ -239,48 +252,54 @@ fn a_change_of_a_known_run_is_small() {
 /// Only the root says whether a run runs, so nobody could count the runs without it.
 #[test]
 fn a_record_of_a_run_without_its_root_is_never_written() {
-    let run = RunKey(Uuid::from_u128(1));
+    let [run, next] = [1, 2].map(|number| RunKey(Uuid::from_u128(number)));
     let (root, child) = (write(b"", 1, None), write(b"child", 1, None));
     let key = ExecutionKey::new("n", "w", "r");
-    for has_root in [true, false] {
+    let nodes = |has_root| {
         let mut nodes = vec![NodeChange::new(&child, None).unwrap()];
         if has_root {
             nodes.push(NodeChange::new(&root, None).unwrap());
         }
-        let change = Change {
-            run,
-            version: 2,
-            closes: None,
-            nodes: nodes.clone(),
-        };
-        let create = Create {
-            run,
-            key: Cow::Borrowed(&key),
-            last_run_row: None,
-            nodes: nodes.clone(),
-        };
-        let whole = Whole {
-            run,
-            key: Cow::Borrowed(&key),
-            version: 1,
-            last_run_row: None,
-            copy: None,
-            loose_parts: Vec::new(),
-            nodes,
-        };
-        let records = [
-            Record::Change(change.clone()),
-            Record::Create(create.clone()),
-            Record::CloseAndStart {
-                close: change,
-                start: create,
-            },
-            Record::Whole(whole),
-        ];
-        for record in records {
-            let refused = record.frame().err();
-            assert_eq!(refused, (!has_root).then_some(RecordError::NoRoot(run)));
-        }
+        nodes
+    };
+    let change = |has_root| Change {
+        run,
+        version: 2,
+        closes: None,
+        nodes: nodes(has_root),
+    };
+    let create = |has_root| Create {
+        run: next,
+        key: Cow::Borrowed(&key),
+        last_run_row: None,
+        nodes: nodes(has_root),
+    };
+    let whole = |has_root| Whole {
+        run,
+        key: Cow::Borrowed(&key),
+        version: 1,
+        last_run_row: None,
+        copy: None,
+        loose_parts: Vec::new(),
+        nodes: nodes(has_root),
+    };
+    let both = |close, start| Record::CloseAndStart {
+        close: change(close),
+        start: create(start),
+    };
+    for (record, without) in [
+        (Record::Change(change(true)), None),
+        (Record::Create(create(true)), None),
+        (Record::Whole(whole(true)), None),
+        (both(true, true), None),
+        (Record::Change(change(false)), Some(run)),
+        (Record::Create(create(false)), Some(next)),
+        (Record::Whole(whole(false)), Some(run)),
+        (both(false, true), Some(run)),
+        (both(true, false), Some(next)),
+    ] {
+        let refused = record.frame().err();
+        assert_eq!(refused, without.map(RecordError::NoRoot), "{record:?}");
     }
 }
 

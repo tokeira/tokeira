@@ -1,0 +1,247 @@
+//! What a change costs whose run has a history just under the limit of 50 MiB, or many tasks that
+//! wait, and how long a start needs to bring many workflows back.
+//!
+//! These are measurements, for a release build and by hand. The runtime of each test has one
+//! thread, so it has one core. The figures compare one state of the code with another. They say
+//! nothing about a server.
+//!
+//! ```bash
+//! cargo nextest run --release -p tokeira-fastpath --run-ignored only --no-capture -E 'test(large)'
+//! ```
+
+use std::{future::poll_fn, hint::black_box, task::Poll, time::Instant};
+
+use tokeira_chasm::ChasmNode;
+use tokeira_kernel::HistoryEventKind;
+use tokeira_storage::{
+    ExpectedVersion, NodeWrite,
+    codec::{decode_workflow_state, encode_history_events, encode_workflow_state},
+};
+use tokio::task::yield_now;
+
+use super::*;
+use crate::{
+    matching::queue_id,
+    record::{Change, NodeChange, Record},
+    testing::workflows::schedule_activity,
+    workflow::Batch,
+    writer::Entry,
+};
+
+const HISTORY: usize = 49 * 1024 * 1024;
+/// How often each thing is done. The figures are the median and the longest time.
+const TIMES: usize = 21;
+
+/// The median of these times and the longest.
+fn figures(mut times: Vec<Duration>) -> String {
+    times.sort_unstable();
+    let (median, longest) = (times[times.len() / 2], times[times.len() - 1]);
+    format!("{median:>10.2?}, at most {longest:>10.2?}")
+}
+
+/// How long `what` takes, again and again.
+fn timed<T>(mut what: impl FnMut() -> T) -> String {
+    let times = (0..TIMES).map(|_| {
+        let begun = Instant::now();
+        let made = what();
+        let took = begun.elapsed();
+        drop(black_box(made));
+        took
+    });
+    figures(times.collect())
+}
+
+impl Server {
+    /// The root of [`WORKFLOW`], and how many changes the run has had.
+    async fn root(&self) -> (u8, ChasmNode, u64) {
+        let run = run_key(WORKFLOW, RUN);
+        let key = self.key_of(run).await.unwrap();
+        let (log, _) = place(&key).unwrap();
+        let table = self.logs().residents().table(log);
+        let it = table.get(run).unwrap();
+        (log, it.nodes()[ROOT].clone(), it.version())
+    }
+
+    /// Give [`WORKFLOW`] so many more signals, which have so many bytes together. That is one
+    /// change here, because each signal would take longer than the one before it.
+    async fn grows(&self, bytes: usize, signals: usize) {
+        let run = run_key(WORKFLOW, RUN);
+        self.nudge("the first").await;
+        let events = self.history(run, 0, usize::MAX).await.unwrap();
+        let is_signal = |kind: &HistoryEventKind| {
+            matches!(kind, HistoryEventKind::WorkflowExecutionSignaled { .. })
+        };
+        let mut events = events.into_iter().map(|(event, _)| event);
+        let mut signal = events.find(|event| is_signal(&event.kind)).unwrap();
+        if let HistoryEventKind::WorkflowExecutionSignaled { input, .. } = &mut signal.kind {
+            *input = payloads(&"x".repeat(bytes / signals));
+        }
+
+        let guard = self.lock(&self.key_of(run).await.unwrap()).await.unwrap();
+        let (log, before, version) = self.root().await;
+        let mut data = WorkflowData::decode(before.data.as_deref().unwrap()).unwrap();
+        let mut state = decode_workflow_state(run, &data.state).unwrap();
+        for signal_id in 0..signals {
+            state.last_event_id += 1;
+            signal.event_id = state.last_event_id;
+            data.batches.push(Batch {
+                events: encode_history_events(std::slice::from_ref(&signal)).unwrap(),
+                principals: Vec::new(),
+                signal_id: signal_id.to_string(),
+            });
+        }
+        data.state = encode_workflow_state(&state).unwrap();
+        let write = NodeWrite {
+            encoded_path: ROOT.to_vec(),
+            node: ChasmNode {
+                metadata: before.metadata.clone(),
+                data: Some(data.encode_to_vec()),
+            },
+            expected: ExpectedVersion::Absent,
+        };
+        let record = Record::Change(Change {
+            run,
+            version: version + 1,
+            closes: None,
+            nodes: vec![NodeChange::new(&write, Some(&before)).unwrap()],
+        });
+        let entry = Entry::change(record.frame().unwrap(), Some(guard));
+        self.logs().write(log, entry).await.unwrap();
+    }
+}
+
+/// Watches how long others keep the one thread to themselves.
+struct Stalls {
+    longest: Arc<std::sync::Mutex<Duration>>,
+    task: JoinHandle<()>,
+}
+
+impl Stalls {
+    fn new() -> Self {
+        let longest = Arc::<std::sync::Mutex<Duration>>::default();
+        let noted = longest.clone();
+        let mut before = Instant::now();
+        // It is always ready. `yield_now` would let everybody else have several turns first.
+        let task = tokio::spawn(poll_fn(move |cx| {
+            let now = Instant::now();
+            let mut longest = noted.lock().unwrap();
+            *longest = longest.max(now - before);
+            before = now;
+            cx.waker().wake_by_ref();
+            Poll::Pending
+        }));
+        Self { longest, task }
+    }
+
+    /// The longest one since the last time that somebody asked.
+    fn take(&self) -> Duration {
+        std::mem::take(&mut *self.longest.lock().unwrap())
+    }
+}
+
+impl Drop for Stalls {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+#[tokio::test]
+#[ignore = "a measurement for a release build, run by hand"]
+#[allow(clippy::print_stderr)] // What it measured, visible with `--no-capture`.
+async fn a_change_of_a_run_with_a_large_history() {
+    // The bytes of the history, in how many signals, and how many activities wait for a worker.
+    let shapes = [
+        (1024 * 1024, 10, 0),
+        (1024 * 1024, 10, 100),
+        (HISTORY, 49, 0),
+        (HISTORY, 49, 100),
+        (HISTORY, 40_000, 0),
+    ];
+    for (bytes, signals, activities) in shapes {
+        let server = Server::new();
+        server.begin().await;
+        server.task().await;
+        let activities = (0..activities).map(|number| {
+            let mut activity = schedule_activity();
+            if let WorkflowCommand::ScheduleActivity { activity_id, .. } = &mut activity {
+                *activity_id = format!("activity-{number}");
+            }
+            activity
+        });
+        server.complete(activities.collect()).await;
+        server.grows(bytes, signals).await;
+        let (_, before, _) = server.root().await;
+
+        let stalls = Stalls::new();
+        yield_now().await;
+        let (mut changes, mut longest) = (Vec::new(), Vec::new());
+        for signal_id in 0..TIMES {
+            let signal = signal_request(&format!("timed {signal_id}"), server.now());
+            stalls.take();
+            let begun = Instant::now();
+            let signalled = server.signal(run_key(WORKFLOW, RUN), signal).await;
+            changes.push(begun.elapsed());
+            longest.push(stalls.take());
+            signalled.unwrap();
+        }
+        drop(stalls);
+
+        let (_, after, _) = server.root().await;
+        let had = before.data.as_deref().unwrap();
+        let has = after.data.as_deref().unwrap();
+        let data = WorkflowData::decode(has).unwrap();
+        let write = NodeWrite {
+            encoded_path: ROOT.to_vec(),
+            node: after.clone(),
+            expected: ExpectedVersion::Absent,
+        };
+        assert!(
+            NodeChange::new(&write, Some(&before))
+                .unwrap()
+                .bytes_after()
+                == has.len()
+        );
+        eprintln!(
+            "{} KiB in {} batches, {} tasks\n  a signal          {}\n  its longest stall  {}\n  \
+             decoding the data  {}\n  encoding it        {}\n  comparing it       {}\n  \
+             copying it         {}",
+            had.len() / 1024,
+            data.batches.len(),
+            after.metadata.outbox.len(),
+            figures(changes),
+            figures(longest),
+            timed(|| WorkflowData::decode(has).unwrap()),
+            timed(|| data.encode_to_vec()),
+            timed(|| NodeChange::new(&write, Some(&before)).unwrap()),
+            timed(|| has.to_vec()),
+        );
+    }
+}
+
+/// Each of them has a task that waits for a worker, and no worker is there.
+#[tokio::test]
+#[ignore = "a measurement for a release build, run by hand"]
+#[allow(clippy::print_stderr)] // What it measured, visible with `--no-capture`.
+async fn a_start_with_a_large_number_of_workflows() {
+    const WORKFLOWS: usize = 10_000;
+    let server = Server::new();
+    for number in 0..WORKFLOWS {
+        let run = 1_000 + number as u128;
+        let start = workflows::start_request(&format!("workflow-{number}"), run, server.now());
+        server.send(start).await.unwrap();
+    }
+    let begun = Instant::now();
+    let server = server.restarted().await;
+    server.logs().ready().await.unwrap();
+    let serves = begun.elapsed();
+    let queue = queue_id(&queue_of(QUEUE, TaskKind::Workflow));
+    let waiting = || -> usize {
+        let stats = server.matching.stats(&queue, false);
+        stats.values().map(|band| band.count).sum()
+    };
+    while waiting() < WORKFLOWS {
+        yield_now().await;
+    }
+    let all = begun.elapsed();
+    eprintln!("{WORKFLOWS} workflows: calls after {serves:.2?}, the last task after {all:.2?}");
+}

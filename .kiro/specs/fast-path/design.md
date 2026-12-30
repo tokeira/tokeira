@@ -1096,6 +1096,30 @@ them. A run that is deleted alone costs more for two reasons:
 From one machine far from the database, a change took 23 ms with its commit, a segment of 230 KiB took 39 ms, and one
 that also moved 55 stored runs took 75 ms.
 
+**What a change costs the processor.** A signal to a run, in a release build on one thread of an Apple M1 Pro that other
+work kept busy too, against the store in memory, which answers at once. These are medians of 21, over three runs of the
+test. They compare one state of the code with another and say nothing of what a user gets.
+
+| The run | Whole change | Longest hold of the thread |
+|---|---|---|
+| 1 MiB of history, 1 open task | 0.6 to 0.7 ms | 0.4 ms |
+| 1 MiB of history, 101 open tasks | 22 ms | 22 ms |
+| 49 MiB in 74 batches of events, 1 open task | 16 to 18 ms | 12 to 13 ms |
+| 49 MiB in 74 batches, 101 open tasks | 280 to 310 ms | 270 to 300 ms |
+| 49 MiB of events in 40,025 batches, 1 open task | 31 to 33 ms | 18 to 20 ms |
+
+An open task is one that the run still has in its CHASM node, here an activity that waits for a worker. So a change near
+50 MiB holds a thread for longer than ten milliseconds, and so does a change of a much smaller run with many open tasks.
+Of the 49 MiB, the encoding takes 1.2 to 1.5 ms in 74 batches and 4 ms in 40,025. The comparison with what was there
+before takes 1.8 to 2.6 ms in both. The rest is mostly two other things:
+
+- **The whole run is decoded again for each open task**, for 2.4 to 2.9 ms in 74 batches and 6.6 ms in 40,025. CHASM asks
+  each task at each change whether it still counts, and decodes the component for every one of them.
+- **The bytes are copied five times** on their way through CHASM, for 1.2 to 1.6 ms each.
+
+A start with 10,000 open workflows answered calls after 25 ms, and the last of their tasks was back after 0.4 to 0.7
+seconds, on the same thread and the same store.
+
 The tail's bounds are starting values, and the measured start decides them before the release. In the prototype a start
 took 15 to 17 µs for each record on one core, DSQL's reads included. Four tails of 32 MiB, all at twice their bound,
 hold about 295,000 small records. That is 5 seconds on one core and 2.5 on two. A server with one core usually has 4 GiB

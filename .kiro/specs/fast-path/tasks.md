@@ -66,7 +66,7 @@ The order follows two risks:
 
 - [x] 3. Checkpoint: the bar passes, the price is known, and the design holds the measured figures.
 
-- [ ] 4. The crate: records, writer, memory and start
+- [x] 4. The crate: records, writer, memory and start
   - [x] 4.1 Create `crates/tokeira-fastpath` as a member of the workspace, with module docs and the lint wall. It has no
     cargo feature and reads no environment variable.
     - _Requirements: 1.6_
@@ -111,7 +111,7 @@ The order follows two risks:
     - **Property 21: Versions**
     - **Validates: Requirements 15.2, 15.3, 15.4**
 
-  - [ ] 4.14 Measure one change of a run with a history near 50 MiB, on one core. Each change encodes the whole history,
+  - [x] 4.14 Measure one change of a run with a history near 50 MiB, on one core. Each change encodes the whole history,
     and holds a thread of the runtime while it does. Record the time in the design.
     - _Requirements: 5.1, 5.2_
 

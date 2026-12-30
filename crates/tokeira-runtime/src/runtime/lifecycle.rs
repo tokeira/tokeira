@@ -22,7 +22,7 @@ use tokeira_observability::ChannelTraceContext;
 use tokeira_proto::public::temporal::api::workflow::v1::versioning_override::PinnedOverrideBehavior;
 use tokeira_storage::{ConflictsExhausted, answer::answer_within};
 
-use super::*;
+use super::{query::update_attachment, *};
 use crate::{
     VersionReactivation,
     admission::{StartCall, StartRefusedForLoad},
@@ -1156,7 +1156,7 @@ where
                         update_id,
                         wait_policy.clone(),
                         update_timeout,
-                        Self::update_attachment(&update).filter(|_| !update_already_completed),
+                        update_attachment(&update).filter(|_| !update_already_completed),
                         &update_request,
                     )
                     .await

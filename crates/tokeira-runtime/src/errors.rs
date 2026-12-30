@@ -295,7 +295,8 @@ impl From<crate::lane::LaneRefusal> for anyhow::Error {
 /// now — v1.32.0's `serviceerror.WorkflowNotReady` (gRPC FAILED_PRECONDITION
 /// with a `WorkflowNotReadyFailure` detail). The message is one of the three
 /// pre-dispatch guard messages from `queryworkflow/api.go:116-143 @ v1.32.0`,
-/// asserted verbatim by the corpus, or [`UPDATE_WORKFLOW_TASK_FAILING`].
+/// asserted verbatim by the corpus, or [`UPDATE_WORKFLOW_TASK_FAILING`] or
+/// [`UPDATE_WORKFLOW_TASK_FAILED`].
 #[derive(Clone, Debug, Error, PartialEq, Eq)]
 #[error("{message}")]
 pub struct WorkflowNotReady {
@@ -307,6 +308,12 @@ pub struct WorkflowNotReady {
 /// v1.32.0`).
 pub const UPDATE_WORKFLOW_TASK_FAILING: &str =
     "Unable to perform workflow execution update due to Workflow Task in failed state.";
+
+/// The message of the [`WorkflowNotReady`] that ends the wait for an update when the
+/// server fails the workflow task that has brought it to the worker
+/// (`workflowTaskFailErr`, `update/errors_failures.go:14 @ v1.32.0`).
+pub const UPDATE_WORKFLOW_TASK_FAILED: &str =
+    "Unable to perform workflow execution update due to unexpected workflow task failure.";
 
 /// An update request carries completion callbacks and no request id: v1.32.0's
 /// `InvalidArgument` with this exact message, from the last of a new update's

@@ -200,7 +200,10 @@ pub mod decisions {
         runtime::{
             activity::{ActivityRetryBackoff, ActivityRetryDecision},
             lifecycle::{prepare_start_request, recorded_request, retry_closing_update},
-            query::rejects_query,
+            query::{
+                recorded_update, refuse_update, rejects_query, requested_stage, update_attachment,
+                update_refusal,
+            },
             workflow_task::{
                 refuse_continue_as_new, refuses_the_commands, resolve_continue_as_new_timeouts,
                 validate_completion_task, validate_completion_version, workflow_retry,

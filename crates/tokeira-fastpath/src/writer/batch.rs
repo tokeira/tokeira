@@ -41,7 +41,7 @@ pub trait CopySource: Debug + Send + Sync {
     ///
     /// A run is copied as of a change that is durable. Whether the store has rows for it by now
     /// is not the source's concern. The writer knows, and leaves out a copy of a run that is
-    /// gone or goes with the same append.
+    /// gone, is cut, or goes with the same append.
     fn copies(&self, log: u8, residents: &Residents, room: Room) -> Vec<RunCopy>;
 
     /// The store has refused an append for `why`, and took it without the copies of `runs`. At
@@ -278,13 +278,14 @@ impl Batch {
             if gone.contains(&run) || self.copied.contains(&run) {
                 continue;
             }
-            if let Some(why) = refusal(&copy, log, residents) {
-                source.refused(log, &[run], &why);
-                self.has_refused = true;
-                continue;
-            }
-            let Some(added) = added(copy, log, residents) else {
-                continue;
+            let added = match added(copy, log, residents) {
+                Ok(Some(added)) => added,
+                Ok(None) => continue,
+                Err(why) => {
+                    source.refused(log, &[run], &why);
+                    self.has_refused = true;
+                    continue;
+                }
             };
             let (bytes, rows) = added.size();
             if self.fits(bytes, rows, most) {
@@ -387,9 +388,8 @@ fn correct(frame: &mut Frame, named: impl FnOnce(IdHash) -> Option<Option<RunKey
 /// A source that has kept a copy for a while can be wrong in both ways: a later one can be
 /// complete by now, or its parts can have taken the place of those that the copy counts on. The
 /// same version may come once more, for example to say that no visibility record is owed.
-fn refusal(copy: &RunCopy, log: u8, residents: &Residents) -> Option<AppendError> {
+fn refusal(copy: &RunCopy, resident: &Resident) -> Option<AppendError> {
     let RunCopy::Row {
-        run,
         version,
         parts,
         all_parts,
@@ -398,8 +398,6 @@ fn refusal(copy: &RunCopy, log: u8, residents: &Residents) -> Option<AppendError
     else {
         return None;
     };
-    let table = residents.table(log);
-    let resident = table.get(*run).filter(|run| run.key().is_some())?;
     if let Some(last) = resident.copy().filter(|last| last.version > *version) {
         return Some(AppendError::Refused(format!(
             "a copy of version {version} is older than the store's, which has version {}",
@@ -422,11 +420,27 @@ fn refusal(copy: &RunCopy, log: u8, residents: &Residents) -> Option<AppendError
     )))
 }
 
-/// What `copy` adds to an append, as memory is now. `None` if memory doesn't have the run as a
-/// whole: it is gone, or nobody can have copied it.
-fn added(copy: RunCopy, log: u8, residents: &Residents) -> Option<Added> {
+/// What `copy` adds to an append, as memory is now. `None` if it adds nothing, because memory
+/// doesn't have the run as a whole (it is gone, or is cut, and then nobody can say what the store
+/// has of it), or because its parts come too late.
+///
+/// All of it is decided under one lock. If the table were free between the look at the store's
+/// copy and the making of the row, a load could complete a run that was cut at the first look.
+/// Then the row would go unchecked, and could take the place of a newer copy.
+///
+/// # Errors
+///
+/// If the store must not get the copy ([`refusal`]). The table is free again by then, so the
+/// source can look into it when it is told.
+fn added(copy: RunCopy, log: u8, residents: &Residents) -> Result<Option<Added>, AppendError> {
     let table = residents.table(log);
-    let resident = table.get(copy.run()).filter(|run| run.key().is_some())?;
+    let whole = table.get(copy.run()).filter(|run| run.key().is_some());
+    let Some(resident) = whole else {
+        return Ok(None);
+    };
+    if let Some(why) = refusal(&copy, resident) {
+        return Err(why);
+    }
     let of = |run, version, parts: Vec<(u16, Vec<u8>)>| {
         let parts = parts.into_iter().map(move |(part, body)| RunPart {
             run,
@@ -436,7 +450,7 @@ fn added(copy: RunCopy, log: u8, residents: &Residents) -> Option<Added> {
         });
         parts.collect::<Vec<_>>()
     };
-    match copy {
+    let added = match copy {
         RunCopy::Parts {
             run,
             version,
@@ -446,7 +460,7 @@ fn added(copy: RunCopy, log: u8, residents: &Residents) -> Option<Added> {
             // made their version. Once a copy covers that one, a restart wouldn't know of them,
             // and their rows would stay for ever.
             if resident.copy().is_some_and(|copy| copy.version >= version) {
-                return None;
+                return Ok(None);
             }
             // Each copy that stays without its row leaves some. If they stayed until the run
             // goes, there could be more of them by then than one transaction deletes.
@@ -462,12 +476,12 @@ fn added(copy: RunCopy, log: u8, residents: &Residents) -> Option<Added> {
                 version,
                 parts: parts.iter().map(|(part, _)| *part).collect(),
             };
-            Some(Added {
+            Added {
                 record: small(&record),
                 row: None,
                 parts: of(run, version, parts),
                 old_parts,
-            })
+            }
         }
         RunCopy::Row {
             run,
@@ -510,22 +524,25 @@ fn added(copy: RunCopy, log: u8, residents: &Residents) -> Option<Added> {
                 last_run: row.last_run.is_some(),
                 visibility_owed,
             };
-            Some(Added {
+            Added {
                 record: small(&record),
                 row: Some(row),
                 parts: of(run, version, parts),
                 old_parts: old_parts.into_iter().collect(),
-            })
+            }
         }
         RunCopy::Whole { run } => {
             let last_run_row = last_run_of(&table, run, resident).map(|(_, row)| row);
             // Writing 50 MiB of history takes a while, and others need the table.
             let resident = resident.clone();
             drop(table);
+            let Some(key) = resident.key() else {
+                return Ok(None);
+            };
             let nodes = resident.nodes().iter();
             let record = Record::Whole(Whole {
                 run,
-                key: Cow::Borrowed(resident.key()?),
+                key: Cow::Borrowed(key),
                 version: resident.version(),
                 last_run_row,
                 copy: resident.copy().cloned(),
@@ -534,14 +551,15 @@ fn added(copy: RunCopy, log: u8, residents: &Residents) -> Option<Added> {
                     .map(|(path, node)| NodeChange::whole(path, node))
                     .collect(),
             });
-            Some(Added {
+            Added {
                 record: record.frame().expect("a run has less than 4 GiB"),
                 row: None,
                 parts: Vec::new(),
                 old_parts: Vec::new(),
-            })
+            }
         }
-    }
+    };
+    Ok(Some(added))
 }
 
 /// The workflow ID of `run` and the run that the ID's row names, if `run` is the ID's last.

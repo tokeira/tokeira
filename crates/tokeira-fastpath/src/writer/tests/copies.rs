@@ -51,6 +51,9 @@ pub(super) struct Wants {
     wanted: Mutex<Vec<(RunKey, What)>>,
     /// These as they are, whatever memory has.
     given: Mutex<Vec<RunCopy>>,
+    /// A run that is cut when the writer asks. Somebody has loaded it before the copies are
+    /// taken in.
+    loaded: Mutex<Option<StoredRunRow>>,
     pub(super) refused: Mutex<Vec<(Vec<RunKey>, AppendError)>>,
     /// How often the writer has asked.
     asked: AtomicU64,
@@ -70,9 +73,13 @@ impl CopySource for Wants {
         self.asked.fetch_add(1, Ordering::Relaxed);
         self.rooms.lock().unwrap().push(room);
         let mut copies = mem::take(&mut *self.given.lock().unwrap());
-        let table = residents.table(log);
+        let mut table = residents.table(log);
         for (run, what) in mem::take(&mut *self.wanted.lock().unwrap()) {
             copies.push(copy_of(&table, run, what));
+        }
+        if let Some(row) = self.loaded.lock().unwrap().take() {
+            assert!(!table.has_whole(row.run));
+            load(&mut table, &row);
         }
         copies
     }
@@ -928,6 +935,42 @@ async fn a_copy_that_is_older_than_the_one_in_the_store_is_not_sent() {
     assert_eq!(*it.table(), before, "it needs the log for version 3");
     let row = it.bench.store.run(run).await.unwrap().unwrap();
     assert_eq!(row.version, 2);
+    it.agrees().await;
+    it.restart().await;
+}
+
+/// Nobody can say of a run that is cut whether a copy is older than the store's. If the run is
+/// loaded before the copy goes, memory can, and the older one doesn't pass.
+#[tokio::test(start_paused = true)]
+async fn an_older_copy_of_a_run_that_is_loaded_meanwhile_is_not_sent() {
+    let mut it = Copying::new().await;
+    let run = it.started("a", SMALL).await;
+    let late = copy_of(&it.table(), run, ROW);
+    let change = it.change(run, SMALL).await;
+    it.finish([change]).await;
+    it.copied(run, ROW).await;
+    let change = it.change(run, SMALL).await;
+    it.finish([change]).await;
+    let tail = it.tail().await;
+    let it = it.restart_with(tail).await;
+
+    let (appends, cut) = (it.appends.count(), it.table().clone());
+    it.wants.given.lock().unwrap().push(late.clone());
+    it.finish([]).await;
+    assert_eq!(it.refused(), []);
+    assert_eq!(*it.table(), cut, "it is passed over");
+
+    let row = it.bench.store.run(run).await.unwrap();
+    *it.wants.loaded.lock().unwrap() = row;
+    it.wants.given.lock().unwrap().push(late);
+    it.finish([]).await;
+    let why = "a copy of version 1 is older than the store's, which has version 2";
+    let told = [(vec![run], AppendError::Refused(why.into()))];
+    assert_eq!(it.refused(), told);
+    assert_eq!(it.appends.count(), appends);
+    let row = it.bench.store.run(run).await.unwrap().unwrap();
+    assert_eq!(row.version, 2);
+    assert_eq!(it.table().get(run).unwrap().version(), 3);
     it.agrees().await;
     it.restart().await;
 }

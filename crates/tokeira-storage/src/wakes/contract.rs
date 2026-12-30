@@ -164,7 +164,8 @@ struct Row {
     /// The first moment at which a look returns it.
     from: OffsetDateTime,
     content: String,
-    /// The run of a workflow task. A commit writes that row whether it changes or not.
+    /// The run of a waiting workflow task. A commit or a repair of that run writes the row
+    /// again, and the property lets it name its queue then, whether or not it changed.
     rewritten_with: Option<RunKey>,
 }
 

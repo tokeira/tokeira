@@ -359,37 +359,47 @@ fn told_of_a_pair() -> BTreeSet<String> {
 /// A loop hears of a commit unless it is certain that it wrote nothing.
 #[tokio::test]
 async fn a_commit_tells_the_loops_unless_the_server_refused_it() {
-    for outcome in ["applied", "unknown", "refused"] {
+    let commit = async |end: &dyn Fn(&Wire)| {
         let store = Store::start().await;
         let ears = store.ears();
         let (runs, commit) = continued_run(&store);
         let commit = store.run_to("COMMIT", commit).await;
         assert_eq!(ears.kinds(), BTreeSet::new(), "before the server has it");
-        match outcome {
-            "applied" => store.wire.release(),
-            "unknown" => store.wire.close(),
-            _ => {
-                store.wire.refuse_commits();
-                store.wire.release();
-            }
-        }
+        end(&store.wire);
         let result = commit.await.unwrap();
-        let told = ears.kinds();
-        match outcome {
-            "applied" => {
-                assert!(matches!(result, Ok(PairCommitResult::Applied { .. })));
-                assert_eq!(store.wire.committed_runs(), runs);
-                assert_eq!(told, told_of_a_pair());
-            }
-            "unknown" => {
-                assert!(result.is_err());
-                assert_eq!(told, told_of_a_pair());
-            }
-            _ => {
-                assert!(matches!(result, Ok(PairCommitResult::Conflict { .. })));
-                assert_eq!(told, BTreeSet::new());
-            }
-        }
+        let committed = store.wire.committed_runs();
+        assert!(committed.is_empty() || committed == runs);
+        (result, committed.len(), ears.kinds())
+    };
+
+    let (result, committed, told) = commit(&Wire::release).await;
+    assert!(matches!(result, Ok(PairCommitResult::Applied { .. })));
+    assert_eq!((committed, told), (2, told_of_a_pair()));
+
+    let (result, _, told) = commit(&Wire::close).await;
+    assert!(result.is_err());
+    assert_eq!(told, told_of_a_pair());
+
+    for (code, message, certain) in [
+        ("40001", "change conflicts with another transaction", true),
+        ("23505", "duplicate key value violates a constraint", true),
+        ("54000", "transaction row limit exceeded", true),
+        ("54000", "transaction age limit of 300s exceeded", false),
+        ("XX000", "internal error", false),
+    ] {
+        let refuse = |wire: &Wire| {
+            wire.refuse_commits(code, message);
+            wire.release();
+        };
+        let (result, committed, told) = commit(&refuse).await;
+        assert_eq!(committed, 0, "{message}");
+        assert!(!matches!(result, Ok(PairCommitResult::Applied { .. })));
+        let expected = if certain {
+            BTreeSet::new()
+        } else {
+            told_of_a_pair()
+        };
+        assert_eq!(told, expected, "{message}");
     }
 }
 

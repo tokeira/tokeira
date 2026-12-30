@@ -3,7 +3,7 @@
 //! Until `COMMIT` is sent, whatever ends the transaction ends it without a trace: an error, a
 //! rollback, or a caller that goes away. From then on the server alone decides, and the rows
 //! may be there however little the caller learns. So everything is told that a transaction
-//! wrote for which `COMMIT` was sent, unless DSQL answers that another transaction came first.
+//! wrote for which `COMMIT` was sent, unless DSQL's answer is certain to be a refusal.
 //!
 //! A caller can go away while its `COMMIT` is under way, and nobody knows then how long the
 //! server still takes. A wake-up at that moment would be spent on looks that find nothing, and
@@ -18,8 +18,9 @@ use std::sync::Arc;
 use sqlx::{Postgres, Transaction};
 
 use super::{
-    DsqlRunRepository,
     operation::{ConnectionFlags, checked_out},
+    record_write::lost_to_another,
+    run_repository::pair::is_size_refusal,
 };
 use crate::wakes::{StoreWakes, Written};
 
@@ -70,10 +71,19 @@ pub(super) async fn commit_and_tell(
     };
     let result = tx.commit().await;
     if let Some(mut commit) = attended.commit.take()
-        && let Err(error) = &result
-        && DsqlRunRepository::is_serialization_failure(error)
+        && result.as_ref().is_err_and(certainly_refused)
     {
         commit.written = Written::default();
     }
     result
+}
+
+/// Whether the answer to `COMMIT` says for certain that nothing was applied: another
+/// transaction came first, or this one was too large. Any other answer counts as unknown. If
+/// it was a refusal after all, that costs one look in vain.
+fn certainly_refused(error: &sqlx::Error) -> bool {
+    lost_to_another(error)
+        || error
+            .as_database_error()
+            .is_some_and(|error| is_size_refusal(error.code().as_deref(), error.message()))
 }

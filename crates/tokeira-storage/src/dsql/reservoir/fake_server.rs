@@ -90,8 +90,8 @@ pub(super) struct Wire {
     /// The row a prepared statement containing the text returns.
     rows: Mutex<Vec<(&'static str, Vec<Column>)>>,
     hot_rows: Mutex<HotRows>,
-    /// Another transaction has won against each one that commits here.
-    conflicting: AtomicBool,
+    /// The SQLSTATE and the message with which each `COMMIT` is refused.
+    refusal: Mutex<Option<[&'static str; 2]>>,
     /// The server is done with the connection.
     ended: AtomicBool,
 }
@@ -111,7 +111,7 @@ impl Default for Wire {
             blocked: Notify::new(),
             rows: Mutex::default(),
             hot_rows: Mutex::default(),
-            conflicting: AtomicBool::new(false),
+            refusal: Mutex::default(),
             ended: AtomicBool::new(false),
         }
     }
@@ -136,10 +136,9 @@ impl Wire {
         self.rows.lock().unwrap().push((text, row));
     }
 
-    /// Refuse every `COMMIT` from now on, as DSQL refuses the later of two transactions that
-    /// wrote the same row.
-    pub(super) fn refuse_commits(&self) {
-        self.conflicting.store(true, Ordering::SeqCst);
+    /// Refuse every `COMMIT` from now on with this SQLSTATE and message.
+    pub(super) fn refuse_commits(&self, code: &'static str, message: &'static str) {
+        *self.refusal.lock().unwrap() = Some([code, message]);
     }
 
     /// The runs whose hot rows a committed transaction wrote, in order.
@@ -433,9 +432,9 @@ fn query(reply: &mut Vec<u8>, wire: &Wire, body: &[u8]) {
         wire.in_transaction.store(false, Ordering::SeqCst);
         let mut hot_rows = wire.hot_rows.lock().unwrap();
         let written = std::mem::take(&mut hot_rows.written);
-        if wire.conflicting.load(Ordering::SeqCst) {
-            let refusal = b"SERROR\0VERROR\0C40001\0Mchange conflicts with another transaction\0\0";
-            message(reply, b'E', refusal);
+        if let Some([code, said]) = *wire.refusal.lock().unwrap() {
+            let refusal = format!("SERROR\0VERROR\0C{code}\0M{said}\0\0");
+            message(reply, b'E', refusal.as_bytes());
             return ready_for_query(reply, wire);
         }
         hot_rows.committed.extend(written);

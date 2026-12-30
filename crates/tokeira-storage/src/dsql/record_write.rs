@@ -61,16 +61,18 @@ pub(super) async fn finish<T>(
     }
 }
 
+fn came_second(error: &anyhow::Error) -> bool {
+    error.downcast_ref().is_some_and(lost_to_another)
+}
+
 /// Whether `error` says that another writer came first. DSQL can say so at any statement,
 /// a read included, and at the commit. Two inserts of one key can also meet as a duplicate
 /// key.
-fn came_second(error: &anyhow::Error) -> bool {
-    error.downcast_ref().is_some_and(|error: &sqlx::Error| {
-        DsqlRunRepository::is_serialization_failure(error)
-            || error
-                .as_database_error()
-                .is_some_and(|error| error.is_unique_violation())
-    })
+pub(super) fn lost_to_another(error: &sqlx::Error) -> bool {
+    DsqlRunRepository::is_serialization_failure(error)
+        || error
+            .as_database_error()
+            .is_some_and(|error| error.is_unique_violation())
 }
 
 #[cfg(all(test, feature = "test-support"))]

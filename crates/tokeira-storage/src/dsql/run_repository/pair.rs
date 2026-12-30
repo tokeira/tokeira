@@ -71,7 +71,7 @@ fn classify(result: Result<PairCommitResult>) -> Result<PairCommitResult> {
 // Only AWS's explicit data/row-size messages justify closing before a staged
 // successor. Unknown messages remain errors, even under the same SQLSTATE.
 // https://docs.aws.amazon.com/aurora-dsql/latest/userguide/CHAP_quotas.html
-fn is_size_refusal(code: Option<&str>, message: &str) -> bool {
+pub(in crate::dsql) fn is_size_refusal(code: Option<&str>, message: &str) -> bool {
     code == Some("54000")
         && matches!(
             message,

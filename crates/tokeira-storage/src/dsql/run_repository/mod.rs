@@ -254,7 +254,7 @@ mod outbound;
 #[cfg(all(test, feature = "dsql-integration"))]
 mod outbound_live_tests;
 mod outbound_upgrade_parts;
-mod pair;
+pub(super) mod pair;
 mod preparation;
 #[cfg(test)]
 mod preparation_conflict_tests;

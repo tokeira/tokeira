@@ -241,11 +241,17 @@ impl StoreWakes {
   forgotten some day, and the only sign would be work that is a minute late. The store writes each kind of row in one or
   two places.
 - **When it tells.** After the commit has succeeded, and also when its outcome is unknown, because the rows may be
-  there. A commit that lost against another one has written nothing and tells nothing.
-- **A caller that goes away during the commit.** Nobody reads the answer then, and it can take seconds. A wake-up at that
-  moment would be spent on two looks that find nothing, and the next one comes two seconds later. So the names stay with
-  the connection, and the loops are told when it has settled, or when it is closed because it didn't settle in time. A
-  commit that DSQL applies even after that is found by the looks one, two and four seconds after the wake-up.
+  there. A commit that was certainly refused, because it lost against another one or was too large, has written nothing
+  and tells nothing.
+- **A caller that goes away during the commit.** Nobody reads the answer then, and it can take seconds. A wake-up at
+  that moment would be spent on two looks that find nothing, and the next one comes two seconds later. So the names stay
+  with the connection, and the loops are told when it has settled, or when it is closed because it didn't settle in
+  time. A commit that is applied even after that is found by the looks that follow the wake-up: each waits longer than
+  the one before, first one second, then two, then four.
+- **A row that is written again as it was.** Every commit of a run with a waiting workflow task writes the task's row
+  again, and so does a repair. Neither asks what was there, because no earlier row may decide what is delivered. So the
+  task names its queue, or its shard if it is sticky, whether or not it changed. That costs one look, at the start of a
+  server, which looks at every part then anyway, or at a run that is changing.
 - **Nothing is lost between two looks.** Tokio's `Notify` keeps one permit if nobody waits, and the streams stay in the
   set until they are taken. A loop that is busy doesn't have to listen. It hears of it when it begins to rest, at the
   price of one more look.
@@ -425,8 +431,10 @@ work says so. A wake-up that arrives during a look SHALL lead to another look.
 
 *For any* sequence of commits on either store, each row that a loop could find after a commit and not before it, or that
 becomes due later, SHALL belong to a part that the commit named, with a time at most one second after the row can be
-worked on. Each named part SHALL have such a row or a changed one. The same SHALL hold for a commit whose outcome is
-unknown to the caller, if it was applied. A renewed claim or lease and a change on the fast path SHALL name nothing.
+worked on. Each named part SHALL have such a row, a changed one, or a waiting workflow task that the commit or a repair
+wrote again: that one names its queue whether or not it changed. The same SHALL hold for a commit whose outcome is
+unknown to the caller, if it was applied. A commit that was certainly refused, a renewed claim or lease and a change on
+the fast path SHALL name nothing.
 
 **Validates: Requirements 1.4, 1.5, 2.1**
 

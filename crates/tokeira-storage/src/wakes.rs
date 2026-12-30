@@ -14,10 +14,10 @@
 //!
 //! # What it promises
 //!
-//! - A row is told once its transaction is over, never before, so a loop that is woken can
-//!   read it. That holds also if the caller of the write goes away: the wake-up then waits
-//!   until the store is done with the connection. Only a commit whose connection broke or
-//!   was closed can land after its wake-up. The looks that follow each wake-up find that.
+//! - A row is told once its transaction is over, so a loop that is woken can read it. If the
+//!   caller of the write goes away, nobody knows when that is. Then the row is told again and
+//!   again until the store is done with the connection. Only a commit whose connection broke
+//!   or was closed can land after its last wake-up. The looks that follow it find that.
 //! - Nothing is noted for a part before a loop has waited for it. In a fleet most loops never
 //!   rest and so never wait, and what was noted for them would only grow. A loop therefore
 //!   looks once more after it has begun to wait, before it rests for longer.
@@ -86,7 +86,7 @@ type Queues = HashMap<DiscoveryRange, OffsetDateTime>;
 ///
 /// Each attempt of a write has its own. One for all of them would also name what an attempt
 /// wrote that was refused.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct Written {
     images: BTreeSet<u32>,
     sticky: BTreeSet<ShardId>,
@@ -230,7 +230,7 @@ impl StoreWakes {
     }
 
     /// Wake the loops whose work `written` names. Called once the transaction is over, unless
-    /// it certainly wrote nothing.
+    /// it certainly wrote nothing, and also earlier if nobody waits for its end any more.
     pub(crate) fn tell(&self, written: Written) {
         let Written {
             images,

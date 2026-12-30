@@ -97,11 +97,18 @@ impl Store {
     /// statement. The next one gets it once the server has answered and the
     /// transaction is over.
     async fn assert_free_only_once_settled(&self, case: &str) {
+        self.assert_not_handed_out(case).await;
+        self.assert_settles(case).await;
+    }
+
+    async fn assert_not_handed_out(&self, case: &str) {
         tokio::time::pause();
         let early = self.acquire().await;
         tokio::time::resume();
         assert!(early.is_err(), "{case}: handed out in mid-statement");
+    }
 
+    async fn assert_settles(&self, case: &str) {
         self.wire.release();
         let next = self.acquire().await;
         assert!(next.is_ok(), "{case}: {:?}", next.err());
@@ -113,20 +120,22 @@ impl Store {
     /// the dropped statement.
     async fn assert_closed_at_the_limit(&self, case: &str) {
         tokio::time::pause();
-        let live = self.director.reservoir_for_tests().live();
-        let closed = async {
-            while live.count() > 0 {
-                let changed = live.held_changed();
-                tokio::pin!(changed);
-                changed.as_mut().enable();
-                if live.count() > 0 {
-                    changed.await;
-                }
-            }
-        };
-        let closed = tokio::time::timeout(SETTLE_TIMEOUT * 2, closed).await;
+        let closed = tokio::time::timeout(SETTLE_TIMEOUT * 2, self.closed()).await;
         tokio::time::resume();
         assert!(closed.is_ok(), "{case}: the connection was never closed");
+    }
+
+    /// Wait until the reservoir has closed its connection.
+    async fn closed(&self) {
+        let live = self.director.reservoir_for_tests().live();
+        while live.count() > 0 {
+            let changed = live.held_changed();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            if live.count() > 0 {
+                changed.await;
+            }
+        }
     }
 
     /// Nobody gets the connection any more, and its place is free.
@@ -408,6 +417,8 @@ async fn a_commit_tells_the_loops_unless_the_server_refused_it() {
 enum Ending {
     /// The server runs it and answers.
     Answered,
+    /// The server answers that another transaction came first.
+    Refused,
     /// The server closes the connection without running it.
     NeverRun,
     /// The settler closes the connection at its limit; the server runs the
@@ -419,17 +430,32 @@ enum Ending {
 /// it, for both runs at once. Settling must not change it.
 #[tokio::test]
 async fn a_pair_dropped_in_its_commit_leaves_both_runs_or_neither() {
-    for ending in [Ending::Answered, Ending::NeverRun, Ending::RunTooLate] {
+    for ending in [
+        Ending::Answered,
+        Ending::Refused,
+        Ending::NeverRun,
+        Ending::RunTooLate,
+    ] {
         let store = Store::start().await;
         let ears = store.ears();
         let (runs, commit) = continued_run(&store);
         store.drop_at("COMMIT", commit).await;
         let case = format!("{ending:?}");
-        assert_eq!(ears.kinds(), BTreeSet::new(), "{case}: before it is over");
+        assert_eq!(ears.kinds(), told_of_a_pair(), "{case}: the caller went");
         let expected = match ending {
             Ending::Answered => {
-                store.assert_free_only_once_settled(&case).await;
+                store.assert_not_handed_out(&case).await;
+                ears.kinds();
+                store.assert_settles(&case).await;
                 runs.to_vec()
+            }
+            Ending::Refused => {
+                store
+                    .wire
+                    .refuse_commits("40001", "change conflicts with another transaction");
+                store.wire.release();
+                store.closed().await;
+                Vec::new()
             }
             Ending::NeverRun => {
                 store.wire.close();
@@ -449,48 +475,70 @@ async fn a_pair_dropped_in_its_commit_leaves_both_runs_or_neither() {
     }
 }
 
-/// A wake-up at the moment when the caller goes would be spent on looks that find nothing,
-/// and the look that finds the runs would come late.
+/// How far apart the looks of a loop are that never rests.
+const PACE: StdDuration = StdDuration::from_secs(1);
+
+/// Look for committed runs as a loop does that has found none for so long that its looks are a
+/// minute apart. Returns when it finds them.
+async fn found_by_a_resting_loop(store: &Store) -> tokio::time::Instant {
+    let wakes = store.director.wakes();
+    let now = tokio::time::Instant::now();
+    let mut looks = LookTimes::new(PACE, PACE, now);
+    for _ in 0..8 {
+        looks.begin(now);
+        looks.nothing(now, None);
+    }
+    assert_eq!(looks.next(), now + looks.longest_wait());
+    loop {
+        tokio::select! {
+            () = wakes.image(0) => looks.wake(tokio::time::Instant::now()),
+            () = tokio::time::sleep_until(looks.next()) => {
+                let now = tokio::time::Instant::now();
+                looks.begin(now);
+                if !store.wire.committed_runs().is_empty() {
+                    return now;
+                }
+                looks.nothing(now, None);
+            }
+        }
+    }
+}
+
+/// The answer never comes. While the connection settles the runs are found as early as by a
+/// loop that never rests. If they are committed after its closing, they are found later than
+/// that by at most as much as they were late.
 #[tokio::test]
-async fn a_loop_hears_of_a_commit_without_a_caller_once_its_connection_is_done() {
-    const SECOND: StdDuration = StdDuration::from_secs(1);
-    for (settles, over, in_vain) in [
-        (true, 2 * SECOND, vec![0, 1]),
-        (false, SETTLE_TIMEOUT, vec![0, 1, 3]),
-    ] {
+async fn a_resting_loop_finds_a_commit_whose_caller_went_away() {
+    for applied in [100, 900, 2_100, 4_900, 5_100, 6_100, 12_100].map(StdDuration::from_millis) {
         let store = Store::start().await;
-        let ears = store.ears();
-        let (_, commit) = continued_run(&store);
-        store.drop_at("COMMIT", commit).await;
+        // From now on the loop's wake-ups are kept for it.
+        store.ears();
+        let (runs, commit) = continued_run(&store);
+        let commit = store.run_to("COMMIT", commit).await;
 
-        // The times of the loop count from here.
-        let mut looks = LookTimes::new(SECOND, SECOND, StdDuration::ZERO);
-        let look = |looks: &mut LookTimes<StdDuration>| {
-            let at = looks.next();
-            looks.begin(at);
-            let found = !store.wire.committed_runs().is_empty();
-            looks.nothing(at, None);
-            (at.as_secs(), found)
+        // From here the server, the settler and the loop have one clock.
+        tokio::time::pause();
+        let gone = tokio::time::Instant::now();
+        commit.abort();
+        let applies = async {
+            tokio::time::sleep(applied).await;
+            store.wire.release_without_answer();
         };
-        for at in in_vain {
-            assert_eq!(look(&mut looks), (at, false));
-            assert_eq!(ears.kinds(), BTreeSet::new(), "at {at} s");
-        }
-        assert!(looks.next() > over);
+        let closes = async {
+            store.closed().await;
+            gone.elapsed()
+        };
+        let looks = found_by_a_resting_loop(&store);
+        let (found, closed, ()) = tokio::join!(looks, closes, applies);
+        tokio::time::resume();
 
-        if settles {
-            store.assert_free_only_once_settled("at 2 s").await;
-        } else {
-            store.assert_closed_at_the_limit("at 5 s").await;
-        }
-        assert_eq!(ears.kinds(), told_of_a_pair(), "settles: {settles}");
-        looks.wake(over);
-        assert_eq!(look(&mut looks), (over.as_secs(), settles));
-        if !settles {
-            // The server runs it although the connection is closed.
-            store.wire.release();
-            store.wire.ended().await;
-            assert_eq!(look(&mut looks), (over.as_secs() + 1, true));
-        }
+        let found = found - gone;
+        assert_eq!(store.wire.committed_runs(), runs, "{applied:?}");
+        assert_eq!(closed.as_secs(), SETTLE_TIMEOUT.as_secs(), "{applied:?}");
+        let late = applied.saturating_sub(SETTLE_TIMEOUT);
+        assert!(
+            found <= applied + PACE + late,
+            "applied after {applied:?}, found after {found:?}"
+        );
     }
 }

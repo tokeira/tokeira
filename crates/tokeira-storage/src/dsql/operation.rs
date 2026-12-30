@@ -39,7 +39,7 @@
 //! first, the next operation would be admitted on a connection that isn't there,
 //! and refused although the pool is only busy. If the statement is a `COMMIT`,
 //! what it wrote for the background loops stays with the connection too, and
-//! they are told once it is settled or closed (`commit_wakes`).
+//! they are told of it until that is settled or closed (`commit_wakes`).
 //!
 //! The marks of an operation that failed or panicked land after its permit
 //! dropped, so the connection may already be back in the ready stack; that is
@@ -118,7 +118,7 @@ const ROTATED: u8 = 1 << 2;
 pub(crate) struct ConnectionFlags {
     marks: Arc<AtomicU8>,
     /// The commit that was under way when its caller went away. Nobody reads
-    /// how it ends, so the background loops are told of it once the connection
+    /// how it ends, so the background loops are told of it until the connection
     /// is settled or closed (`commit_wakes`).
     left: Arc<Mutex<Option<UnderWay>>>,
 }
@@ -155,10 +155,23 @@ impl ConnectionFlags {
         self.marks.load(Ordering::Acquire) & ROTATED != 0
     }
 
-    /// Keep a commit whose caller went away until it is over.
+    /// Tell the loops of a commit whose caller went away, and keep it until it
+    /// is over.
     pub(super) fn leave_commit(&self, commit: UnderWay) {
+        // If the caller unwinds, its permit gives the connection back before
+        // the operation marks it. Without this mark it could serve again, and
+        // nobody would end the commit.
+        self.mark_unsettled();
+        commit.tell();
         // A connection has one transaction at a time, so this is the only one.
         *self.left() = Some(commit);
+    }
+
+    /// Tell the loops again of a commit that was left and isn't over.
+    pub(crate) fn tell_of_left_commit(&self) {
+        if let Some(commit) = &*self.left() {
+            commit.tell();
+        }
     }
 
     /// Whatever was under way on the connection is over: it is settled, or
@@ -169,7 +182,8 @@ impl ConnectionFlags {
     }
 
     fn left(&self) -> MutexGuard<'_, Option<UnderWay>> {
-        // Nothing can panic between a lock and its release.
+        // Each critical section only reads, puts or takes the commit, so it is
+        // whole.
         self.left.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
@@ -579,6 +593,24 @@ mod tests {
         assert!(running.is_err());
         drop(operation);
         assert_eq!(marked.iter().collect::<Vec<_>>(), [true, true]);
+    }
+
+    #[tokio::test]
+    async fn a_caller_that_unwinds_in_its_commit_gives_a_marked_connection_back() {
+        fn unwind() -> anyhow::Result<()> {
+            panic!("the caller unwinds")
+        }
+
+        let (given_back, marked) = std::sync::mpsc::channel();
+        let operation = in_operation(debug_span!("dsql.test"), async move {
+            let flags = ConnectionFlags::default();
+            note_checkout(&flags);
+            let _permit = Permit(flags.clone(), given_back);
+            flags.leave_commit(UnderWay::default());
+            unwind()
+        });
+        assert!(tokio::spawn(operation).await.unwrap_err().is_panic());
+        assert_eq!(marked.iter().collect::<Vec<_>>(), [true]);
     }
 
     #[test]

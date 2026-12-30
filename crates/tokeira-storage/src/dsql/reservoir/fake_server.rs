@@ -75,6 +75,8 @@ struct HotRows {
 pub(super) struct Wire {
     closed: AtomicBool,
     holding: AtomicBool,
+    /// Whatever the server runs, it answers nothing any more.
+    silent: AtomicBool,
     changed: Notify,
     in_transaction: AtomicBool,
     syncs: AtomicUsize,
@@ -101,6 +103,7 @@ impl Default for Wire {
         Self {
             closed: AtomicBool::new(false),
             holding: AtomicBool::new(false),
+            silent: AtomicBool::new(false),
             changed: Notify::new(),
             in_transaction: AtomicBool::new(false),
             syncs: AtomicUsize::new(0),
@@ -194,6 +197,12 @@ impl Wire {
     pub(super) fn release(&self) {
         self.holding.store(false, Ordering::SeqCst);
         self.changed.notify_waiters();
+    }
+
+    /// Run the statement that is held. Its answer never comes, nor any after it.
+    pub(super) fn release_without_answer(&self) {
+        self.silent.store(true, Ordering::SeqCst);
+        self.release();
     }
 
     pub(super) fn in_transaction(&self) -> bool {
@@ -410,6 +419,9 @@ async fn serve(mut socket: TcpStream, wire: &Wire) {
             b'C' => message(&mut reply, b'3', &[]),
             b'X' => return,
             _ => continue,
+        }
+        if wire.silent.load(Ordering::SeqCst) {
+            return wire.closed().await;
         }
         if socket.write_all(&reply).await.is_err() {
             return;

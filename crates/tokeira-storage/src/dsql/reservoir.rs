@@ -46,8 +46,8 @@
 //!   the middle of an exchange is *unsettled* (`operation`): the settler reads
 //!   every reply still owed, rolls back, and returns it to the ready stack. It
 //!   closes one that fails to settle within `SETTLE_TIMEOUT`. Either ends a
-//!   `COMMIT` that the caller left under way, and only then do the background
-//!   loops hear of it (`commit_wakes`).
+//!   `COMMIT` that the caller left under way, and until then the background
+//!   loops are told of it once a second (`commit_wakes`).
 //! - **A class admission travels with its connection.** It is released only
 //!   once the connection is back in the ready stack, or retired. Releasing it
 //!   first would let the next caller of that class find the stack empty while
@@ -153,6 +153,11 @@ pub(crate) const PING_TIMEOUT: StdDuration = StdDuration::from_secs(1);
 /// second a transaction stays open, and closing the connection ends it at
 /// once. A new connection costs less than keeping it.
 pub(crate) const SETTLE_TIMEOUT: StdDuration = StdDuration::from_secs(5);
+/// How often the background loops are told, while a connection settles, of the
+/// `COMMIT` that its caller left there. DSQL may have applied it at any moment.
+/// A second is about as long as the pace at which these loops look while they
+/// have work.
+const LEFT_COMMIT_TOLD_EVERY: StdDuration = StdDuration::from_secs(1);
 
 /// The most a connection may have aged when it is handed out: DSQL's
 /// connection duration, less the longest transaction begun on it, less
@@ -1968,7 +1973,19 @@ async fn settle_one(shared: &Shared, job: Settle) {
         mut entry,
         class_permit,
     } = job;
-    match tokio::time::timeout(SETTLE_TIMEOUT, settle(&mut entry.connection)).await {
+    let settled = {
+        let settling = tokio::time::timeout(SETTLE_TIMEOUT, settle(&mut entry.connection));
+        tokio::pin!(settling);
+        loop {
+            tokio::select! {
+                settled = &mut settling => break settled,
+                () = tokio::time::sleep(LEFT_COMMIT_TOLD_EVERY) => {
+                    entry.flags.tell_of_left_commit();
+                }
+            }
+        }
+    };
+    match settled {
         Ok(Ok(())) => {
             entry.flags.settled();
             entry.state = EntryState::Ready;

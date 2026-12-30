@@ -5,13 +5,17 @@
 //! may be there however little the caller learns. So everything is told that a transaction
 //! wrote for which `COMMIT` was sent, unless DSQL's answer is certain to be a refusal.
 //!
-//! A caller can go away while its `COMMIT` is under way, and nobody knows then how long the
-//! server still takes. A wake-up at that moment would be spent on looks that find nothing, and
-//! the look that finds the rows would come late. So what was written stays with the connection
-//! ([`super::operation`]), and the loops are told when the reservoir is done with that: once
-//! it has read what the server owed, or has closed the connection. DSQL may still apply a
-//! commit whose connection was closed. The looks that follow a wake-up after one, two and four
-//! seconds find those rows.
+//! A caller can go away while its `COMMIT` is under way. Then nobody knows how long the server
+//! still takes, nor whether it is done and only its answer is missing. One wake-up at that
+//! moment could be spent on looks that find nothing, and the look that finds the rows would
+//! come late. So what was written stays with the connection ([`super::operation`]). The loops
+//! are told when the caller goes, once a second while the reservoir settles the connection,
+//! and once more when that is settled or closed.
+//!
+//! DSQL may apply a commit after its connection was closed. The looks that follow a wake-up
+//! after one, two and four seconds find those rows, so they are found later than usual by
+//! about as long as they were late. If the server refuses the commit after its caller has
+//! gone, the loops look in vain.
 
 use std::sync::Arc;
 
@@ -27,9 +31,17 @@ use crate::wakes::{StoreWakes, Written};
 /// What a transaction wrote for which `COMMIT` was sent. The loops are told when this is
 /// dropped, so whoever has it last can't forget them.
 #[derive(Debug)]
+#[cfg_attr(test, derive(Default))]
 pub(super) struct UnderWay {
     wakes: Arc<StoreWakes>,
     written: Written,
+}
+
+impl UnderWay {
+    /// Tell the loops although it isn't over: the server may have applied it already.
+    pub(super) fn tell(&self) {
+        self.wakes.tell(self.written.clone());
+    }
 }
 
 impl Drop for UnderWay {

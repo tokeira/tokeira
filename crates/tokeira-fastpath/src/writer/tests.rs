@@ -147,11 +147,7 @@ impl Bench {
 type Sent = JoinHandle<Result<(), WriteError>>;
 
 fn entry(frame: Frame) -> Entry {
-    Entry {
-        frame,
-        deletes: None,
-        guard: None,
-    }
+    Entry::change(frame, None)
 }
 
 /// What a script notes about the appends: when each was sent, and with how many bytes in its
@@ -291,9 +287,8 @@ async fn the_workflow_id_is_free_once_the_change_is_applied_even_if_the_caller_i
     let mut bench = Bench::new(script).await;
     let id = IdHash(Uuid::from_u128(5));
     let (run, frame) = bench.world.create("a", SMALL, None);
-    let mut entry = entry(frame);
-    entry.guard = Some(bench.residents.lock(LOG, &[id]).await);
-    let sent = bench.send(entry).await;
+    let guard = bench.residents.lock(LOG, &[id]).await;
+    let sent = bench.send(Entry::change(frame, Some(guard))).await;
     sent.abort();
     turns().await;
     let wait = timeout(ms(100), bench.residents.lock(LOG, &[id])).await;
@@ -311,9 +306,8 @@ async fn a_change_that_nobody_waits_for_any_more_goes_with_its_lock() {
     let (_, under_way) = bench.create("a", SMALL).await;
     let id = IdHash(Uuid::from_u128(5));
     let (run, frame) = bench.world.create("b", SMALL, None);
-    let mut entry = entry(frame);
-    entry.guard = Some(bench.residents.lock(LOG, &[id]).await);
-    let given_up = bench.send(entry).await;
+    let guard = bench.residents.lock(LOG, &[id]).await;
+    let given_up = bench.send(Entry::change(frame, Some(guard))).await;
     let (_, waits) = bench.create("c", SMALL).await;
     given_up.abort();
     turns().await;
@@ -370,9 +364,8 @@ async fn a_change_that_an_append_has_had_is_carried_out_although_nobody_waits() 
     let id = IdHash(Uuid::from_u128(5));
     let (good, frame) = bench.world.create("good", SMALL, None);
     let good_frame = Bytes::clone(&frame);
-    let mut good_entry = entry(frame);
-    good_entry.guard = Some(bench.residents.lock(LOG, &[id]).await);
-    let given_up = bench.send(good_entry).await;
+    let guard = bench.residents.lock(LOG, &[id]).await;
+    let given_up = bench.send(Entry::change(frame, Some(guard))).await;
     let (refused, frame) = bench.world.create("refused", SMALL, None);
     bad.lock().unwrap().push(Bytes::clone(&frame));
     let waits = bench.send(entry(frame)).await;
@@ -844,9 +837,8 @@ async fn a_server_that_stops_finishes_the_append_under_way() {
     let (run, under_way) = bench.create("a", SMALL).await;
     let id = IdHash(Uuid::from_u128(5));
     let (waited, frame) = bench.world.create("b", SMALL, None);
-    let mut entry = entry(frame);
-    entry.guard = Some(bench.residents.lock(LOG, &[id]).await);
-    let waits = bench.send(entry).await;
+    let guard = bench.residents.lock(LOG, &[id]).await;
+    let waits = bench.send(Entry::change(frame, Some(guard))).await;
     bench.state.stop(StopReason::ShuttingDown);
     // The queue is still open, because the writer is at its append.
     let (_, late) = bench.create("c", SMALL).await;
@@ -938,14 +930,12 @@ fn an_append_has_no_more_than_the_store_takes() {
     let frame = |mib: usize| entry(sized(mib * MIB));
     let with_parts = |parts: u16| {
         let key = |part| PartKey { part, version: 1 };
-        Entry {
-            deletes: Some(DeleteRun {
-                copy: Some(RunTable::Finished),
-                parts: (0..parts).map(key).collect(),
-                ..only(RunKey(OWNER))
-            }),
-            ..entry(sized(100))
-        }
+        let read = DeleteRun {
+            copy: Some(RunTable::Finished),
+            parts: (0..parts).map(key).collect(),
+            ..only(RunKey(OWNER))
+        };
+        Entry::deletion(read, None, None)
     };
     let batches = |entries| {
         let (mut task, _callers) = waiting(entries);

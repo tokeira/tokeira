@@ -498,9 +498,15 @@ pub enum RecordError {
 pub struct Frame {
     bytes: Bytes,
     may_grow: usize,
+    deletes: Option<RunKey>,
 }
 
 impl Frame {
+    /// The run that is gone once the record is durable, if it is a [`Record::Deleted`].
+    pub(crate) fn deletes(&self) -> Option<RunKey> {
+        self.deletes
+    }
+
     /// How many bytes longer the frame can get when the writer sets [`Create::last_run_row`]
     /// right. 0 if the record begins no run.
     pub(crate) fn may_grow(&self) -> usize {
@@ -575,6 +581,10 @@ impl Record<'_> {
                 // The key of the run in `Create::last_run_row`, and how long that is.
                 Self::Create(_) | Self::CloseAndStart { .. } => 17,
                 _ => 0,
+            },
+            deletes: match self {
+                Self::Deleted { run, .. } => Some(*run),
+                _ => None,
             },
         })
     }

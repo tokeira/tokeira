@@ -329,11 +329,8 @@ impl Copying {
         if self.last.get(workflow_id) == Some(&run) {
             self.last.remove(workflow_id);
         }
-        let entry = Entry {
-            deletes: Some(deletes),
-            ..entry(self.bench.world.deleted(run, None))
-        };
-        self.bench.send(entry).await
+        self.bench.world.deleted(run, None);
+        self.bench.send(Entry::deletion(deletes, None, None)).await
     }
 
     async fn row_of(&self, workflow_id: &str) -> Option<RunKey> {
@@ -639,18 +636,27 @@ async fn a_run_that_is_cut_is_not_deleted_by_its_key_alone() {
     let tail = it.tail().await;
     let mut it = it.restart_with(tail).await;
     let gone = RunKey(Uuid::from_u128(77));
+    let as_change = |run, guard| {
+        let record = Record::Deleted { run, ran: None };
+        Entry::change(record.frame().unwrap(), guard)
+    };
     for (run, is_known) in [(run, true), (gone, false)] {
         assert_eq!(it.table().get(run).is_some(), is_known);
-        let frame = Record::Deleted { run, ran: None }.frame().unwrap();
-        let deletion = Entry {
-            deletes: Some(only(run)),
-            ..entry(frame)
-        };
-        let (appends, before) = (it.appends.count(), it.table().clone());
-        let held = it.bench.send(deletion).await;
-        assert_eq!(held.await.unwrap(), Err(WriteError::CopyUnread(run)));
-        assert_eq!(it.appends.count(), appends);
-        assert_eq!(*it.table(), before);
+        for is_change in [false, true] {
+            let guard = Some(it.bench.residents.lock(LOG, &[id("a")]).await);
+            let deletion = if is_change {
+                as_change(run, guard)
+            } else {
+                Entry::deletion(only(run), None, guard)
+            };
+            let (appends, before) = (it.appends.count(), it.table().clone());
+            let refused = it.bench.send(deletion).await.await.unwrap();
+            assert_eq!(refused, Err(WriteError::CopyUnread(run)), "{is_change}");
+            assert_eq!(it.appends.count(), appends);
+            assert_eq!(*it.table(), before);
+            let free = timeout(ms(100), it.bench.residents.lock(LOG, &[id("a")])).await;
+            assert!(free.is_ok());
+        }
     }
     assert_eq!(
         WriteError::CopyUnread(gone).to_string(),
@@ -661,12 +667,7 @@ async fn a_run_that_is_cut_is_not_deleted_by_its_key_alone() {
 
     // Others that wait with it aren't harmed.
     let held = it.hold(&[]).await;
-    let frame = Record::Deleted { run, ran: None }.frame().unwrap();
-    let refused = Entry {
-        deletes: Some(only(run)),
-        ..entry(frame)
-    };
-    let refused = it.bench.send(refused).await;
+    let refused = it.bench.send(as_change(run, None)).await;
     let (_, other) = it.start("b", SMALL).await;
     it.finish([held, other]).await;
     assert_eq!(refused.await.unwrap(), Err(WriteError::CopyUnread(run)));

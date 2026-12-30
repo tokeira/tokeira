@@ -106,12 +106,12 @@ async fn act(
             _ => return None,
         }
     };
-    let entry = Entry {
-        frame: frame.clone(),
-        deletes,
-        guard: Some(guard),
+    let bytes = Bytes::clone(&frame);
+    let entry = match deletes {
+        Some(read) => Entry::deletion(read, None, Some(guard)),
+        None => Entry::change(frame, Some(guard)),
     };
-    Some((Bytes::clone(&frame), logs.write(log, entry).await))
+    Some((bytes, logs.write(log, entry).await))
 }
 
 /// Workflow IDs of which each log has some.

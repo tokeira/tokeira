@@ -75,7 +75,7 @@ use crate::{
         LOG_APPEND_BYTES, LOG_APPEND_CHANGES, LOG_APPEND_FAILURES_TOTAL, LOG_APPEND_PAUSE_SECONDS,
         LOG_APPEND_SECONDS, LOG_TAIL_BYTES, LOG_TAIL_SEGMENTS,
     },
-    record::{Claim, Frame, Layout},
+    record::{Claim, Frame, Layout, Record},
     residents::{IdGuard, Residents, Tail},
     serving::{State, StopReason},
 };
@@ -108,8 +108,9 @@ const ROWS: usize = APPEND_ROWS - SEGMENTS;
 /// append that an outage has held up.
 pub(crate) const AT_ONCE: usize = 64;
 
-/// A change on its way into a log: a `Change`, a `Create`, a `CloseAndStart` or a `Deleted`
-/// record. The writer makes the other ones itself, with the rows that they speak of.
+/// A change on its way into a log: a `Change`, a `Create` or a `CloseAndStart` record
+/// ([`Self::change`]), or a `Deleted` one ([`Self::deletion`]). The writer makes the other ones
+/// itself, with the rows that they speak of.
 ///
 /// One caller doesn't send a second change for a workflow ID before the first is answered. The
 /// ID's lock keeps two callers apart, but it can't stop the one that has it. The writer relies
@@ -120,24 +121,60 @@ pub(crate) const AT_ONCE: usize = 64;
 #[derive(Debug)]
 pub struct Entry {
     /// The record's frame.
-    pub frame: Frame,
-    /// For a `Deleted` record, what the caller has read of the run in the store: the table and
-    /// the parts of its copy, and its workflow ID with the run itself. All of it counts only as
-    /// far as memory doesn't have the run when the writer puts the append together.
+    frame: Frame,
+    /// What a `Deleted` record deletes, as far as the caller knows it. It is of the same run as
+    /// the record, because nobody can give the two apart.
+    deletes: Option<DeleteRun>,
+    /// The workflow IDs that nobody else may have until the record is applied. The writer lets
+    /// them go then, whether or not the caller is still there.
+    _guard: Option<IdGuard>,
+}
+
+impl Entry {
+    /// A run that changes, begins, or ends and is followed by the next one. `guard` has the
+    /// workflow IDs that nobody else may have until that is applied.
+    ///
+    /// If it is the frame of a `Deleted` record all the same, this is a deletion by the run's key
+    /// alone. If it passed for something else, the run's rows would stay for ever.
+    #[must_use]
+    pub fn change(frame: Frame, guard: Option<IdGuard>) -> Self {
+        let by_key = |run| DeleteRun {
+            run,
+            copy: None,
+            parts: Vec::new(),
+            last_run: None,
+        };
+        Self {
+            deletes: frame.deletes().map(by_key),
+            frame,
+            _guard: guard,
+        }
+    }
+
+    /// The deletion of a run. `ran` is as in [`Record::Deleted`].
+    ///
+    /// `read` is what the caller has read of the run in the store: the table and the parts of its
+    /// copy, and its workflow ID with the run itself. All of it but the run counts only as far as
+    /// memory doesn't have the run when the writer puts the append together.
     ///
     /// The run alone is enough only if memory has all of it ([`Resident::key`] is there). Of a
     /// run that is cut, and of one that it doesn't know, memory can't say which rows there are.
     /// They would stay for ever, so such a deletion is refused
     /// ([`WriteError::CopyUnread`]).
     ///
-    /// [`Resident::key`]: crate::residents::Resident::key
-    pub deletes: Option<DeleteRun>,
-    /// The workflow IDs that nobody else may have until the record is applied. The writer lets
-    /// them go then, whether or not the caller is still there.
-    ///
-    /// Whoever deletes a run has that of its ID in here, or holds it until this is answered. A
+    /// `guard` has the workflow ID of the run, or the caller holds that until this is answered. A
     /// start decides by the ID's last run, and must not do so while that one goes.
-    pub guard: Option<IdGuard>,
+    ///
+    /// [`Resident::key`]: crate::residents::Resident::key
+    #[must_use]
+    pub fn deletion(read: DeleteRun, ran: Option<u64>, guard: Option<IdGuard>) -> Self {
+        let record = Record::Deleted { run: read.run, ran };
+        Self {
+            frame: record.frame().expect("the key of a run is small"),
+            deletes: Some(read),
+            _guard: guard,
+        }
+    }
 }
 
 /// Why a record isn't in the log, or why nobody knows whether it is.
@@ -159,7 +196,7 @@ pub enum WriteError {
     #[error("the store refuses this change: {0}")]
     ChangeRefused(String),
     /// A deletion has only the run's key, and memory doesn't have all of the run. Nothing of it
-    /// is deleted. It works with what the store has of the run ([`Entry::deletes`]).
+    /// is deleted. It works with what the store has of the run ([`Entry::deletion`]).
     #[error(
         "run {} can't be deleted by its key alone, because it isn't loaded. Read its copy in the \
          store first, and name what is there", .0.0

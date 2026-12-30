@@ -4,12 +4,12 @@ use metrics_util::debugging::DebuggingRecorder;
 use proptest::prelude::*;
 use time::OffsetDateTime;
 use tokeira_kernel::{BasicKernel, Command, Kernel, ResetStickyRequest};
-use tokeira_storage::{InMemoryStore, WriteFence};
-use tokeira_types::ShardEpoch;
+use tokeira_storage::{CallFault, InMemoryStore, LeaseCall, PlannedFault, WriteFence};
+use tokeira_types::{ShardEpoch, WorkerIdentity};
 use tokio::sync::{mpsc, oneshot};
 
 use super::{
-    tests::{seed, stop},
+    tests::{seed, seed_for, stop},
     *,
 };
 use crate::{
@@ -299,6 +299,51 @@ async fn a_committed_task_is_read_one_second_later() {
     stop(&sweeping.delivery).await;
 }
 
+// Its node never hears of the commit and can't hand the task on, so only the sweep can. The
+// worker's queue takes the task for two seconds, and the home was at rest.
+#[tokio::test(start_paused = true)]
+async fn a_task_whose_commit_isnt_answered_reaches_its_worker_in_time() {
+    // How long before its commit the task was scheduled, how long after its commit it is there,
+    // and when the connection breaks. Then when it is offered, counted from its scheduling.
+    for (age, applied, broken, offered) in [
+        (0, 300, 1_200, 1_010),
+        // It is there after a second, and told a moment later.
+        (950, 50, 950, 1_050),
+        (0, 1_050, 1_900, 1_100),
+    ] {
+        let [age, applied, answered, offered] =
+            [age, applied, broken, offered].map(Duration::from_millis);
+        // The worker's queue has a home of its own.
+        let mut sweeping = Sweeping::new((0..8).map(ShardId));
+        sweeping.go_on(Duration::from_millis(70_250)).await;
+        let (repo, delivery) = (sweeping.repo.clone(), sweeping.delivery.clone());
+        let (repo, clock) = (&repo.inner, sweeping.clock.clone());
+
+        let lost = CallFault::HeldBack {
+            applied,
+            answered,
+            lost: true,
+        };
+        repo.plan_lease_fault(PlannedFault::next(LeaseCall::Commit, lost));
+        let scheduled = Instant::now() - age;
+        let window = time::Duration::seconds(2);
+        let commit = seed_for(repo, 1, clock.as_ref(), age, window);
+        let (worker, cached) = (WorkerIdentity("worker".into()), queue(100));
+        let poll = async {
+            let task = delivery
+                .broker
+                .poll_workflow_task(&cached, &worker, Duration::from_secs(5));
+            (task.await.unwrap(), scheduled.elapsed())
+        };
+        let goes_on = sweeping.go_on(Duration::from_secs(6));
+        let ((_, committed), (task, polled), ()) = tokio::join!(commit, poll, goes_on);
+        committed.unwrap_err();
+        assert!(task.is_some(), "{lost}");
+        assert_eq!(polled, offered, "{lost}");
+        stop(&delivery).await;
+    }
+}
+
 // The read has its rows before the commit, so it can't answer for it.
 #[tokio::test(start_paused = true)]
 async fn a_task_that_is_committed_during_a_read_leads_to_another() {
@@ -356,6 +401,9 @@ async fn a_home_that_goes_away_leaves_the_gauge_and_comes_back_due() {
     assert_eq!(sweeping.next_look().await.at, taken + PERIOD);
     sweeping.go_on(Duration::from_millis(1)).await;
     assert_eq!(resting(), 2);
+    // Each read counts from when it is sent, also the one that the home's end has cut short.
+    let counted = loop_counts(&recorder, BackgroundLoopLabel::Sticky).looks;
+    assert_eq!(counted, sweeping.looks.len());
     stop(&sweeping.delivery).await;
     assert_eq!(resting(), 0);
 }

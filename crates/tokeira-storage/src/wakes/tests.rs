@@ -30,7 +30,7 @@ fn written(number: u32) -> Written {
     let mut written = Written::default();
     let home = ShardId(number);
     written.image(number);
-    written.sticky.insert(home);
+    written.sticky_task(home, at(number.into()));
     written.schedule();
     written.publication(home);
     written.activity_task(&queue(&number.to_string()), at(number.into()));
@@ -55,12 +55,18 @@ fn a_part_is_noted_once_however_often_it_is_written() {
     let wakes = StoreWakes::default();
     assert!(now(wakes.outgoing()).is_none());
     assert!(now(wakes.queues()).is_none());
-    for round in (0..1_000).rev() {
+    assert!(now(wakes.sticky(ShardId(2))).is_none());
+    // The earliest comes neither first nor last.
+    for round in (0..1_000).rev().chain([500]) {
         for number in 0..3 {
             let mut written = Written::default();
             written.publication(ShardId(number));
             let queue = queue(&number.to_string());
-            written.activity_task(&queue, at(i64::from(number) + round));
+            let time = at(i64::from(number) + round);
+            written.activity_task(&queue, time);
+            for time in [at(2_000), time] {
+                written.sticky_task(ShardId(number), time);
+            }
             wakes.tell(written);
         }
     }
@@ -74,9 +80,35 @@ fn a_part_is_noted_once_however_often_it_is_written() {
         (DiscoveryRange::Activity(range), at(number.into()))
     });
     assert_eq!(queues, expected.collect());
+    assert_eq!(now(wakes.sticky(ShardId(2))), Some(at(2)));
     // They are taken, and the permits of the other commits wake nobody in vain.
     assert!(now(wakes.outgoing()).is_none());
     assert!(now(wakes.queues()).is_none());
+    assert!(now(wakes.sticky(ShardId(2))).is_none());
+}
+
+/// A commit is told as on DSQL while a fault of the in-memory store holds its answer back.
+#[tokio::test(start_paused = true)]
+async fn what_an_unanswered_call_writes_is_told_until_its_end() {
+    let wakes = Arc::new(StoreWakes::default());
+    let ears = Ears::new(wakes.clone(), 1, 1);
+    let start = tokio::time::Instant::now();
+    let since = |milliseconds| start + std::time::Duration::from_millis(milliseconds);
+    let call = wakes.unanswered(async {
+        tokio::time::sleep_until(since(250)).await;
+        wakes.tell(written(0));
+        tokio::time::sleep_until(since(450)).await;
+    });
+    let mut call = pin!(call);
+    let mut told = Vec::new();
+    for time in (1..=450).map(since) {
+        let ended = tokio::time::timeout_at(time, call.as_mut()).await.is_ok();
+        if !ears.told().is_empty() {
+            told.push((time - start).as_millis());
+        }
+        assert_eq!(ended, time == since(450));
+    }
+    assert_eq!(told, [300, 400, 450]);
 }
 
 #[test]

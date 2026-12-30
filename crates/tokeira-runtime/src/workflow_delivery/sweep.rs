@@ -6,7 +6,7 @@
 //! retries only the unhandled suffix. Nothing here writes durable state.
 //!
 //! A home without a pending sticky task rests: it is read a second after such a
-//! task was committed, and otherwise for safety only. Every sticky task ends the
+//! task was scheduled, and otherwise for safety only. Every sticky task ends the
 //! rest, also one that a worker's server has accepted. That server can crash
 //! afterwards, and nobody would tell this one. Only the shard's owner writes the
 //! tasks of a home, so this holds in a fleet too.
@@ -24,9 +24,12 @@ use tokio::{
     time::{Duration, Instant},
 };
 
-/// How far apart the reads of a home with a pending sticky task are, and how long after its
-/// commit a task is first of use to a read: until then its own delivery is under way.
+/// How far apart the reads of a home with a pending sticky task are.
 const PERIOD: Duration = Duration::from_secs(1);
+/// How much later than necessary a home is read for a task that was written. The wait is on
+/// another clock than the task's age, and a read a moment too early would leave the task to
+/// the next one, a whole [`PERIOD`] later.
+const BETWEEN_CLOCKS: Duration = Duration::from_millis(10);
 const CONCURRENCY: usize = 8;
 const PAGE_SIZE: u32 = 64;
 
@@ -349,7 +352,9 @@ async fn run<R: RunRepository + 'static>(
                 tokio::select! {
                     // Listen before the first read begins, so that it can miss no commit.
                     biased;
-                    () = wakes.sticky(acquisition.shard_id) => pass.written(Instant::now()),
+                    scheduled_at = wakes.sticky(acquisition.shard_id) => {
+                        pass.written(delivery.clock.now() - scheduled_at);
+                    }
                     () = tokio::time::sleep_until(pass.next()) => {},
                 }
                 if Instant::now() < pass.next() { continue; }
@@ -386,9 +391,18 @@ impl HomeSweep {
         self.times.next().max(self.pause_ends)
     }
 
-    /// A sticky task was committed. A read before a second has passed would leave it alone.
-    fn written(&mut self, now: Instant) {
-        self.times.wake(now + PERIOD);
+    /// A sticky task was written that was scheduled `age` ago. A read leaves it alone while its
+    /// own delivery is under way, which takes [`sender::TOTAL`] at most.
+    ///
+    /// The time counts from when the task was scheduled and not from now. The answer to its
+    /// commit may have been slow, and its worker's queue may take it for two seconds only.
+    fn written(&mut self, age: time::Duration) {
+        // Less than nothing if another node's clock was ahead when it scheduled the task.
+        let age = Duration::try_from(age).unwrap_or_default();
+        let wait = (sender::TOTAL + BETWEEN_CLOCKS)
+            .saturating_sub(age)
+            .min(sender::TOTAL);
+        self.times.wake(Instant::now() + wait);
     }
 
     /// Read one page. Whether the home still belongs to this sweep.

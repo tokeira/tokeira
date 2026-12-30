@@ -18,7 +18,7 @@ use tokeira_kernel::{
     BasicKernel, Command, Kernel, ResetStickyRequest, WorkflowTaskTimedOutRequest,
     WorkflowTaskTimeoutType,
 };
-use tokeira_storage::{InMemoryStore, WriteFence};
+use tokeira_storage::{CommitResult, InMemoryStore, WriteFence};
 use tokeira_types::{ShardEpoch, StickyAffinity, WorkerIdentity};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -63,6 +63,20 @@ pub(super) async fn seed(
     clock: &dyn Clock,
     age: Duration,
 ) -> WorkflowOffer {
+    let window = time::Duration::seconds(30);
+    let (offer, committed) = seed_for(repo, key, clock, age, window).await;
+    committed.unwrap();
+    offer
+}
+
+/// Commit a task that its worker's queue takes for `window` after it was scheduled.
+pub(super) async fn seed_for(
+    repo: &InMemoryStore,
+    key: u128,
+    clock: &dyn Clock,
+    age: Duration,
+    window: time::Duration,
+) -> (WorkflowOffer, Result<CommitResult>) {
     let normal = queue(0);
     let mut item = crate::discovery::tests::transition(&normal, key as usize);
     let state = &mut item.next_state;
@@ -70,18 +84,16 @@ pub(super) async fn seed(
     state.sticky = Some(StickyAffinity {
         sticky_queue: queue(100).task_queue,
         worker_identity: WorkerIdentity("worker".into()),
-        schedule_to_start_timeout: time::Duration::seconds(30),
+        schedule_to_start_timeout: window,
     });
     let pending = state.pending_workflow_task.as_mut().unwrap();
     pending.scheduled_at = clock.now() - time::Duration::try_from(age).unwrap();
-    pending.schedule_to_start_deadline = Some(pending.scheduled_at + time::Duration::seconds(30));
+    pending.schedule_to_start_deadline = Some(pending.scheduled_at + window);
     let offer = WorkflowOffer::from_state(state, ShardId(0))
         .unwrap()
         .unwrap();
-    repo.commit_transition(state.run_key, item, WriteFence::Unfenced)
-        .await
-        .unwrap();
-    offer
+    let committed = repo.commit_transition(state.run_key, item, WriteFence::Unfenced);
+    (offer, committed.await)
 }
 
 async fn read_page<R: RunRepository + 'static>(

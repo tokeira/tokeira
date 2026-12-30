@@ -521,15 +521,12 @@ async fn a_caller_that_unwinds_in_its_commit_gives_a_marked_connection_back() {
     assert_eq!(ears.kinds(), told, "it is over");
 }
 
-/// How far apart the looks of a loop are that never rests.
-const PACE: StdDuration = StdDuration::from_secs(1);
-
 /// Look for committed runs as a loop does that has found none for so long that its looks are a
-/// minute apart. Returns when it finds them.
-async fn found_by_a_resting_loop(store: &Store) -> tokio::time::Instant {
+/// minute apart. If it never rested, they would be a `pace` apart. Returns when it finds them.
+async fn found_by_a_resting_loop(store: &Store, pace: StdDuration) -> tokio::time::Instant {
     let wakes = store.director.wakes();
     let now = tokio::time::Instant::now();
-    let mut looks = LookTimes::new(PACE, PACE, now);
+    let mut looks = LookTimes::new(pace, pace, now);
     for _ in 0..8 {
         looks.begin(now);
         looks.nothing(now, None);
@@ -552,15 +549,22 @@ async fn found_by_a_resting_loop(store: &Store) -> tokio::time::Instant {
 
 /// The answer never comes. The caller goes away at once, or it waits for five seconds first.
 /// While it waits and while the connection settles, the runs are found as early as by a loop
-/// that never rests. If they are committed after its closing, they are found later than that
-/// by at most as much as they were late.
+/// that never rests. If they are committed after its closing, they are found a second later
+/// than that and by as much as they were late, at most.
 #[tokio::test]
 async fn a_resting_loop_finds_a_commit_whose_answer_is_lost() {
-    let gone_at_once = [100, 900, 2_100, 4_900, 5_100, 6_100, 12_100].map(|applied| (applied, 0));
-    let gone_later = [100, 2_100, 4_900, 5_100, 9_900, 11_100].map(|applied| (applied, 5_000));
-    for (applied, gone) in gone_at_once.into_iter().chain(gone_later) {
-        let case = format!("applied after {applied} ms, the caller gone after {gone} ms");
-        let [applied, gone] = [applied, gone].map(StdDuration::from_millis);
+    let gone_at_once = [130, 900, 2_130, 4_900, 5_100, 6_100, 12_100].map(|applied| (applied, 0));
+    let gone_later = [130, 2_130, 4_900, 5_130, 9_900, 11_100].map(|applied| (applied, 5_000));
+    // The outgoing work has the shortest pace of the loops that can rest, and the sticky tasks
+    // have the longest.
+    let cases = [100, 1_000].map(|pace| {
+        let endings = gone_at_once.into_iter().chain(gone_later);
+        endings.map(move |(applied, gone)| (applied, gone, pace))
+    });
+    for (applied, gone, pace) in cases.into_iter().flatten() {
+        let case =
+            format!("applied after {applied} ms, the caller gone after {gone} ms, pace {pace} ms");
+        let [applied, gone, pace] = [applied, gone, pace].map(StdDuration::from_millis);
         let store = Store::start().await;
         // From now on the loop's wake-ups are kept for it.
         store.ears();
@@ -580,7 +584,7 @@ async fn a_resting_loop_finds_a_commit_whose_answer_is_lost() {
             store.closed().await;
             sent.elapsed()
         };
-        let looks = found_by_a_resting_loop(&store);
+        let looks = found_by_a_resting_loop(&store, pace);
         let (found, closed, ()) = tokio::join!(looks, closes, applies);
         tokio::time::resume();
 
@@ -588,33 +592,43 @@ async fn a_resting_loop_finds_a_commit_whose_answer_is_lost() {
         assert_eq!(store.wire.committed_runs(), runs, "{case}");
         assert_eq!(closed.as_secs(), limit.as_secs(), "{case}");
         let (found, late) = (found - sent, applied.saturating_sub(limit));
-        assert!(found <= applied + PACE + late, "{case}: found {found:?}");
+        let later = if late.is_zero() {
+            pace
+        } else {
+            late + StdDuration::from_secs(1)
+        };
+        assert!(found <= applied + later, "{case}: found {found:?}");
         // A silent server would wait for this until the runtime ends.
         store.wire.close();
         store.wire.ended().await;
     }
 }
 
-/// A refusal within a second tells the loops nothing. Before a later one they were told once a
-/// second, and it adds nothing.
+/// A refusal within a tenth of a second tells the loops nothing. Before a later one they were
+/// told ten times a second, and it adds nothing.
 #[tokio::test]
 async fn a_refusal_tells_the_loops_nothing_more() {
-    for (refused, told) in [(500, BTreeSet::new()), (1_500, told_of_a_pair())] {
+    for (refused, told) in [(50, BTreeSet::new()), (150, told_of_a_pair())] {
         let store = Store::start().await;
         let ears = store.ears();
         let (_, commit) = continued_run(&store);
         let commit = store.run_to("COMMIT", commit).await;
         tokio::time::pause();
         tokio::time::sleep(StdDuration::from_millis(refused)).await;
-        // The answer needs a moment to arrive, and the clock may not pass over that.
-        tokio::time::resume();
         assert_eq!(ears.kinds(), told, "{refused} ms, before the refusal");
 
+        // The answer needs a moment to arrive, and the clock may not pass over that. A paused
+        // clock stands still while a blocking task runs.
+        let (arrived, arrives) = std::sync::mpsc::channel::<()>();
+        let stands_still = tokio::task::spawn_blocking(move || arrives.recv());
         let message = "change conflicts with another transaction";
         store.wire.refuse_commits("40001", message);
         store.wire.release();
         let result = commit.await.unwrap();
         assert!(!matches!(result, Ok(PairCommitResult::Applied { .. })));
         assert_eq!(ears.kinds(), BTreeSet::new(), "{refused} ms");
+        drop(arrived);
+        assert!(stands_still.await.unwrap().is_err());
+        tokio::time::resume();
     }
 }

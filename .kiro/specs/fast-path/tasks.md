@@ -81,23 +81,24 @@ The order follows two risks:
   - [x] 4.5 Write the start (`serving.rs`): read the log rows, check version and number of logs, take over in two steps,
     read the tails in pages of 8 MiB side by side, rebuild the runs, serve.
     - _Requirements: 5.3, 6.2, 6.3, 7.1, 10.1, 10.2, 15.2, 15.4_
-  - [ ] 4.6 Move the workflow component, the backend, children, calls to other runs, callbacks, Nexus and updates from
+  - [x] 4.6 Move the workflow component, the backend, children, calls to other runs, callbacks, Nexus and updates from
     the prototype. Mark every key that the fast path derives, and route by the mark and not by what memory knows. Leave
     out `failure.rs`, which nothing uses. Two things differ from the prototype. A worker's Nexus task that nobody
     answers follows the runtime's limit and not the prototype's. And the principals of a batch of events lie beside that
     batch in the data, not in a list behind the whole history, because every change would carry the whole list again.
+    The methods of the edge's interface come with 8.1, where each of them gets its decision.
     - _Requirements: 1.9, 2.1, 6.6_
-  - [ ] 4.7 Write the test workload with its model: any sequence of starts, signals, updates, completions, timers,
+  - [x] 4.7 Write the test workload with its model: any sequence of starts, signals, updates, completions, timers,
     children, chains, callbacks and deletions over several namespaces, with faults and restarts, on Tokio's paused
     clock.
     - _Requirements: 17.1_
-  - [ ] 4.8 Write the property test for Property 1
+  - [x] 4.8 Write the property test for Property 1
     - **Property 1: The run key names the path**
     - **Validates: Requirements 1.9, 10.3**
-  - [ ] 4.9 Write the property test for Property 2
+  - [x] 4.9 Write the property test for Property 2
     - **Property 2: A restart changes nothing**
     - **Validates: Requirements 5.2, 5.3, 6.2, 6.3, 6.4, 9.4**
-  - [ ] 4.10 Write the property test for Property 5
+  - [x] 4.10 Write the property test for Property 5
     - **Property 5: Nothing is seen before it is durable**
     - **Validates: Requirements 6.1**
   - [ ] 4.11 Write the property test for Property 11

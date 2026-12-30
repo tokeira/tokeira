@@ -40,7 +40,9 @@ use crate::{
     writer::{CopySource, Room, RunCopy},
 };
 
+pub(crate) mod truth;
 pub(crate) mod workflows;
+pub(crate) mod workload;
 
 /// The namespace of all runs here.
 pub(crate) const NAMESPACE: &str = "0b5a3f0e-6a0c-4f43-9a57-6d0f3d0c1a11";

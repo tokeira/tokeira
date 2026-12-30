@@ -12,11 +12,8 @@ use tokeira_runtime::{
 };
 use tokeira_types::BuildId;
 
-use super::{
-    updates::{is_done, respond},
-    *,
-};
-use crate::testing::workflows::{complete_workflow, start_request};
+use super::{updates::is_done, *};
+use crate::testing::workflows::{complete_workflow, respond, start_request};
 
 type Waiting = JoinHandle<Result<MultiOperationResult>>;
 

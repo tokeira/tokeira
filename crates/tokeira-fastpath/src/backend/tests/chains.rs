@@ -7,14 +7,13 @@ use tokeira_kernel::{
 use tokeira_runtime::{
     ContinueAsNewError, InvalidWorkflowCommand, StartRejectReason, WorkflowClosing,
 };
-use tokeira_types::{Memo, Payload, RetryPolicy, SearchAttributes, Uuid, WorkflowType};
+use tokeira_types::{Memo, SearchAttributes, Uuid, WorkflowType};
 use tokio::time::sleep;
 
 use super::*;
-use crate::testing::workflows::complete_workflow;
-
-/// The next run in the tests that name it themselves.
-pub(super) const NEXT: u128 = 3;
+use crate::testing::workflows::{
+    NEXT, attempts, boom, complete_workflow, continue_as_new, fail_workflow,
+};
 
 impl Server {
     pub(super) async fn event(&self, run: RunKey, event_id: i64) -> HistoryEvent {
@@ -69,44 +68,6 @@ impl Server {
 /// The run of [`WORKFLOW`] with this ID.
 fn run_with(id: RunId) -> RunKey {
     RunKey::derive(NAMESPACE_ID, &WorkflowId(WORKFLOW.into()), id).on_fast_path()
-}
-
-pub(super) fn attempts(maximum_attempts: u32) -> RetryPolicy {
-    RetryPolicy {
-        initial_interval: time::Duration::seconds(1),
-        backoff_coefficient: 2.0,
-        maximum_interval: None,
-        maximum_attempts,
-        non_retryable_error_types: Vec::new(),
-    }
-}
-
-pub(super) fn continue_as_new(retry_policy: Option<RetryPolicy>) -> WorkflowCommand {
-    WorkflowCommand::ContinueAsNew {
-        inherit_build_id: false,
-        new_run_id: RunId(Uuid::from_u128(NEXT)),
-        workflow_type: WorkflowType("another-type".into()),
-        task_queue: TaskQueueName(QUEUE.into()),
-        input: payloads("next-input"),
-        memo: Memo::default(),
-        search_attributes: SearchAttributes::default(),
-        workflow_execution_timeout: None,
-        workflow_run_timeout: None,
-        workflow_task_timeout: time::Duration::ZERO,
-        retry_policy,
-        header: None,
-        initial_versioning_behavior: Default::default(),
-        successor_versioning_info: None,
-    }
-}
-
-/// A failure of no known kind. A retry policy has it tried again.
-fn boom() -> Payload {
-    Payload::new(b"boom".to_vec())
-}
-
-pub(super) fn fail_workflow() -> WorkflowCommand {
-    WorkflowCommand::FailWorkflow { failure: boom() }
 }
 
 // `handleCommandContinueAsNewWorkflow`,

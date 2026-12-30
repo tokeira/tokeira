@@ -4,10 +4,11 @@ use std::collections::BTreeMap;
 
 use time::{Duration, OffsetDateTime};
 use tokeira_kernel::{
-    BasicKernel, CallbackSpec, CallbackState, Command, CompletionCallback,
-    ContinueAsNewAdvicePolicy, HistoryEvent, Kernel as _, LoadedRun, SignalRequest, StartRequest,
-    TerminateRequest, WorkflowCommand, WorkflowIdConflictPolicy, WorkflowIdReusePolicy,
-    WorkflowState, WorkflowTaskCompletedRequest, WorkflowTaskCompletionLimits,
+    AdmittedUpdateRequest, BasicKernel, CallbackSpec, CallbackState, Command, CompletionCallback,
+    ContinueAsNewAdvicePolicy, HistoryEvent, Kernel as _, LoadedRun, ParentClosePolicy,
+    SignalRequest, StartRequest, TerminateRequest, UpdateProtocolBody, WorkflowCommand,
+    WorkflowIdConflictPolicy, WorkflowIdReusePolicy, WorkflowState, WorkflowTaskCompletedRequest,
+    WorkflowTaskCompletionLimits,
 };
 use tokeira_types::{
     EventPrincipal, Memo, NamespaceId, Payload, Payloads, RequestContext, RequestId, RetryPolicy,
@@ -19,6 +20,10 @@ use tokeira_types::{
 pub(crate) const NAMESPACE_ID: NamespaceId = NamespaceId(Uuid::from_u128(1));
 /// Their task queue.
 pub(crate) const QUEUE: &str = "fastpath-queue";
+/// The workflow that [`start_child`] asks for.
+pub(crate) const CHILD: &str = "child-workflow";
+/// The run in which [`continue_as_new`] goes on.
+pub(crate) const NEXT: u128 = 3;
 
 pub(crate) fn payload(data: &str) -> Payload {
     Payload::new(data.as_bytes().to_vec())
@@ -166,13 +171,7 @@ pub(crate) fn schedule_activity() -> WorkflowCommand {
         header: None,
         request_eager_execution: false,
         use_workflow_build_id: false,
-        retry_policy: Some(RetryPolicy {
-            initial_interval: Duration::seconds(1),
-            backoff_coefficient: 2.0,
-            maximum_interval: None,
-            maximum_attempts: 3,
-            non_retryable_error_types: Vec::new(),
-        }),
+        retry_policy: Some(attempts(3)),
         deployment: None,
         build_id: None,
         schedule_to_close_timeout: None,
@@ -187,6 +186,156 @@ pub(crate) fn complete_workflow() -> WorkflowCommand {
     WorkflowCommand::CompleteWorkflow {
         result: payloads("result"),
     }
+}
+
+/// A failure of no known kind. A retry policy has it tried again.
+pub(crate) fn boom() -> Payload {
+    payload("boom")
+}
+
+pub(crate) fn fail_workflow() -> WorkflowCommand {
+    WorkflowCommand::FailWorkflow { failure: boom() }
+}
+
+/// A policy that tries again after a second, then after two, and so on.
+pub(crate) fn attempts(maximum_attempts: u32) -> RetryPolicy {
+    RetryPolicy {
+        initial_interval: Duration::seconds(1),
+        backoff_coefficient: 2.0,
+        maximum_interval: None,
+        maximum_attempts,
+        non_retryable_error_types: Vec::new(),
+    }
+}
+
+/// The workflow goes on in the run [`NEXT`].
+pub(crate) fn continue_as_new(retry_policy: Option<RetryPolicy>) -> WorkflowCommand {
+    WorkflowCommand::ContinueAsNew {
+        inherit_build_id: false,
+        new_run_id: RunId(Uuid::from_u128(NEXT)),
+        workflow_type: WorkflowType("another-type".into()),
+        task_queue: TaskQueueName(QUEUE.into()),
+        input: payloads("next-input"),
+        memo: Memo::default(),
+        search_attributes: SearchAttributes::default(),
+        workflow_execution_timeout: None,
+        workflow_run_timeout: None,
+        workflow_task_timeout: Duration::ZERO,
+        retry_policy,
+        header: None,
+        initial_versioning_behavior: Default::default(),
+        successor_versioning_info: None,
+    }
+}
+
+/// The command that asks for [`CHILD`].
+pub(crate) fn start_child(
+    parent_close_policy: ParentClosePolicy,
+    change: impl FnOnce(&mut WorkflowCommand),
+) -> WorkflowCommand {
+    let mut command = WorkflowCommand::StartChildWorkflow {
+        inherit_build_id: false,
+        versioning_override: None,
+        child_workflow_id: WorkflowId(CHILD.into()),
+        namespace_id: NAMESPACE_ID,
+        namespace: None,
+        workflow_type: WorkflowType("child".into()),
+        task_queue: TaskQueueName(QUEUE.into()),
+        input: payloads("child-input"),
+        header: None,
+        memo: Memo::default(),
+        search_attributes: SearchAttributes::default(),
+        workflow_execution_timeout: None,
+        workflow_run_timeout: None,
+        workflow_task_timeout: Duration::seconds(10),
+        retry_policy: None,
+        cron_schedule: None,
+        parent_close_policy,
+        reuse_policy: WorkflowIdReusePolicy::AllowDuplicate,
+        priority: None,
+    };
+    change(&mut command);
+    command
+}
+
+/// Signal the workflow `target`, or the run of it that is named.
+pub(crate) fn signal(
+    target: &str,
+    run: Option<u128>,
+    child_workflow_only: bool,
+) -> WorkflowCommand {
+    WorkflowCommand::SignalExternalWorkflowExecution {
+        child_workflow_only,
+        target_namespace_id: NAMESPACE_ID,
+        target_namespace: None,
+        target_workflow_id: WorkflowId(target.into()),
+        target_run_id: run.map(|run| RunId(Uuid::from_u128(run))),
+        signal_name: "nudge".into(),
+        input: payloads("across"),
+        header: None,
+        control: String::new(),
+    }
+}
+
+/// Ask the workflow `target` to cancel, or the run of it that is named.
+pub(crate) fn cancel(
+    target: &str,
+    run: Option<u128>,
+    child_workflow_only: bool,
+) -> WorkflowCommand {
+    WorkflowCommand::RequestCancelExternalWorkflowExecution {
+        reason: "superseded".into(),
+        child_workflow_only,
+        target_namespace_id: NAMESPACE_ID,
+        target_namespace: None,
+        target_workflow_id: WorkflowId(target.into()),
+        target_run_id: run.map(|run| RunId(Uuid::from_u128(run))),
+        control: String::new(),
+    }
+}
+
+/// An update that a client sends.
+pub(crate) fn set(update_id: &str) -> AdmittedUpdateRequest {
+    AdmittedUpdateRequest::new(update_id, "set", payloads("update-input"))
+}
+
+fn message(update_id: &str, what: &str, body: UpdateProtocolBody) -> WorkflowCommand {
+    WorkflowCommand::ProtocolMessage {
+        message_id: format!("{update_id}/{what}"),
+        body,
+    }
+}
+
+/// The worker takes on the update `request`, which it has got after the event `after`.
+pub(crate) fn accept(request: AdmittedUpdateRequest, after: i64) -> WorkflowCommand {
+    let update_id = request.update_id.clone();
+    let body = UpdateProtocolBody::Accepted {
+        update_id: update_id.clone(),
+        accepted_request: Some(request),
+        sequencing_event_id: after,
+    };
+    message(&update_id, "accept", body)
+}
+
+/// The worker has done what the update `update_id` asks for.
+pub(crate) fn respond(update_id: &str, result: &str) -> WorkflowCommand {
+    let body = UpdateProtocolBody::Completed {
+        update_id: update_id.into(),
+        result: payloads(result),
+        failure: None,
+        identity: "worker".into(),
+        meta_update_id: Some(update_id.into()),
+    };
+    message(update_id, "complete", body)
+}
+
+pub(crate) fn reject(update_id: &str) -> WorkflowCommand {
+    let body = UpdateProtocolBody::Rejected {
+        update_id: update_id.into(),
+        failure: payload("refused"),
+        has_request: true,
+    };
+    message(update_id, "reject", body)
 }
 
 /// A completion callback as a client's start brings it.

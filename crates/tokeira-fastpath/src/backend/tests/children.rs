@@ -1,23 +1,19 @@
 //! Parents and their children, and what a crash between them does.
 
 use async_trait::async_trait;
-use tokeira_kernel::{
-    ContinueAsNewInitiator, HistoryEventKind, ParentClosePolicy, RetryState, WorkflowIdReusePolicy,
-};
-use tokeira_types::{Memo, SearchAttributes, WorkflowType};
+use tokeira_kernel::{ContinueAsNewInitiator, HistoryEventKind, ParentClosePolicy, RetryState};
 use tokio::{sync::watch, time::sleep};
 
-use super::{
-    chains::{NEXT, attempts, continue_as_new, fail_workflow},
-    *,
-};
+use super::*;
 use crate::{
     child::child_run,
-    testing::workflows::{complete_workflow, start_request},
+    testing::workflows::{
+        CHILD, NEXT, attempts, complete_workflow, continue_as_new, fail_workflow, start_child,
+        start_request,
+    },
 };
 
-/// The child of [`WORKFLOW`]. The parent asks for it with its first task.
-const CHILD: &str = "child-workflow";
+/// The event with which [`WORKFLOW`] asks for [`CHILD`]. It does so with its first task.
 const INITIATED: i64 = 5;
 
 const POLICIES: [ParentClosePolicy; 3] = [
@@ -99,36 +95,6 @@ impl Server {
 fn child() -> RunKey {
     let run = child_run(run_key(WORKFLOW, RUN), INITIATED);
     RunKey::derive(NAMESPACE_ID, &WorkflowId(CHILD.into()), run).on_fast_path()
-}
-
-/// The command that asks for [`CHILD`].
-pub(super) fn start_child(
-    parent_close_policy: ParentClosePolicy,
-    change: impl FnOnce(&mut WorkflowCommand),
-) -> WorkflowCommand {
-    let mut command = WorkflowCommand::StartChildWorkflow {
-        inherit_build_id: false,
-        versioning_override: None,
-        child_workflow_id: WorkflowId(CHILD.into()),
-        namespace_id: NAMESPACE_ID,
-        namespace: None,
-        workflow_type: WorkflowType("child".into()),
-        task_queue: TaskQueueName(QUEUE.into()),
-        input: payloads("child-input"),
-        header: None,
-        memo: Memo::default(),
-        search_attributes: SearchAttributes::default(),
-        workflow_execution_timeout: None,
-        workflow_run_timeout: None,
-        workflow_task_timeout: time::Duration::seconds(10),
-        retry_policy: None,
-        cron_schedule: None,
-        parent_close_policy,
-        reuse_policy: WorkflowIdReusePolicy::AllowDuplicate,
-        priority: None,
-    };
-    change(&mut command);
-    command
 }
 
 // The child's first task waits for the parent's record of the start

@@ -2,15 +2,12 @@
 
 use async_trait::async_trait;
 use tokeira_kernel::{HistoryEventKind, ParentClosePolicy};
-use tokeira_types::Uuid;
 use tokio::time::sleep;
 
-use super::{
-    chains::{NEXT, continue_as_new},
-    children::start_child,
-    *,
+use super::*;
+use crate::testing::workflows::{
+    NEXT, cancel, complete_workflow, continue_as_new, signal, start_child, start_request,
 };
-use crate::testing::workflows::{complete_workflow, start_request};
 
 /// The workflow that [`WORKFLOW`] calls, and its run.
 const TARGET: &str = "target-workflow";
@@ -82,42 +79,6 @@ impl Server {
                 _ => None,
             });
         causes.collect()
-    }
-}
-
-/// Signal the workflow `target`, or the run of it that is named.
-pub(super) fn signal(
-    target: &str,
-    run: Option<u128>,
-    child_workflow_only: bool,
-) -> WorkflowCommand {
-    WorkflowCommand::SignalExternalWorkflowExecution {
-        child_workflow_only,
-        target_namespace_id: NAMESPACE_ID,
-        target_namespace: None,
-        target_workflow_id: WorkflowId(target.into()),
-        target_run_id: run.map(|run| RunId(Uuid::from_u128(run))),
-        signal_name: "nudge".into(),
-        input: payloads("across"),
-        header: None,
-        control: String::new(),
-    }
-}
-
-/// Ask the workflow `target` to cancel, or the run of it that is named.
-pub(super) fn cancel(
-    target: &str,
-    run: Option<u128>,
-    child_workflow_only: bool,
-) -> WorkflowCommand {
-    WorkflowCommand::RequestCancelExternalWorkflowExecution {
-        reason: "superseded".into(),
-        child_workflow_only,
-        target_namespace_id: NAMESPACE_ID,
-        target_namespace: None,
-        target_workflow_id: WorkflowId(target.into()),
-        target_run_id: run.map(|run| RunId(Uuid::from_u128(run))),
-        control: String::new(),
     }
 }
 

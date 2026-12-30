@@ -44,6 +44,7 @@ mod queries;
 mod restarts;
 mod update_with_start;
 mod updates;
+mod workload;
 
 /// The workflow of most tests, and its run.
 const WORKFLOW: &str = "fastpath-workflow";

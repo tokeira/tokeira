@@ -1,17 +1,15 @@
 use tokeira_kernel::{
-    ParentClosePolicy, VersioningOverride, WorkflowIdReusePolicy, WorkflowTaskFailedCause,
-    WorkflowTaskHeartbeat, limits::SYSTEM_NEXUS_ENDPOINT,
+    CommandPayloadSizes, ParentClosePolicy, VersioningOverride, WorkflowIdReusePolicy,
+    WorkflowTaskFailedCause, WorkflowTaskHeartbeat,
+    limits::{BLOB_SIZE_LIMIT_ERROR, SYSTEM_NEXUS_ENDPOINT},
 };
 use tokeira_runtime::{InvalidWorkflowCommand, WorkflowTaskHeartbeatTimedOut};
 use tokeira_types::Uuid;
 
-use super::{
-    children::start_child,
-    cross_run::{cancel, signal},
-    nexus::schedule_operation,
-    *,
+use super::{nexus::schedule_operation, *};
+use crate::testing::workflows::{
+    cancel, complete_workflow, schedule_activity, signal, start_child, token,
 };
-use crate::testing::workflows::{complete_workflow, schedule_activity, token};
 
 /// Commands that the fast path doesn't carry out yet, with what it says of them.
 fn missing_commands() -> Vec<(&'static str, WorkflowCommand)> {
@@ -142,6 +140,94 @@ async fn a_command_that_cant_be_carried_out_fails_the_task() {
     // The next attempt is written only when it ends.
     assert_eq!(server.task().await.token.attempt, 2);
     assert_eq!(server.kinds().await, events);
+}
+
+/// The first workflow task of a run has failed, and a worker has the second attempt. Somebody has
+/// asked the run something, and the answers are the worker's, who says `answer`.
+async fn at_the_second_attempt(
+    answer: &str,
+) -> (Server, JoinHandle<Result<QueryResult>>, QueryAnswers) {
+    let server = Server::new();
+    server.begin().await;
+    server.task().await;
+    let timer_id = "never-started".into();
+    let wrong = WorkflowCommand::CancelTimer { timer_id };
+    server.try_complete(vec![wrong]).await.unwrap_err();
+    assert_eq!(server.task().await.token.attempt, 2);
+    let asked = server.ask().await;
+    let waiting = server.queries.snapshot(run_key(WORKFLOW, RUN));
+    let result = payloads(answer);
+    let answer = QueryResult::Completed { result };
+    let answers = QueryAnswers::from([(waiting[0].query_id.clone(), answer)]);
+    (server, asked, answers)
+}
+
+impl Server {
+    /// The server refuses the completion `req`, and says so.
+    async fn fails(
+        &self,
+        req: WorkflowTaskCompletedRequest,
+        answers: QueryAnswers,
+    ) -> InvalidWorkflowCommand {
+        let deployment = CompletionDeployment::None;
+        let answered = self.complete_workflow_task(req, deployment, None, answers);
+        let error = answered.await.unwrap_err();
+        error.downcast().unwrap()
+    }
+}
+
+// The one cause that ends a repeated attempt, too. History has nothing of it, because the attempt
+// is transient, so nobody can tell by an event that the task has failed
+// (`respondworkflowtaskcompleted/api.go:510-519`,
+// `workflow_task_state_machine.go:326-332,930-943 @ v1.32.0`).
+#[tokio::test(start_paused = true)]
+async fn a_repeated_attempt_that_overlooks_a_signal_fails_without_an_event() {
+    let (server, asked, answers) = at_the_second_attempt("with the task").await;
+    let events = server.kinds().await;
+    server.nudge("signal-1").await;
+
+    let closes = server.completion(vec![complete_workflow()]).await;
+    let failed = server.fails(closes, answers).await;
+    assert_eq!(failed.message, "UnhandledCommand");
+    assert!(failed.task_failed);
+    let result = payloads("with the task");
+    let answer = QueryResult::Completed { result };
+    assert_eq!(asked.await.unwrap().unwrap(), answer);
+    let more = ["WorkflowExecutionSignaled", "WorkflowTaskScheduled"];
+    assert_eq!(server.kinds().await[events.len()..], more);
+
+    // The signal has changed what the worker has to do, so its next task isn't a repeated one.
+    assert_eq!(server.task().await.token.attempt, 1);
+    server.complete(vec![complete_workflow()]).await;
+    assert_eq!(server.status().await, ExecutionStatus::Completed);
+}
+
+// A repeated attempt that fails so again records nothing, also if one of its commands is over a
+// limit, which ends the run at a first attempt. Its task runs out, and the worker's answers to
+// queries wait for the next one (`respondworkflowtaskcompleted/api.go:510-532 @ v1.32.0`).
+#[tokio::test(start_paused = true)]
+async fn a_repeated_attempt_that_fails_again_changes_nothing() {
+    let (server, asked, answers) = at_the_second_attempt("too early").await;
+    let events = server.kinds().await;
+
+    // The edge measures what a command brings.
+    let too_large = WorkflowTaskCompletedRequest {
+        command_sizes: vec![CommandPayloadSizes {
+            payload: Some(BLOB_SIZE_LIMIT_ERROR + 1),
+            ..CommandPayloadSizes::default()
+        }],
+        ..server.completion(vec![schedule_activity()]).await
+    };
+    let failed = server.fails(too_large, answers).await;
+    assert!(failed.message.contains("exceeds size limit"), "{failed:?}");
+    assert!(!failed.task_failed);
+    assert_eq!(server.kinds().await, events);
+    assert_eq!(server.status().await, ExecutionStatus::Running);
+    assert!(!asked.is_finished(), "nobody has an answer");
+
+    assert_eq!(server.task_after_its_timeout().await.token.attempt, 3);
+    server.complete(vec![complete_workflow()]).await;
+    assert_eq!(server.status().await, ExecutionStatus::Completed);
 }
 
 // The worker can't send its completion, and no other attempt could

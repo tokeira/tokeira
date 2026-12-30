@@ -1,10 +1,7 @@
 use std::collections::HashMap;
 
 use metrics_util::debugging::{DebugValue, DebuggingRecorder};
-use tokeira_kernel::{
-    AdmittedUpdateRequest, UpdateProtocolBody, WorkflowTaskFailedCause, WorkflowTaskHeartbeat,
-    WorkflowTaskType,
-};
+use tokeira_kernel::{WorkflowTaskFailedCause, WorkflowTaskHeartbeat, WorkflowTaskType};
 use tokeira_runtime::{
     InvalidWorkflowCommand, SPECULATIVE_START_TO_CLOSE_TIMEOUT_TOTAL,
     SPECULATIVE_TIMER_TASK_REQUESTS_TOTAL, SPECULATIVE_WFT_COMMITS_TOTAL,
@@ -15,41 +12,9 @@ use tokeira_runtime::{
 };
 
 use super::*;
-use crate::testing::workflows::{complete_workflow, payload, token};
+use crate::testing::workflows::{accept, complete_workflow, payload, reject, respond, set, token};
 
 type Waiting = JoinHandle<Result<UpdateLifecycleSnapshot>>;
-
-fn set(update_id: &str) -> AdmittedUpdateRequest {
-    AdmittedUpdateRequest::new(update_id, "set", payloads("update-input"))
-}
-
-fn message(update_id: &str, what: &str, body: UpdateProtocolBody) -> WorkflowCommand {
-    WorkflowCommand::ProtocolMessage {
-        message_id: format!("{update_id}/{what}"),
-        body,
-    }
-}
-
-/// The worker has done what the update `update_id` asks for.
-pub(super) fn respond(update_id: &str, result: &str) -> WorkflowCommand {
-    let body = UpdateProtocolBody::Completed {
-        update_id: update_id.into(),
-        result: payloads(result),
-        failure: None,
-        identity: "worker".into(),
-        meta_update_id: Some(update_id.into()),
-    };
-    message(update_id, "complete", body)
-}
-
-fn reject(update_id: &str) -> WorkflowCommand {
-    let body = UpdateProtocolBody::Rejected {
-        update_id: update_id.into(),
-        failure: payload("refused"),
-        has_request: true,
-    };
-    message(update_id, "reject", body)
-}
 
 /// A command that no server can carry out.
 fn cancel_a_timer_that_never_was() -> WorkflowCommand {
@@ -116,12 +81,8 @@ impl Server {
     /// The worker accepts the update `update_id`. The edge puts its request in.
     pub(super) async fn accept(&self, update_id: &str) -> WorkflowCommand {
         let own = self.update_info(run_key(WORKFLOW, RUN), update_id);
-        let body = UpdateProtocolBody::Accepted {
-            update_id: update_id.into(),
-            accepted_request: own.or_else(|| Some(set(update_id))),
-            sequencing_event_id: self.run().await.last_event_id,
-        };
-        message(update_id, "accept", body)
+        let request = own.unwrap_or_else(|| set(update_id));
+        accept(request, self.run().await.last_event_id)
     }
 
     /// The worker does what the updates `update_ids` ask for, and completes its task with that.

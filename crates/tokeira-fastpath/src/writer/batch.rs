@@ -308,6 +308,10 @@ impl Batch {
     }
 
     /// Decide what the changes do to stored rows, and what they say of them.
+    ///
+    /// Each is held against memory as it is before all of them. That is right because a deletion
+    /// and a start of the same workflow ID are never in one append
+    /// ([`Entry`](super::Entry)).
     pub(super) async fn decide(&mut self, log: u8, residents: &Residents) {
         for (index, change) in self.changes.iter_mut().enumerate() {
             let entry = &mut change.entry;

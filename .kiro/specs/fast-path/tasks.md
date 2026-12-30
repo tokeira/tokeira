@@ -198,8 +198,10 @@ The order follows two risks:
     breaker. Answer `DescribeTaskQueue` from it.
     - _Requirements: 12.1, 12.2, 12.3, 12.4_
   - [ ] 8.5 Refuse starts for load: the fast path's own `StartLimit`, the running workflows' share of memory, and a tail
-    over one and a half times its bound. Compute the bounds from the memory that the process may use. Test that more
-    work than one core can do, with the log in memory, sets the limit.
+    over one and a half times its bound. Compute the bounds from the memory that the process may use. Have the DSQL
+    store measure around its own acquire how long an append waits for a connection, and record it in the fast path's own
+    `StorageSignals::permit_wait`, which `spawn_for_fast_path` reads and the pool never shares. Test that more work than
+    one core can do, with the log in memory, sets the limit.
     - _Requirements: 13.1, 13.2, 13.3, 13.4_
   - [ ] 8.6 Write the property test for Property 13
     - **Property 13: A refused command fails its task only**

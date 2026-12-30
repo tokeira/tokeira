@@ -810,6 +810,11 @@ past what the prototype's machine could do, an append took 12.6 ms and a change 
 took 3.6 seconds. The new measurement gets the limits of the wait for a connection: it counts as overload when it is
 more than twice what is usual for this server, where that limit is at least 300 and at most 400 ms.
 
+The DSQL store measures how long an append waits for a connection, around its own acquire, and records it in
+`StorageSignals::permit_wait`. These `StorageSignals` are the fast path's own and never the pool's. Each reading of such
+a signal empties it. If both start limits read the same one, each would take samples from the other, and neither would
+see all of them.
+
 In addition the fast path refuses a client's start, with the same error, while one of these is true:
 
 - running workflows, loaded or not, and finished ones that still owe something take more than their share of memory;

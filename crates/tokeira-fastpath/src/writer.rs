@@ -110,6 +110,13 @@ pub(crate) const AT_ONCE: usize = 64;
 
 /// A change on its way into a log: a `Change`, a `Create`, a `CloseAndStart` or a `Deleted`
 /// record. The writer makes the other ones itself, with the rows that they speak of.
+///
+/// One caller doesn't send a second change for a workflow ID before the first is answered. The
+/// ID's lock keeps two callers apart, but it can't stop the one that has it. The writer relies
+/// on this rule: it decides for all changes of an append what they do to stored rows by what
+/// memory has before any of them is applied. If a deletion of an ID's last run and the start of
+/// the next one were in the same append, the start's record would name the row that the deletion
+/// takes away.
 #[derive(Debug)]
 pub struct Entry {
     /// The record's frame.

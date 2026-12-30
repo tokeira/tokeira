@@ -411,6 +411,8 @@ outage.
 
 1. WHEN a server has taken over the logs, THE fast path SHALL serve within 5 seconds, however many runs the store holds,
    also when each tail has reached twice its bound. The bound SHALL limit both the bytes and the segments of a tail.
+   WHILE DSQL refuses the rows of a run, that run's whole state is in the log, and a start MAY take longer by the time
+   that it takes to read it.
 2. Before it serves, THE fast path SHALL read only the tails, and what a run in a tail needs from its stored run. It
    SHALL NOT list the running workflows first, because their number grows with use.
 3. WHEN a call, a task's result or a due timer needs a running workflow that isn't loaded yet, THE fast path SHALL load
@@ -519,8 +521,8 @@ do.
 
 #### Acceptance Criteria
 
-1. THE fast path SHALL export, for each log, the size of its tail, the time an append takes, the time it waited for a
-   connection, the changes and bytes of each append, and its failures.
+1. THE fast path SHALL export, for each log, the size of its tail, the time an append takes, the changes and bytes of
+   each append, and its failures.
 2. THE fast path SHALL export its running workflows, the memory it uses against its bounds, the runs it stored and
    dropped, and how long the last start took.
 3. THE counters of started and finished workflows that the normal engine exports SHALL count fast-path runs too, with

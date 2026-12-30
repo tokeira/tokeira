@@ -25,7 +25,7 @@ const LAST: Step = Step {
 };
 
 /// The row of a run that fits into it.
-const ROW: What = What::Row {
+pub(super) const ROW: What = What::Row {
     parts: 0,
     finished: true,
     visibility_owed: false,
@@ -33,7 +33,7 @@ const ROW: What = What::Row {
 
 /// What a test wants to have in the store of a run.
 #[derive(Clone, Copy, Debug)]
-enum What {
+pub(super) enum What {
     /// The first so many parts of a copy.
     Parts(u16),
     /// The copy, with so many parts in all.
@@ -48,18 +48,28 @@ enum What {
 
 /// Gives the copies that a test has asked for, once each.
 #[derive(Debug, Default)]
-struct Wants {
+pub(super) struct Wants {
     wanted: Mutex<Vec<(RunKey, What)>>,
     /// These as they are, whatever memory has.
     given: Mutex<Vec<RunCopy>>,
-    refused: Mutex<Vec<(Vec<RunKey>, AppendError)>>,
+    pub(super) refused: Mutex<Vec<(Vec<RunKey>, AppendError)>>,
     /// How often the writer has asked.
     asked: AtomicU64,
+    /// What it had room for each time.
+    pub(super) rooms: Mutex<Vec<Room>>,
+}
+
+impl Wants {
+    /// Have `what` of `run` go with the next append.
+    pub(super) fn want(&self, run: RunKey, what: What) {
+        self.wanted.lock().unwrap().push((run, what));
+    }
 }
 
 impl CopySource for Wants {
-    fn copies(&self, log: u8, residents: &Residents, _: usize, _: usize) -> Vec<RunCopy> {
+    fn copies(&self, log: u8, residents: &Residents, room: Room) -> Vec<RunCopy> {
         self.asked.fetch_add(1, Ordering::Relaxed);
+        self.rooms.lock().unwrap().push(room);
         let mut copies = mem::take(&mut *self.given.lock().unwrap());
         let table = residents.table(log);
         for (run, what) in mem::take(&mut *self.wanted.lock().unwrap()) {
@@ -241,7 +251,7 @@ impl Copying {
     }
 
     fn want(&self, run: RunKey, what: What) {
-        self.wants.wanted.lock().unwrap().push((run, what));
+        self.wants.want(run, what);
     }
 
     /// Have the next append held up, and come back when a change of nobody's interest is on its

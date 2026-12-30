@@ -23,7 +23,7 @@ use tokio::task::yield_now;
 
 use super::{AT_ONCE, ROWS, Waiting};
 use crate::{
-    record::{Frame, NodeChange, Record, StoredCopy, Whole},
+    record::{Frame, Layout, NodeChange, Record, StoredCopy, Whole},
     residents::{Resident, Residents, Table, id_of, id_of_start},
 };
 
@@ -37,19 +37,30 @@ use crate::{
 /// The source decides by what memory has then. So it finds out from memory, too, what became of
 /// the copies that it gave before.
 pub trait CopySource: Debug + Send + Sync {
-    /// The copies for the next append of `log`, whose changes take `bytes` bytes and `rows` rows
-    /// already. An append has room for [`APPEND_BYTES`] and for some 2,490 rows, and what
-    /// doesn't fit is left out.
+    /// The copies for the next append of `log`. What doesn't fit into `room` is left out.
     ///
     /// A run is copied as of a change that is durable. Whether the store has rows for it by now
     /// is not the source's concern. The writer knows, and leaves out a copy of a run that is
     /// gone or goes with the same append.
-    fn copies(&self, log: u8, residents: &Residents, bytes: usize, rows: usize) -> Vec<RunCopy>;
+    fn copies(&self, log: u8, residents: &Residents, room: Room) -> Vec<RunCopy>;
 
     /// The store has refused an append for `why`, and took it without the copies of `runs`. At
     /// least one of these is to blame. If the source gives all of them again as they were, the
     /// next append fails in the same way.
     fn refused(&self, log: u8, runs: &[RunKey], why: &AppendError);
+}
+
+/// What an append has room for beside its changes.
+#[derive(Clone, Copy, Debug)]
+pub struct Room {
+    /// The bytes that the changes add to the log.
+    pub changes: usize,
+    /// How many bytes the copies can have, in the log and in the other tables together. That is
+    /// less than usual while the store is slow, because all of them have to get through in one
+    /// transaction. If they don't, the log takes no more changes.
+    pub bytes: usize,
+    /// How many rows the copies can have, those that they delete among them.
+    pub rows: usize,
 }
 
 /// What one append has of a run's copy.
@@ -156,7 +167,7 @@ impl Batch {
                 // The copy, and the row of the workflow ID.
                 2 + residents.table(log).rows_of(read).parts.len()
             });
-            if !batch.fits(bytes, rows) && !batch.changes.is_empty() {
+            if !batch.fits(bytes, rows, APPEND_BYTES) && !batch.changes.is_empty() {
                 break;
             }
             batch.bytes += bytes;
@@ -166,8 +177,16 @@ impl Batch {
         batch
     }
 
-    fn fits(&self, bytes: usize, rows: usize) -> bool {
-        self.bytes + bytes <= APPEND_BYTES && self.rows + rows <= ROWS
+    /// Whether so much more still goes into an append of at most `most` bytes.
+    fn fits(&self, bytes: usize, rows: usize, most: usize) -> bool {
+        self.bytes + bytes + Layout::SEVERAL_BYTES <= most && self.rows + rows <= ROWS
+    }
+
+    /// The bytes of the rows that go into other tables.
+    pub(super) fn row_bytes(&self) -> usize {
+        let runs = self.stored.iter().map(row_bytes);
+        let parts = self.parts.iter().map(|part| part.body.len());
+        runs.chain(parts).sum()
     }
 
     /// Whether there is nothing to send.
@@ -194,16 +213,23 @@ impl Batch {
         }
     }
 
-    /// Ask `source` for copies, and take in those that fit. If one can only go alone, the
-    /// changes go back to where they were, in front of all in `waiting`.
+    /// Ask `source` for copies, and take in those with which the append has no more than `most`
+    /// bytes. If one can only go alone, the changes go back to where they were, in front of all
+    /// in `waiting`.
     pub(super) fn add_copies(
         &mut self,
         source: &dyn CopySource,
         log: u8,
         residents: &Residents,
+        most: usize,
         waiting: &mut VecDeque<Waiting>,
     ) {
-        if self.bytes >= APPEND_BYTES || self.rows >= ROWS {
+        let room = Room {
+            changes: self.bytes,
+            bytes: most.saturating_sub(self.bytes + Layout::SEVERAL_BYTES),
+            rows: ROWS.saturating_sub(self.rows),
+        };
+        if room.bytes == 0 || room.rows == 0 {
             return;
         }
         let gone = self.changes.iter().filter_map(|change| {
@@ -212,7 +238,7 @@ impl Batch {
         });
         // Their rows would stay in the store for ever.
         let gone: HashSet<RunKey> = gone.collect();
-        for copy in source.copies(log, residents, self.bytes, self.rows) {
+        for copy in source.copies(log, residents, room) {
             let (run, is_whole) = (copy.run(), matches!(copy, RunCopy::Whole { .. }));
             // An append names each row once.
             if gone.contains(&run) || self.copied.contains(&run) {
@@ -222,7 +248,7 @@ impl Batch {
                 continue;
             };
             let (bytes, rows) = added.size();
-            if self.fits(bytes, rows) {
+            if self.fits(bytes, rows, most) {
                 self.bytes += bytes;
                 self.rows += rows;
                 self.add(run, added);
@@ -432,6 +458,12 @@ fn last_run_of(
     Some((id, last.row))
 }
 
+/// What the row of a copy has, together with that of its workflow ID.
+fn row_bytes(row: &StoreRun) -> usize {
+    let last_run = row.last_run.as_ref();
+    row.body.len() + last_run.map_or(0, |last_run| last_run.body.len())
+}
+
 /// The frame of a record that has nothing of what is in a run.
 fn small(record: &Record<'_>) -> Frame {
     record.frame().expect("a list of parts is small")
@@ -442,10 +474,8 @@ impl Added {
     fn size(&self) -> (usize, usize) {
         let last_run = self.row.as_ref().and_then(|row| row.last_run.as_ref());
         let parts = self.parts.iter().map(|part| part.body.len());
-        let bytes = self.record.len()
-            + self.row.as_ref().map_or(0, |row| row.body.len())
-            + last_run.map_or(0, |last_run| last_run.body.len())
-            + parts.sum::<usize>();
+        let row = self.row.as_ref().map_or(0, row_bytes);
+        let bytes = self.record.len() + row + parts.sum::<usize>();
         // The copy's row can move from one table to the other.
         let rows = 2 * usize::from(self.row.is_some()) + usize::from(last_run.is_some());
         (bytes, rows + self.parts.len() + self.old_parts.len())

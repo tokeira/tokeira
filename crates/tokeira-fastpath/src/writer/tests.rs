@@ -16,12 +16,13 @@ use crate::{
     residents::Table,
     serving::Serving,
     testing::{
-        NoCopies, Script, State as RunState, Step, Turn, World, frames_of, never, now, only,
-        segments_of, states_of, taken, turns,
+        Attempt, NoCopies, Script, State as RunState, Step, Turn, World, frames_of, never, now,
+        only, segments_of, states_of, taken, turns,
     },
 };
 
 mod copies;
+mod slow;
 
 const LOG: u8 = 2;
 const OWNER: Uuid = Uuid::from_u128(0xA);
@@ -281,16 +282,62 @@ async fn the_workflow_id_is_free_once_the_change_is_applied_even_if_the_caller_i
     let id = IdHash(Uuid::from_u128(5));
     let (run, frame) = bench.world.create("a", SMALL, None);
     let mut entry = entry(frame);
-    entry.guard = Some(bench.residents.lock(&[id]).await);
+    entry.guard = Some(bench.residents.lock(LOG, &[id]).await);
     let sent = bench.send(entry).await;
     sent.abort();
     turns().await;
-    let wait = timeout(ms(100), bench.residents.lock(&[id])).await;
+    let wait = timeout(ms(100), bench.residents.lock(LOG, &[id])).await;
     assert!(wait.is_err(), "the change is still on its way");
     gate.add_permits(1);
-    drop(bench.residents.lock(&[id]).await);
+    drop(bench.residents.lock(LOG, &[id]).await);
     assert!(bench.now(run).is_some());
     bench.agrees().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_change_that_nobody_waits_for_any_more_goes_with_its_lock() {
+    let (appends, gate, script) = gated();
+    let mut bench = Bench::new(script).await;
+    let (_, under_way) = bench.create("a", SMALL).await;
+    let id = IdHash(Uuid::from_u128(5));
+    let (run, frame) = bench.world.create("b", SMALL, None);
+    let mut entry = entry(frame);
+    entry.guard = Some(bench.residents.lock(LOG, &[id]).await);
+    let given_up = bench.send(entry).await;
+    let (_, waits) = bench.create("c", SMALL).await;
+    given_up.abort();
+    turns().await;
+    gate.add_permits(1);
+    assert_eq!(under_way.await.unwrap(), Ok(()));
+    // The next append is put together without it, and still waits at the gate.
+    turns().await;
+    assert_eq!(appends.count(), 2);
+    let free = timeout(ms(100), bench.residents.lock(LOG, &[id])).await;
+    assert!(free.is_ok());
+    gate.add_permits(1);
+    assert_eq!(waits.await.unwrap(), Ok(()));
+    assert_eq!(bench.now(run), None);
+    assert_eq!(bench.frames().await.len(), 2);
+    bench.agrees().await;
+}
+
+/// After a refusal some changes go one by one. That those are given up makes no others go so.
+#[test]
+fn only_changes_that_were_refused_together_go_one_by_one() {
+    let (mut task, mut callers) = waiting((0..6).map(|_| entry(sized(100))).collect());
+    task.one_by_one = 3;
+    for gone in [5, 3, 1] {
+        drop(callers.remove(gone));
+    }
+    let sizes = std::iter::from_fn(|| Some(task.batch().changes.len()).filter(|size| *size > 0));
+    assert_eq!(sizes.collect::<Vec<_>>(), [1, 1, 1]);
+    assert_eq!(callers.len(), 3);
+
+    let (mut task, mut callers) = waiting((0..6).map(|_| entry(sized(100))).collect());
+    task.one_by_one = 3;
+    drop(callers.remove(1));
+    let sizes = std::iter::from_fn(|| Some(task.batch().changes.len()).filter(|size| *size > 0));
+    assert_eq!(sizes.collect::<Vec<_>>(), [1, 1, 3]);
 }
 
 #[tokio::test(start_paused = true)]
@@ -318,75 +365,87 @@ async fn an_append_that_failed_is_sent_again_after_pauses_that_grow_up_to_five_s
     bench.agrees().await;
 }
 
+/// The store takes writes but no reads. As long as it doesn't say that nothing is there, nothing
+/// is sent again, and after five seconds the others hear of it.
 #[tokio::test(start_paused = true)]
-async fn an_append_that_the_log_can_not_be_asked_about_is_sent_again() {
-    let appends = Appends::default();
-    let (noted, reads) = (appends.clone(), AtomicU64::new(0));
-    let script = move |call: Call<'_>, at| match (call, at) {
-        (Call::Append(append), At::Sent) => {
-            noted.note(append);
-            now(None)
+async fn an_append_in_doubt_is_not_sent_again_before_the_log_has_answered() {
+    for durable in [true, false] {
+        let appends = Appends::default();
+        let (noted, reads) = (appends.clone(), AtomicU64::new(0));
+        let script = move |call: Call<'_>, at| match (call, at) {
+            (Call::Append(append), At::Sent) => {
+                noted.note(append);
+                now(None)
+            }
+            (Call::Append(_), At::Read | At::Written) if noted.count() == 1 => {
+                let fails = (at == At::Written) == durable;
+                now(fails.then_some(Fault::NoAnswer))
+            }
+            (Call::Segments { .. }, At::Sent) => match reads.fetch_add(1, Ordering::Relaxed) {
+                1 => never(),
+                0 | 2 => now(Some(Fault::NoAnswer)),
+                _ => now(None),
+            },
+            _ => now(None),
+        };
+        let mut bench = Bench::new(script).await;
+        let begun = Instant::now();
+        let (_, in_doubt) = bench.create("a", SMALL).await;
+        let (_, waits) = bench.create("b", SMALL).await;
+        let refused = waits.await.unwrap();
+        assert!(matches!(refused, Err(WriteError::AppendsFailing(_))));
+        assert_eq!(begun.elapsed(), PATIENCE);
+        assert_eq!(in_doubt.await.unwrap(), Ok(()));
+        // The second of the reads took five seconds.
+        let answered = ms(50 + 5_000 + 100 + 200);
+        if durable {
+            assert_eq!(appends.count(), 1);
+            assert_eq!(begun.elapsed(), answered);
+        } else {
+            // The pauses go on growing.
+            assert_eq!(appends.pauses(), [answered + ms(400)]);
         }
-        // Durable, and its answer is lost.
-        (Call::Append(_), At::Written) => now(Some(Fault::NoAnswer)),
-        (Call::Segments { .. }, At::Sent) => {
-            let fails = reads.fetch_add(1, Ordering::Relaxed) == 0;
-            now(fails.then_some(Fault::NoAnswer))
-        }
-        _ => now(None),
-    };
-    let mut bench = Bench::new(script).await;
-    let (_, sent) = bench.create("a", SMALL).await;
-    assert_eq!(sent.await.unwrap(), Ok(()));
-    // The second attempt finds the number taken, by the first.
-    assert_eq!(appends.pauses(), [ms(50)]);
-    bench.agrees().await;
+        bench.agrees().await;
+    }
 }
 
 /// An attempt that got no answer arrives while the writer waits, and in the other round after
 /// the attempt that followed it.
 #[tokio::test(start_paused = true)]
 async fn an_attempt_that_arrives_late_changes_nothing() {
-    for arrives_after in [ms(5_020), ms(6_000)] {
+    for arrives in [At::Sent, At::Written] {
         let store = InMemoryFastPathStore::default();
         let appends = Appends::default();
         let (noted, clean) = (appends.clone(), store.clone());
-        let late = Arc::new(Mutex::new(None::<JoinHandle<Result<(), AppendError>>>));
-        let arrival = late.clone();
+        let (first, landed) = (Mutex::new(None), Arc::new(Mutex::new(None)));
+        let result = landed.clone();
         let script = move |call: Call<'_>, at| {
-            let (Call::Append(append), At::Sent) = (call, at) else {
+            let Call::Append(append) = call else {
                 return now(None);
             };
-            if noted.note(append) > 0 {
+            if at == At::Sent && noted.note(append) == 0 {
+                *first.lock().unwrap() = Some(Attempt::of(append));
+                return never();
+            }
+            if at != arrives {
                 return now(None);
             }
-            let (clean, first) = (clean.clone(), append.first);
-            let segments = append.segments.to_vec();
-            *arrival.lock().unwrap() = Some(tokio::spawn(async move {
-                sleep(arrives_after).await;
-                let append = Append {
-                    log: LOG,
-                    owner: OWNER,
-                    first,
-                    segments: &segments,
-                    stored: &[],
-                    parts: &[],
-                    deleted: &[],
-                    trim: None,
-                };
-                clean.append(append).await
-            }));
-            never()
+            let (clean, result) = (clean.clone(), result.clone());
+            let late = first.lock().unwrap().take();
+            Box::pin(async move {
+                if let Some(late) = late {
+                    let landed = late.arrive(&clean).await;
+                    *result.lock().unwrap() = Some(landed.is_ok());
+                }
+                None
+            })
         };
         let faulty = store.with_faults(Arc::new(Script(script)));
         let mut bench = Bench::with(store, faulty).await;
         let (_, sent) = bench.create("a", SMALL).await;
         assert_eq!(sent.await.unwrap(), Ok(()));
         assert_eq!(appends.pauses(), [ms(5_050)]);
-        let late = late.lock().unwrap().take().unwrap();
-        let late = late.await.unwrap();
-        let arrived_first = arrives_after < ms(5_050);
-        assert_eq!(late.is_ok(), arrived_first);
+        assert_eq!(*landed.lock().unwrap(), Some(arrives == At::Sent));
         bench.agrees().await;
         let (_, sent) = bench.create("b", SMALL).await;
         assert_eq!(sent.await.unwrap(), Ok(()));
@@ -702,8 +761,11 @@ async fn a_server_that_stops_does_not_wait_for_a_store_that_is_gone() {
     assert_eq!(appends.count(), 10);
 }
 
-/// The writer of `Bench` before it has started, with its queue full of `entries`.
-fn waiting(entries: Vec<Entry>) -> Task {
+type Caller = oneshot::Receiver<Result<(), WriteError>>;
+
+/// The writer of `Bench` before it has started, with its queue full of `entries`, and those who
+/// wait for them.
+fn waiting(entries: Vec<Entry>) -> (Task, Vec<Caller>) {
     let writer = Writer {
         store: Arc::new(InMemoryFastPathStore::default()),
         copies: Arc::new(NoCopies),
@@ -714,14 +776,13 @@ fn waiting(entries: Vec<Entry>) -> Task {
         next: 1,
     };
     let (_, mut task) = writer.task();
-    task.waiting = entries
-        .into_iter()
-        .map(|entry| Waiting {
-            entry,
-            answer: oneshot::channel().0,
-        })
-        .collect();
-    task
+    let mut callers = Vec::new();
+    for entry in entries {
+        let (answer, answered) = oneshot::channel();
+        task.waiting.push_back(Waiting { entry, answer });
+        callers.push(answered);
+    }
+    (task, callers)
 }
 
 /// The record of a change whose frame has exactly this many bytes.
@@ -749,7 +810,8 @@ fn sized(bytes: usize) -> Frame {
 
 #[test]
 fn an_append_has_no_more_than_the_store_takes() {
-    let frame = |mib: usize| entry(sized(mib * 1024 * 1024));
+    const MIB: usize = 1024 * 1024;
+    let frame = |mib: usize| entry(sized(mib * MIB));
     let with_parts = |parts: u16| {
         let key = |part| PartKey { part, version: 1 };
         Entry {
@@ -762,20 +824,23 @@ fn an_append_has_no_more_than_the_store_takes() {
         }
     };
     let batches = |entries| {
-        let mut task = waiting(entries);
+        let (mut task, _callers) = waiting(entries);
         let size = |batch: Batch| batch.changes.len();
         let sizes = std::iter::from_fn(|| Some(size(task.batch())).filter(|size| *size > 0));
         sizes.collect::<Vec<_>>()
     };
-    assert_eq!(
-        batches(vec![frame(3), frame(3), frame(2), frame(1)]),
-        [3, 1]
-    );
+    // Several together take a few bytes more than each alone.
+    let last = |spare| entry(sized(2 * MIB - spare));
+    for (spare, expected) in [(5, vec![3, 1]), (4, vec![2, 2])] {
+        let entries = vec![frame(3), frame(3), last(spare), frame(1)];
+        assert_eq!(batches(entries), expected);
+    }
     assert_eq!(batches(vec![frame(1), frame(20), frame(1)]), [1, 1, 1]);
+    assert_eq!(batches(vec![frame(8), frame(1)]), [1, 1]);
     // The writer can make the start of a run longer than it is.
     let start = World::default().create("a", SMALL, None).1;
     let beside = |spare| {
-        let bytes = APPEND_BYTES - start.len() - spare;
+        let bytes = APPEND_BYTES - 5 - start.len() - spare;
         batches(vec![entry(start.clone()), entry(sized(bytes))])
     };
     assert_eq!(beside(16), [1, 1]);

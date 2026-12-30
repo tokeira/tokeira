@@ -37,8 +37,10 @@
 //!    at a run until its change is durable and applied, and so over many `await`s. What it
 //!    decided by is then still true when the log takes the change. Who needs several takes them
 //!    in one call, which goes by their numbers and takes none twice. So no two callers can wait
-//!    for each other. They travel with the change to the writer, which lets them go once it has
-//!    applied it. A caller that is gone by then would let them go too early.
+//!    for each other. All of them belong to one log, as a change does, and nobody asks for
+//!    those of another one meanwhile. They travel with the change to the writer, which lets
+//!    them go once it has applied it. A caller that is gone by then would let them go too
+//!    early.
 //! 2. **The table of one log** ([`Residents::table`]). It is held for a few steps, never over an
 //!    `await`, and never together with that of another log.
 //!
@@ -67,14 +69,16 @@ mod tests;
 
 pub use last_runs::{LastRuns, StoreUnavailable};
 
-/// How many locks the workflow IDs share. At high rates some 1,800 are held at any moment, and
-/// two IDs that share one wait for each other.
-const LOCKS: usize = 65_536;
+/// How many locks the workflow IDs of one log share. At high rates some 1,800 are held at any
+/// moment in all logs together, and two IDs that share one wait for each other.
+const LOCKS: usize = 16_384;
 
 /// What memory knows of all logs.
 pub struct Residents {
     tables: [Mutex<Table>; LOGS as usize],
-    locks: Box<[Arc<AsyncMutex<()>>]>,
+    /// Each log has its own. Whoever waits for one hears when that log takes no changes, and
+    /// would hear nothing if the change that has the lock were in another log.
+    locks: [Box<[Arc<AsyncMutex<()>>]>; LOGS as usize],
 }
 
 impl fmt::Debug for Residents {
@@ -87,7 +91,7 @@ impl Default for Residents {
     fn default() -> Self {
         Self {
             tables: Default::default(),
-            locks: (0..LOCKS).map(|_| Arc::default()).collect(),
+            locks: std::array::from_fn(|_| (0..LOCKS).map(|_| Arc::default()).collect()),
         }
     }
 }
@@ -110,32 +114,30 @@ impl Residents {
             .expect("no change of a table panics")
     }
 
-    /// Wait until nobody else has any of `ids`, and take them. The module's documentation says
-    /// for how long, and in which order with other locks.
-    pub async fn lock(&self, ids: &[IdHash]) -> IdGuard {
+    /// Wait until nobody else has any of `ids`, and take them. `log` is the one that their runs
+    /// belong to. The module's documentation says for how long, and in which order with other
+    /// locks.
+    pub async fn lock(&self, log: u8, ids: &[IdHash]) -> IdGuard {
         let mut places: Vec<_> = ids.iter().copied().map(place).collect();
         places.sort_unstable();
         places.dedup();
         let mut locks = Vec::with_capacity(places.len());
         for place in places {
-            locks.push(self.locks[place].clone().lock_owned().await);
+            let lock = self.locks[usize::from(log)][place].clone();
+            locks.push(lock.lock_owned().await);
         }
         IdGuard { _locks: locks }
     }
 
     /// Keep a run in memory for as long as the answer lives. `None` if memory doesn't know it.
     #[must_use]
-    pub fn pin(self: &Arc<Self>, log: u8, run: RunKey) -> Option<Pinned> {
-        self.table(log).runs.get_mut(&run)?.pins += 1;
-        Some(Pinned {
-            residents: self.clone(),
-            log,
-            run,
-        })
+    pub fn pin(&self, log: u8, run: RunKey) -> Option<Pinned> {
+        let pins = self.table(log).runs.get(&run)?.pins.clone();
+        Some(Pinned { _share: pins })
     }
 }
 
-/// The lock that `id` has.
+/// The lock that `id` has among those of its log.
 fn place(id: IdHash) -> usize {
     let (_, low) = id.0.as_u64_pair();
     // The remainder is far below what a `usize` holds.
@@ -156,21 +158,13 @@ pub fn id_hash(namespace_id: &str, archetype: u32, workflow_id: &str) -> IdHash 
     ]))
 }
 
-/// A run that stays in memory while somebody uses it.
+/// A run that stays in memory while somebody uses it, unless it is deleted. Dropping this takes
+/// no lock.
 #[derive(Debug)]
 pub struct Pinned {
-    residents: Arc<Residents>,
-    log: u8,
-    run: RunKey,
-}
-
-impl Drop for Pinned {
-    fn drop(&mut self) {
-        // A run that was deleted meanwhile is gone, pinned or not.
-        if let Some(resident) = self.residents.table(self.log).runs.get_mut(&self.run) {
-            resident.pins -= 1;
-        }
-    }
+    /// A share in `Resident::pins` of the run that was pinned. It counts for no other one, not
+    /// even for one with the same key that comes after a deletion.
+    _share: Arc<()>,
 }
 
 /// What a durable record says doesn't fit what memory has. Memory and the log have parted, and
@@ -244,7 +238,9 @@ pub struct Resident {
     followed: bool,
     stage: Stage,
     bytes: usize,
-    pins: u32,
+    /// Shared with everybody who has pinned the run. New shares are only made under the lock of
+    /// the table, so whoever has that and finds no other share can let the run go.
+    pins: Arc<()>,
 }
 
 impl Resident {
@@ -260,7 +256,7 @@ impl Resident {
             followed: false,
             stage,
             bytes: 0,
-            pins: 0,
+            pins: Arc::default(),
         }
     }
 
@@ -345,7 +341,7 @@ impl Resident {
     #[must_use]
     pub fn may_leave(&self) -> bool {
         matches!(self.stage, Stage::Settled { .. })
-            && self.pins == 0
+            && Arc::strong_count(&self.pins) == 1
             && self.needed_from().is_none()
             && self.copy.as_ref().is_some_and(|copy| copy.finished)
     }
@@ -705,7 +701,7 @@ impl Table {
             if known.version != version {
                 return Err(known.other_than(run, version));
             }
-            resident.pins = known.pins;
+            resident.pins = known.pins.clone();
             resident.followed = known.followed;
         }
         resident.put(run, whole.nodes)?;

@@ -368,7 +368,7 @@ fn a_run_that_was_written_again_as_a_whole_is_needed_from_there() {
     assert_eq!(resident.uncovered_bytes(), again.len());
     assert_eq!(resident.nodes(), &states[5].nodes);
     assert_eq!(resident.copy(), Some(&copy(3)));
-    assert_eq!(resident.pins, 1);
+    assert_eq!(Arc::strong_count(&resident.pins), 2, "it is still pinned");
     // It names no last run, because a later one has the ID.
     let alone = self::table(7, &[again]);
     assert_eq!(alone.last_run(id("order")), None);
@@ -535,7 +535,29 @@ fn a_pin_outlives_its_run() {
     let pinned = residents.pin(0, run).unwrap();
     residents.table(0).apply(7, &world.deleted(run)).unwrap();
     assert!(residents.pin(0, run).is_none());
+    // The same key again. What was pinned before isn't this run.
+    *residents.table(0) = table(8, &frames);
+    let shares = || Arc::strong_count(&residents.table(0).get(run).unwrap().pins) - 1;
+    assert_eq!(shares(), 0);
+    let again = residents.pin(0, run).unwrap();
     drop(pinned);
+    assert_eq!(shares(), 1);
+    drop(again);
+    assert_eq!(shares(), 0);
+}
+
+/// Memory lets no run go that somebody uses, and somebody can let go while memory is looked
+/// at.
+#[test]
+fn a_pin_needs_no_lock_to_be_dropped() {
+    let mut world = World::default();
+    let (run, frames, _) = story(&mut world);
+    let residents = Residents::default();
+    *residents.table(0) = table(1, &frames);
+    let pinned = residents.pin(0, run).unwrap();
+    let table = residents.table(0);
+    drop(pinned);
+    assert_eq!(Arc::strong_count(&table.get(run).unwrap().pins), 1);
 }
 
 #[test]
@@ -569,20 +591,18 @@ fn places() -> [IdHash; 3] {
 async fn only_one_has_a_workflow_id() {
     let residents = Arc::new(Residents::default());
     let [one, other, shares] = places();
-    let guard = residents.lock(&[one]).await;
+    let guard = residents.lock(1, &[one]).await;
     // Nobody waits for another one.
-    drop(residents.lock(&[other]).await);
     let patience = Duration::from_secs(60);
-    assert!(
-        timeout(patience, residents.lock(&[other, one]))
-            .await
-            .is_err()
-    );
-    assert!(timeout(patience, residents.lock(&[shares])).await.is_err());
+    let waits = async |log, ids: &[IdHash]| timeout(patience, residents.lock(log, ids)).await;
+    assert!(waits(1, &[other]).await.is_ok());
+    assert!(waits(1, &[other, one]).await.is_err());
+    assert!(waits(1, &[shares]).await.is_err());
+    // An append of one log that is in doubt holds up nobody in another one.
+    assert!(waits(0, &[one, shares]).await.is_ok());
     drop(guard);
     // One caller that needs two IDs with one lock doesn't wait for itself.
-    let both = timeout(patience, residents.lock(&[one, shares])).await;
-    assert!(both.is_ok());
+    assert!(waits(1, &[one, shares]).await.is_ok());
 }
 
 #[tokio::test(start_paused = true)]
@@ -590,16 +610,16 @@ async fn two_that_want_the_same_ids_in_another_order_both_get_them() {
     let residents = Arc::new(Residents::default());
     let [one, other, _] = places();
     for (first, second) in [([one, other], [other, one]), ([other, one], [one, other])] {
-        let held = residents.lock(&[one]).await;
+        let held = residents.lock(1, &[one]).await;
         let (tell, told) = oneshot::channel();
         let theirs = residents.clone();
         let task = tokio::spawn(async move {
             tell.send(()).unwrap();
-            drop(theirs.lock(&first).await);
+            drop(theirs.lock(1, &first).await);
         });
         told.await.unwrap();
         drop(held);
-        let both = timeout(Duration::from_secs(60), residents.lock(&second)).await;
+        let both = timeout(Duration::from_secs(60), residents.lock(1, &second)).await;
         drop(both.unwrap());
         task.await.unwrap();
     }

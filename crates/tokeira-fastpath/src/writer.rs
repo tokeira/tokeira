@@ -25,16 +25,24 @@
 //!
 //! # When an append doesn't work
 //!
-//! - **It isn't known whether it did.** The writer reads the log from the append's first number
-//!   on. If its own bytes are there, the append is durable. If others are there, another server
-//!   has the log. If nothing is, it sends the same append again, after a pause that grows.
+//! - **It isn't known whether it did.** The writer reads the log at the append's first number
+//!   until the log answers. If its own bytes are there, the append is durable. If others are
+//!   there, another server has the log. If nothing is, it sends the same append again. Each of
+//!   these calls comes after a pause that grows.
+//! - **It takes longer than five seconds.** A line can be too slow for 8 MiB in that time, and
+//!   the same append would never get through. So the writer sends the first half of its segments
+//!   next, and later the others. They stay as they were cut, with the same numbers. If the
+//!   append of all of them arrives after all, it has the same bytes. The rows of the other
+//!   tables go with the last segment. Therefore an append of more than one segment is one frame,
+//!   which counts only once all of it is there ([`Layout::several`]). Once appends are fast
+//!   again, they get larger again.
 //! - **The store refuses the content, or has a row that was taken for new.** The writer sends
 //!   the changes again without the copies of runs that were to go with them, and tells the
 //!   source of the copies if that works. If the store still refuses, it sends the changes one by
 //!   one, so that only the one that is to blame gets an error.
 //! - **The log belongs to somebody else.** All writers stop.
 //!
-//! An append that is in doubt stays the same until it is known what became of it. An attempt
+//! An append that is in doubt keeps its bytes until it is known what became of it. An attempt
 //! that nobody waits for any more can still arrive, and if its bytes were others than those of
 //! the newest attempt, they would be taken for another server's. A refusal of the content ends
 //! the doubt, because it would be the same for each attempt. So does a row that exists.
@@ -68,7 +76,7 @@ mod batch;
 mod tests;
 
 use batch::Batch;
-pub use batch::{CopySource, RunCopy};
+pub use batch::{CopySource, Room, RunCopy};
 
 /// How long one call of the store may take, how long an append may fail before others are
 /// refused, and the longest pause between two attempts.
@@ -77,8 +85,11 @@ pub(crate) const PATIENCE: Duration = Duration::from_secs(5);
 /// The pause before the second attempt.
 pub(crate) const FIRST_PAUSE: Duration = Duration::from_millis(50);
 
-/// The most rows that one append can have beside its segments.
-const ROWS: usize = APPEND_ROWS - APPEND_BYTES.div_ceil(VALUE_BYTES);
+/// The most segments that one append can have.
+const SEGMENTS: usize = APPEND_BYTES.div_ceil(VALUE_BYTES);
+
+/// The most rows that it can have beside them.
+const ROWS: usize = APPEND_ROWS - SEGMENTS;
 
 /// After how many changes that are applied the others get the thread. Thousands can be in an
 /// append that an outage has held up.
@@ -150,8 +161,14 @@ impl Queue {
         self.copies_wanted.notify_one();
     }
 
-    /// Make `entry` durable and bring it into memory. Dropping this call changes nothing about
-    /// what becomes of the entry.
+    /// Make `entry` durable and bring it into memory.
+    ///
+    /// Once an append has the entry, dropping this call changes nothing about what becomes of
+    /// it. Until then the entry is dropped with the call, together with its locks. The same goes
+    /// for an entry that is no longer in an append because the store has refused that one. So
+    /// the queue never holds more than those who are there to wait. It also means that a change
+    /// which somebody in this server sends, and doesn't wait for, may never happen: whoever has
+    /// to get it done waits for the answer, or sends it again.
     ///
     /// # Errors
     ///
@@ -205,6 +222,15 @@ enum NotDurable {
     Stopped(StopReason),
 }
 
+/// What a log has where an append was to go.
+#[derive(Debug)]
+enum Found {
+    /// This server's bytes, of whichever attempt.
+    Ours,
+    Others,
+    Nothing,
+}
+
 /// The writer of one log.
 #[derive(Debug)]
 pub(crate) struct Writer {
@@ -242,6 +268,7 @@ impl Writer {
             copies_wanted: queue.copies_wanted.clone(),
             waiting: VecDeque::new(),
             one_by_one: 0,
+            at_a_time: SEGMENTS,
             deadline: Instant::now(),
             trouble,
             newest_error: None,
@@ -262,6 +289,8 @@ struct Task {
     waiting: VecDeque<Waiting>,
     /// How many of these go alone, from the first on.
     one_by_one: usize,
+    /// How many segments the store gets in one transaction. Fewer once that many took too long.
+    at_a_time: usize,
     /// When those who aren't in the append under way are refused.
     deadline: Instant,
     /// Says that they are, and why.
@@ -305,21 +334,43 @@ impl Task {
         }
     }
 
+    /// Take what is in the queue now. Others can come as fast as this takes them, and they must
+    /// not hold up those who are here.
     fn take_arrivals(&mut self) {
-        while let Ok(arrival) = self.arrivals.try_recv() {
-            self.waiting.push_back(arrival);
+        for _ in 0..self.arrivals.len() {
+            self.waiting.extend(self.arrivals.try_recv().ok());
         }
+    }
+
+    /// Drop the changes that nobody waits for any more, and with them the locks that they hold.
+    fn drop_abandoned(&mut self) {
+        let mut alone = self.one_by_one;
+        let mut places = 0..;
+        self.waiting.retain(|waiting| {
+            let goes_alone = places.next().is_some_and(|place| place < self.one_by_one);
+            let abandoned = waiting.answer.is_closed();
+            alone -= usize::from(goes_alone && abandoned);
+            !abandoned
+        });
+        self.one_by_one = alone;
     }
 
     /// What goes together: changes that wait, and copies of runs beside them.
     fn batch(&mut self) -> Batch {
+        self.drop_abandoned();
         let (log, residents) = (self.writer.log, &self.writer.residents);
         if self.one_by_one > 0 {
             self.one_by_one -= 1;
             return Batch::take(&mut self.waiting, 1, log, residents);
         }
         let mut batch = Batch::take(&mut self.waiting, usize::MAX, log, residents);
-        batch.add_copies(&*self.writer.copies, log, residents, &mut self.waiting);
+        // The rows of the copies can't be spread over several transactions, so an append that
+        // has some is no larger than what got through before. One row beside one segment is the
+        // least that a copy needs.
+        let most = self.at_a_time.max(2) * VALUE_BYTES;
+        let most = most.min(APPEND_BYTES);
+        let source = &*self.writer.copies;
+        batch.add_copies(source, log, residents, most, &mut self.waiting);
         batch
     }
 
@@ -387,48 +438,63 @@ impl Task {
         Ok(())
     }
 
-    /// Make all `appends` durable, and with the last one what `batch` does to other rows.
+    /// Make all `appends` durable, and with the last segment what `batch` does to other rows.
     async fn append(&mut self, appends: &[Vec<Segment>], batch: &Batch) -> Result<(), NotDurable> {
-        let (log, owner) = (self.writer.log, self.writer.owner);
-        let mut left = appends.len();
-        for segments in appends {
-            left -= 1;
-            let mut append = Append {
-                log,
-                owner,
-                first: self.writer.next,
-                segments,
-                stored: &[],
-                parts: &[],
-                deleted: &[],
-                trim: None,
-            };
-            if left == 0 {
-                append.stored = &batch.stored;
-                append.parts = &batch.parts;
-                append.deleted = &batch.deleted;
+        for (index, segments) in appends.iter().enumerate() {
+            let batch = (index + 1 == appends.len()).then_some(batch);
+            let mut left = segments.as_slice();
+            while !left.is_empty() {
+                let durable = self.make_durable(left, batch).await?;
+                left = &left[durable..];
             }
-            self.make_durable(append).await?;
-            self.writer.next += segments.len() as u64;
-            self.count_tail(segments);
         }
         Ok(())
     }
 
-    /// Send `append` until it is durable, or until it is certain that it never will be.
-    async fn make_durable(&mut self, append: Append<'_>) -> Result<(), NotDurable> {
+    /// Send `segments` until they are durable, or until it is certain that they never will be.
+    /// If the store is too slow for all of them, only the first ones go. Gives how many those
+    /// were. What `batch` does to other rows goes with the last segment.
+    async fn make_durable(
+        &mut self,
+        segments: &[Segment],
+        batch: Option<&Batch>,
+    ) -> Result<usize, NotDurable> {
         self.deadline = Instant::now() + PATIENCE;
         let (store, state) = (self.writer.store.clone(), self.writer.state.clone());
         let mut pause = FIRST_PAUSE;
-        for attempt in 1_u64.. {
+        let mut attempt = 0;
+        let durable = loop {
             if let Some(reason) = state.stopped() {
                 return Err(NotDurable::Stopped(reason));
             }
+            attempt += 1;
+            // Each attempt has the same segments as the one before, or fewer of them. So
+            // whichever of them arrives in the end, its bytes are the right ones.
+            let piece = &segments[..segments.len().min(self.at_a_time)];
+            let batch = batch.filter(|_| piece.len() == segments.len());
+            let append = Append {
+                log: self.writer.log,
+                owner: self.writer.owner,
+                first: self.writer.next,
+                segments: piece,
+                stored: batch.map_or(&[], |batch| &batch.stored),
+                parts: batch.map_or(&[], |batch| &batch.parts),
+                deleted: batch.map_or(&[], |batch| &batch.deleted),
+                trim: None,
+            };
+            let begun = Instant::now();
             let sent = timeout(PATIENCE, store.append(append));
             let error = match self.meanwhile(sent).await {
-                Ok(Ok(())) => break,
+                Ok(Ok(())) => {
+                    let bytes = bytes_of(piece) + batch.map_or(0, Batch::row_bytes);
+                    self.took(bytes, begun.elapsed());
+                    break piece;
+                }
                 Ok(Err(error)) => error,
-                Err(_) => AppendError::Unknown(no_answer()),
+                Err(_) => {
+                    self.at_a_time = (piece.len() / 2).max(1);
+                    AppendError::Unknown(no_answer())
+                }
             };
             let (kind, why) = describe(&error);
             self.failed(kind, attempt, &why);
@@ -443,25 +509,42 @@ impl Task {
                 }
                 AppendError::Taken | AppendError::Unknown(_) => {}
             }
-            match self.read_back(append.segments, attempt).await {
-                Some(true) => break,
-                Some(false) => {
+            match self.read_back(&piece[0], attempt, &mut pause).await? {
+                Found::Ours => break piece,
+                Found::Others => {
                     let why = "the log has other bytes where this server writes";
                     return Err(NotDurable::Stopped(self.replaced(why).await));
                 }
-                None => {}
+                Found::Nothing => self.rest(&mut pause).await,
             }
-            let rest = async {
-                tokio::select! {
-                    () = sleep(pause) => {}
-                    _ = state.until_stopped() => {}
-                }
-            };
-            self.meanwhile(rest).await;
-            pause = (2 * pause).min(PATIENCE);
-        }
+        };
         self.works();
-        Ok(())
+        self.writer.next += durable.len() as u64;
+        self.count_tail(durable);
+        Ok(durable.len())
+    }
+
+    /// Learn from an append of so many bytes how much gets through in time. An append that took
+    /// a quarter of the time says that twice as much does, if it was at least half as large as
+    /// it could be.
+    fn took(&mut self, bytes: usize, time: Duration) {
+        if time < PATIENCE / 4 && 2 * bytes >= self.at_a_time * VALUE_BYTES {
+            self.at_a_time = (2 * self.at_a_time).min(SEGMENTS);
+        }
+    }
+
+    /// Wait before the next attempt. The pauses grow. A server that stops doesn't wait.
+    async fn rest(&mut self, pause: &mut Duration) {
+        let state = self.writer.state.clone();
+        let over = sleep(*pause);
+        let rest = async {
+            tokio::select! {
+                () = over => {}
+                _ = state.until_stopped() => {}
+            }
+        };
+        self.meanwhile(rest).await;
+        *pause = (2 * *pause).min(PATIENCE);
     }
 
     /// Wait for `work`. If the append has been tried for too long by then, refuse everybody who
@@ -510,38 +593,39 @@ impl Task {
         }
     }
 
-    /// Whether the log has `segments` where they were to go. `None` if nothing is there, or if
-    /// the store doesn't say.
-    async fn read_back(&mut self, segments: &[Segment], attempt: u64) -> Option<bool> {
-        let store = self.writer.store.clone();
-        let mut left = segments;
-        while let Some(next) = left.first() {
-            let bytes = left.iter().map(|segment| segment.body.len()).sum();
-            let read = store.segments(self.writer.log, next.number, bytes);
-            let page = match self.meanwhile(timeout(PATIENCE, read)).await {
-                Ok(Ok(page)) => page,
-                Ok(Err(error)) => {
-                    self.failed("read", attempt, &format!("{error:#}"));
-                    return None;
+    /// What the log has where an append was to go whose first segment is `first`. The store is
+    /// asked until it says so, and nothing is sent before that: a store that can't be read
+    /// hasn't said that nothing is there.
+    ///
+    /// The first segment says it for all of them. An append is there as a whole or not at all,
+    /// and no attempt before it had fewer segments. A store that is too slow for the whole
+    /// append can still say this in time.
+    async fn read_back(
+        &mut self,
+        first: &Segment,
+        attempt: u64,
+        pause: &mut Duration,
+    ) -> Result<Found, NotDurable> {
+        let (store, state) = (self.writer.store.clone(), self.writer.state.clone());
+        loop {
+            let read = store.segments(self.writer.log, first.number, first.body.len());
+            let error = match self.meanwhile(timeout(PATIENCE, read)).await {
+                Ok(Ok(page)) => {
+                    return Ok(match page.first() {
+                        None => Found::Nothing,
+                        Some(found) if found == first => Found::Ours,
+                        Some(_) => Found::Others,
+                    });
                 }
-                Err(_) => {
-                    self.failed("read", attempt, &no_answer());
-                    return None;
-                }
+                Ok(Err(error)) => format!("{error:#}"),
+                Err(_) => no_answer(),
             };
-            if page.is_empty() {
-                // An append is there as a whole or not at all. So a part of it is no part of it.
-                return (left.len() < segments.len()).then_some(false);
-            }
-            for found in page {
-                match left.split_first() {
-                    Some((ours, rest)) if found == *ours => left = rest,
-                    Some(_) => return Some(false),
-                    None => break,
-                }
+            self.failed("read", attempt, &error);
+            self.rest(pause).await;
+            if let Some(reason) = state.stopped() {
+                return Err(NotDurable::Stopped(reason));
             }
         }
-        Some(true)
     }
 
     /// Why this server has to stop, after a sign that another one has the log. `why` is that
@@ -611,12 +695,15 @@ impl Task {
     }
 
     fn count_tail(&self, segments: &[Segment]) {
-        let bytes: usize = segments.iter().map(|segment| segment.body.len()).sum();
         let mut table = self.writer.residents.table(self.writer.log);
         table.tail.segments += segments.len() as u64;
-        table.tail.bytes += bytes as u64;
+        table.tail.bytes += bytes_of(segments) as u64;
         report_tail(&self.label, table.tail);
     }
+}
+
+fn bytes_of(segments: &[Segment]) -> usize {
+    segments.iter().map(|segment| segment.body.len()).sum()
 }
 
 /// Say how much a log holds.
@@ -630,7 +717,13 @@ pub(crate) fn report_tail(log: &str, tail: Tail) {
 fn lay_out(first: u64, batch: &Batch) -> (Vec<Vec<Segment>>, Vec<u64>) {
     let bytes: usize = batch.frames().map(Bytes::len).sum();
     if bytes <= APPEND_BYTES {
-        let mut layout = Layout::new(first, bytes);
+        // Several segments can go in several transactions, and the rows of the other tables
+        // only go with the last. So no record may count before that.
+        let mut layout = if bytes > VALUE_BYTES && batch.frames().nth(1).is_some() {
+            Layout::several(first, bytes)
+        } else {
+            Layout::new(first, bytes)
+        };
         let begins = batch.frames().map(|frame| layout.frame(frame)).collect();
         return (vec![layout.segments()], begins);
     }

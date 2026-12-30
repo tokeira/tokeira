@@ -197,6 +197,7 @@ visibility tables.
 | Restart or upgrade | Takes over, reads the tails, serves | Fast-path namespaces, for at most 5 seconds after the process holds its claim. Doesn't grow with data. |
 | Storing can't keep up with the changes | A tail over one and a half times its bound slows its log down to what its copies cover | Nothing. Changes of that log wait longer, and new workflows are refused with an error that says why. |
 | A change over 8 MiB | Its log takes nothing else until its last part is durable | Changes of that log, for as long as two or three large appends take. The other three logs go on. |
+| A connection too slow for a large append | It goes in smaller pieces | Changes of that log that aren't in it are refused after 5 seconds, until the first piece is through. The other three logs go on. |
 | DSQL not answering | New changes are refused after 5 seconds. Answers from memory end when the claim runs out. | Fast-path namespaces, as long as the outage. No restart is needed. |
 | Much less memory than before | Loads running workflows only when a call names them or they fall due | Workflows for which no memory is left, until others finish |
 | Stored run that can't be read | The run is set aside | Calls for that workflow |
@@ -436,6 +437,11 @@ enough to know that there is such a row. If run A is stored with the row, B foll
 row, then B's copy has to write a new one. An update would find nothing, DSQL wouldn't say so, and after a restart the
 ID would look free.
 
+If an append has several records and more than one segment, it is one frame that holds the frames of its records. So
+all of them count or none does. The writer can need several transactions for such an append (see The writer), and the
+rows of the other tables come with the last. If the server ended before that, a `Stored` or `Deleted` record in an
+earlier one would speak of rows that aren't there.
+
 A record names its execution. That is a workflow run or a run's callback deliveries, which are an execution of their own
 (`callback.rs`). Both are stored, loaded and deleted alike, and "run" below means either.
 
@@ -457,14 +463,27 @@ before. It gains the following.
   it is applied, and nothing else goes into that log. If the server dies in between, the next owner's claim follows the
   cut frame. A reader that meets a segment marked as a claim, or as a new frame, drops the frame that it cuts off. The
   growth limits allow a change of about 12 MiB, so this takes two appends.
-- **Failures.** After `Unknown` or `Taken` the writer reads the log from the append's first number. The same bytes there
-  mean that it is durable. Other bytes mean that the server was replaced. If there is nothing, it sends the append
-  again, after 50 ms and then twice as long each time, up to 5 seconds. Each attempt is logged with the error and
-  counted. An attempt that has no answer after 5 seconds counts as `Unknown`; it may still arrive later, and the check
-  of the log's beginning refuses it then.
+- **Failures.** After `Unknown` or `Taken` the writer reads the log at the append's first number, and asks until the log
+  answers. The same bytes there mean that the append is durable. Other bytes mean that the server was replaced. Only if
+  nothing is there does it send the append again. Before each further call it pauses, 50 ms at first and then twice as
+  long each time, up to 5 seconds. Each failure is logged with the error and counted. An attempt that has no answer
+  after 5 seconds counts as `Unknown`. It may still arrive later, and either has the right bytes or finds its number
+  taken.
+- **A connection that is too slow.** 8 MiB in 5 seconds need about 13 Mbit/s. On less, the same append would fail again
+  and again. So after 5 seconds without an answer the writer sends the first half of the segments, down to a single one,
+  and the others after them. The segments stay as they were cut, with the same numbers. If an older attempt with all of
+  them arrives after all, its bytes are the right ones. The rows of the other tables go with the last piece. When an
+  append takes less than a quarter of that time, and has at least half of what it may have, twice as much goes from then
+  on. The rows can't be split in this way. So the keeper gets no more room than what got through before, but at least
+  two values of 960 KiB. An append whose rows alone take longer than 5 seconds holds its log up until the connection is
+  faster.
 - **Answers during a failure.** When a failure has lasted 5 seconds, new changes are answered `UNAVAILABLE` at once, and
   so are those that wait but aren't part of the append in doubt. Those in it wait for the outcome or for their caller's
   deadline. The first append that works ends this.
+- **Callers that are gone.** A change that is in no append yet is dropped when nobody waits for it any more, together
+  with the lock of its workflow ID. So the callers that are there bound what waits. A change that the server makes by
+  itself needs somebody who waits for it, or sends it again. Once an append has a change, a caller that goes away
+  changes nothing.
 - **Content that DSQL refuses.** After `Refused` the writer sends the append without its copies. If that is refused too,
   it sends the changes one by one. The one that is refused again gets an error and nothing of it is applied. All columns
   are numbers, times, UUIDs and bytes, so no text of a workflow can cause this. It is the safety net for a limit that
@@ -493,7 +512,8 @@ struct Resident {
     loose_parts: Vec<(u64, u16)>,
     stage: Stage,
     bytes: u32,
-    pins: u32,
+    /// Each pin is a share of it. Dropping one needs no lock and can't count for a later run.
+    pins: Arc<()>,
 }
 
 enum Stage {
@@ -528,9 +548,12 @@ struct LastRun {
 - **Unknown isn't absent.** If memory doesn't know a workflow ID, the answer is "unknown" until the store has been
   asked. The start's lock on the workflow ID is held from the lookup until the new run is durable. Nobody else can own
   the logs meanwhile, so what the start decided by is still true then. The prototype shares 4,096 locks among all runs.
-  That becomes 65,536, because at high rates some 1,800 are held at any moment and lookups hold theirs longer.
+  Here each log has 16,384 of its own. At high rates some 1,800 are held at any moment in all, and lookups hold theirs
+  longer. IDs of two logs never share a lock. Otherwise a change of one log could wait for an append of another that is
+  in doubt, and nobody would tell it.
 - **Lookups travel together.** Each log has at most one lookup of workflow IDs in flight. IDs that arrive meanwhile go
-  with the next one, up to 500 at a time. At 3,000 starts a second that is a handful of IDs in about a millisecond.
+  with the next one, up to 500 at a time. At 3,000 starts a second that is a handful of IDs in about a millisecond. A
+  start waits five seconds at most, the lookup before its own included.
 
 A run that is loaded forgets what v1.32.0 also keeps only in memory, such as a speculative workflow task. Its timers are
 set and its waiting tasks are handed to matching again. This is what the prototype does after a replay (`reset_volatile`
@@ -560,7 +583,8 @@ the tail for a moment. If the keeper went on until something is freed, it would 
 to young workflows that must be stored again soon. The tail stays at its bound and isn't emptied further. So a workflow
 has the longest possible time to finish before it is stored, and the work is spread evenly. While a tail is over its
 bound, an append carries at least 16 runs or 64 KiB of them, even if its own changes are few. If traffic stops, the
-keeper sends its own appends until the tail is within its bound. Then it is quiet.
+keeper sends its own appends until the tail is within its bound. Then it is quiet. The writer says how much room there
+is. After an append that took too long it is less, and the keeper brings less.
 
 **The brake.** Two kinds of work can outrun this. One is many running workflows with a large state that each change
 about once in every turn of the tail, because then each small change needs a whole copy. The other is appends of nearly
@@ -1108,7 +1132,7 @@ content, every change that isn't refused becomes durable once, in order, and onl
 
 *For any* pattern of failing appends, pauses between attempts grow and never exceed 5 seconds, a change that arrives
 after 5 seconds of failure is refused at once, no change is applied twice, and the first append that works restores
-service without a restart.
+service without a restart. A store that is too slow for a large append still takes it, in pieces that count together.
 
 **Validates: Requirements 5.4, 5.6, 6.4**
 

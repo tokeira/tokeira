@@ -9,6 +9,7 @@ use std::{
     collections::{BTreeMap, HashMap},
     fmt, future,
     pin::Pin,
+    time::Duration,
 };
 
 use async_trait::async_trait;
@@ -20,18 +21,18 @@ use tokeira_chasm::{
 use tokeira_storage::{
     ExpectedVersion, NodeWrite,
     fast_path::{
-        AppendError, Begins, Call, DeleteRun, FastPathStore, Fault, Faults, InMemoryFastPathStore,
-        Segment, Step as At,
+        Append, AppendError, Begins, Call, DeleteRun, FastPathStore, Fault, Faults,
+        InMemoryFastPathStore, RunPart, Segment, Step as At, StoreRun,
     },
 };
 use tokeira_types::RunKey;
-use tokio::task::yield_now;
+use tokio::{task::yield_now, time::sleep};
 use uuid::Uuid;
 
 use crate::{
     record::{Change, Claim, Create, Frame, NodeChange, Nodes, Record, StoredCopy, Whole},
     residents::{Residents, Table},
-    writer::{CopySource, RunCopy},
+    writer::{CopySource, Room, RunCopy},
 };
 
 /// The namespace of all runs here.
@@ -316,7 +317,7 @@ pub(crate) fn only(run: RunKey) -> DeleteRun {
 pub(crate) struct NoCopies;
 
 impl CopySource for NoCopies {
-    fn copies(&self, _: u8, _: &Residents, _: usize, _: usize) -> Vec<RunCopy> {
+    fn copies(&self, _: u8, _: &Residents, _: Room) -> Vec<RunCopy> {
         Vec::new()
     }
 
@@ -355,6 +356,55 @@ pub(crate) fn never() -> Turn {
     Box::pin(future::pending())
 }
 
+/// The turn of a call for which the store needs so long.
+pub(crate) fn takes(time: Duration) -> Turn {
+    Box::pin(async move {
+        sleep(time).await;
+        None
+    })
+}
+
+/// An append that is still on its way to the store, although its sender has given it up.
+#[derive(Debug)]
+pub(crate) struct Attempt {
+    log: u8,
+    owner: Uuid,
+    first: u64,
+    segments: Vec<Segment>,
+    stored: Vec<StoreRun>,
+    parts: Vec<RunPart>,
+    deleted: Vec<DeleteRun>,
+}
+
+impl Attempt {
+    pub(crate) fn of(append: Append<'_>) -> Self {
+        Self {
+            log: append.log,
+            owner: append.owner,
+            first: append.first,
+            segments: append.segments.to_vec(),
+            stored: append.stored.to_vec(),
+            parts: append.parts.to_vec(),
+            deleted: append.deleted.to_vec(),
+        }
+    }
+
+    /// It arrives now.
+    pub(crate) async fn arrive(self, store: &InMemoryFastPathStore) -> Result<(), AppendError> {
+        let append = Append {
+            log: self.log,
+            owner: self.owner,
+            first: self.first,
+            segments: &self.segments,
+            stored: &self.stored,
+            parts: &self.parts,
+            deleted: &self.deleted,
+            trim: None,
+        };
+        store.append(append).await
+    }
+}
+
 /// The whole frames in `segments`, found by putting the segments together and not by the
 /// reader that the crate has.
 pub(crate) fn frames_of(segments: &[Segment]) -> Vec<Bytes> {
@@ -368,17 +418,27 @@ pub(crate) fn frames_of(segments: &[Segment]) -> Vec<Bytes> {
     }
     let mut frames = Vec::new();
     for stretch in stretches {
-        let mut rest = stretch.as_slice();
-        while let Some((length, _)) = rest.split_first_chunk::<4>() {
-            let length = 4 + u32::from_le_bytes(*length) as usize;
-            let Some((frame, after)) = rest.split_at_checked(length) else {
-                break;
-            };
-            frames.push(Bytes::copy_from_slice(frame));
-            rest = after;
+        for frame in in_a_row(&stretch) {
+            // One that holds others says 0 in place of its form.
+            if frame[4] == 0 {
+                frames.extend(in_a_row(&frame[5..]).map(Bytes::copy_from_slice));
+            } else {
+                frames.push(Bytes::copy_from_slice(frame));
+            }
         }
     }
     frames
+}
+
+/// The frames at the beginning of `bytes`, as far as they are whole.
+fn in_a_row(mut bytes: &[u8]) -> impl Iterator<Item = &[u8]> {
+    std::iter::from_fn(move || {
+        let (length, _) = bytes.split_first_chunk::<4>()?;
+        let length = 4 + u32::from_le_bytes(*length) as usize;
+        let (frame, after) = bytes.split_at_checked(length)?;
+        bytes = after;
+        Some(frame)
+    })
 }
 
 /// Everything that a log holds.

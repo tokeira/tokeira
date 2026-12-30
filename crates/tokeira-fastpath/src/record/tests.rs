@@ -165,9 +165,24 @@ fn claim() -> Claim {
     }
 }
 
+/// Two records in one frame, as an append has them that takes more than one segment.
+fn several() -> (Vec<u8>, Vec<Framed>) {
+    let runs = [1, 2].map(|number| RunKey(Uuid::from_u128(number)));
+    let frames = runs.map(|run| Record::Deleted { run }.frame().unwrap());
+    let mut layout = Layout::several(5, frames.iter().map(|frame| frame.len()).sum());
+    let framed = frames.map(|frame| (layout.frame(&frame), frame.into()));
+    let mut segments = layout.segments();
+    (segments.remove(0).body, framed.into())
+}
+
 /// Each kind of record is written byte for byte as in the recorded file, and is read from it.
 #[test]
 fn the_recorded_files_are_what_this_release_writes_and_reads() {
+    let file = fs::read(recorded("several")).unwrap();
+    let (written, frames) = several();
+    assert_eq!(written, file);
+    let read = read_all([segment(5, Begins::Frame, &file)]);
+    assert_eq!(read, Ok(frames));
     with_each_record(|name, record| {
         let file = fs::read(recorded(name)).unwrap();
         assert_eq!(**record.frame().unwrap(), file[..], "{name}");
@@ -190,6 +205,7 @@ fn record_what_is_missing() {
         }
     };
     with_each_record(|name, each| record(name, &each.frame().unwrap()));
+    record("several", &several().0);
     record("claim", &claim().body());
 }
 
@@ -257,17 +273,45 @@ fn a_frame_that_no_release_so_far_wrote_is_refused() {
         "a record has form 2, and this release knows the forms up to 1"
     );
 
-    let longer = [frame.as_slice(), &[0]].concat();
+    // The frame says how long it is, and has another byte behind the record or lacks some.
+    let mut longer = [frame.as_slice(), &[0]].concat();
+    longer[0] += 1;
     let length = longer.len();
     assert_eq!(
         Record::read(&longer),
         Err(RecordError::Longer { length, extra: 1 })
     );
-    assert_eq!(Record::read(&frame[..4]), Err(RecordError::NoForm));
-    assert_eq!(Record::read(&[]), Err(RecordError::NoForm));
     for cut in 5..frame.len() {
-        let read = Record::read(&frame[..cut]);
+        let mut shorter = frame[..cut].to_vec();
+        shorter[0] = u8::try_from(cut - LENGTH_BYTES).unwrap();
+        let read = Record::read(&shorter);
         assert!(matches!(read, Err(RecordError::Unreadable(_))), "{cut}");
+    }
+    assert_eq!(Record::read(&[0; 4]), Err(RecordError::NoForm));
+    assert_eq!(Record::read(&[]), Err(RecordError::NoForm));
+}
+
+/// A log takes the bytes as they are. With another length, the next frame wouldn't be found.
+#[test]
+fn a_frame_has_the_length_that_it_says() {
+    let deleted = Record::Deleted {
+        run: RunKey(Uuid::from_u128(1)),
+    };
+    let frame = deleted.frame().unwrap().to_vec();
+    let has = frame.len();
+    for says in [has - 1, has + 1, has + 256] {
+        let mut wrong = frame.clone();
+        let follow = u32::try_from(says - LENGTH_BYTES).unwrap();
+        wrong[..LENGTH_BYTES].copy_from_slice(&follow.to_le_bytes());
+        let refused = Err(RecordError::OtherLength { says, has });
+        assert_eq!(Record::read(&wrong), refused);
+    }
+    for cut in LENGTH_BYTES..has {
+        let refused = Err(RecordError::OtherLength {
+            says: has,
+            has: cut,
+        });
+        assert_eq!(Record::read(&frame[..cut]), refused);
     }
 }
 
@@ -316,6 +360,56 @@ fn a_cut_frame_is_dropped_only_when_something_else_follows() {
             let new = segment(7, Begins::Frame, &c);
             assert_eq!(read_all([begun.clone(), between, new]), without(7));
         }
+    }
+}
+
+/// An append of several segments can be in the log up to any of them, if the server has died
+/// meanwhile. Until the last one is there, no record of it counts.
+#[test]
+fn an_append_of_several_segments_counts_as_a_whole_or_not_at_all() {
+    let frames = [
+        frame(100, 1),
+        frame(VALUE_BYTES - 105, 2),
+        // This one begins with a segment.
+        frame(VALUE_BYTES + 7, 3),
+        frame(9, 4),
+    ];
+    let mut layout = Layout::several(5, frames.iter().map(Bytes::len).sum());
+    for frame in &frames {
+        assert_eq!(layout.frame(frame), 5);
+    }
+    let segments = layout.segments();
+    assert_eq!(segments.len(), 3);
+    let whole: Vec<_> = frames.iter().map(|frame| (5, frame.clone())).collect();
+    assert_eq!(read_all(segments.clone()), Ok(whole.clone()));
+
+    let after = frame(20, 5);
+    for there in 0..=segments.len() {
+        let next = 5 + there as u64;
+        let mut log = segments[..there].to_vec();
+        log.push(segment(next, Begins::Claim, &claim().body()));
+        log.push(segment(next + 1, Begins::Frame, &after));
+        let mut expected = Vec::new();
+        if there == segments.len() {
+            expected.clone_from(&whole);
+        }
+        expected.push((next + 1, after.clone()));
+        assert_eq!(read_all(log), Ok(expected), "{there} segments");
+    }
+}
+
+#[test]
+fn a_frame_of_several_others_has_nothing_else_in_it() {
+    let (a, b) = (frame(9, 1), frame(40, 2));
+    for cut in 1..b.len() {
+        let mut layout = Layout::several(5, a.len() + cut);
+        layout.frame(&a);
+        layout.frame(&b[..cut]);
+        let refused = RecordError::OtherLength {
+            says: if cut < LENGTH_BYTES { 4 } else { 40 },
+            has: cut,
+        };
+        assert_eq!(read_all(layout.segments()), Err(refused));
     }
 }
 
@@ -414,25 +508,42 @@ proptest! {
     fn no_bytes_bring_the_reader_down(bytes in proptest::collection::vec(any::<u8>(), 0..300)) {
         let _ = Record::read(&bytes);
         let mut formed = bytes.clone();
-        if let Some(form) = formed.get_mut(LENGTH_BYTES) {
+        if let Some((length, [form, ..])) = formed.split_first_chunk_mut::<LENGTH_BYTES>() {
+            *length = u32::try_from(bytes.len() - LENGTH_BYTES).unwrap().to_le_bytes();
             *form = FORM;
         }
         let _ = Record::read(&formed);
         let _ = Claim::read(&bytes);
+        for form in [FORM, SEVERAL] {
+            if let Some(byte) = formed.get_mut(LENGTH_BYTES) {
+                *byte = form;
+            }
+            for bytes in [&bytes, &formed] {
+                let _ = read_all([segment(1, Begins::Frame, bytes)]);
+            }
+        }
     }
 
     /// Frames of any length, spread over any number of appends, are read as they were written,
     /// and each can still be read from a log that begins where its own append said.
     #[test]
     fn frames_come_back_from_the_segments(
-        appends in proptest::collection::vec(proptest::collection::vec(frame_bytes(), 1..6), 1..4),
+        appends in proptest::collection::vec(
+            (proptest::collection::vec(frame_bytes(), 1..6), any::<bool>()),
+            1..4,
+        ),
     ) {
         let mut next = 7;
         let mut segments = Vec::new();
         let mut written = Vec::new();
-        for (append, lengths) in appends.iter().enumerate() {
-            let fill = u8::try_from(append).unwrap();
-            let mut layout = Layout::new(next, lengths.iter().sum());
+        for (append, (lengths, several)) in appends.iter().enumerate() {
+            let fill = u8::try_from(append).unwrap() + 1;
+            let bytes = lengths.iter().sum();
+            let mut layout = if *several {
+                Layout::several(next, bytes)
+            } else {
+                Layout::new(next, bytes)
+            };
             for length in lengths {
                 let frame = frame(*length, fill);
                 // The writer sends what is too long for one append in two.

@@ -17,8 +17,8 @@ use tokio::{sync::oneshot, time::timeout};
 /// The most workflow IDs in one read.
 const TOGETHER: usize = 500;
 
-/// How long a read may take. The store has no deadline of its own, and a caller has to hear
-/// something.
+/// How long a read may take, and how long a caller waits in all. The store has no deadline of
+/// its own, and a caller has to hear something.
 const PATIENCE: Duration = Duration::from_secs(5);
 
 /// The store didn't say what somebody has to know.
@@ -74,9 +74,17 @@ impl LastRuns {
             // Not in this call, which can be dropped at any time and has others waiting for it.
             tokio::spawn(read(self.store.clone(), waiting.clone()));
         }
-        let lost = |_| Err(StoreUnavailable("the read was given up".to_owned()));
-        answered.await.unwrap_or_else(lost)
+        // The time runs from here on, so that the reads before one's own count as well.
+        match timeout(PATIENCE, answered).await {
+            Ok(Ok(answer)) => answer,
+            Ok(Err(_)) => Err(StoreUnavailable("the read was given up".to_owned())),
+            Err(_) => Err(no_answer()),
+        }
     }
+}
+
+fn no_answer() -> StoreUnavailable {
+    StoreUnavailable(format!("no answer after {PATIENCE:?}"))
 }
 
 /// Read for all who wait, until nobody does.
@@ -97,7 +105,7 @@ async fn read(store: Arc<dyn FastPathStore>, waiting: Arc<Mutex<Waiting>>) {
         let found = match timeout(PATIENCE, store.last_runs(&ids)).await {
             Ok(Ok(found)) => Ok(found),
             Ok(Err(error)) => Err(StoreUnavailable(format!("{error:#}"))),
-            Err(_) => Err(StoreUnavailable(format!("no answer after {PATIENCE:?}"))),
+            Err(_) => Err(no_answer()),
         };
         match found {
             Ok(found) => {
@@ -124,7 +132,11 @@ mod tests {
         StoreRun,
     };
     use tokeira_types::{NamespaceId, RunKey};
-    use tokio::{sync::Semaphore, task::yield_now, time::Instant};
+    use tokio::{
+        sync::Semaphore,
+        task::yield_now,
+        time::{Instant, advance},
+    };
     use uuid::Uuid;
 
     use super::*;
@@ -224,6 +236,21 @@ mod tests {
         let error = lookups.get(1, id(0)).await.unwrap_err();
         assert_eq!(begun.elapsed(), PATIENCE);
         assert_eq!(error.0, "no answer after 5s");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn nobody_waits_longer_because_of_the_read_before() {
+        let (lookups, _gate, reads) = held(None);
+        let first = ask(&lookups, 0..1).await;
+        advance(Duration::from_secs(3)).await;
+        let begun = Instant::now();
+        let second = ask(&lookups, 1..2).await;
+        for asked in first.into_iter().chain(second) {
+            let error = asked.await.unwrap().unwrap_err();
+            assert_eq!(error.0, "no answer after 5s");
+        }
+        assert_eq!(begun.elapsed(), PATIENCE);
+        assert_eq!(*reads.lock().unwrap(), [1, 1], "each had a read of its own");
     }
 
     #[tokio::test]

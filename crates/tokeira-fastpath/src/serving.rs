@@ -186,13 +186,13 @@ impl Logs {
         let queue = self.queue(log).await?;
         tokio::select! {
             biased;
-            guard = self.residents.lock(ids) => Ok(guard),
+            guard = self.residents.lock(log, ids) => Ok(guard),
             error = queue.refusing() => Err(error),
         }
     }
 
-    /// Make `entry` durable in `log` and bring it into memory. Dropping this call changes
-    /// nothing about what becomes of the entry.
+    /// Make `entry` durable in `log` and bring it into memory. What dropping this call means for
+    /// the entry is said at [`Queue::write`].
     ///
     /// # Errors
     ///

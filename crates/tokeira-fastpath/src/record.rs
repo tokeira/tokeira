@@ -37,6 +37,12 @@
 //! segment is then a claim, or begins with another frame, and either says that the rest never
 //! comes ([`FrameReader`]).
 //!
+//! What the writer sends as one append of more than one segment is one frame, too: a frame of
+//! form 0, whose content is the frames of the records. For the writer may have to send the
+//! segments in several transactions, and what the append does to other tables goes with the
+//! last. If the server stops in between, no record of it may count, because one that says that
+//! a run is stored or deleted would not be true ([`Layout::several`]).
+//!
 //! The recorded files in `testdata/` hold one frame of each kind. A release has to read what the
 //! ones before it wrote, so a file is never changed, and a new form gets files of its own.
 
@@ -67,6 +73,9 @@ const FORM: u8 = {
     );
     FORMAT as u8
 };
+
+/// What a frame says in place of a form if it holds other frames. No format gets this number.
+const SEVERAL: u8 = 0;
 
 /// The nodes of one run, by their encoded paths. The root's is empty.
 pub type Nodes = BTreeMap<Vec<u8>, ChasmNode>;
@@ -361,6 +370,15 @@ pub enum RecordError {
         /// What of it is left.
         extra: usize,
     },
+    /// A frame doesn't have the length that it says. In a log it would swallow the next one, or
+    /// leave something behind that is no frame.
+    #[error("a record says that it has {says} bytes, but it has {has}")]
+    OtherLength {
+        /// What it says.
+        says: usize,
+        /// What it has.
+        has: usize,
+    },
     /// A frame is too short to say its own form.
     #[error("a record has no form")]
     NoForm,
@@ -447,6 +465,10 @@ impl<'a> Record<'a> {
     ///
     /// If the frame isn't one that this release or an earlier one wrote.
     pub fn read(frame: &'a [u8]) -> Result<Self, RecordError> {
+        let has = frame.len();
+        if let Some(says) = frame_length(frame).filter(|says| *says != has) {
+            return Err(RecordError::OtherLength { says, has });
+        }
         match frame.get(LENGTH_BYTES..) {
             Some([1, record @ ..]) => match postcard::take_from_bytes(record) {
                 Ok((record, [])) => Ok(record),
@@ -524,6 +546,8 @@ pub struct Layout {
     start: u64,
     /// How many bytes are still to come, as far as the caller has said.
     expected: usize,
+    /// Whether all frames are inside of another one, so that a log can't begin at any of them.
+    inside: bool,
 }
 
 impl Layout {
@@ -535,13 +559,38 @@ impl Layout {
             next: first,
             start: first,
             expected: bytes,
+            inside: false,
         }
     }
+
+    /// The same for frames of which a log has all or none, whatever happens between two of the
+    /// segments. `bytes` is exactly how many they have together. The segments get
+    /// [`Self::SEVERAL_BYTES`] more.
+    ///
+    /// # Panics
+    ///
+    /// If they have 4 GiB or more.
+    #[must_use]
+    pub fn several(first: u64, bytes: usize) -> Self {
+        let mut layout = Self::new(first, Self::SEVERAL_BYTES + bytes);
+        let follow = length(1 + bytes).expect("an append is far smaller");
+        layout.add(&follow.to_le_bytes(), Begins::Frame);
+        layout.add(&[SEVERAL], Begins::Rest);
+        layout.inside = true;
+        layout
+    }
+
+    /// What it takes to put several frames into one.
+    pub const SEVERAL_BYTES: usize = LENGTH_BYTES + 1;
 
     /// Add a frame, or as much of a very large one as goes into this append. Gives the number
     /// from which a log has to be kept so that it still has the frame. A log can't begin in the
     /// middle of a frame, so that can be a segment before the one that the frame begins in.
     pub fn frame(&mut self, frame: &[u8]) -> u64 {
+        if self.inside {
+            self.rest(frame);
+            return self.start;
+        }
         if self.room() == 0 {
             self.start = self.next;
         }
@@ -615,7 +664,8 @@ impl FrameReader {
     ///
     /// # Errors
     ///
-    /// If the segment goes on with a frame that has no beginning. No server writes that.
+    /// If the segment goes on with a frame that has no beginning, or if a frame of several
+    /// others has something else in it. No server writes that.
     pub fn read(&mut self, segment: Segment) -> Result<Vec<Framed>, RecordError> {
         let mut body = Bytes::from(segment.body);
         let mut frames = Vec::new();
@@ -632,14 +682,12 @@ impl FrameReader {
                 return Err(RecordError::NoBeginning(segment.number));
             }
             Begins::Rest => match self.go_on(&mut body) {
-                Some(frame) => frames.push((self.begun_start, frame)),
+                Some(frame) => unpack(self.begun_start, frame, &mut frames)?,
                 None => return Ok(frames),
             },
         }
-        while let Some(length) = frame_length(&body)
-            && length <= body.len()
-        {
-            frames.push((self.start, body.split_to(length)));
+        while let Some(frame) = split_frame(&mut body) {
+            unpack(self.start, frame, &mut frames)?;
         }
         if !body.is_empty() {
             self.begun.extend_from_slice(&body);
@@ -666,6 +714,31 @@ impl FrameReader {
             .extend_from_slice(&body.split_to(missing.min(body.len())));
         last.then(|| self.begun.split().freeze())
     }
+}
+
+/// Add a whole frame to `frames`, or those that it holds.
+fn unpack(start: u64, mut frame: Bytes, frames: &mut Vec<Framed>) -> Result<(), RecordError> {
+    if frame.get(LENGTH_BYTES) != Some(&SEVERAL) {
+        frames.push((start, frame));
+        return Ok(());
+    }
+    let mut inside = frame.split_off(Layout::SEVERAL_BYTES);
+    while let Some(frame) = split_frame(&mut inside) {
+        frames.push((start, frame));
+    }
+    if inside.is_empty() {
+        return Ok(());
+    }
+    Err(RecordError::OtherLength {
+        says: frame_length(&inside).unwrap_or(LENGTH_BYTES),
+        has: inside.len(),
+    })
+}
+
+/// Take the frame at the beginning of `bytes`, if all of it is there.
+fn split_frame(bytes: &mut Bytes) -> Option<Bytes> {
+    let length = frame_length(bytes).filter(|length| *length <= bytes.len())?;
+    Some(bytes.split_to(length))
 }
 
 /// How long the frame at the beginning of `bytes` is, its length included, if they say so.

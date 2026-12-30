@@ -29,6 +29,11 @@ namespace runs on it.
 - What an append does to stored rows is decided when the writer puts it
   together, from what memory has then. One append is applied before that
   happens for the next.
+- An append in doubt keeps its bytes, and nothing is sent again before the log
+  has said that nothing is there. A store that is too slow for all of it gets
+  it in pieces, which count together or not at all.
+- A change that nobody waits for any more, and that is in no append yet, is
+  dropped with the lock of its workflow ID.
 - Only the server that owns the logs writes. The first append that finds
   another owner stops all of them.
 - A start reads what the logs still hold, which has a bound, and nothing that

@@ -881,7 +881,9 @@ pub fn record_nexus_outbound_request(
     .increment(1);
 }
 
-pub(crate) fn record_nexus_delivery_stop(namespace: &str, method: &'static str) {
+/// Count an operation whose calls have stopped, because its answers can't be written
+/// to history ([`MAX_CONVERSION_FAILURES`](crate::nexus::MAX_CONVERSION_FAILURES)).
+pub fn record_nexus_delivery_stop(namespace: &str, method: &'static str) {
     counter!(
         NEXUS_OUTBOUND_DELIVERY_STOPS_TOTAL,
         "namespace" => namespace.to_owned(),

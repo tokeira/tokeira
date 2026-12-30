@@ -22,12 +22,12 @@ use crate::{
     shard::ShardOwner,
 };
 
-mod child;
+pub(super) mod child;
 mod close;
 pub(super) mod delivery;
 #[cfg(test)]
 mod exact_tests;
-mod external;
+pub(super) mod external;
 pub(super) mod nexus;
 mod system_nexus;
 

@@ -45,7 +45,7 @@ mod visibility_adapter;
 pub use callback_sender::{CallbackAttempt, CallbackSender};
 pub use engine::{
     ChasmEngine, ChasmEngineConfig, CollectingDispatchSink, CollectingVisibilitySink, DispatchSink,
-    NoopVisibilitySink, OutcomeApplied, ROOT_PATH, VisibilitySink,
+    NoopVisibilitySink, OutcomeApplied, ROOT_PATH, TransitionContext, VisibilitySink,
 };
 pub use executor::{DispatchMultiplexer, SideEffectExecutor};
 pub use rebuild::{OutboxRebuildScanner, RebuildFailure, RebuildStats};

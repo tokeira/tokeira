@@ -6,7 +6,7 @@
 
 use std::sync::Arc;
 
-use tokeira_chasm::{DispatchableTask, ExecutionKey, LifecycleState, TaskValidity};
+use tokeira_chasm::{ChasmNode, DispatchableTask, ExecutionKey, LifecycleState, TaskValidity};
 use tokeira_storage::ChasmNodeRepository;
 
 use super::{ChasmEngine, DispatchSink, ROOT_PATH, engine::TransitionContext};
@@ -145,88 +145,9 @@ impl OutboxRebuildScanner {
                     self.forget(&key, replaced).await;
                     continue;
                 }
-                let archetype_id = root.metadata.component_type_id;
-                let Some(data) = root.data.as_deref() else {
-                    self.engine.arm_timer(&key, version, None);
-                    stats.unserviceable += 1;
-                    stats
-                        .first_unserviceable
-                        .get_or_insert((archetype_id, RebuildFailure::MissingRootData));
-                    tracing::error!(
-                        ?key,
-                        archetype_id,
-                        "CHASM rebuild cannot serve root with missing data"
-                    );
-                    continue;
-                };
-                let ctx = TransitionContext::new(key.clone(), version, now);
-                let mut tasks = Vec::new();
-                let mut failure = None;
-                // Validate future and pure tasks too: startup must not silently
-                // admit storage whose missing handler is hidden by a later deadline.
-                // Publish no derived work from an execution until every task checks.
-                for task in root
-                    .metadata
-                    .outbox
-                    .pure_tasks
-                    .iter()
-                    .chain(&root.metadata.outbox.side_effect_tasks)
-                {
-                    match self
-                        .engine
-                        .registry()
-                        .validate_task(archetype_id, data, task, &ctx)
-                    {
-                        // As at commit, enqueue future effects with their original deadline.
-                        // Waiting for the next scan can miss the entire pickup window
-                        // (chasm/lib/activity/statemachine.go:76-83,108-128 @ v1.32.0).
-                        Ok(TaskValidity::Valid)
-                            if task.kind == tokeira_chasm::TaskKind::SideEffect =>
-                        {
-                            tasks.push(DispatchableTask {
-                                node_path: ROOT_PATH.to_vec(),
-                                task: task.clone(),
-                            });
-                        }
-                        Ok(_) => {}
-                        Err(error) => {
-                            let cause = match error {
-                                tokeira_chasm::ChasmError::UnknownTaskType { .. } => {
-                                    RebuildFailure::UnknownTaskType {
-                                        task_type_id: task.task_type_id,
-                                    }
-                                }
-                                _ => RebuildFailure::UndecodablePayload {
-                                    task_type_id: task.task_type_id,
-                                },
-                            };
-                            failure = Some((cause, error));
-                            break;
-                        }
-                    }
-                }
-                if let Some((cause, error)) = failure {
-                    self.engine.arm_timer(&key, version, None);
-                    stats.unserviceable += 1;
-                    stats
-                        .first_unserviceable
-                        .get_or_insert((archetype_id, cause));
-                    tracing::error!(?key, archetype_id, %cause, ?error, "CHASM rebuild cannot serve execution; continuing pass");
-                    continue;
-                }
-                let deadline = root.metadata.outbox.earliest_pure_deadline();
-                let armed = self.engine.arm_timer(&key, version, deadline);
-                stats.timers_armed += usize::from(armed && deadline.is_some());
-                stats.effects_dispatched += tasks.len();
-                if !tasks.is_empty()
-                    && let Err(error) = self.sink.dispatch(&key, tasks).await
-                {
-                    tracing::warn!(
-                        ?error,
-                        ?key,
-                        "CHASM rebuild dispatch failed; tasks remain pending"
-                    );
-                }
+                self.engine
+                    .rebuild_execution(&key, &root, now, &*self.sink, &mut stats)
+                    .await;
             }
         }
         Ok(stats)
@@ -247,6 +168,114 @@ impl OutboxRebuildScanner {
                 ?error,
                 ?key,
                 "a finished CHASM run stays in the scan until the next pass"
+            );
+        }
+    }
+}
+
+impl ChasmEngine {
+    /// Arm the timer of one open execution and give `sink` the side effects that it still
+    /// holds, as a commit does. `root` is its root node as it was read, and what was done
+    /// or can't be done is added to `stats`.
+    ///
+    /// This is a scanner's work on each execution. An embedder that has its executions in
+    /// memory calls it itself, in an order of its own, and counts them itself
+    /// ([`RebuildStats::scanned`]).
+    ///
+    /// `sink` can get a task that it has already, or that is done. A commit that has come since
+    /// `root` was read hands out its tasks as well, and an execution can be resumed twice. So
+    /// whoever carries a task out looks first whether the execution still holds it. A timer isn't
+    /// set back: one of a newer version stays.
+    ///
+    /// If `sink` doesn't take the tasks, that is only logged, and `stats` counts them all the
+    /// same. The execution holds them until the next call.
+    pub async fn rebuild_execution(
+        &self,
+        key: &ExecutionKey,
+        root: &ChasmNode,
+        now: i64,
+        sink: &dyn DispatchSink,
+        stats: &mut RebuildStats,
+    ) {
+        // A commit since that read has the newer timer.
+        let version = root.metadata.versioned_transition;
+        let archetype_id = root.metadata.component_type_id;
+        let Some(data) = root.data.as_deref() else {
+            self.arm_timer(key, version, None);
+            stats.unserviceable += 1;
+            stats
+                .first_unserviceable
+                .get_or_insert((archetype_id, RebuildFailure::MissingRootData));
+            tracing::error!(
+                ?key,
+                archetype_id,
+                "CHASM rebuild cannot serve root with missing data"
+            );
+            return;
+        };
+        let ctx = TransitionContext::new(key.clone(), version, now);
+        let mut tasks = Vec::new();
+        let mut failure = None;
+        // Validate future and pure tasks too: startup must not silently
+        // admit storage whose missing handler is hidden by a later deadline.
+        // Publish no derived work from an execution until every task checks.
+        for task in root
+            .metadata
+            .outbox
+            .pure_tasks
+            .iter()
+            .chain(&root.metadata.outbox.side_effect_tasks)
+        {
+            match self
+                .registry()
+                .validate_task(archetype_id, data, task, &ctx)
+            {
+                // As at commit, enqueue future effects with their original deadline.
+                // Waiting for the next scan can miss the entire pickup window
+                // (chasm/lib/activity/statemachine.go:76-83,108-128 @ v1.32.0).
+                Ok(TaskValidity::Valid) if task.kind == tokeira_chasm::TaskKind::SideEffect => {
+                    tasks.push(DispatchableTask {
+                        node_path: ROOT_PATH.to_vec(),
+                        task: task.clone(),
+                    });
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    let cause = match error {
+                        tokeira_chasm::ChasmError::UnknownTaskType { .. } => {
+                            RebuildFailure::UnknownTaskType {
+                                task_type_id: task.task_type_id,
+                            }
+                        }
+                        _ => RebuildFailure::UndecodablePayload {
+                            task_type_id: task.task_type_id,
+                        },
+                    };
+                    failure = Some((cause, error));
+                    break;
+                }
+            }
+        }
+        if let Some((cause, error)) = failure {
+            self.arm_timer(key, version, None);
+            stats.unserviceable += 1;
+            stats
+                .first_unserviceable
+                .get_or_insert((archetype_id, cause));
+            tracing::error!(?key, archetype_id, %cause, ?error, "CHASM rebuild cannot serve execution; continuing pass");
+            return;
+        }
+        let deadline = root.metadata.outbox.earliest_pure_deadline();
+        let armed = self.arm_timer(key, version, deadline);
+        stats.timers_armed += usize::from(armed && deadline.is_some());
+        stats.effects_dispatched += tasks.len();
+        if !tasks.is_empty()
+            && let Err(error) = sink.dispatch(key, tasks).await
+        {
+            tracing::warn!(
+                ?error,
+                ?key,
+                "CHASM rebuild dispatch failed; tasks remain pending"
             );
         }
     }

@@ -18,7 +18,7 @@
 //!   and timeout path so a failed update cannot leak a parked waiter.
 use std::ops::ControlFlow;
 
-use tokeira_kernel::deadline_after;
+use tokeira_kernel::{HistoryEvent, deadline_after};
 use tokeira_proto::enums::QueryRejectCondition;
 
 use super::*;
@@ -751,7 +751,7 @@ where
         };
         // Preserve the repeat caller's bytes across a registration race. The
         // registry continues to deliver only the first caller's request.
-        let attachment = Self::update_attachment(&update);
+        let attachment = update_attachment(&update);
         // Dedupe by update id BEFORE admitting: an update already known
         // durably (accepted/completed events, kernel-admitted state) attaches
         // to the in-flight update or replays its outcome — repeated requests
@@ -909,18 +909,6 @@ where
         .await
     }
 
-    pub(super) fn update_attachment(
-        update: &AdmittedUpdateRequest,
-    ) -> Option<tokeira_kernel::WorkflowUpdateOptionsUpdate> {
-        (!update.completion_callbacks.is_empty()).then(|| {
-            tokeira_kernel::WorkflowUpdateOptionsUpdate {
-                update_id: update.update_id.clone(),
-                attached_request_id: update.request_id.clone(),
-                attached_completion_callbacks: update.completion_callbacks.clone(),
-            }
-        })
-    }
-
     /// Subscribe before the attachment commit. A following lane turn can
     /// abort the sent update before this caller resumes, and the durable
     /// admission alone cannot tell it that its hold was discarded
@@ -1052,7 +1040,7 @@ where
         let snapshot = self
             .snapshot_or_update_not_found(run_key, execution.clone(), &update_id)
             .await?;
-        let requested = requested_stage(wait_policy.clone());
+        let requested = requested_stage(&wait_policy);
         if requested <= UpdateLifecycleStage::Admitted || snapshot.stage >= requested {
             return Ok(snapshot);
         }
@@ -1120,7 +1108,7 @@ where
         timeout_after: Duration,
         mut wait: UpdateWait,
     ) -> Result<UpdateLifecycleSnapshot> {
-        let requested = requested_stage(wait_policy.clone());
+        let requested = requested_stage(&wait_policy);
         if requested <= UpdateLifecycleStage::Admitted {
             return self
                 .snapshot_or_update_not_found(run_key, execution, &update_id)
@@ -1245,8 +1233,7 @@ where
             // `workflowTaskFailErr` (abort_reason.go:86-103 @ v1.32.0), which the
             // edge maps to FAILED_PRECONDITION with `response` nil.
             Ok(Ok(UpdateResolution::AbortedByWftFailure)) => Err(crate::errors::WorkflowNotReady {
-                message: "Unable to perform workflow execution update due to unexpected \
-                              workflow task failure.",
+                message: crate::errors::UPDATE_WORKFLOW_TASK_FAILED,
             }
             .into()),
             // The worker completed its workflow task without processing this
@@ -1347,11 +1334,7 @@ where
         )
     }
 
-    /// Refuse an update request to a running workflow, before its id is looked
-    /// up, in v1.32.0's order: a paused workflow, then one whose workflow task
-    /// keeps failing, then one that is closing (`updateworkflow/api.go:118-155
-    /// @ v1.32.0`). A closed workflow is refused nothing here: its lookup answers
-    /// with the update's outcome, and otherwise the kernel refuses the request.
+    /// [`refuse_update`] for a run of this engine.
     ///
     /// The kernel repeats the pause and task failure checks when it admits
     /// an update or attaches callbacks, since the run can change before the
@@ -1363,10 +1346,7 @@ where
                 .pending_workflow_task
                 .as_ref()
                 .is_some_and(|pending| pending.started_event_id.is_some());
-        match UpdateRefusal::of(state.status, state.workflow_task_attempt, closing) {
-            Some(refusal) => Err(refusal.into_error()),
-            None => Ok(()),
-        }
+        refuse_update(state, closing)
     }
 
     /// Find the update `update_id` of `run_key` as a client sees it: in history,
@@ -1399,139 +1379,8 @@ where
             ..execution
         };
         let history = self.repo.read_history_to_end(run_key, 0).await?;
-
-        let mut accepted = None;
-        for event in history {
-            match event.kind {
-                HistoryEventKind::WorkflowExecutionUpdateAccepted {
-                    update_id: event_update_id,
-                    update_name,
-                    ..
-                }
-                | HistoryEventKind::WorkflowExecutionUpdateAcceptedV2 {
-                    update_id: event_update_id,
-                    update_name,
-                    ..
-                } if event_update_id == update_id => {
-                    accepted = Some((event.event_id, update_name));
-                }
-                HistoryEventKind::WorkflowExecutionUpdateCompleted {
-                    update_id: event_update_id,
-                    accepted_event_id,
-                    result,
-                } if event_update_id == update_id => {
-                    return Ok(UpdateLookup::Found(UpdateLifecycleSnapshot {
-                        workflow_execution: workflow_execution.clone(),
-                        update_id: update_id.to_string(),
-                        update_name: accepted
-                            .as_ref()
-                            .map(|(_, name)| name.clone())
-                            .unwrap_or_default(),
-                        stage: UpdateLifecycleStage::Completed,
-                        outcome: Some(UpdateOutcome::Completed {
-                            accepted_event_id,
-                            result,
-                        }),
-                    }));
-                }
-                // Failure-capable successor of the arm above (spec
-                // speculative-wft K6, Req 7.2): a Success outcome reads as
-                // Completed; a Failure outcome reads as the failure-shaped
-                // outcome — the same caller-visible `Outcome{Failure}` a
-                // rejection produces (v1.32.0 renders both identically on
-                // the wire).
-                HistoryEventKind::WorkflowExecutionUpdateCompletedV2 {
-                    update_id: event_update_id,
-                    update_name,
-                    accepted_event_id,
-                    outcome,
-                }
-                | HistoryEventKind::WorkflowExecutionUpdateCompletedV3 {
-                    update_id: event_update_id,
-                    update_name,
-                    accepted_event_id,
-                    outcome,
-                    ..
-                } if event_update_id == update_id => {
-                    let resolved_name = if update_name.is_empty() {
-                        accepted
-                            .as_ref()
-                            .map(|(_, name)| name.clone())
-                            .unwrap_or_default()
-                    } else {
-                        update_name
-                    };
-                    let outcome = match outcome {
-                        tokeira_kernel::UpdateEventOutcome::Success(result) => {
-                            UpdateOutcome::Completed {
-                                accepted_event_id,
-                                result,
-                            }
-                        }
-                        tokeira_kernel::UpdateEventOutcome::Failure(failure) => {
-                            UpdateOutcome::Rejected {
-                                accepted_event_id,
-                                failure,
-                            }
-                        }
-                        tokeira_kernel::UpdateEventOutcome::Empty => {
-                            UpdateOutcome::CompletedEmpty { accepted_event_id }
-                        }
-                    };
-                    return Ok(UpdateLookup::Found(UpdateLifecycleSnapshot {
-                        workflow_execution: workflow_execution.clone(),
-                        update_id: update_id.to_string(),
-                        update_name: resolved_name,
-                        stage: UpdateLifecycleStage::Completed,
-                        outcome: Some(outcome),
-                    }));
-                }
-                HistoryEventKind::WorkflowExecutionUpdateRejected {
-                    update_id: event_update_id,
-                    failure,
-                    rejected_request_sequencing_event_id,
-                    ..
-                } if event_update_id == update_id => {
-                    return Ok(UpdateLookup::Found(UpdateLifecycleSnapshot {
-                        workflow_execution: workflow_execution.clone(),
-                        update_id: update_id.to_string(),
-                        update_name: accepted
-                            .as_ref()
-                            .map(|(_, name)| name.clone())
-                            .unwrap_or_default(),
-                        stage: UpdateLifecycleStage::Completed,
-                        outcome: Some(UpdateOutcome::Rejected {
-                            accepted_event_id: rejected_request_sequencing_event_id,
-                            failure,
-                        }),
-                    }));
-                }
-                _ => {}
-            }
-        }
-
-        if let Some((_accepted_event_id, update_name)) = accepted {
-            // An accepted-but-never-completed update on a CLOSED run resolves
-            // as COMPLETED with the server-authored completed-before failure —
-            // v1.32.0's registry rebuild aborts the rehydrated Accepted state
-            // with `AcceptedUpdateCompletedWorkflowFailure` when the workflow
-            // is no longer running (registry.go:455-484 @ v1.32.0).
-            if !state.is_open() {
-                return Ok(UpdateLookup::Found(UpdateLifecycleSnapshot {
-                    workflow_execution: workflow_execution.clone(),
-                    update_id: update_id.to_string(),
-                    update_name,
-                    stage: UpdateLifecycleStage::Completed,
-                    outcome: Some(UpdateOutcome::AcceptedRunClosed),
-                }));
-            }
-            return Ok(UpdateLookup::Found(UpdateLifecycleSnapshot {
-                workflow_execution: workflow_execution.clone(),
-                update_id: update_id.to_string(),
-                update_name,
-                stage: UpdateLifecycleStage::Accepted,
-                outcome: None,
-            }));
+        if let Some(recorded) = recorded_update(state, &history, update_id) {
+            return Ok(UpdateLookup::Found(recorded));
         }
 
         // An admitted update is one whose request this node holds, or one its
@@ -1562,6 +1411,155 @@ where
         }
 
         Ok(UpdateLookup::Unknown)
+    }
+}
+
+/// What `events` of `state`'s run, in their order, say of how the update `update_id` was
+/// accepted and has ended. The whole history has everything of an update that a worker has
+/// accepted, and the events of one change have what that change has brought.
+///
+/// `None` doesn't mean that the run doesn't know the update. One that is only admitted has no
+/// such event, and a `WorkflowExecutionUpdateAdmitted`, which a reset writes, isn't looked at.
+/// The caller asks for those next: the requests that are held, and
+/// `history_admitted_updates` in the state
+/// (`service/history/workflow/update/registry.go:189-218 @ v1.32.0`).
+///
+/// If the run has closed, an acceptance without a completion reads as an update that was never
+/// done. So `events` that have the acceptance have to go on to the end of the history.
+pub fn recorded_update<'a>(
+    state: &WorkflowState,
+    events: impl IntoIterator<Item = &'a HistoryEvent>,
+    update_id: &str,
+) -> Option<UpdateLifecycleSnapshot> {
+    let found = |update_name: &str, stage, outcome| UpdateLifecycleSnapshot {
+        workflow_execution: ExecutionRef {
+            namespace_id: state.namespace_id,
+            workflow_id: state.workflow_id.clone(),
+            run_id: Some(state.run_id),
+        },
+        update_id: update_id.to_owned(),
+        update_name: update_name.to_owned(),
+        stage,
+        outcome,
+    };
+    let completed = |update_name, outcome| {
+        let stage = UpdateLifecycleStage::Completed;
+        Some(found(update_name, stage, Some(outcome)))
+    };
+    let mut accepted = None;
+    for event in events {
+        match &event.kind {
+            HistoryEventKind::WorkflowExecutionUpdateAccepted {
+                update_id: id,
+                update_name,
+                ..
+            }
+            | HistoryEventKind::WorkflowExecutionUpdateAcceptedV2 {
+                update_id: id,
+                update_name,
+                ..
+            } if id == update_id => accepted = Some(update_name.as_str()),
+            HistoryEventKind::WorkflowExecutionUpdateCompleted {
+                update_id: id,
+                accepted_event_id,
+                result,
+            } if id == update_id => {
+                let outcome = UpdateOutcome::Completed {
+                    accepted_event_id: *accepted_event_id,
+                    result: result.clone(),
+                };
+                return completed(accepted.unwrap_or_default(), outcome);
+            }
+            // A failure reads as a rejection does, since v1.32.0 gives both the same
+            // outcome on the wire.
+            HistoryEventKind::WorkflowExecutionUpdateCompletedV2 {
+                update_id: id,
+                update_name,
+                accepted_event_id,
+                outcome,
+            }
+            | HistoryEventKind::WorkflowExecutionUpdateCompletedV3 {
+                update_id: id,
+                update_name,
+                accepted_event_id,
+                outcome,
+                ..
+            } if id == update_id => {
+                let update_name = match update_name.as_str() {
+                    "" => accepted.unwrap_or_default(),
+                    named => named,
+                };
+                let accepted_event_id = *accepted_event_id;
+                let outcome = match outcome {
+                    tokeira_kernel::UpdateEventOutcome::Success(result) => {
+                        UpdateOutcome::Completed {
+                            accepted_event_id,
+                            result: result.clone(),
+                        }
+                    }
+                    tokeira_kernel::UpdateEventOutcome::Failure(failure) => {
+                        UpdateOutcome::Rejected {
+                            accepted_event_id,
+                            failure: failure.clone(),
+                        }
+                    }
+                    tokeira_kernel::UpdateEventOutcome::Empty => {
+                        UpdateOutcome::CompletedEmpty { accepted_event_id }
+                    }
+                };
+                return completed(update_name, outcome);
+            }
+            HistoryEventKind::WorkflowExecutionUpdateRejected {
+                update_id: id,
+                failure,
+                rejected_request_sequencing_event_id,
+                ..
+            } if id == update_id => {
+                let outcome = UpdateOutcome::Rejected {
+                    accepted_event_id: *rejected_request_sequencing_event_id,
+                    failure: failure.clone(),
+                };
+                return completed(accepted.unwrap_or_default(), outcome);
+            }
+            _ => {}
+        }
+    }
+    let update_name = accepted?;
+    // An accepted-but-never-completed update on a CLOSED run resolves as COMPLETED
+    // with the server-authored completed-before failure — v1.32.0's registry
+    // rebuild aborts the rehydrated Accepted state with
+    // `AcceptedUpdateCompletedWorkflowFailure` when the workflow is no longer
+    // running (registry.go:455-484 @ v1.32.0).
+    if !state.is_open() {
+        return completed(update_name, UpdateOutcome::AcceptedRunClosed);
+    }
+    Some(found(update_name, UpdateLifecycleStage::Accepted, None))
+}
+
+/// The callbacks that `update` brings to an update that the run knows already, if
+/// it has any.
+pub fn update_attachment(
+    update: &AdmittedUpdateRequest,
+) -> Option<tokeira_kernel::WorkflowUpdateOptionsUpdate> {
+    (!update.completion_callbacks.is_empty()).then(|| tokeira_kernel::WorkflowUpdateOptionsUpdate {
+        update_id: update.update_id.clone(),
+        attached_request_id: update.request_id.clone(),
+        attached_completion_callbacks: update.completion_callbacks.clone(),
+    })
+}
+
+/// Refuse an update request to a running workflow, before its id is looked
+/// up, in v1.32.0's order: a paused workflow, then one whose workflow task
+/// keeps failing, then one that is closing (`updateworkflow/api.go:118-155
+/// @ v1.32.0`). A closed workflow is refused nothing here: its lookup answers
+/// with the update's outcome, and otherwise the kernel refuses the request.
+///
+/// `closing` says that the workflow has tried to close and that a workflow task
+/// is started. Only the engine knows the former.
+pub fn refuse_update(state: &WorkflowState, closing: bool) -> Result<()> {
+    match UpdateRefusal::of(state.status, state.workflow_task_attempt, closing) {
+        Some(refusal) => Err(refusal.into_error()),
+        None => Ok(()),
     }
 }
 
@@ -1624,7 +1622,8 @@ enum UpdateLookup {
     Unknown,
 }
 
-fn requested_stage(wait_policy: UpdateWaitPolicy) -> UpdateLifecycleStage {
+/// The stage that a caller with `wait_policy` waits for.
+pub fn requested_stage(wait_policy: &UpdateWaitPolicy) -> UpdateLifecycleStage {
     match wait_policy {
         UpdateWaitPolicy::Unspecified => UpdateLifecycleStage::Unspecified,
         UpdateWaitPolicy::Admitted => UpdateLifecycleStage::Admitted,
@@ -1635,9 +1634,9 @@ fn requested_stage(wait_policy: UpdateWaitPolicy) -> UpdateLifecycleStage {
 
 /// The kernel's paused and failing refusals of an update request, which a
 /// change between the runtime's read and the lane's apply can still raise,
-/// answered as [`TokeiraRuntime::refuse_update`] answers them; any other error as
-/// it is.
-fn update_refusal(error: anyhow::Error) -> anyhow::Error {
+/// answered as [`refuse_update`] answers them, and its refusal of callbacks
+/// without a request ID; any other error as it is.
+pub fn update_refusal(error: anyhow::Error) -> anyhow::Error {
     match error.downcast_ref::<crate::KernelRejected>() {
         Some(crate::KernelRejected(tokeira_kernel::Reject::WorkflowPaused)) => {
             UpdateRefusal::Paused.into_error()

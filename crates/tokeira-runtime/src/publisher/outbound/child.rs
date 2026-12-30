@@ -1004,8 +1004,15 @@ fn start_loses_in_0_9_1(event: &HistoryEventKind, seed: &ChildStartSeed) -> Resu
         || holds_binary_metadata(event)?)
 }
 
-/// Hydrate the accepted child recipe using only its persisted winning seed.
-pub(super) fn child_start_request(
+/// The start of the child that `source` initiated at `event`, for the run that its seed in
+/// `source` has chosen (`startWorkflow`,
+/// `service/history/transfer_queue_active_task_executor.go:1674-1761 @ v1.32.0`).
+///
+/// `now` is when the child starts, and its timeouts and its cron schedule count from then.
+/// A child that would replace a running workflow is started as if it was free to use the
+/// ID, so whoever starts it ends that workflow first or refuses such a child. An event that
+/// initiates no child, or a child that has started or has no seed, is an error.
+pub fn child_start_request(
     source: &WorkflowState,
     event: &tokeira_kernel::HistoryEvent,
     now: OffsetDateTime,

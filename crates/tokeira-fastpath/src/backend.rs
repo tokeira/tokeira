@@ -6,7 +6,7 @@
 //! waits for it.
 //!
 //! **Each change has its workflow ID to itself.** A call takes the ID's lock first. Then it reads
-//! the run, decides, and hands the lock over with the change ([`FastPath::change`]). So what a call
+//! the run, decides, and hands the lock over with the change (`FastPath::change`). So what a call
 //! has read still holds when it decides, and v1.32.0's checks can be made in its order, which it
 //! makes under a lock as well.
 //!
@@ -17,12 +17,15 @@
 //! **What only memory has can go.** The queues of the workers, the requests of updates that no
 //! worker has answered, and buffered queries are as in v1.32.0 lost with the process. The run
 //! itself owes its tasks and timers until they are done, so a start hands them out again
-//! ([`opening`]).
+//! (`opening`).
 //!
-//! What clients ask for is in [`clients`], [`updates`] and [`queries`]. Workers are asked for in
-//! [`polls`], and their answers are in [`completion`] and [`activities`]. How a workflow goes on in
-//! another run is in [`chains`]. What a run does to other workflows is in [`cross_run`], and for
-//! children in [`children`].
+//! What clients ask for is in `clients`, `updates` and `queries`. Workers are asked for in
+//! `polls`, and their answers are in `completion` and `activities`. How a workflow goes on in
+//! another run is in `chains`.
+//!
+//! What a run asks for and somebody else has to do is a debt of the run (`debts`). It is about
+//! other workflows (`cross_run`) and children (`children`), and about those who hear of its end
+//! (`callbacks`).
 
 use std::{fmt, sync::Arc};
 
@@ -52,7 +55,7 @@ use crate::{
     matching::Matching,
     nodes::{LogNodes, committing, place},
     record::{ROOT, log_for},
-    residents::{IdGuard, Resident, Stage, id_hash},
+    residents::{IdGuard, Resident, Stage, Table, id_hash},
     serving::{Logs, StopReason},
     updates::UpdateRegistry,
     workflow::{FastPathLibrary, WorkflowData, WorkflowError, WorkflowRun, at},
@@ -60,11 +63,14 @@ use crate::{
 };
 
 mod activities;
+mod callbacks;
 mod chains;
 mod children;
 mod clients;
 mod completion;
 mod cross_run;
+mod debts;
+mod nexus;
 mod opening;
 mod polls;
 mod queries;
@@ -75,6 +81,7 @@ mod updates;
 
 pub use activities::Attempt;
 pub use completion::CompletedWorkflowTask;
+pub use nexus::NexusDeps;
 pub use updates::UpdateCall;
 
 /// The epoch that each token has. One server has all logs, and a log that another one takes over
@@ -84,6 +91,19 @@ const EPOCH: ShardEpoch = ShardEpoch::ZERO;
 /// The kind of execution that a workflow's run is.
 fn workflow_archetype() -> u32 {
     archetype_id_for_fqn(WorkflowRun::FQN)
+}
+
+/// The run `run` if it is a workflow's. The deliveries of its callbacks lie in the same table, and
+/// a client that asks for them by their key doesn't find them.
+fn workflow(table: &Table, run: RunKey) -> Option<&Resident> {
+    table.get(run).filter(|resident| is_workflow(resident))
+}
+
+/// Whether `resident` is a workflow's run, as far as memory knows.
+fn is_workflow(resident: &Resident) -> bool {
+    resident
+        .archetype()
+        .is_none_or(|kind| kind == workflow_archetype())
 }
 
 /// Something that v1.32.0 does and the fast path doesn't. Nothing was changed.
@@ -108,6 +128,8 @@ pub struct FastPathConfig {
     /// it (`system.enableActivityEagerExecution`, on by default,
     /// `common/dynamicconfig/constants.go:203-207 @ v1.32.0`).
     pub eager_activities: bool,
+    /// What Nexus calls go through.
+    pub nexus: NexusDeps,
     /// The time in Unix nanoseconds. Only tests set it.
     pub(crate) clock: Option<Arc<dyn Fn() -> i64 + Send + Sync>>,
 }
@@ -118,6 +140,7 @@ impl Default for FastPathConfig {
             buffered_queries: BufferedQueryRegistry::default(),
             namespace_names: None,
             eager_activities: true,
+            nexus: NexusDeps::default(),
             clock: None,
         }
     }
@@ -128,6 +151,7 @@ impl fmt::Debug for FastPathConfig {
         f.debug_struct("FastPathConfig")
             .field("namespace_names", &self.namespace_names.is_some())
             .field("eager_activities", &self.eager_activities)
+            .field("nexus", &self.nexus)
             .finish_non_exhaustive()
     }
 }
@@ -144,6 +168,7 @@ pub struct FastPath {
     updates: Arc<UpdateRegistry>,
     names: Option<Arc<dyn NexusNamespaceResolver>>,
     eager_activities: bool,
+    nexus: NexusDeps,
     _stops_timers: DropGuard,
 }
 
@@ -221,10 +246,11 @@ impl FastPath {
             updates: Arc::default(),
             names,
             eager_activities: config.eager_activities,
+            nexus: config.nexus,
             _stops_timers: stop_timers.clone().drop_guard(),
         });
         fast.dispatch
-            .register(Arc::new(cross_run::CrossRun(Arc::downgrade(&fast))))?;
+            .register(Arc::new(debts::Debts(Arc::downgrade(&fast))))?;
         timers::run(&fast, stop_timers);
         tokio::spawn(opening::resume(Arc::downgrade(&fast), logs));
         Ok(fast)
@@ -257,7 +283,7 @@ impl FastPath {
         let table = self.logs.residents().table(log);
         load(
             run,
-            table.get(run).ok_or(KernelRejected(Reject::MissingRun))?,
+            workflow(&table, run).ok_or(KernelRejected(Reject::MissingRun))?,
         )
     }
 
@@ -510,7 +536,7 @@ impl FastPath {
     async fn key_of(&self, run_key: RunKey) -> Result<ExecutionKey> {
         self.ready().await?;
         for log in 0..LOGS {
-            if let Some(resident) = self.logs.residents().table(log).get(run_key) {
+            if let Some(resident) = workflow(&self.logs.residents().table(log), run_key) {
                 return resident.key().cloned().ok_or_else(|| not_loaded(run_key));
             }
         }
@@ -543,11 +569,15 @@ impl FastPath {
     /// These are the bytes that a workflow task gets as the size of its history, so a describe
     /// shows the same number. v1.32.0 has one counter for both (`ExecutionStats.HistorySize`,
     /// `describeworkflow/api.go:130 @ v1.32.0`).
+    ///
+    /// The callbacks of a run that has closed are as their last attempts have left them.
     pub async fn load_run(&self, run_key: RunKey) -> Result<Option<(WorkflowState, i64)>> {
         let found = async {
             let key = self.key_of(run_key).await?;
-            self.read(&key, |run| Ok((state_of(run)?, bytes_of_history(run)?)))
-                .await
+            let look = |run: &WorkflowRun| Ok((state_of(run)?, bytes_of_history(run)?));
+            let (mut state, bytes) = self.read(&key, look).await?;
+            self.show_callbacks(&mut state)?;
+            Ok((state, bytes))
         };
         unless_missing(found.await)
     }
@@ -581,7 +611,7 @@ impl FastPath {
             return Ok(last.map(|(_, loaded)| loaded.run.run_key()).transpose()?);
         };
         let (log, run) = place(&execution_key(namespace_id, workflow_id, run_id))?;
-        let known = self.logs.residents().table(log).get(run).is_some();
+        let known = workflow(&self.logs.residents().table(log), run).is_some();
         Ok(known.then_some(run))
     }
 }

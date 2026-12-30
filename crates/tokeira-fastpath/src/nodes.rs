@@ -10,7 +10,7 @@
 //! executions, but of those that began from the same state of one execution only one could count.
 //! The others would begin again after each append, and the engine gives up after 16 times. So
 //! whoever changes an execution takes the lock of its workflow ID first, then reads, and hands
-//! the lock over together with the commit ([`committing`]). The versions that the engine wants
+//! the lock over together with the commit (`committing`). The versions that the engine wants
 //! checked always fit then.
 //!
 //! **An execution's place follows from its key.** Its business ID is the ID of a workflow, for a

@@ -32,6 +32,7 @@ use crate::testing::{
 };
 
 mod activities;
+mod callbacks;
 mod chains;
 mod children;
 mod clients;
@@ -166,12 +167,17 @@ impl Server {
 
     /// This server stops, and the next one takes its store.
     async fn restarted(self) -> Self {
+        self.restarted_with(|_| {}).await
+    }
+
+    /// [`Self::restarted`], with something else in the configuration of the next one.
+    async fn restarted_with(self, change: impl FnOnce(&mut FastPathConfig)) -> Self {
         self.logs().shut_down().await;
         let Self {
             fast, store, clock, ..
         } = self;
         drop(fast);
-        Self::on(store, clock)
+        Self::with(store, clock, change)
     }
 
     fn start_request(&self) -> StartRequest {

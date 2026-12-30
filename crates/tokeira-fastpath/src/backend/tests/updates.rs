@@ -113,11 +113,12 @@ impl Server {
         self.updates_of_the_task().await
     }
 
-    /// The worker accepts the update `update_id`.
+    /// The worker accepts the update `update_id`. The edge puts its request in.
     pub(super) async fn accept(&self, update_id: &str) -> WorkflowCommand {
+        let own = self.update_info(run_key(WORKFLOW, RUN), update_id);
         let body = UpdateProtocolBody::Accepted {
             update_id: update_id.into(),
-            accepted_request: Some(set(update_id)),
+            accepted_request: own.or_else(|| Some(set(update_id))),
             sequencing_event_id: self.run().await.last_event_id,
         };
         message(update_id, "accept", body)

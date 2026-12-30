@@ -426,8 +426,8 @@ impl Resident {
         Ok(())
     }
 
-    /// The kind of execution that it is.
-    fn archetype(&self) -> Option<u32> {
+    /// The kind of execution that it is. `None` if memory doesn't know that yet.
+    pub(crate) fn archetype(&self) -> Option<u32> {
         Some(self.nodes.get(ROOT)?.metadata.component_type_id)
     }
 

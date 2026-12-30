@@ -1,172 +1,35 @@
 //! What a workflow does to other workflows: it signals and cancels them. What it does with its
 //! children is in [`children`](super::children).
 //!
-//! A run asks for such work with one of its changes, and owes it from then on
-//! ([`CrossRunEffect`]). The work begins once that change is durable, and nobody waits for it, as
-//! in v1.32.0, where a transfer task does it later. Most of it takes two changes: one of the
-//! other run, and then one that records on this run how it went. Between the two there can be a
-//! crash. So the work can happen a second time, and then the other run has to show that it was
-//! done: a signal by its request ID, a cancel request by the run that was asked, a child by its
-//! run ID.
+//! Most of this work takes two changes: one of the other run, and then one that records on this
+//! run how it went. Between the two there can be a crash. So the work can happen a second time,
+//! and then the other run has to show that it was done: a signal by its request ID, a cancel
+//! request by the run that was asked, a child by its run ID.
 //!
 //! **Only one lock at a time.** Two workflows can signal each other. If the work on the other run
 //! waited while it had this one's lock, both could wait for ever.
-//!
-//! **What can't be done now is tried again.** The pauses get longer and differ at random. So after
-//! an outage of the store its debts don't come back all at once.
 
-use std::{sync::Weak, time::Duration};
-
-use anyhow::{Context as _, Result, bail};
-use async_trait::async_trait;
-use tokeira_chasm::{ExecutionKey, ScheduledTask, Task as _};
+use anyhow::{Context as _, Result};
+use tokeira_chasm::ExecutionKey;
 use tokeira_kernel::{
     Command, HistoryEvent, Reject, WorkflowState, limits::MAXIMUM_SIGNALS_PER_EXECUTION,
 };
-use tokeira_runtime::{
-    ExternalInitiation, KernelRejected, TerminalCause, WorkflowClosing, chasm::SideEffectExecutor,
-    external_command,
-};
+use tokeira_runtime::{ExternalInitiation, KernelRejected, TerminalCause, external_command};
 use tokeira_types::{NamespaceId, RunId, Uuid, WorkflowId};
-use tokio::time::sleep;
 
 use super::{
     Arc, FastPath, IdGuard, WorkflowRun,
     clients::{cancel_answered, signal_answered},
-    execution_key, state_of, unless_missing,
+    execution_key, state_of,
 };
-use crate::workflow::{CrossRunEffect, cross_run_type};
-
-/// The first pause before failed work is tried again. Each later one is twice as long.
-const FIRST_PAUSE: Duration = Duration::from_millis(100);
-
-/// A store that works again gets all the debts within this time.
-const LONGEST_PAUSE: Duration = Duration::from_secs(10);
-
-/// Begins what a durable change of a run has asked for.
-pub(super) struct CrossRun(pub(super) Weak<FastPath>);
-
-#[async_trait]
-impl SideEffectExecutor for CrossRun {
-    fn task_type_id(&self) -> u32 {
-        cross_run_type()
-    }
-
-    async fn execute(&self, key: &ExecutionKey, task: &ScheduledTask) -> Result<()> {
-        let effect = CrossRunEffect::decode(&task.payload)?;
-        // The run has the lock of its ID while this is called, and the work may need it.
-        begin(self.0.clone(), key.clone(), effect, Debt::New);
-        Ok(())
-    }
-}
-
-/// Whether the work may have been done already.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Debt {
-    /// This server has begun it.
-    New,
-    /// A run that has closed owes it since before this server started, and can't record that it
-    /// was done.
-    Inherited,
-}
-
-/// Do what the run `source` owes, apart from the caller.
-pub(super) fn begin(
-    fast: Weak<FastPath>,
-    source: ExecutionKey,
-    effect: CrossRunEffect,
-    debt: Debt,
-) {
-    tokio::spawn(pay(fast, source, effect, debt));
-}
-
-/// Do what the run `source` owes, as often as it takes.
-async fn pay(fast: Weak<FastPath>, source: ExecutionKey, effect: CrossRunEffect, debt: Debt) {
-    let mut pause = FIRST_PAUSE;
-    loop {
-        // Nothing holds the fast path during a pause, so that it can go.
-        let Some(held) = fast.upgrade() else {
-            return;
-        };
-        let Err(error) = held.attempt(&source, &effect, debt).await else {
-            return;
-        };
-        // The writer says itself that the store takes nothing. A target that is about to close is
-        // nothing special.
-        let passes = error.is::<WorkflowClosing>()
-            || error
-                .downcast_ref::<tonic::Status>()
-                .is_some_and(|status| status.code() == tonic::Code::Unavailable);
-        if !passes {
-            tracing::warn!(?source, ?effect, %error, "work on another workflow has failed. It is tried again");
-        }
-        let logs = held.logs.clone();
-        drop(held);
-        tokio::select! {
-            _ = logs.until_stopped() => return,
-            () = sleep(about(pause)) => {}
-        }
-        pause = (2 * pause).min(LONGEST_PAUSE);
-    }
-}
-
-/// At random between half of `pause` and all of it.
-fn about(pause: Duration) -> Duration {
-    let half = pause / 2;
-    let drawn = Uuid::new_v4().as_u128() % (half.as_millis() + 1);
-    half + Duration::from_millis(drawn as u64)
-}
+use crate::workflow::CrossRunEffect;
 
 impl FastPath {
-    async fn attempt(
-        self: &Arc<Self>,
-        source: &ExecutionKey,
-        effect: &CrossRunEffect,
-        debt: Debt,
-    ) -> Result<()> {
-        match effect {
-            CrossRunEffect::SignalExternal { initiated_event_id }
-            | CrossRunEffect::CancelExternal { initiated_event_id } => {
-                self.call_external(source, effect, *initiated_event_id)
-                    .await
-            }
-            CrossRunEffect::StartChild { initiated_event_id } => {
-                self.start_child(source, effect, *initiated_event_id).await
-            }
-            CrossRunEffect::ReleaseChild { initiated_event_id } => {
-                self.release_child(source, effect, *initiated_event_id)
-                    .await
-            }
-            CrossRunEffect::ChildResult => self.report_to_parent(source, effect).await,
-            CrossRunEffect::ParentClose { .. } => self.close_child(source, effect, debt).await,
-            CrossRunEffect::DeliverCallbacks
-            | CrossRunEffect::NexusStart { .. }
-            | CrossRunEffect::NexusCancel { .. } => {
-                bail!("the fast path doesn't take what asks for this")
-            }
-        }
-    }
-
-    /// What `look` finds in the run `source`, or `None` if it doesn't owe `effect` any more.
-    pub(super) async fn owed<T>(
-        &self,
-        source: &ExecutionKey,
-        effect: &CrossRunEffect,
-        look: impl FnOnce(&WorkflowRun) -> Result<T>,
-    ) -> Result<Option<T>> {
-        let found = self
-            .read(source, |run| {
-                run.owes(effect).then(|| look(run)).transpose()
-            })
-            .await;
-        Ok(unless_missing(found)?.flatten())
-    }
-
     /// Send the signal or the cancel request that the run `source` has asked for with its event
     /// `initiated`, and record there how it went. If `source` closes before that, nobody is to
     /// hear of it (`processSignalExecution` and `processCancelExecution`,
     /// `transfer_queue_active_task_executor.go:511-815 @ v1.32.0`).
-    async fn call_external(
+    pub(super) async fn call_external(
         self: &Arc<Self>,
         source: &ExecutionKey,
         effect: &CrossRunEffect,

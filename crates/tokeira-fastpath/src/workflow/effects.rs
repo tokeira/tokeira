@@ -271,8 +271,8 @@ impl WorkflowRun {
                     )?;
                 }
                 // The kernel schedules every callback the close fires in the
-                // closing transition, one op each; one delivery execution
-                // takes them all.
+                // closing transition, one op each. The run's state names them,
+                // so one debt stands for all.
                 DispatchOp::DispatchCompletionCallback { .. } => {
                     if !post_close.contains(&CrossRunEffect::DeliverCallbacks) {
                         post_close.push(CrossRunEffect::DeliverCallbacks);

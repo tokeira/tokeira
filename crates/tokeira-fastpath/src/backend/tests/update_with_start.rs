@@ -7,8 +7,8 @@ use tokeira_kernel::{
     limits::MAX_IN_FLIGHT_UPDATE_PAYLOADS,
 };
 use tokeira_runtime::{
-    MultiOperationError, MultiOperationResult, NewRunRefusals, StartRejectReason, UpdateWaitPolicy,
-    WorkflowClosing,
+    MultiOperationError, MultiOperationResult, NewRunRefusals, StartRejectReason,
+    UpdateCallbacksWithoutRequestId, UpdateWaitPolicy, WorkflowClosing,
 };
 use tokeira_types::BuildId;
 
@@ -234,6 +234,14 @@ async fn a_call_is_judged_before_the_policies_and_only_if_it_starts() {
         panic!("{error:?}");
     };
     assert!(!started && is_rejected(source, |by| matches!(by, Reject::UpdateLimitExceeded(_))));
+    let mut nameless = server.update_call("u1");
+    nameless.callbacks_without_request_id = true;
+    let sent = server.start_and_update(start.clone(), nameless, NewRunRefusals::default());
+    let error = sent.await.unwrap_err();
+    let MultiOperationError::UpdateFailed { started, source } = failed(&error) else {
+        panic!("{error:?}");
+    };
+    assert!(!started && source.is::<UpdateCallbacksWithoutRequestId>());
 
     // The running workflow takes this one, and nothing starts.
     let uses = StartRequest {
@@ -310,16 +318,5 @@ async fn what_isnt_there_is_refused_and_writes_nothing() {
     let sent = server.starts_and_updates(versioned, "u1").await;
     let error = sent.await.unwrap().unwrap_err();
     assert!(lacks(&error, "worker versioning"), "{error:?}");
-    let mut call = server.update_call("u1");
-    call.callbacks_without_request_id = true;
-    let start = server.start_request();
-    let sent = server.start_and_update(start, call.clone(), NewRunRefusals::default());
-    let error = sent.await.unwrap_err();
-    assert!(lacks(&error, "a completion callback"), "{error:?}");
     assert!(!server.has_run(RUN));
-    server.begin().await;
-    let error = server.update(run_key(WORKFLOW, RUN), call).await;
-    let error = error.unwrap_err();
-    assert!(lacks(&error, "a completion callback"), "{error:?}");
-    assert!(server.run().await.admitted_updates.is_empty());
 }

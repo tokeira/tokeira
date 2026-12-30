@@ -191,9 +191,9 @@ pub enum CrossRunEffect {
         /// The attempt this delivery is.
         attempt: u32,
     },
-    /// Create the execution that delivers the closed run's completion
-    /// callbacks. Owed by a closed run; done once that execution exists, which
-    /// a repeat of its creation finds.
+    /// Tell the closed run's completion callbacks how it ended. Owed by a closed
+    /// run until each of them has taken that or refused it for good, which is
+    /// recorded beside the run (`callback.rs`).
     DeliverCallbacks,
 }
 postcard_task!(

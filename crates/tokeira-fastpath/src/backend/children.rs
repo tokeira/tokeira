@@ -30,7 +30,7 @@ use tokeira_types::RunId;
 use super::{
     Arc, FastPath, IdGuard, WorkflowRun,
     clients::cancel_answered,
-    cross_run::{Debt, begin},
+    debts::{Debt, begin},
     execution_key, is_missing, state_of, unless_missing,
 };
 use crate::{

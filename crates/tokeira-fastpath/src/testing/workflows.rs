@@ -1,10 +1,13 @@
 //! What clients and workers send, for the tests of the workflows.
 
+use std::collections::BTreeMap;
+
 use time::{Duration, OffsetDateTime};
 use tokeira_kernel::{
-    ContinueAsNewAdvicePolicy, HistoryEvent, SignalRequest, StartRequest, WorkflowCommand,
-    WorkflowIdConflictPolicy, WorkflowIdReusePolicy, WorkflowState, WorkflowTaskCompletedRequest,
-    WorkflowTaskCompletionLimits,
+    BasicKernel, CallbackSpec, CallbackState, Command, CompletionCallback,
+    ContinueAsNewAdvicePolicy, HistoryEvent, Kernel as _, LoadedRun, SignalRequest, StartRequest,
+    TerminateRequest, WorkflowCommand, WorkflowIdConflictPolicy, WorkflowIdReusePolicy,
+    WorkflowState, WorkflowTaskCompletedRequest, WorkflowTaskCompletionLimits,
 };
 use tokeira_types::{
     EventPrincipal, Memo, NamespaceId, Payload, Payloads, RequestContext, RequestId, RetryPolicy,
@@ -184,6 +187,49 @@ pub(crate) fn complete_workflow() -> WorkflowCommand {
     WorkflowCommand::CompleteWorkflow {
         result: payloads("result"),
     }
+}
+
+/// A completion callback as a client's start brings it.
+pub(crate) fn callback(url: &str) -> CompletionCallback {
+    CompletionCallback {
+        spec: CallbackSpec::Nexus {
+            url: url.into(),
+            header: BTreeMap::new(),
+        },
+        links: Vec::new(),
+        trigger: Default::default(),
+        registration_time: None,
+        state: CallbackState::Standby,
+        attempt: 0,
+        last_attempt_failure: None,
+        next_attempt_at: None,
+        last_attempt_complete_time: None,
+    }
+}
+
+/// A run that had `callbacks` and was terminated.
+pub(crate) fn closed_with_callbacks(callbacks: Vec<CompletionCallback>) -> WorkflowState {
+    let now = OffsetDateTime::UNIX_EPOCH;
+    let apply = |run, command| BasicKernel.apply(run, command).unwrap().next_state;
+    let running = apply(
+        LoadedRun::Absent,
+        Command::Start(StartRequest {
+            completion_callbacks: callbacks,
+            ..start_request("closed", 2, now)
+        }),
+    );
+    apply(
+        LoadedRun::Existing(running),
+        Command::Terminate(TerminateRequest {
+            reason: "operator".into(),
+            details: None,
+            identity: "tester".into(),
+            links: Vec::new(),
+            first_execution_run_id: None,
+            request: request("terminate", now),
+            now,
+        }),
+    )
 }
 
 /// The kinds of the events in `history`, which has no gap.

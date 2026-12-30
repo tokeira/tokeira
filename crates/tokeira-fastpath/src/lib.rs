@@ -21,6 +21,7 @@
 //!   nothing that grows with the number of workflows.
 
 pub mod backend;
+mod callback;
 mod child;
 mod matching;
 pub mod metrics;

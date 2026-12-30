@@ -91,7 +91,8 @@ impl FastPath {
     /// # Errors
     ///
     /// Among others, if the completion has an invalid command or message. The task has failed
-    /// then, and history says why ([`InvalidWorkflowCommand`], [`UpdateMessageNotFound`]).
+    /// then, and history says why ([`tokeira_runtime::InvalidWorkflowCommand`],
+    /// [`tokeira_runtime::UpdateMessageNotFound`]).
     pub async fn complete_workflow_task(
         self: &Arc<Self>,
         req: WorkflowTaskCompletedRequest,

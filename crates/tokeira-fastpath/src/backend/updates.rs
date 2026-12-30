@@ -34,7 +34,7 @@ use tokio::{
 };
 
 use super::{
-    Arc, ExecutionKey, FastPath, IdGuard, NotOnFastPath, Step, WorkflowRun,
+    Arc, ExecutionKey, FastPath, IdGuard, Step, WorkflowRun,
     clients::{prepare_start, refuse_start, resolve_conflict},
     decided, execution_key, place, state_of,
 };
@@ -85,7 +85,6 @@ impl FastPath {
         run_key: RunKey,
         call: UpdateCall,
     ) -> Result<UpdateLifecycleSnapshot> {
-        refuse_callbacks(&call)?;
         let deadline = Instant::now() + call.timeout;
         let key = self.key_of(run_key).await?;
         let guard = self.lock(&key).await?;
@@ -178,7 +177,6 @@ impl FastPath {
         refusals: NewRunRefusals,
     ) -> Result<MultiOperationResult> {
         refuse_start(&start)?;
-        refuse_callbacks(&call)?;
         // The answer has no place for a first workflow task.
         prepare_start(&mut start, false)?;
         let key = execution_key(start.namespace_id, &start.workflow_id, start.run_id);
@@ -493,16 +491,6 @@ impl FastPath {
         let held = self.updates.info(state.run_key, update_id);
         Ok(held.map(|request| admitted(state, &request)))
     }
-}
-
-/// Refuse an update that brings completion callbacks, which the fast path can't deliver yet.
-fn refuse_callbacks(call: &UpdateCall) -> Result<(), NotOnFastPath> {
-    if call.update.completion_callbacks.is_empty() && !call.callbacks_without_request_id {
-        return Ok(());
-    }
-    Err(NotOnFastPath {
-        feature: "a completion callback",
-    })
 }
 
 fn update_failed(started: bool, source: anyhow::Error) -> anyhow::Error {

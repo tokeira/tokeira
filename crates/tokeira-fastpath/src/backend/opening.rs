@@ -17,8 +17,8 @@ use tokio::task::yield_now;
 
 use super::{
     Arc, FastPath,
-    cross_run::{self, Debt},
-    load, state_of,
+    debts::{self, Debt},
+    is_workflow, load, state_of,
 };
 use crate::{record::ROOT, residents::Stage, serving::Logs, workflow::nanos};
 
@@ -31,12 +31,13 @@ pub(super) async fn resume(fast: Weak<FastPath>, logs: Arc<Logs>) {
     tokio::join!(run_again(&fast, &logs), pay_debts(&fast, &logs));
 }
 
-/// The runs of a log that are at `stage`.
+/// The workflows' runs of a log that are at `stage`. The deliveries of their callbacks go on with
+/// the run that owes them.
 fn runs_at(logs: &Logs, log: u8, stage: &Stage) -> Vec<RunKey> {
     let table = logs.residents().table(log);
     let runs = table
         .runs()
-        .filter(|(_, resident)| resident.stage() == stage);
+        .filter(|(_, resident)| resident.stage() == stage && is_workflow(resident));
     runs.map(|(run, _)| run).collect()
 }
 
@@ -56,7 +57,7 @@ async fn pay_debts(fast: &Weak<FastPath>, logs: &Logs) {
             match loaded.and_then(|loaded| Ok(loaded.run.post_close()?)) {
                 Ok(owed) => {
                     for effect in owed {
-                        cross_run::begin(fast.clone(), key.clone(), effect, Debt::Inherited);
+                        debts::begin(fast.clone(), key.clone(), effect, Debt::Inherited);
                     }
                 }
                 Err(error) => {

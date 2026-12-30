@@ -1,0 +1,276 @@
+//! Tells the completion callbacks of a closed workflow how it ended.
+//!
+//! What is sent, and what an answer means, is as in the normal engine, whose functions are used
+//! (`chasm/lib/callback/invocable_outbound.go @ v1.32.0`). The attempts are recorded beside the
+//! run ([`crate::callback`]).
+//!
+//! **Each callback goes its own way.** One that doesn't answer holds up no other one. Each has a
+//! task that makes one attempt after the other, and in between it waits until the next one is due.
+//! After a restart the closed run still owes its callbacks, and those that aren't done go on where
+//! they were.
+//!
+//! **An attempt is made at least once.** Its outcome is recorded after it. A crash in between
+//! makes the next server repeat it, as in v1.32.0. If only the store is away, the outcome is kept
+//! until it can be recorded, so that the receiver isn't told the same again and again.
+
+use std::time::Duration;
+
+use anyhow::{Result, anyhow};
+use async_trait::async_trait;
+use prost::Message as _;
+use time::OffsetDateTime;
+use tokeira_chasm::{
+    BusinessIdPolicy, ChasmError, ComponentRef, EngineComponent as _, ExecutionKey,
+};
+use tokeira_kernel::{
+    CallbackSpec, CompletionCallback, CompletionCallbackAttemptedRequest, HistoryEvent, Link,
+    WorkflowState, callback_completion_outcome,
+};
+use tokeira_runtime::{
+    CompletionContext, callback_attachments, callback_attempted, callback_link, chasm::TypedEngine,
+    invoke_nexus_callback, nexus_completion,
+};
+use tokio::time::timeout;
+
+use super::{
+    Arc, FastPath,
+    debts::{Next, Work, spawn},
+    place, refusal, state_of, unless_missing,
+};
+use crate::{
+    callback::{CallbackData, CallbackDelivery, delivery_archetype, delivery_key, is_owed},
+    nodes::committing,
+    record::ROOT,
+    residents::id_hash,
+    workflow::CrossRunEffect,
+};
+
+/// How long a receiver may take for an answer (`RequestTimeout`,
+/// `chasm/lib/callback/config.go:23-27 @ v1.32.0`).
+const ATTEMPT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Telling a callback of a closed run how that ended.
+struct Delivery {
+    /// The run.
+    source: ExecutionKey,
+    /// Which of its callbacks.
+    index: usize,
+    /// An attempt that was made and couldn't be recorded. Then only that is tried again.
+    unrecorded: Option<CompletionCallbackAttemptedRequest>,
+}
+
+#[async_trait]
+impl Work for Delivery {
+    async fn attempt(&mut self, fast: &Arc<FastPath>) -> Result<Next> {
+        let due = fast
+            .attempt_callback(&self.source, self.index, &mut self.unrecorded)
+            .await?;
+        Ok(due.map_or(Next::Done, |due| fast.at(due)))
+    }
+
+    fn name(&self) -> String {
+        format!("callback {} of {:?}", self.index, self.source)
+    }
+}
+
+impl FastPath {
+    /// Begin to tell the callbacks of the closed run `source` how it ended, those that don't know
+    /// it yet.
+    pub(super) async fn deliver_callbacks(self: &Arc<Self>, source: &ExecutionKey) -> Result<()> {
+        let owed = self
+            .owed(source, &CrossRunEffect::DeliverCallbacks, state_of)
+            .await?;
+        let Some(mut closed) = owed else {
+            return Ok(());
+        };
+        self.show_callbacks(&mut closed)?;
+        for (index, callback) in closed.completion_callbacks.iter().enumerate() {
+            if is_owed(callback) {
+                let delivery = Delivery {
+                    source: source.clone(),
+                    index,
+                    unrecorded: None,
+                };
+                spawn(Arc::downgrade(self), delivery);
+            }
+        }
+        Ok(())
+    }
+
+    /// Bring the callbacks of `run` to where their deliveries are. Those of a run that goes on
+    /// have none.
+    pub(super) fn show_callbacks(&self, run: &mut WorkflowState) -> Result<()> {
+        if run.is_open() || run.completion_callbacks.is_empty() {
+            return Ok(());
+        }
+        let (log, key) = place(&delivery_key(run))?;
+        let table = self.logs.residents().table(log);
+        let Some(deliveries) = table.get(key).and_then(|it| it.nodes().get(ROOT)) else {
+            return Ok(());
+        };
+        let data = CallbackData::decode(deliveries.data.as_deref().unwrap_or_default())?;
+        drop(table);
+        CallbackDelivery::from_data(data).show(run)
+    }
+
+    /// Make the next attempt at callback `index` of the closed run `source`, if its time has come,
+    /// and record it. Gives the time of the one after it, unless the callback is done.
+    async fn attempt_callback(
+        &self,
+        source: &ExecutionKey,
+        index: usize,
+        unrecorded: &mut Option<CompletionCallbackAttemptedRequest>,
+    ) -> Result<Option<OffsetDateTime>> {
+        let found = self.read(source, |run| Ok((state_of(run)?, run.close_event()?)));
+        // Somebody can delete the workflow, and its callbacks with it.
+        let Some((closed, event)) = unless_missing(found.await)? else {
+            return Ok(None);
+        };
+        let mut shown = closed.clone();
+        self.show_callbacks(&mut shown)?;
+        let Some(callback) = shown
+            .completion_callbacks
+            .get(index)
+            .filter(|it| is_owed(it))
+        else {
+            return Ok(None);
+        };
+        if let Some(due) = callback.next_attempt_at
+            && due > self.now()
+        {
+            return Ok(Some(due));
+        }
+        let attempted = match unrecorded {
+            Some(attempted) => attempted,
+            None => {
+                let event = event.ok_or_else(|| anyhow!("a closed run has no last event"))?;
+                unrecorded.insert(self.call_back(source, &shown, &event, index).await?)
+            }
+        };
+        let recorded = self
+            .record_attempt(&closed, callback.attempt, attempted.clone())
+            .await?;
+        *unrecorded = None;
+        Ok(match recorded {
+            Some(callback) => callback.next_attempt_at,
+            // There is another record already. The next look finds it.
+            None => Some(self.now()),
+        })
+    }
+
+    /// Tell callback `index` of `run` once that the run has ended with `event`.
+    async fn call_back(
+        &self,
+        source: &ExecutionKey,
+        run: &WorkflowState,
+        event: &HistoryEvent,
+        index: usize,
+    ) -> Result<CompletionCallbackAttemptedRequest> {
+        let outcome = callback_completion_outcome(&event.kind)
+            .ok_or_else(|| anyhow!("event {} ends no chain of runs", event.event_id))?;
+        let callback = &run.completion_callbacks[index];
+        let CallbackSpec::Nexus { url, header } = &callback.spec;
+        let links = Vec::from_iter(self.callback_link(source, run, index).await?);
+        let context = CompletionContext {
+            header,
+            links: &links,
+            start_time: Some(run.started_at),
+            close_time: run.closed_at,
+        };
+        let call = invoke_nexus_callback(
+            self.nexus.completions.as_ref(),
+            &self.nexus.completion_config,
+            url,
+            // The nodes of an older release, which couldn't read this form, never have a workflow
+            // of the fast path.
+            nexus_completion(&outcome, url, false),
+            &context,
+        );
+        let delivery = tokio::select! {
+            biased;
+            stopped = self.logs.until_stopped() => return Err(refusal(stopped.into())),
+            answer = timeout(ATTEMPT_TIMEOUT, call) => {
+                answer.unwrap_or_else(|_| Err(anyhow!("callback delivery timed out")))
+            }
+        };
+        Ok(callback_attempted(
+            &self.nexus.completion_config,
+            run.run_key,
+            index,
+            callback.attempt,
+            delivery,
+            self.now(),
+        ))
+    }
+
+    /// The link to the run that goes with its callback `index`: it names the request that attached
+    /// the callback, or the start. The receiver needs it if it hears of the end before it has the
+    /// answer to its call that started the workflow (`GetNexusCompletion`,
+    /// `mutable_state_impl.go:881-912 @ v1.32.0`).
+    ///
+    /// `None` if the namespace has no name, as in the normal engine.
+    async fn callback_link(
+        &self,
+        source: &ExecutionKey,
+        run: &WorkflowState,
+        index: usize,
+    ) -> Result<Option<Link>> {
+        let (Some(namespace), _) = self.namespace(run.namespace_id).await? else {
+            return Ok(None);
+        };
+        let attachments = callback_attachments(run, |event_id| {
+            self.read(source, move |run| Ok(run.event(event_id)?))
+        });
+        let attachments = attachments.await?;
+        let attached_by = attachments.get(index).and_then(Option::as_deref);
+        Ok(Some(callback_link(run, namespace, attached_by)))
+    }
+
+    /// Record an attempt at a callback of `closed` that had `attempts` before it, and give the
+    /// callback as it is then. `None` if that attempt is recorded already.
+    async fn record_attempt(
+        &self,
+        closed: &WorkflowState,
+        attempts: u32,
+        attempted: CompletionCallbackAttemptedRequest,
+    ) -> Result<Option<CompletionCallback>> {
+        let key = delivery_key(closed);
+        let (log, run) = place(&key)?;
+        let id = id_hash(&key.namespace_id, delivery_archetype(), &key.business_id);
+        let guard = self.logs.lock(log, &[id]).await.map_err(refusal)?;
+        let known = self.logs.residents().table(log).get(run).is_some();
+        let deliveries = TypedEngine::<CallbackDelivery>::new(self.engine.clone());
+        let record = |delivery: &mut CallbackDelivery| {
+            delivery
+                .record(closed.clone(), attempts, attempted.clone())
+                .map_err(|error| ChasmError::Internal(format!("{error:#}")))
+        };
+        let change = async {
+            if known {
+                let place = ComponentRef::new(
+                    key,
+                    delivery_archetype(),
+                    Default::default(),
+                    Vec::new(),
+                    Default::default(),
+                );
+                let recorded = deliveries.update_if(&place, |delivery, _| record(delivery));
+                return Ok(recorded.await?.map(|(callback, _)| callback));
+            }
+            let (mut recorded, policy) = (None, BusinessIdPolicy::default());
+            let first = CallbackDelivery::initial(closed);
+            deliveries
+                .start_with(key, first, None, policy, |delivery, _| {
+                    recorded = record(delivery)?;
+                    Ok(())
+                })
+                .await?;
+            Ok::<_, ChasmError>(recorded)
+        };
+        let (recorded, refused) = committing(guard, change).await;
+        match refused {
+            Some(refused) => Err(refusal(refused)),
+            None => Ok(recorded?),
+        }
+    }
+}

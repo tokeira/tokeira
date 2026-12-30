@@ -31,7 +31,10 @@ use super::{
         WorkflowTaskScheduleTimeout, WorkflowTaskTimeout, heartbeat_deadline,
     },
 };
-use crate::successor::{Continuation, timeout_continuation};
+use crate::{
+    callback::CallbackDelivery,
+    successor::{Continuation, timeout_continuation},
+};
 
 /// The run's state while it is open. A run's tasks are for an open run:
 /// a close ends its workflow tasks, activities and timers, and v1.32.0 skips the
@@ -677,7 +680,8 @@ impl PureTaskHandler for ActivityTimeoutHandler {
     }
 }
 
-/// The fast-path library: the workflow root and its tasks.
+/// The fast-path library: the workflow root with its tasks, and the deliveries of callbacks, which
+/// have none.
 #[derive(Debug)]
 pub struct FastPathLibrary;
 
@@ -687,6 +691,7 @@ impl Library for FastPathLibrary {
     fn register(builder: &mut RegistryBuilder) -> Result<(), ChasmError> {
         builder
             .register_root::<WorkflowRun>(Self::NAME)?
+            .register_root::<CallbackDelivery>(Self::NAME)?
             .register_side_effect_task(Self::NAME, WorkflowTaskDispatchHandler)?
             .register_side_effect_task(Self::NAME, ActivityDispatchHandler)?
             .register_side_effect_task(Self::NAME, CrossRunHandler)?

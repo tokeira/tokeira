@@ -34,7 +34,7 @@ impl FastPath {
     ///
     /// If v1.32.0 takes the start for an eager one, its first workflow task starts with it and is
     /// in the answer. The start sent again gets that task again, but only as long as it is still
-    /// the first attempt and runs ([`retried_eager_task`]).
+    /// the first attempt and runs (`retried_eager_task`).
     pub async fn start(
         self: &Arc<Self>,
         mut req: StartRequest,
@@ -227,18 +227,16 @@ pub(super) fn cancel_answered(run: &WorkflowRun, chain: &str) -> Result<Option<W
 /// A start that names a version would need its tasks to go only to workers of that version, and
 /// the fast path has one queue for a name.
 pub(super) fn refuse_start(req: &StartRequest) -> Result<(), NotOnFastPath> {
-    let feature = if req.versioning_override.is_some()
+    let names_a_version = req.versioning_override.is_some()
         || req.deployment.is_some()
         || req.build_id.is_some()
-        || req.inherited_versioning_info.is_some()
-    {
-        "worker versioning"
-    } else if !req.completion_callbacks.is_empty() {
-        "a completion callback"
-    } else {
-        return Ok(());
-    };
-    Err(NotOnFastPath { feature })
+        || req.inherited_versioning_info.is_some();
+    match names_a_version {
+        true => Err(NotOnFastPath {
+            feature: "worker versioning",
+        }),
+        false => Ok(()),
+    }
 }
 
 /// Settle what a start decides before any workflow is looked up, and name the caller of an eager

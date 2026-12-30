@@ -1,0 +1,543 @@
+//! Completion callbacks: who hears of the end of a workflow.
+
+use std::{collections::VecDeque, sync::Mutex};
+
+use async_trait::async_trait;
+use tokeira_kernel::{
+    CallbackState, CompletionCallback, HistoryEventKind, Link, LinkWorkflowEventReference,
+    OnConflictOptions, WorkflowIdConflictPolicy, WorkflowTaskFailedCause,
+};
+use tokeira_proto::{conversions::common::payload_to_failure, enums::EventType};
+use tokeira_runtime::{
+    CompletionDeliveryOutcome, NexusCompletion, NexusCompletionClient,
+    UpdateCallbacksWithoutRequestId, UpdateWaitPolicy,
+};
+use tokeira_types::Uuid;
+
+use super::{
+    chains::{NEXT, attempts, continue_as_new, fail_workflow},
+    *,
+};
+use crate::{
+    callback::delivery_key,
+    testing::workflows::{callback, complete_workflow, start_request},
+};
+
+const URL: &str = "http://caller.test/callback";
+
+/// A receiver of callbacks. It gives the answers that it has been told, and takes everything once
+/// there are no more.
+#[derive(Default)]
+struct Receiver {
+    answers: Mutex<VecDeque<CompletionDeliveryOutcome>>,
+    /// The addresses that never answer.
+    silent: Vec<&'static str>,
+    heard: Mutex<Vec<(String, NexusCompletion, Vec<Link>)>>,
+}
+
+#[async_trait]
+impl NexusCompletionClient for Receiver {
+    async fn complete_operation(
+        &self,
+        url: &str,
+        _token: &str,
+        _operation_token: &str,
+        completion: NexusCompletion,
+        links: &[Link],
+    ) -> Result<CompletionDeliveryOutcome> {
+        let heard = (url.to_owned(), completion, links.to_vec());
+        self.heard.lock().unwrap().push(heard);
+        if self.silent.contains(&url) {
+            std::future::pending::<()>().await;
+        }
+        let answer = self.answers.lock().unwrap().pop_front();
+        Ok(answer.unwrap_or(CompletionDeliveryOutcome::Delivered))
+    }
+}
+
+struct Named;
+
+#[async_trait]
+impl NexusNamespaceResolver for Named {
+    async fn name_for_id(&self, _: NamespaceId) -> Result<Option<String>> {
+        Ok(Some("fast".into()))
+    }
+}
+
+impl Receiver {
+    fn answers(answers: impl IntoIterator<Item = CompletionDeliveryOutcome>) -> Arc<Self> {
+        Arc::new(Self {
+            answers: Mutex::new(answers.into_iter().collect()),
+            ..Self::default()
+        })
+    }
+
+    fn silent_at(url: &'static str) -> Arc<Self> {
+        Arc::new(Self {
+            silent: vec![url],
+            ..Self::default()
+        })
+    }
+
+    /// Have a server send its callbacks here.
+    fn hears(self: &Arc<Self>) -> impl FnOnce(&mut FastPathConfig) + use<> {
+        let receiver = self.clone();
+        move |config| {
+            config.nexus.completions = receiver;
+            config.namespace_names = Some(Arc::new(Named));
+        }
+    }
+
+    /// The addresses at which it has heard something, in that order.
+    fn urls(&self) -> Vec<String> {
+        let heard = self.heard.lock().unwrap();
+        heard.iter().map(|(url, ..)| url.clone()).collect()
+    }
+
+    /// What it has heard, and the links that came with it.
+    fn last(&self) -> (NexusCompletion, Vec<Link>) {
+        let heard = self.heard.lock().unwrap();
+        let (_, completion, links) = heard.last().unwrap().clone();
+        (completion, links)
+    }
+}
+
+fn busy() -> CompletionDeliveryOutcome {
+    CompletionDeliveryOutcome::RetryableError {
+        detail: "busy".into(),
+    }
+}
+
+/// The link to event `event_id` of [`WORKFLOW`].
+fn link(reference: LinkWorkflowEventReference) -> Link {
+    Link::WorkflowEvent {
+        namespace: "fast".into(),
+        workflow_id: WORKFLOW.into(),
+        run_id: Uuid::from_u128(RUN).to_string(),
+        reference: Some(reference),
+    }
+}
+
+impl Server {
+    fn told(receiver: &Arc<Receiver>) -> Self {
+        let store = InMemoryFastPathStore::default();
+        Self::with(store, clock(), receiver.hears())
+    }
+
+    /// [`WORKFLOW`] has these callbacks, and a worker has its first task.
+    async fn begins_with(&self, urls: &[&str]) {
+        let start = StartRequest {
+            completion_callbacks: urls.iter().map(|url| callback(url)).collect(),
+            ..self.start_request()
+        };
+        self.send(start).await.unwrap();
+        self.task().await;
+    }
+
+    /// The callbacks of [`WORKFLOW`], once everything has gone as far as it can now.
+    async fn callbacks(&self) -> Vec<CompletionCallback> {
+        turns().await;
+        self.run().await.completion_callbacks
+    }
+
+    /// How far each of them is, and after how many attempts.
+    async fn progress(&self) -> Vec<(CallbackState, u32)> {
+        let callbacks = self.callbacks().await.into_iter();
+        callbacks.map(|it| (it.state, it.attempt)).collect()
+    }
+}
+
+// `chasm/lib/callback/invocable_outbound.go` and `GetNexusCompletion`,
+// `mutable_state_impl.go:881-912 @ v1.32.0`.
+#[tokio::test(start_paused = true)]
+async fn a_callback_hears_the_result_and_which_workflow_it_was() {
+    let receiver = Receiver::answers([]);
+    let server = Server::told(&receiver);
+    server.begins_with(&[URL]).await;
+    assert_eq!(server.progress().await, [(CallbackState::Standby, 0)]);
+    assert!(receiver.urls().is_empty());
+    server.complete(vec![complete_workflow()]).await;
+    assert_eq!(server.progress().await, [(CallbackState::Succeeded, 1)]);
+    assert_eq!(receiver.urls(), [URL]);
+    let started = link(LinkWorkflowEventReference::Event {
+        event_id: 1,
+        event_type: EventType::WorkflowExecutionStarted as i32,
+    });
+    assert_eq!(
+        receiver.last(),
+        (
+            NexusCompletion::Succeeded(payloads("result")),
+            vec![started]
+        )
+    );
+    // The first attempt costs no more than one append beside the close.
+    let calls = server.calls.load(Ordering::Relaxed);
+    sleep(Duration::from_secs(86_400)).await;
+    assert_eq!(server.calls.load(Ordering::Relaxed), calls);
+}
+
+// `TransitionAttemptFailed`, `chasm/lib/callback/statemachine.go:60-89 @ v1.32.0`.
+#[tokio::test(start_paused = true)]
+async fn a_callback_that_is_busy_is_tried_again_after_a_pause() {
+    let receiver = Receiver::answers([busy(), busy()]);
+    let server = Server::told(&receiver);
+    server.begins_with(&[URL]).await;
+    server.complete(vec![complete_workflow()]).await;
+    let mut waited = Vec::new();
+    for attempt in [1, 2] {
+        let callbacks = server.callbacks().await;
+        assert_eq!(callbacks[0].state, CallbackState::BackingOff);
+        assert_eq!(callbacks[0].attempt, attempt);
+        let failure = callbacks[0].last_attempt_failure.as_ref().unwrap();
+        assert_eq!(payload_to_failure(failure).message, "busy");
+        let due = callbacks[0].next_attempt_at.unwrap() - server.now();
+        waited.push(due);
+        let due = Duration::try_from(due).unwrap();
+        sleep(due - Duration::from_millis(1)).await;
+        assert_eq!(receiver.urls().len(), attempt as usize);
+        sleep(Duration::from_millis(2)).await;
+        turns().await;
+        assert_eq!(receiver.urls().len(), attempt as usize + 1);
+    }
+    assert!(waited[0] < waited[1], "{waited:?}");
+    assert_eq!(server.progress().await, [(CallbackState::Succeeded, 3)]);
+    assert!(server.callbacks().await[0].last_attempt_failure.is_none());
+}
+
+// `TransitionFailed`, `chasm/lib/callback/statemachine.go:92-111 @ v1.32.0`.
+#[tokio::test(start_paused = true)]
+async fn a_callback_that_refuses_is_left_alone() {
+    let refuses = CompletionDeliveryOutcome::NonRetryableError {
+        detail: "no such operation".into(),
+    };
+    let receiver = Receiver::answers([refuses]);
+    let server = Server::told(&receiver);
+    server.begins_with(&[URL]).await;
+    server.complete(vec![complete_workflow()]).await;
+    assert_eq!(server.progress().await, [(CallbackState::Failed, 1)]);
+    sleep(Duration::from_secs(86_400)).await;
+    assert_eq!(receiver.urls(), [URL]);
+    let server = server.restarted_with(receiver.hears()).await;
+    assert_eq!(server.progress().await, [(CallbackState::Failed, 1)]);
+    assert_eq!(receiver.urls(), [URL]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_callback_that_never_answers_holds_up_no_other_and_is_tried_again() {
+    const SILENT: &str = "http://silent.test/callback";
+    let receiver = Receiver::silent_at(SILENT);
+    let server = Server::told(&receiver);
+    server.begins_with(&[SILENT, URL]).await;
+    server.complete(vec![complete_workflow()]).await;
+    assert_eq!(
+        server.progress().await,
+        [(CallbackState::Scheduled, 0), (CallbackState::Succeeded, 1)]
+    );
+    sleep(Duration::from_millis(10_001)).await;
+    assert_eq!(
+        server.progress().await,
+        [
+            (CallbackState::BackingOff, 1),
+            (CallbackState::Succeeded, 1)
+        ]
+    );
+    let failure = server.callbacks().await[0].last_attempt_failure.clone();
+    let failure = payload_to_failure(&failure.unwrap());
+    assert!(failure.message.contains("timed out"), "{failure:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_restart_goes_on_with_the_callbacks_where_they_were() {
+    // One never had an answer, one waits for its next attempt, and one is done.
+    const SILENT: &str = "http://silent.test/callback";
+    const BUSY: &str = "http://busy.test/callback";
+    let receiver = Receiver::silent_at(SILENT);
+    let server = Server::told(&receiver);
+    receiver.answers.lock().unwrap().push_back(busy());
+    server.begins_with(&[SILENT, BUSY, URL]).await;
+    server.complete(vec![complete_workflow()]).await;
+    let before = server.callbacks().await;
+    let states = before.iter().map(|it| it.state.clone());
+    assert_eq!(
+        Vec::from_iter(states),
+        [
+            CallbackState::Scheduled,
+            CallbackState::BackingOff,
+            CallbackState::Succeeded
+        ]
+    );
+
+    let next = Receiver::answers([]);
+    let server = server.restarted_with(next.hears()).await;
+    turns().await;
+    assert_eq!(next.urls(), [SILENT]);
+    assert_eq!(server.callbacks().await[1..], before[1..]);
+    sleep(Duration::from_secs(2)).await;
+    assert_eq!(
+        server.progress().await,
+        [
+            (CallbackState::Succeeded, 1),
+            (CallbackState::Succeeded, 2),
+            (CallbackState::Succeeded, 1)
+        ]
+    );
+    assert_eq!(next.urls(), [SILENT, BUSY]);
+}
+
+// The receiver took each call. Only the records of that are missing: one is in the append whose
+// fate nobody knows, and the other is refused, as nothing gets through.
+#[tokio::test(start_paused = true)]
+async fn an_outage_makes_no_callback_come_twice() {
+    const SECOND: &str = "http://caller.test/second";
+    let receiver = Receiver::answers([]);
+    let server = Server::told(&receiver);
+    server.begins_with(&[URL, SECOND]).await;
+    // Once the close is written nothing more is.
+    server.takes_time.store(true, Ordering::Relaxed);
+    server.complete(vec![complete_workflow()]).await;
+    server.down.store(true, Ordering::Relaxed);
+    sleep(Duration::from_secs(120)).await;
+    assert_eq!(receiver.urls(), [URL, SECOND]);
+    let owed = (CallbackState::Scheduled, 0);
+    assert_eq!(server.progress().await, [owed.clone(), owed]);
+    server.down.store(false, Ordering::Relaxed);
+    sleep(Duration::from_secs(20)).await;
+    let done = (CallbackState::Succeeded, 1);
+    assert_eq!(server.progress().await, [done.clone(), done]);
+    assert_eq!(receiver.urls(), [URL, SECOND]);
+}
+
+// The deliveries of the first run are still open when the second one closes.
+#[tokio::test(start_paused = true)]
+async fn each_run_of_a_workflow_id_has_its_own_callbacks() {
+    let receiver = Receiver::answers([busy(), busy()]);
+    let server = Server::told(&receiver);
+    server.begins_with(&[URL]).await;
+    server.complete(vec![complete_workflow()]).await;
+    assert_eq!(server.progress().await, [(CallbackState::BackingOff, 1)]);
+    let again = StartRequest {
+        completion_callbacks: vec![callback(URL)],
+        request: request("again", server.now()),
+        ..start_request(WORKFLOW, NEXT, server.now())
+    };
+    server.send(again).await.unwrap();
+    let next = run_key(WORKFLOW, NEXT);
+    server.complete_run(next, vec![complete_workflow()]).await;
+    assert_eq!(server.progress().await, [(CallbackState::BackingOff, 1)]);
+    let of_next = async || server.state_of(next).await.completion_callbacks[0].clone();
+    assert_eq!(of_next().await.state, CallbackState::BackingOff);
+    let server = server.restarted_with(receiver.hears()).await;
+    sleep(Duration::from_secs(5)).await;
+    assert_eq!(server.progress().await, [(CallbackState::Succeeded, 2)]);
+    let of_next = server.state_of(next).await.completion_callbacks[0].clone();
+    assert_eq!(
+        (of_next.state, of_next.attempt),
+        (CallbackState::Succeeded, 2)
+    );
+    assert_eq!(receiver.urls().len(), 4);
+}
+
+// Its key is no secret: whoever knows the run can work it out.
+#[tokio::test(start_paused = true)]
+async fn nobody_finds_the_deliveries_as_a_workflow() {
+    let receiver = Receiver::answers([busy()]);
+    let server = Server::told(&receiver);
+    server.begins_with(&[URL]).await;
+    server.complete(vec![complete_workflow()]).await;
+    let key = delivery_key(&server.run().await);
+    let (log, run) = place(&key).unwrap();
+    let run_id = RunId(Uuid::parse_str(&key.run_id).unwrap());
+    let id = WorkflowId(WORKFLOW.into());
+    let look = async |server: &Server| {
+        turns().await;
+        assert!(server.logs.residents().table(log).get(run).is_some());
+        let found = server.resolve(NAMESPACE_ID, &id, Some(run_id)).await;
+        assert_eq!(found.unwrap(), None);
+        assert_eq!(server.load_run(run).await.unwrap(), None);
+        let error = server.history(run, 0, 1).await.unwrap_err();
+        assert!(is_missing(&error), "{error:?}");
+        // The last run of the workflow is still the workflow's.
+        let last = server.resolve(NAMESPACE_ID, &id, None).await.unwrap();
+        assert_eq!(last, Some(run_key(WORKFLOW, RUN)));
+    };
+    look(&server).await;
+    look(&server.restarted_with(receiver.hears()).await).await;
+}
+
+// The callbacks belong to the chain, and only its last run calls them. After a time of a cron
+// schedule each run has called its own, so the next one has none (`retry.go:191-197 @ v1.32.0`).
+#[tokio::test(start_paused = true)]
+async fn a_chain_calls_back_when_it_ends() {
+    let receiver = Receiver::answers([]);
+    let goes_on = async |start: StartRequest, command| {
+        let server = Server::told(&receiver);
+        server.send(start).await.unwrap();
+        server.task().await;
+        server.complete(vec![command]).await;
+        turns().await;
+        let id = WorkflowId(WORKFLOW.into());
+        let next = server.resolve(NAMESPACE_ID, &id, None).await.unwrap();
+        (server, next.unwrap())
+    };
+    let start = |now| StartRequest {
+        completion_callbacks: vec![callback(URL)],
+        ..start_request(WORKFLOW, RUN, now)
+    };
+    let now = OffsetDateTime::now_utc();
+
+    let retried = StartRequest {
+        retry_policy: Some(attempts(2)),
+        ..start(now)
+    };
+    for (first, command) in [
+        (retried, fail_workflow()),
+        (start(now), continue_as_new(None)),
+    ] {
+        let (server, next) = goes_on(first, command).await;
+        assert_eq!(server.progress().await, [(CallbackState::Standby, 0)]);
+        assert!(receiver.urls().is_empty());
+        server.complete_run(next, vec![complete_workflow()]).await;
+        turns().await;
+        assert_eq!(receiver.urls(), [URL]);
+        assert_eq!(server.progress().await, [(CallbackState::Standby, 0)]);
+        receiver.heard.lock().unwrap().clear();
+    }
+
+    let cron = StartRequest {
+        client_cron_schedule: Some("@every 1s".into()),
+        cron_schedule: Some("@every 1s".into()),
+        ..start(now)
+    };
+    let (server, next) = goes_on(cron, complete_workflow()).await;
+    assert_eq!(receiver.urls(), [URL]);
+    assert_eq!(server.progress().await, [(CallbackState::Succeeded, 1)]);
+    let next = server.state_of(next).await;
+    assert!(next.completion_callbacks.is_empty());
+}
+
+// `handleUseExistingWorkflowOnConflictOptions`, `startworkflow/api.go:696-787 @ v1.32.0`.
+#[tokio::test(start_paused = true)]
+async fn a_start_that_uses_the_running_workflow_leaves_its_callbacks_there() {
+    let receiver = Receiver::answers([]);
+    let server = Server::told(&receiver);
+    server.begin().await;
+    server.task().await;
+    server.complete(Vec::new()).await;
+    let again = StartRequest {
+        request: request("again", server.now()),
+        conflict_policy: WorkflowIdConflictPolicy::UseExisting,
+        on_conflict_options: Some(OnConflictOptions {
+            attach_request_id: true,
+            attach_completion_callbacks: true,
+            attach_links: false,
+        }),
+        completion_callbacks: vec![callback(URL)],
+        ..start_request(WORKFLOW, NEXT, server.now())
+    };
+    for _ in 0..2 {
+        server.send(again.clone()).await.unwrap();
+        assert_eq!(server.progress().await, [(CallbackState::Standby, 0)]);
+    }
+    server.nudge("wake").await;
+    server.task().await;
+    server.complete(vec![complete_workflow()]).await;
+    assert_eq!(server.progress().await, [(CallbackState::Succeeded, 1)]);
+    // The workflow has begun by another request, so the link names this one.
+    let attached = link(LinkWorkflowEventReference::RequestId {
+        request_id: "again".into(),
+        event_type: EventType::WorkflowExecutionOptionsUpdated as i32,
+    });
+    assert_eq!(receiver.last().1, [attached]);
+}
+
+// `dedupLinksFromCallbacks`, `workflow_handler.go:688 @ v1.32.0`.
+#[tokio::test(start_paused = true)]
+async fn a_start_drops_the_links_that_its_callbacks_have() {
+    let server = Server::new();
+    let [shared, own] = ["shared", "own"].map(|job_id| Link::BatchJob {
+        job_id: job_id.into(),
+    });
+    let start = StartRequest {
+        completion_callbacks: vec![CompletionCallback {
+            links: vec![shared.clone()],
+            ..callback(URL)
+        }],
+        links: vec![shared, own.clone()],
+        ..server.start_request()
+    };
+    server.send(start).await.unwrap();
+    let first = server.event(run_key(WORKFLOW, RUN), 1).await.kind;
+    let HistoryEventKind::WorkflowExecutionStartedV2 { links, .. } = first else {
+        panic!("{first:?}");
+    };
+    assert_eq!(links, [own]);
+}
+
+// `update/update.go:384-447 @ v1.32.0`.
+#[tokio::test(start_paused = true)]
+async fn the_callbacks_of_an_update_need_a_request_id_and_count_once() {
+    let server = Server::new();
+    server.begin_and_wait().await;
+    let run = run_key(WORKFLOW, RUN);
+    let brings = |request_id: &str| {
+        let mut call = server.update_call("u1");
+        call.policy = UpdateWaitPolicy::Admitted;
+        call.request = request(request_id, server.now());
+        call.update.request_id = request_id.into();
+        // The run keeps them as they came, and nobody reads them here.
+        call.update.completion_callbacks = vec![b"a callback".to_vec()];
+        call
+    };
+    let nameless = async || {
+        let mut call = brings("");
+        call.callbacks_without_request_id = true;
+        let error = server.update(run, call).await.unwrap_err();
+        assert!(error.is::<UpdateCallbacksWithoutRequestId>(), "{error:?}");
+    };
+    // The requests whose callbacks are in the history, apart from the first one's.
+    let attached = async || {
+        let events = server.history(run, 0, 100).await.unwrap().into_iter();
+        let requests = events.filter_map(|(event, _)| match event.kind {
+            HistoryEventKind::WorkflowUpdateCallbacksAttached {
+                workflow_update_options,
+            } => Some(workflow_update_options[0].attached_request_id.clone()),
+            _ => None,
+        });
+        Vec::from_iter(requests)
+    };
+    nameless().await;
+    assert!(server.run().await.admitted_updates.is_empty());
+    server.update(run, brings("first")).await.unwrap();
+    nameless().await;
+    // No worker has it yet. Then v1.32.0 forgets what a repeated request brings.
+    server.update(run, brings("too early")).await.unwrap();
+
+    // Its worker has it, and has failed over it. What comes now waits for the next attempt.
+    let task = task_of(server.poll_at(QUEUE, Duration::from_secs(30)).await);
+    assert_eq!(server.updates_of_the_task().await, ["u1"]);
+    let failed = server.fail_workflow_task(
+        task.token,
+        WorkflowTaskFailedCause::NonDeterminismError,
+        None,
+        worker(),
+        request("fail", server.now()),
+    );
+    failed.await.unwrap();
+    for _ in 0..2 {
+        server.update(run, brings("waits")).await.unwrap();
+    }
+    assert!(attached().await.is_empty());
+    server
+        .poll_at(QUEUE, Duration::from_secs(30))
+        .await
+        .unwrap();
+    assert_eq!(server.updates_of_the_task().await, ["u1"]);
+    server.complete(vec![server.accept("u1").await]).await;
+    assert_eq!(attached().await, ["waits"]);
+    for _ in 0..2 {
+        server.update(run, brings("late")).await.unwrap();
+        server.update(run, brings("first")).await.unwrap();
+    }
+    assert_eq!(attached().await, ["waits", "late"]);
+    nameless().await;
+}

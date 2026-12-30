@@ -25,6 +25,7 @@ use crate::{
 };
 
 mod copies;
+mod properties;
 mod slow;
 
 const LOG: u8 = 2;

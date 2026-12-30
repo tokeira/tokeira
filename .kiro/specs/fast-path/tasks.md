@@ -101,13 +101,13 @@ The order follows two risks:
   - [x] 4.10 Write the property test for Property 5
     - **Property 5: Nothing is seen before it is durable**
     - **Validates: Requirements 6.1**
-  - [ ] 4.11 Write the property test for Property 11
+  - [x] 4.11 Write the property test for Property 11
     - **Property 11: Size and content harm only their own change**
     - **Validates: Requirements 5.2, 5.5**
-  - [ ] 4.12 Write the property test for Property 12
+  - [x] 4.12 Write the property test for Property 12
     - **Property 12: The fast path outlives an outage**
     - **Validates: Requirements 5.4, 5.6, 6.4**
-  - [ ] 4.13 Write the property test for Property 21
+  - [x] 4.13 Write the property test for Property 21
     - **Property 21: Versions**
     - **Validates: Requirements 15.2, 15.3, 15.4**
 

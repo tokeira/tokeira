@@ -98,7 +98,7 @@ impl CopySource for Wants {
 
 /// A copy as the keeper would make it. It goes on using all parts of the copy before but the
 /// last one, and sends no part that is there.
-fn copy_of(table: &Table, run: RunKey, what: What) -> RunCopy {
+pub(super) fn copy_of(table: &Table, run: RunKey, what: What) -> RunCopy {
     let Some(resident) = table.get(run).filter(|run| run.key().is_some()) else {
         let parts = vec![(0, Vec::new())];
         return RunCopy::Parts {

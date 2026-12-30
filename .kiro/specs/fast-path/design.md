@@ -206,7 +206,7 @@ visibility tables.
 | A change over 8 MiB | Its log takes nothing else until its last part is durable | Changes of that log, for as long as two large appends take. The other three logs go on. |
 | DSQL refuses the rows of a run | The whole run goes into its log, which takes nothing else meanwhile | Changes of that log, for up to eight large appends, about 0.8 seconds, each time the run is written. The other three logs go on. |
 | A connection too slow for a large append | It goes in smaller pieces, and what can't get smaller gets up to a minute for each attempt | Changes of that log that aren't in it are refused after 5 seconds, until the first piece is through. The other three logs go on. |
-| DSQL not answering | New changes are refused after 5 seconds. Answers from memory end when the claim runs out. | Fast-path namespaces, as long as the outage. No restart is needed. |
+| DSQL not answering | New changes are refused after 5 seconds. Answers from memory end when the claim runs out. | Fast-path namespaces, as long as the outage. A log can take up to a minute more, if an attempt that can't get smaller is on a connection that is gone. No restart is needed. |
 | Much less memory than before | Loads running workflows only when a call names them or they fall due | Workflows for which no memory is left, until others finish |
 | Stored run that can't be read | The run is set aside | Calls for that workflow |
 
@@ -503,9 +503,11 @@ before. It gains the following.
   two values of 960 KiB.
 - **An append that can't get smaller.** It has a single segment, or it has rows. If such an attempt takes too long, the
   next one may take twice as long, up to 60 seconds, and so may each reading of the log after it. Once the append is
-  through, the limit is 5 seconds again. Three values of 960 KiB get through in a minute at 0.4 Mbit/s. Nobody else
-  waits for this: other changes of the log are refused after 5 seconds as before. After a stop, an attempt that has
-  taken 5 seconds already ends at once, so a shutdown takes no longer than with a fast connection.
+  through, the limit is 5 seconds again. Nobody else waits for this: other changes of the log are refused after 5
+  seconds as before. An append with rows has at most 8 MiB, and that gets through in a minute at 1.1 Mbit/s. Below that
+  speed the log takes nothing until the line is faster, and its callers are refused after 5 seconds. A server with so
+  little to its database couldn't run the fast path anyway. After a stop, an attempt that has taken 5 seconds already
+  ends at once, so a shutdown takes no longer than with a fast connection.
 - **Answers during a failure.** When a failure has lasted 5 seconds, new changes are answered `UNAVAILABLE` at once, and
   so are those that wait but aren't part of the append in doubt. Those in it wait for the outcome or for their caller's
   deadline. The first append that works ends this.

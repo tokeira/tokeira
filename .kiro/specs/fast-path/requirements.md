@@ -85,9 +85,9 @@ In plain words, this is what stops answering, and for how long:
 |---|---|---|---|
 | Registering the first fast-path namespace | Nothing. The new namespace answers once its logs are open. | Under a second | No |
 | Storing finished runs and trimming | Nothing | - | - |
-| Restart, or an upgrade to a new release | Fast-path namespaces | The time the process is down, then at most 5 seconds | No |
-| Crash of the server | The whole service | Until the dead process's claim on the store lapses: about 6 minutes today, 6 seconds with [durable-deadlines-immediate-serving](../durable-deadlines-immediate-serving/requirements.md). Then at most 5 seconds for the fast path. | No |
-| DSQL not answering | Changes to fast-path runs at once. Answers from memory when the claim runs out, because the server can't tell an outage from having been replaced: after at most a minute today, 6 seconds with the spec named above. | As long as the outage | No |
+| Restart, or an upgrade to a new release | Fast-path namespaces | The time the process is down, then at most 5 seconds. Only while DSQL refuses the rows of a run can it take longer, by the time to read that run's whole state from the log. | No |
+| Crash of the server | The whole service | Until the dead process's claim on the store lapses: about 6 minutes today, 6 seconds with [durable-deadlines-immediate-serving](../durable-deadlines-immediate-serving/requirements.md). Then at most 5 seconds for the fast path, with the exception that a restart has. | No |
+| DSQL not answering | Changes to fast-path runs at once. Answers from memory when the claim runs out, because the server can't tell an outage from having been replaced: after at most a minute today, 6 seconds with the spec named above. | As long as the outage. The changes of a log can take up to a minute more, if an append that can't get smaller is on a connection that is gone. | No |
 | A stored run that can't be read | Calls for that workflow | Until it is repaired | No |
 
 A long-running workflow in a fast-path namespace is allowed and correct. After a restart it is loaded when a call names

@@ -84,6 +84,7 @@ use crate::metrics;
 use super::{
     DSQL_MAX_CONNECTION_DURATION, DSQL_MAX_TRANSACTION, MIN_TARGET, PhysicalConnectionFactory,
     ReservoirConfig,
+    commit_wakes::telling_until,
     connection::{ClassPermit, WindowMax},
     connection_factory::create_within_timeout,
     ledger::{Ledger, LedgerView, NodeUse, PROBE_TIMEOUT, Priority, Refusal, Withheld},
@@ -153,11 +154,6 @@ pub(crate) const PING_TIMEOUT: StdDuration = StdDuration::from_secs(1);
 /// second a transaction stays open, and closing the connection ends it at
 /// once. A new connection costs less than keeping it.
 pub(crate) const SETTLE_TIMEOUT: StdDuration = StdDuration::from_secs(5);
-/// How often the background loops are told, while a connection settles, of the
-/// `COMMIT` that its caller left there. DSQL may have applied it at any moment.
-/// A second is about as long as the pace at which these loops look while they
-/// have work.
-const LEFT_COMMIT_TOLD_EVERY: StdDuration = StdDuration::from_secs(1);
 
 /// The most a connection may have aged when it is handed out: DSQL's
 /// connection duration, less the longest transaction begun on it, less
@@ -1973,18 +1969,8 @@ async fn settle_one(shared: &Shared, job: Settle) {
         mut entry,
         class_permit,
     } = job;
-    let settled = {
-        let settling = tokio::time::timeout(SETTLE_TIMEOUT, settle(&mut entry.connection));
-        tokio::pin!(settling);
-        loop {
-            tokio::select! {
-                settled = &mut settling => break settled,
-                () = tokio::time::sleep(LEFT_COMMIT_TOLD_EVERY) => {
-                    entry.flags.tell_of_left_commit();
-                }
-            }
-        }
-    };
+    let settling = tokio::time::timeout(SETTLE_TIMEOUT, settle(&mut entry.connection));
+    let settled = telling_until(settling, || entry.flags.tell_of_left_commit()).await;
     match settled {
         Ok(Ok(())) => {
             entry.flags.settled();

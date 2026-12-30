@@ -3,7 +3,8 @@
 //!
 //! Each test runs one call of the run repository on a pool of one connection,
 //! whose server holds the call's statement until the test says how it ends. The
-//! clock is paused only while a caller or the settler waits for its limit.
+//! clock is paused only while a caller, the settler or a background loop waits
+//! for its time.
 
 use std::collections::BTreeSet;
 
@@ -504,41 +505,68 @@ async fn found_by_a_resting_loop(store: &Store) -> tokio::time::Instant {
     }
 }
 
-/// The answer never comes. While the connection settles the runs are found as early as by a
-/// loop that never rests. If they are committed after its closing, they are found later than
-/// that by at most as much as they were late.
+/// The answer never comes. The caller goes away at once, or it waits for five seconds first.
+/// While it waits and while the connection settles, the runs are found as early as by a loop
+/// that never rests. If they are committed after its closing, they are found later than that
+/// by at most as much as they were late.
 #[tokio::test]
-async fn a_resting_loop_finds_a_commit_whose_caller_went_away() {
-    for applied in [100, 900, 2_100, 4_900, 5_100, 6_100, 12_100].map(StdDuration::from_millis) {
+async fn a_resting_loop_finds_a_commit_whose_answer_is_lost() {
+    let gone_at_once = [100, 900, 2_100, 4_900, 5_100, 6_100, 12_100].map(|applied| (applied, 0));
+    let gone_later = [100, 2_100, 4_900, 5_100, 9_900, 11_100].map(|applied| (applied, 5_000));
+    for (applied, gone) in gone_at_once.into_iter().chain(gone_later) {
+        let case = format!("applied after {applied} ms, the caller gone after {gone} ms");
+        let [applied, gone] = [applied, gone].map(StdDuration::from_millis);
         let store = Store::start().await;
         // From now on the loop's wake-ups are kept for it.
         store.ears();
         let (runs, commit) = continued_run(&store);
         let commit = store.run_to("COMMIT", commit).await;
 
-        // From here the server, the settler and the loop have one clock.
+        // From here the server, the caller, the settler and the loop have one clock.
         tokio::time::pause();
-        let gone = tokio::time::Instant::now();
-        commit.abort();
+        let sent = tokio::time::Instant::now();
         let applies = async {
             tokio::time::sleep(applied).await;
             store.wire.release_without_answer();
         };
         let closes = async {
+            tokio::time::sleep(gone).await;
+            commit.abort();
             store.closed().await;
-            gone.elapsed()
+            sent.elapsed()
         };
         let looks = found_by_a_resting_loop(&store);
         let (found, closed, ()) = tokio::join!(looks, closes, applies);
         tokio::time::resume();
 
-        let found = found - gone;
-        assert_eq!(store.wire.committed_runs(), runs, "{applied:?}");
-        assert_eq!(closed.as_secs(), SETTLE_TIMEOUT.as_secs(), "{applied:?}");
-        let late = applied.saturating_sub(SETTLE_TIMEOUT);
-        assert!(
-            found <= applied + PACE + late,
-            "applied after {applied:?}, found after {found:?}"
-        );
+        let limit = gone + SETTLE_TIMEOUT;
+        assert_eq!(store.wire.committed_runs(), runs, "{case}");
+        assert_eq!(closed.as_secs(), limit.as_secs(), "{case}");
+        let (found, late) = (found - sent, applied.saturating_sub(limit));
+        assert!(found <= applied + PACE + late, "{case}: found {found:?}");
+    }
+}
+
+/// A refusal within a second tells the loops nothing. Before a later one they were told once a
+/// second, and it adds nothing.
+#[tokio::test]
+async fn a_refusal_tells_the_loops_nothing_more() {
+    for (refused, told) in [(500, BTreeSet::new()), (1_500, told_of_a_pair())] {
+        let store = Store::start().await;
+        let ears = store.ears();
+        let (_, commit) = continued_run(&store);
+        let commit = store.run_to("COMMIT", commit).await;
+        tokio::time::pause();
+        tokio::time::sleep(StdDuration::from_millis(refused)).await;
+        // The answer needs a moment to arrive, and the clock may not pass over that.
+        tokio::time::resume();
+        assert_eq!(ears.kinds(), told, "{refused} ms, before the refusal");
+
+        let message = "change conflicts with another transaction";
+        store.wire.refuse_commits("40001", message);
+        store.wire.release();
+        let result = commit.await.unwrap();
+        assert!(!matches!(result, Ok(PairCommitResult::Applied { .. })));
+        assert_eq!(ears.kinds(), BTreeSet::new(), "{refused} ms");
     }
 }

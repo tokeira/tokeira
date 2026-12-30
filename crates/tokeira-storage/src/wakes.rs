@@ -15,9 +15,10 @@
 //! # What it promises
 //!
 //! - A row is told once its transaction is over, so a loop that is woken can read it. If the
-//!   caller of the write goes away, nobody knows when that is. Then the row is told again and
-//!   again until the store is done with the connection. Only a commit whose connection broke
-//!   or was closed can land after its last wake-up. The looks that follow it find that.
+//!   answer to the commit takes longer than a second, or the caller goes away before it, nobody
+//!   knows when that is. Then the row is told once a second until the answer is there or the
+//!   store is done with the connection. Only a commit whose connection broke or was closed can
+//!   land after its last wake-up. The looks that follow it find that.
 //! - Nothing is noted for a part before a loop has waited for it. In a fleet most loops never
 //!   rest and so never wait, and what was noted for them would only grow. A loop therefore
 //!   looks once more after it has begun to wait, before it rests for longer.
@@ -230,7 +231,8 @@ impl StoreWakes {
     }
 
     /// Wake the loops whose work `written` names. Called once the transaction is over, unless
-    /// it certainly wrote nothing, and also earlier if nobody waits for its end any more.
+    /// it certainly wrote nothing. It is called earlier too if the answer to the commit takes
+    /// longer than a second or the caller goes away before it.
     pub(crate) fn tell(&self, written: Written) {
         let Written {
             images,

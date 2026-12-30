@@ -222,7 +222,8 @@ pub struct StoreWakes { /* private */ }
 pub(crate) struct Written { /* private */ }
 
 impl StoreWakes {
-    /// Called once the transaction is over, unless it certainly wrote nothing.
+    /// Called once the transaction is over, unless it certainly wrote nothing. Called earlier too if the answer to the
+    /// commit takes longer than a second or the caller goes away before it.
     pub(crate) fn tell(&self, written: Written);
     /// Wait until a visibility record was written into `partition`.
     pub async fn image(&self, partition: u32);
@@ -254,6 +255,9 @@ impl StoreWakes {
 - **When it tells.** After the commit has succeeded, and also when its outcome is unknown, because the rows may be
   there. A commit that was certainly refused, because it lost against another one or was too large, has written nothing
   and tells nothing.
+- **A commit whose answer takes longer than a second.** The store may have applied it already, and only the answer is
+  lost. So the loops are told before the outcome is known, once a second from the first second on, and once more when
+  the answer comes. A certain refusal then adds no wake-up, and the loops have looked in vain.
 - **A caller that goes away during the commit.** Nobody reads the answer then. The store may have applied the commit
   already, or it may do so seconds later. So the names stay with the connection. The loops are told when the caller
   goes, once a second while the connection settles, and once more when it has settled, or when it is closed because it
@@ -450,8 +454,9 @@ work says so. A wake-up that arrives during a look SHALL lead to another look.
 becomes due later, SHALL belong to a part that the commit named, with a time at most one second after the row can be
 worked on. Each named part SHALL have such a row, a changed one, or a waiting workflow task that the commit or a repair
 wrote again: that one names its queue whether or not it changed. The same SHALL hold for a commit whose outcome is
-unknown to the caller, if it was applied. A commit whose caller learnt that it was certainly refused, a renewed claim or
-lease and a change on the fast path SHALL name nothing.
+unknown to the caller, if it was applied. A commit whose answer takes longer than a second SHALL be told of before its
+outcome is known. A commit whose caller learnt within that second that it was certainly refused, a renewed claim or
+lease and a change on the fast path SHALL name nothing. A certain refusal after that second SHALL add no wake-up.
 
 **Validates: Requirements 1.4, 1.5, 2.1**
 

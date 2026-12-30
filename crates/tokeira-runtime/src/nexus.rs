@@ -17,7 +17,8 @@ use std::{
 
 use anyhow::{Result, anyhow, bail};
 use async_trait::async_trait;
-use opentelemetry::KeyValue;
+/// The type of the trace headers that a [`NexusHttpClient`] gets.
+pub use opentelemetry::KeyValue;
 use prost::Message;
 use serde::{Deserialize, Serialize};
 use time::{Duration, OffsetDateTime};
@@ -157,12 +158,26 @@ fn jitter(identities: &dyn tokeira_types::IdentitySource, window: u64) -> u64 {
     }
 }
 
-// The queue starts at one and increments before Nack. The scheduler
-// accepts immediate submissions through attempt ten. Later attempts use
-// the incremented count, including those early submissions, in the exponent
-// (service/history/queues/executable.go:94-98,244,574,723-739,795-840,
-// common/util.go:69-71,250-256 and common/backoff/retrypolicy.go:153-184 @ v1.32.0).
-pub(crate) fn conversion_retry_delay(
+/// How often a call can bring an answer that history can't take, before the
+/// delivery stops.
+///
+/// With stock settings Temporal marks the task for the DLQ after 70
+/// unexpected errors and attempts the write on the next execution
+/// (service/history/queues/executable.go:574-581,613-623,367-384,402-421
+/// and common/dynamicconfig/constants.go:2860-2869 @ v1.32.0). Conversion
+/// leaves history unchanged. Whoever makes the calls has the counter in memory
+/// and commits only the final stop to the pending operation.
+pub const MAX_CONVERSION_FAILURES: u32 = 70;
+
+/// The pause before the next call, after so many answers that history couldn't
+/// take.
+///
+/// The queue starts at one and increments before Nack. The scheduler
+/// accepts immediate submissions through attempt ten. Later attempts use
+/// the incremented count, including those early submissions, in the exponent
+/// (service/history/queues/executable.go:94-98,244,574,723-739,795-840,
+/// common/util.go:69-71,250-256 and common/backoff/retrypolicy.go:153-184 @ v1.32.0).
+pub fn conversion_retry_delay(
     identities: &dyn tokeira_types::IdentitySource,
     failures: u32,
 ) -> std::time::Duration {

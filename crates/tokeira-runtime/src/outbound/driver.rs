@@ -34,7 +34,7 @@ use super::{
 };
 use crate::{
     errors::NotShardOwner,
-    nexus::{NoPlace, WorkerCallPlace},
+    nexus::{MAX_CONVERSION_FAILURES, NoPlace, WorkerCallPlace},
     shard::{ShardAcquisition, ShardOwner},
 };
 
@@ -171,14 +171,6 @@ struct ConversionRetry {
     // the row costs no read of its run and no delivery slot.
     no_place: Option<NoPlace>,
 }
-
-// With stock settings Temporal marks the task for the DLQ after 70
-// unexpected errors and attempts the write on the next execution
-// (service/history/queues/executable.go:574-581,613-623,367-384,402-421
-// and common/dynamicconfig/constants.go:2860-2869 @ v1.32.0). Conversion
-// leaves history unchanged. The counter lives on the acquisition and
-// only the final stop is committed to the pending operation.
-const MAX_CONVERSION_FAILURES: u32 = 70;
 
 impl ConversionRetry {
     fn stop_pending(&self) -> bool {

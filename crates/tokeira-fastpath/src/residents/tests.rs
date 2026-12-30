@@ -8,7 +8,7 @@ use uuid::Uuid;
 use super::*;
 use crate::{
     record::Frame,
-    testing::{self, ARCHETYPE, NAMESPACE, State, Step, World, counted, running},
+    testing::{self, ARCHETYPE, NAMESPACE, State, Step, World, counted, counted_on, running},
 };
 
 const SMALL: Step = Step {
@@ -230,6 +230,7 @@ fn the_runs_are_counted_rightly_before_one_of_them_is_loaded() {
             Record::Deleted {
                 run: runs[0],
                 ran: None,
+                visibility_in: Some(testing::namespace()),
             },
         ];
         assert_eq!(tail.iter().fold(row, sum), (1, left));
@@ -268,9 +269,14 @@ fn deliveries_that_still_wait_are_not_counted_once_they_are_deleted() {
     log.push(world.deleted(deliveries, wait.as_ref()));
     log.push(world.deleted(run, None));
     assert_eq!(counted(log.clone()), (0, 0));
-    // A trim takes away the beginning of the run, its end, or all but the deletions.
+    // A trim takes away the beginning of the run, its end, or all but the deletions. The log's
+    // row then says what ran before that.
     for trimmed in 0..=log.len() {
-        assert_eq!(table(1, &log[trimmed..]), Table::default());
+        let (before, tail) = log.split_at(trimmed);
+        assert_eq!(table(1, tail), Table::default());
+        let row = running(world.after(before.to_vec()).values());
+        let tail = tail.to_vec();
+        assert_eq!(counted_on(row, tail), (0, 0), "without the first {trimmed}");
     }
 }
 
@@ -285,7 +291,12 @@ fn a_deletion_that_is_wrong_about_its_run_is_refused() {
         (6, None, [Some(had), Some(0)]),
     ] {
         for says in [right, wrong[0], wrong[1]] {
-            let frame = Record::Deleted { run, ran: says }.frame().unwrap();
+            let deleted = Record::Deleted {
+                run,
+                ran: says,
+                visibility_in: None,
+            };
+            let frame = deleted.frame().unwrap();
             let found = right;
             let expected = if says == right {
                 Ok(())
@@ -476,9 +487,13 @@ fn a_run_can_begin_again_after_its_deletion() {
     assert_eq!(table.get(run).unwrap().needed_from(), Some(3));
     assert_eq!(table.oldest_needed(), Some((3, run)));
     table.apply(4, &deleted).unwrap();
-    // The second one belongs to a run that the tail doesn't have any more.
-    table.apply(5, &deleted).unwrap();
     assert_eq!(table, Table::default());
+    // The deletion is written once more, because the log is to be trimmed past the first one.
+    let anew = world.deleted(run, None);
+    table.apply(5, &anew).unwrap();
+    assert_eq!(table, Table::default());
+    let log = [create.clone(), deleted.clone(), create, deleted, anew];
+    assert_eq!(counted(log), (0, 0));
 }
 
 #[test]

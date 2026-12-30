@@ -442,7 +442,7 @@ A reader never has to guess from the bytes, which a workflow's payload could imi
 | `StoredPart` | The run, a version, and which parts of its copy this append carries | Yes |
 | `Stored` | The run, the version of the copy, the table it is in, the version of each of its parts, whether its last-run row was written, and whether its visibility record is still owed | Yes |
 | `Whole` | A run's whole state, in place of a row that DSQL refused, and what the store has of it: its copy, the parts that no copy names, and the run that the last-run row names if this is the last run of its ID | Yes |
-| `Deleted` | The run's key, so that the log keeps nothing of the workflow. If the run still ran, also how many bytes of data it had | Changed |
+| `Deleted` | The run's key, so that the log keeps nothing of the workflow. If the run still ran, also how many bytes of data it had. For a workflow, also the namespace whose visibility record of it still has to be removed | Changed |
 
 `Stored` is what lets a start skip work. It tells from the log alone that a run has a copy and how new that is, without
 a look into the tables.
@@ -881,13 +881,15 @@ keep a late image from bringing the record back:
   minutes at most. So once this server has owned the logs for 5 minutes, such a record is removed in one step. Before
   that it takes both steps too, because a removal that finds no row would conflict with nothing.
 
-Until the record is removed, the `Deleted` record stays in the log, and a restart removes it again. If the visibility
-store fails for long, the keeper writes the `Deleted` record anew at the end of the log, so that it holds no segment
-back. The new record says nothing of bytes, because the first one has taken the run off the count already. Such records
-share the quarter of the tail's bound with the finished runs that wait for their visibility record (see The keeper).
-While that quarter is full, no further run is deleted: a pass stops, and a deletion on request or of a namespace only
-marks its runs. They are deleted once the visibility store works again. A marked run counts as one that owes something,
-so it is found again after a restart.
+Until the record is removed, the `Deleted` record stays in the log, and a restart removes it again. The `Deleted` record
+names the workflow's namespace, because the key of the visibility tables begins with it, and a look by the run's key
+alone finds no row to mark while the first insert of a replaced server is still under way. If the visibility store
+fails for long, the keeper writes the `Deleted` record anew at the end of the log, so that it holds no segment back. The
+new record names the namespace too. It says nothing of bytes, because the first one has taken the run off the count
+already. Such records share the quarter of the tail's bound with the finished runs that wait for their visibility record
+(see The keeper). While that quarter is full, no further run is deleted: a pass stops, and a deletion on request or of a
+namespace only marks its runs. They are deleted once the visibility store works again. A marked run counts as one that
+owes something, so it is found again after a restart.
 
 **A namespace.** The fast path implements `NamespaceDeletionApi` for its namespaces. It deletes runs in memory and runs
 found by the index on the namespace, as many at a time as a pass does, and lets other work in between. Running workflows

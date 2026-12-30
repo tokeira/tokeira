@@ -20,7 +20,7 @@ use crate::{
     serving::Serving,
     testing::{
         Attempt, Lines, NoCopies, Script, State as RunState, Step, Turn, World, counted, frames_of,
-        never, now, only, running, segments_of, states_of, taken, turns,
+        namespace, never, now, only, running, segments_of, states_of, taken, turns,
     },
 };
 
@@ -924,6 +924,38 @@ fn sized(bytes: usize) -> Frame {
     found.find(|frame| frame.len() == bytes).unwrap()
 }
 
+/// The log says of a deleted workflow where its visibility record is, and of deliveries whether
+/// one of them still ran.
+#[test]
+fn a_deletion_says_what_is_left_to_be_done() {
+    let run = RunKey(OWNER);
+    for (entry, ran, visibility_in) in [
+        (
+            Entry::workflow_deletion(only(run), namespace(), None),
+            None,
+            Some(namespace()),
+        ),
+        (
+            Entry::deliveries_deletion(only(run), Some(300), None),
+            Some(300),
+            None,
+        ),
+        (
+            Entry::deliveries_deletion(only(run), None, None),
+            None,
+            None,
+        ),
+    ] {
+        let says = Record::Deleted {
+            run,
+            ran,
+            visibility_in,
+        };
+        assert_eq!(Record::read(&entry.frame), Ok(says));
+        assert_eq!(entry.deletes, Some(only(run)));
+    }
+}
+
 #[test]
 fn an_append_has_no_more_than_the_store_takes() {
     const MIB: usize = 1024 * 1024;
@@ -935,7 +967,7 @@ fn an_append_has_no_more_than_the_store_takes() {
             parts: (0..parts).map(key).collect(),
             ..only(RunKey(OWNER))
         };
-        Entry::deletion(read, None, None)
+        Entry::workflow_deletion(read, namespace(), None)
     };
     let batches = |entries| {
         let (mut task, _callers) = waiting(entries);

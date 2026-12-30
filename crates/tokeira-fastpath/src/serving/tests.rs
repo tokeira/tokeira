@@ -33,7 +33,8 @@ use crate::{
     residents::{Table, id_hash},
     testing::{
         ARCHETYPE, NAMESPACE, NoCopies, Script, State as RunState, Step, Turn, World, frames_of,
-        never, now, on_a_paused_clock, only, segments_of, states_of, taken, takes, turns,
+        namespace, never, now, on_a_paused_clock, only, segments_of, states_of, taken, takes,
+        turns,
     },
 };
 
@@ -108,7 +109,7 @@ async fn act(
     };
     let bytes = Bytes::clone(&frame);
     let entry = match deletes {
-        Some(read) => Entry::deletion(read, None, Some(guard)),
+        Some(read) => Entry::workflow_deletion(read, namespace(), Some(guard)),
         None => Entry::change(frame, Some(guard)),
     };
     Some((bytes, logs.write(log, entry).await))

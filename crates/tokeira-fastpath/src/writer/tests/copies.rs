@@ -10,7 +10,6 @@ use std::{
 use proptest::prelude::*;
 use time::OffsetDateTime;
 use tokeira_storage::fast_path::{Place, StoredRunRow};
-use tokeira_types::NamespaceId;
 
 use super::*;
 use crate::{
@@ -161,10 +160,6 @@ fn copy_of(table: &Table, run: RunKey, what: What) -> RunCopy {
         }
         What::Whole => RunCopy::Whole { run },
     }
-}
-
-fn namespace() -> NamespaceId {
-    NamespaceId(NAMESPACE.parse().unwrap())
 }
 
 fn id(workflow_id: &str) -> IdHash {
@@ -330,7 +325,8 @@ impl Copying {
             self.last.remove(workflow_id);
         }
         self.bench.world.deleted(run, None);
-        self.bench.send(Entry::deletion(deletes, None, None)).await
+        let entry = Entry::workflow_deletion(deletes, namespace(), None);
+        self.bench.send(entry).await
     }
 
     async fn row_of(&self, workflow_id: &str) -> Option<RunKey> {
@@ -637,7 +633,11 @@ async fn a_run_that_is_cut_is_not_deleted_by_its_key_alone() {
     let mut it = it.restart_with(tail).await;
     let gone = RunKey(Uuid::from_u128(77));
     let as_change = |run, guard| {
-        let record = Record::Deleted { run, ran: None };
+        let record = Record::Deleted {
+            run,
+            ran: None,
+            visibility_in: Some(namespace()),
+        };
         Entry::change(record.frame().unwrap(), guard)
     };
     for (run, is_known) in [(run, true), (gone, false)] {
@@ -647,7 +647,7 @@ async fn a_run_that_is_cut_is_not_deleted_by_its_key_alone() {
             let deletion = if is_change {
                 as_change(run, guard)
             } else {
-                Entry::deletion(only(run), None, guard)
+                Entry::workflow_deletion(only(run), namespace(), guard)
             };
             let (appends, before) = (it.appends.count(), it.table().clone());
             let refused = it.bench.send(deletion).await.await.unwrap();

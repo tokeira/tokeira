@@ -56,7 +56,7 @@ use tokeira_storage::{
     NodeWrite,
     fast_path::{Begins, FORMAT, LOGS, PartKey, RunTable, Segment, VALUE_BYTES},
 };
-use tokeira_types::RunKey;
+use tokeira_types::{NamespaceId, RunKey};
 use uuid::Uuid;
 
 #[cfg(test)]
@@ -131,7 +131,10 @@ pub enum Record<'a> {
     },
     /// All of a run, because the store refused its rows. The log needs nothing before it.
     Whole(Whole<'a>),
-    /// A run is gone. Its key says nothing about the workflow.
+    /// A run is gone. Neither its key nor the namespace says anything about the workflow.
+    ///
+    /// Three of these occur: of a workflow (it has `visibility_in`), of callback deliveries of
+    /// which one still waits (they have `ran`), and of deliveries that are over (neither).
     Deleted {
         /// The run.
         run: RunKey,
@@ -144,9 +147,26 @@ pub enum Record<'a> {
         /// v1.32.0` waits only for the task that closes the workflow). Nobody else could say
         /// what they take with them.
         ///
+        /// These are the bytes of the run as it is when it goes. The store's copy can be older.
+        /// So whoever has read the run there adds what the changes after that copy have added:
+        /// with a copy of 100 bytes and changes of 40 more behind it, this is 140. Memory can't
+        /// find a mistake in it, because it doesn't have such a run.
+        ///
         /// If the record of a deletion is written once more at the end of the log, that one says
         /// `None`. The first one has taken the run off the count.
         ran: Option<u64>,
+        /// The namespace whose visibility record of this run still has to be removed. A workflow
+        /// has it. Callback deliveries have `None`, because they have no such record.
+        ///
+        /// It is for the visibility writer, and memory has no use for it. After a restart this
+        /// record can be all that is left of the run, and the primary key of the visibility
+        /// tables begins with the namespace. A look by the run's key alone isn't enough: while
+        /// the first insert of a server that was replaced is still under way, it finds no row,
+        /// and that insert would then bring the deleted workflow back on the lists.
+        ///
+        /// The archetype, which is in that key too, is always that of a workflow. If the record
+        /// of the deletion is written once more, that one keeps the namespace.
+        visibility_in: Option<NamespaceId>,
     },
 }
 

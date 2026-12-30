@@ -62,7 +62,7 @@ use tokeira_storage::fast_path::{
     APPEND_BYTES, APPEND_ROWS, Append, AppendError, Begins, DeleteRun, FastPathStore, Segment,
     VALUE_BYTES, is_unreadable,
 };
-use tokeira_types::RunKey;
+use tokeira_types::{NamespaceId, RunKey};
 use tokio::{
     sync::{Notify, mpsc, oneshot, watch},
     task::yield_now,
@@ -109,8 +109,9 @@ const ROWS: usize = APPEND_ROWS - SEGMENTS;
 pub(crate) const AT_ONCE: usize = 64;
 
 /// A change on its way into a log: a `Change`, a `Create` or a `CloseAndStart` record
-/// ([`Self::change`]), or a `Deleted` one ([`Self::deletion`]). The writer makes the other ones
-/// itself, with the rows that they speak of.
+/// ([`Self::change`]), or a `Deleted` one ([`Self::workflow_deletion`],
+/// [`Self::deliveries_deletion`]). The writer makes the other ones itself, with the rows that
+/// they speak of.
 ///
 /// One caller doesn't send a second change for a workflow ID before the first is answered. The
 /// ID's lock keeps two callers apart, but it can't stop the one that has it. The writer relies
@@ -151,7 +152,8 @@ impl Entry {
         }
     }
 
-    /// The deletion of a run. `ran` is as in [`Record::Deleted`].
+    /// The deletion of a workflow, which has ended by then. `namespace` is the workflow's, and
+    /// the visibility writer removes its visibility record there.
     ///
     /// `read` is what the caller has read of the run in the store: the table and the parts of its
     /// copy, and its workflow ID with the run itself. All of it but the run counts only as far as
@@ -167,8 +169,34 @@ impl Entry {
     ///
     /// [`Resident::key`]: crate::residents::Resident::key
     #[must_use]
-    pub fn deletion(read: DeleteRun, ran: Option<u64>, guard: Option<IdGuard>) -> Self {
-        let record = Record::Deleted { run: read.run, ran };
+    pub fn workflow_deletion(
+        read: DeleteRun,
+        namespace: NamespaceId,
+        guard: Option<IdGuard>,
+    ) -> Self {
+        Self::deletion(read, None, Some(namespace), guard)
+    }
+
+    /// The deletion of a workflow's callback deliveries. They have no visibility record, but one
+    /// of them can still wait. `ran` says so, as in [`Record::Deleted`], and nobody checks it if
+    /// memory doesn't have all of the run. `read` and `guard` are as for a workflow
+    /// ([`Self::workflow_deletion`]).
+    #[must_use]
+    pub fn deliveries_deletion(read: DeleteRun, ran: Option<u64>, guard: Option<IdGuard>) -> Self {
+        Self::deletion(read, ran, None, guard)
+    }
+
+    fn deletion(
+        read: DeleteRun,
+        ran: Option<u64>,
+        visibility_in: Option<NamespaceId>,
+        guard: Option<IdGuard>,
+    ) -> Self {
+        let record = Record::Deleted {
+            run: read.run,
+            ran,
+            visibility_in,
+        };
         Self {
             frame: record.frame().expect("the key of a run is small"),
             deletes: Some(read),
@@ -196,7 +224,7 @@ pub enum WriteError {
     #[error("the store refuses this change: {0}")]
     ChangeRefused(String),
     /// A deletion has only the run's key, and memory doesn't have all of the run. Nothing of it
-    /// is deleted. It works with what the store has of the run ([`Entry::deletion`]).
+    /// is deleted. It works with what the store has of the run ([`Entry::workflow_deletion`]).
     #[error(
         "run {} can't be deleted by its key alone, because it isn't loaded. Read its copy in the \
          store first, and name what is there", .0.0

@@ -591,7 +591,7 @@ impl Table {
                 visibility_owed,
             } => self.stored(from, run, copy, last_run, visibility_owed),
             Record::Whole(whole) => self.whole(from, bytes, whole),
-            Record::Deleted { run, ran: says } => {
+            Record::Deleted { run, ran: says, .. } => {
                 // Of a run that is cut, or not here at all, nobody can say it but the caller.
                 if let Some(resident) = self.get(run).filter(|run| run.key.is_some()) {
                     let runs = resident.stage == Stage::Running;

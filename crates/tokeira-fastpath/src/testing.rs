@@ -26,7 +26,7 @@ use tokeira_storage::{
         InMemoryFastPathStore, RunPart, Segment, Step as At, StoreRun,
     },
 };
-use tokeira_types::RunKey;
+use tokeira_types::{NamespaceId, RunKey};
 use tokio::{
     task::yield_now,
     time::{advance, sleep},
@@ -44,6 +44,11 @@ use crate::{
 pub(crate) const NAMESPACE: &str = "0b5a3f0e-6a0c-4f43-9a57-6d0f3d0c1a11";
 /// Their kind.
 pub(crate) const ARCHETYPE: u32 = 7;
+
+/// [`NAMESPACE`] as the store has it.
+pub(crate) fn namespace() -> NamespaceId {
+    NamespaceId(NAMESPACE.parse().unwrap())
+}
 
 /// A run as of one of its changes.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -148,10 +153,16 @@ impl World {
         record.frame().unwrap()
     }
 
-    /// The end of what there is of a run. `now` is the run if it can still run.
+    /// The end of what there is of a run. `now` is the run if it can still run. If it does, it
+    /// stands for callback deliveries here, and otherwise for a workflow.
     pub(crate) fn deleted(&mut self, run: RunKey, now: Option<&State>) -> Frame {
         let ran = now.and_then(ran);
-        let frame = Record::Deleted { run, ran }.frame().unwrap();
+        let record = Record::Deleted {
+            run,
+            ran,
+            visibility_in: ran.is_none().then(namespace),
+        };
+        let frame = record.frame().unwrap();
         self.effects.insert(Bytes::clone(&frame), vec![(run, None)]);
         frame
     }
@@ -307,11 +318,20 @@ pub(crate) fn running<'a>(states: impl IntoIterator<Item = &'a State>) -> (u64, 
 /// How many runs still run once a log holds these frames, and how many bytes of data they have,
 /// as the frames alone say it.
 pub(crate) fn counted(frames: impl IntoIterator<Item = impl Into<Bytes>>) -> (u64, u64) {
+    counted_on((0, 0), frames)
+}
+
+/// The same if `before` is what the frames before these came to.
+pub(crate) fn counted_on(
+    before: (u64, u64),
+    frames: impl IntoIterator<Item = impl Into<Bytes>>,
+) -> (u64, u64) {
     let adds = frames.into_iter().map(|frame| {
         let frame = frame.into();
         Record::read(&frame).unwrap().adds()
     });
-    let (runs, bytes) = adds.fold((0, 0), |sum, adds| (sum.0 + adds.0, sum.1 + adds.1));
+    let before = (before.0 as i64, before.1 as i64);
+    let (runs, bytes) = adds.fold(before, |sum, adds| (sum.0 + adds.0, sum.1 + adds.1));
     (runs.try_into().unwrap(), bytes.try_into().unwrap())
 }
 

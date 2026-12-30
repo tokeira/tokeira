@@ -13,7 +13,7 @@ use crate::{
     ActivityDiscoveryRange, ActivityDispatchPosition, ActivityDispatchRow, ActivityHomePosition,
     ActivityIncarnation, activity_dispatch_key,
     dsql::{
-        look_plan_tests::check_pages,
+        look_plan_tests::{NextTime, check_pages},
         run_repository::activity_dispatch::{due_query, home_query},
     },
 };
@@ -149,7 +149,8 @@ fn activity_dispatch_live_query_plans() -> Result<()> {
             let plan = explain(&fixture.pool, &mut due_query(&range, at(now), None, limit)).await?;
             require_seek(&plan, &["queue_namespace =", "queue_key =", "dispatch_at >"]);
         }
-        check_pages(&fixture.pool, "ANALYZE activity_dispatch", 64, &|| {
+        let next = NextTime { index: "idx_activity_dispatch_queue_due", column: "dispatch_at", parts: 1 };
+        check_pages(&fixture.pool, "ANALYZE activity_dispatch", 64, Some(next), &|| {
             looks.map(|(place, now, _)| (place, due_query(&range, at(now), None, limit))).into()
         }).await?;
         let mut cursor = None;

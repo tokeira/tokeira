@@ -152,7 +152,7 @@ async fn a_page_of_operations_reads_few_rows_wherever_it_begins() -> Result<()> 
     assert_eq!(found, keys[DAMAGED.end..][..limit]);
 
     let (end, rows) = (keys[keys.len() - 1], i64::try_from(limit)?);
-    check_pages(&fixture.pool, "ANALYZE run_operation", limit, &|| {
+    check_pages(&fixture.pool, "ANALYZE run_operation", limit, None, &|| {
         let page = |(name, after)| {
             let query = operation_page_query(HOME, KIND, after, end, rows);
             (name, query)
@@ -199,7 +199,7 @@ async fn a_page_of_intents_reads_few_rows_wherever_it_begins() -> Result<()> {
     assert_eq!(found, keys[DAMAGED.end..][..limit]);
 
     let (end, rows) = (keys[keys.len() - 1], i64::try_from(limit)?);
-    check_pages(&fixture.pool, "ANALYZE run_intent", limit, &|| {
+    check_pages(&fixture.pool, "ANALYZE run_intent", limit, None, &|| {
         let page = |(name, after): (_, Option<IntentKey>)| {
             let after = after.map(|key| (key.source_run, key.storage_id()));
             (name, intent_page_query(HOME, after, end, rows))
@@ -251,12 +251,18 @@ async fn a_page_of_published_runs_reads_few_rows_wherever_it_begins() -> Result<
     assert_eq!(found, keys[DAMAGED.end..][..limit]);
 
     let (end, rows) = (keys[keys.len() - 1], i64::try_from(limit)?);
-    check_pages(&fixture.pool, "ANALYZE run_preparation", limit, &|| {
-        let page = |(name, after)| {
-            let query = DsqlRunRepository::published_page_query(HOME, after, end, rows);
-            (name, query)
-        };
-        places(&keys).map(page).into()
-    })
+    check_pages(
+        &fixture.pool,
+        "ANALYZE run_preparation",
+        limit,
+        None,
+        &|| {
+            let page = |(name, after)| {
+                let query = DsqlRunRepository::published_page_query(HOME, after, end, rows);
+                (name, query)
+            };
+            places(&keys).map(page).into()
+        },
+    )
     .await
 }

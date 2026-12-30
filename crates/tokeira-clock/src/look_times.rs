@@ -248,6 +248,13 @@ mod tests {
         part.begin(now + seconds(10));
         part.busy(now + seconds(11));
         assert_eq!(part.next(), now + seconds(11));
+
+        // A look that failed can't say what is due, so only the wake-up stands for it.
+        let mut part = LookTimes::new(2 * TICK, Duration::ZERO, Duration::ZERO);
+        part.wake(seconds(2));
+        part.begin(Duration::ZERO);
+        part.busy(seconds(5));
+        assert_eq!(part.next(), seconds(2));
     }
 
     #[test]
@@ -364,7 +371,8 @@ mod tests {
         last: Duration,
         planned: Vec<Duration>,
         rests: Vec<Duration>,
-        /// Wake-ups since the last look began.
+        /// Wake-ups that no look has answered. A look that answers one answers the later ones
+        /// too, because they may have been merged into it.
         must: Vec<Duration>,
         /// The due time that the last look which found nothing reported.
         due: Option<Duration>,
@@ -412,7 +420,9 @@ mod tests {
             let may_call = must_call || self.may.iter().any(|at| *at <= began);
             self.may.retain(|at| *at > began);
             self.due = self.due.filter(|at| *at > began);
-            self.must.clear();
+            if self.must.iter().any(|at| *at <= began) {
+                self.must.clear();
+            }
             let seen = self.rows.len();
             for (passes, after) in writes {
                 self.now += *passes * TICK;

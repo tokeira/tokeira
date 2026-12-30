@@ -1309,7 +1309,7 @@ mod live {
     use super::*;
     use crate::dsql::{
         DsqlPoolConfig, DsqlScheduleRepository, DsqlStore, MigrationRunner, ReservoirConfig,
-        look_plan_tests::{Look, check_looks},
+        look_plan_tests::{Look, NextTime, check_looks},
         schedule::{SELECT_ASKED, SELECT_DUE},
     };
 
@@ -1456,6 +1456,11 @@ mod live {
             ranges: 32,
             bounds: &["wake_bucket", "wake_at"],
             limit: SCHEDULE_DUE_PER_BUCKET,
+            next: Some(NextTime {
+                index: "idx_schedule_wake",
+                column: "wake_at",
+                parts: 16,
+            }),
         };
         let node_a = || {
             let mut arguments = PgArguments::default();
@@ -1470,6 +1475,7 @@ mod live {
             ranges: 1,
             bounds: &["asked_node"],
             limit: SCHEDULE_ASKED_LIMIT,
+            next: None,
         };
         let looks = [due, asked];
         let analyze = "ANALYZE tokeira_schedule";

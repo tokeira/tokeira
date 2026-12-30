@@ -1008,6 +1008,7 @@ mod live {
             ranges: 1,
             bounds: &["lease_expires_at"],
             limit: LIMIT,
+            next: None,
         });
         let analyze = "ANALYZE tokeira_batch_operation";
         check_looks(&backend.pool, analyze, &looks, &OTHER_FORMS).await?;

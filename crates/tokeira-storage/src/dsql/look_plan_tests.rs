@@ -34,6 +34,58 @@ pub(crate) struct Look<'a> {
     /// The most rows that a step may return, at most [`BTREE_PAGE_ENTRIES`]. The B-tree scan
     /// may return a page of those.
     pub(crate) limit: usize,
+    /// Those of its ranges that ask only for the time of the next work.
+    pub(crate) next: Option<NextTime<'a>>,
+}
+
+/// The parts of a look that find the time at which its next work is due. Each is a range of an
+/// index that begins after the present and ends after one entry.
+#[derive(Clone, Copy)]
+pub(crate) struct NextTime<'a> {
+    /// The index that they read, and nothing else.
+    pub(crate) index: &'a str,
+    /// The column that has the time.
+    pub(crate) column: &'a str,
+    pub(crate) parts: usize,
+}
+
+impl NextTime<'_> {
+    /// Why `plan` finds the next time in another way, or sorts more than a page of `limit` rows
+    /// and these times. The rows found may be put in order at the end, but no step may sort all
+    /// that wait.
+    fn fault(&self, plan: &[String], limit: usize) -> Option<&'static str> {
+        // A scan has its condition and its lower steps on the lines after it.
+        let starts = |line: &String| line.contains(" Scan using ");
+        let scans = plan.chunk_by(|_, next| !starts(next));
+        let begins = format!("({} > ", self.column);
+        let of_next = |line: &String| line.contains("Index Cond:") && line.contains(&begins);
+        let parts: Vec<_> = scans.filter(|scan| scan.iter().any(of_next)).collect();
+        if parts.len() != self.parts {
+            return Some("the next time has other parts than expected");
+        }
+        let own = format!("Index Only Scan using {} on ", self.index);
+        if !parts.iter().all(|scan| scan[0].contains(&own)) {
+            return Some("the next time doesn't come from its index alone");
+        }
+        let steps = parts.into_iter().flatten();
+        for step in steps.filter(|line| line.contains(self.index)) {
+            let most = if step.contains("B-Tree Scan ") {
+                BTREE_PAGE_ENTRIES
+            } else {
+                1
+            };
+            if actual_rows(step).is_none_or(|rows| rows > most) {
+                return Some("a part for the next time returns more than one row");
+            }
+        }
+        // The step that a sort reads from is the first one below it.
+        let sorts = |line: &String| line.contains("Sort  (cost=") && line.contains("(actual ");
+        let below = plan.iter().enumerate().filter(|(_, line)| sorts(line));
+        let mut inputs = below.map(|(at, _)| plan[at + 1..].iter().find_map(|line| all_rows(line)));
+        inputs
+            .any(|rows| rows.is_none_or(|rows| rows > limit + self.parts))
+            .then_some("it sorts more than a page")
+    }
 }
 
 /// The rows that a line of a plan says its step returned.
@@ -41,6 +93,19 @@ fn actual_rows(line: &str) -> Option<usize> {
     let (_, rows) = line.split_once("(actual ")?.1.split_once("rows=")?;
     let digits = rows.split(|c: char| !c.is_ascii_digit()).next()?;
     digits.parse().ok()
+}
+
+/// The rows that a line of a plan says its step returned or left out, all its loops together.
+fn all_rows(line: &str) -> Option<usize> {
+    let number = |text: &str| {
+        let digits = text.split(|c: char| !c.is_ascii_digit()).next()?;
+        digits.parse::<usize>().ok()
+    };
+    if let Some((_, removed)) = line.split_once("Rows Removed by Filter: ") {
+        return number(removed);
+    }
+    let (_, loops) = line.split_once("(actual ")?.1.split_once("loops=")?;
+    Some(actual_rows(line)? * number(loops)?)
 }
 
 impl Look<'_> {
@@ -82,7 +147,7 @@ impl Look<'_> {
         if lowest.iter().any(|(_, rows)| *rows > BTREE_PAGE_ENTRIES) {
             return Some("a range is read further than one page");
         }
-        None
+        self.next.and_then(|next| next.fault(plan, self.limit))
     }
 }
 
@@ -239,18 +304,7 @@ pub(crate) async fn check_points(
 
 /// The most rows that a step of `plan` returned or left out, all its loops together.
 fn most_rows(plan: &[String]) -> Option<usize> {
-    let number = |text: &str| {
-        let digits = text.split(|c: char| !c.is_ascii_digit()).next()?;
-        digits.parse::<usize>().ok()
-    };
-    let rows = |line: &String| {
-        if let Some((_, removed)) = line.split_once("Rows Removed by Filter: ") {
-            return number(removed);
-        }
-        let (_, loops) = line.split_once("(actual ")?.1.split_once("loops=")?;
-        Some(actual_rows(line)? * number(loops)?)
-    };
-    plan.iter().filter_map(rows).max()
+    plan.iter().filter_map(|line| all_rows(line)).max()
 }
 
 /// The pages of a scan: the place where each begins, and its statement.
@@ -262,11 +316,13 @@ pub(crate) type Pages = Vec<(&'static str, QueryBuilder<Postgres>)>;
 /// name, and the table has to have many rows.
 ///
 /// Three times leaves room for the [`BTREE_PAGE_ENTRIES`] that the lowest step reads at once.
+/// `next` is how each page finds the time of its next work, if it asks for that.
 #[cfg(feature = "dsql-integration")]
 pub(crate) async fn check_pages(
     pool: &PgPool,
     analyze: &'static str,
     limit: usize,
+    next: Option<NextTime<'_>>,
     pages: &dyn Fn() -> Pages,
 ) -> Result<()> {
     let (mut report, mut faults) = (String::new(), Vec::new());
@@ -284,6 +340,9 @@ pub(crate) async fn check_pages(
             let state = format!("{analyze}, statistics renewed: {renewed}, a page {place}");
             if most.is_none_or(|rows| rows > 3 * limit) {
                 faults.push(format!("{state}: a step reads {most:?} rows"));
+            }
+            if let Some(fault) = next.and_then(|next| next.fault(&plan, limit)) {
+                faults.push(format!("{state}: {fault}"));
             }
             writeln!(report, "\n{state}\n{sql}\n{}", plan.join("\n"))?;
         }
@@ -424,6 +483,71 @@ fn rows_that_a_page_leaves_out_are_rows_that_it_reads() {
     assert_eq!(most(&["Planning Time: 4.283 ms"]), None);
 }
 
+// The plan is put together from lines that a live cluster gave for other looks. It has a page
+// of 100 timers, and the time of the first one after them.
+#[test]
+fn a_next_time_that_costs_more_than_one_row_is_a_fault() {
+    const PLAN: &str = "\
+Sort  (cost=208.40..208.65 rows=101 width=40) (actual time=3.1..3.2 rows=101 loops=1)
+  Sort Key: fire_at, run_key, timer_id
+  ->  Append  (cost=100.14..205.03 rows=101 width=40) (actual time=0.4..2.9 rows=101 loops=1)
+    ->  Limit  (cost=100.14..104.15 rows=100 width=40) (actual time=0.4..2.1 rows=100 loops=1)
+      ->  Index Only Scan using timer_bucket_pkey on timer_bucket  (cost=100.14..104.15 rows=1 width=40) (actual time=0.4..2.0 rows=100 loops=1)
+        Index Cond: ((shard_id = 'a'::uuid) AND (fire_at <= '1970-01-01'::timestamp with time zone))
+        -> Storage Scan on timer_bucket_pkey  (cost=100.14..104.15 rows=1 width=40 loops=1) (actual rows=100 loops=1)
+          -> B-Tree Scan on timer_bucket_pkey  (cost=100.14..104.15 rows=1 width=40 loops=1) (actual rows=100 loops=1)
+    ->  Limit  (cost=100.14..104.15 rows=1 width=40) (actual time=0.4..0.4 rows=1 loops=1)
+      ->  Index Only Scan using idx_timers on timer_bucket  (cost=100.14..104.15 rows=1 width=8) (actual time=0.4..0.4 rows=1 loops=1)
+        Index Cond: ((shard_id = 'a'::uuid) AND (fire_at > '1970-01-01'::timestamp with time zone))
+        -> Storage Scan on idx_timers  (cost=100.14..104.15 rows=1 width=8 loops=1) (actual rows=1 loops=1)
+          -> B-Tree Scan on idx_timers  (cost=100.14..104.15 rows=1 width=8 loops=1) (actual rows=100 loops=1)
+            Index Cond: ((shard_id = 'a'::uuid) AND (fire_at > '1970-01-01'::timestamp with time zone))";
+    let next = NextTime {
+        index: "idx_timers",
+        column: "fire_at",
+        parts: 1,
+    };
+    let live: Vec<_> = PLAN.lines().map(str::to_owned).collect();
+    let fault = |plan: &[String]| next.fault(plan, 100);
+    assert_eq!(fault(&live), None);
+
+    // The plan with another text in the lines from `at` that have `text`.
+    let with = |at: usize, text: &str, now: &str| {
+        let mut plan = live.clone();
+        for line in &mut plan[at..] {
+            *line = line.replace(text, now);
+        }
+        assert_ne!(plan, live);
+        plan
+    };
+    // No timer is due later, and none that is due needs an order.
+    assert_eq!(fault(&with(8, "rows=1 loops=1)", "rows=0 loops=1)")), None);
+    assert_eq!(fault(&live[2..]), None);
+
+    let other_parts = Some("the next time has other parts than expected");
+    assert_eq!(fault(&live[..8]), other_parts);
+    assert_eq!(fault(&with(9, "fire_at > ", "fire_at >= ")), other_parts);
+    let twice = [&live[..], &live[8..]].concat();
+    assert_eq!(fault(&twice), other_parts);
+
+    let elsewhere = Some("the next time doesn't come from its index alone");
+    assert_eq!(
+        fault(&with(9, "idx_timers", "timer_bucket_pkey")),
+        elsewhere
+    );
+    assert_eq!(fault(&with(9, "Index Only Scan", "Index Scan")), elsewhere);
+
+    let more = Some("a part for the next time returns more than one row");
+    assert_eq!(fault(&with(9, "rows=1 loops=1)", "rows=2 loops=1)")), more);
+    assert_eq!(fault(&with(11, "rows=1 loops=1)", "rows=2 loops=1)")), more);
+    assert_eq!(fault(&with(12, "rows=100 loops", "rows=101 loops")), more);
+
+    // The rows that a sort returns can be fewer than those that it reads.
+    let mut all = live.clone();
+    all[2] = all[2].replace("rows=101 loops", "rows=2000 loops");
+    assert_eq!(fault(&all), Some("it sorts more than a page"));
+}
+
 /// The plan that a live cluster gave for a row found by its name among 500.
 const TWO_POINTS: &str = "\
 Index Only Scan using nexus_endpoint_pkey on nexus_endpoint  (cost=204.35..208.35 rows=1 width=216) (actual time=1.252..1.300 rows=1 loops=1)
@@ -500,6 +624,7 @@ fn a_plan_that_reads_more_than_its_ranges_is_a_fault() {
         ranges: 1,
         bounds: &["wake_bucket", "wake_at"],
         limit: 16,
+        next: None,
     };
     let fault = |plan: &[&str]| {
         let plan: Vec<_> = plan.iter().map(|line| (*line).to_owned()).collect();

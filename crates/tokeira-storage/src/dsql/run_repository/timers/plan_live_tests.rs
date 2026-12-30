@@ -1,14 +1,17 @@
 //! What a look at a shard's timers reads on a live cluster.
 //!
-//! The table has 4,000 timers, one for each second, and 2,000 of them are the shard's. A look
-//! asks for those that are due and for the time of the next one. However many wait on either
-//! side of its time, it may read only a page and one more.
+//! The table has 4,002 timers of two shards, a second apart in each, and 2,000 of them are the
+//! shard's. A look asks for those that are due and for the time of the next one. However many
+//! wait on either side of its time, it may read only a page and one more.
 
 use sqlx::{Arguments as _, postgres::PgArguments};
 use time::Duration;
 
 use super::*;
-use crate::dsql::{look_plan_tests::check_pages, run_repository::bulk_write_tests::Fixture};
+use crate::dsql::{
+    look_plan_tests::{NextTime, check_pages},
+    run_repository::bulk_write_tests::Fixture,
+};
 
 /// Two shards that no other live test uses.
 const HOME: ShardId = ShardId(700_004);
@@ -26,10 +29,12 @@ fn at(second: i64) -> OffsetDateTime {
 async fn a_look_at_timers_reads_few_rows_however_many_wait() -> Result<()> {
     let fixture = Fixture::connect().await?;
     let fixture = fixture.context("TOKEIRA_DSQL_TEST_DATABASE_URL selects no cluster")?;
-    let rows: Vec<_> = [HOME, OTHER]
-        .into_iter()
-        .flat_map(|home| (0..TIMERS).map(move |second| (home, at(second))))
-        .collect();
+    // The other shard's timers come half a second earlier, and one is left when all of this
+    // shard's are due. So a look that isn't bound to its shard would find another next time.
+    let earlier = |second| at(second) - Duration::milliseconds(500);
+    let own = (0..TIMERS).map(|second| (HOME, at(second)));
+    let others = (0..TIMERS + 2).map(|second| (OTHER, earlier(second)));
+    let rows: Vec<_> = own.chain(others).collect();
     for rows in rows.chunks(500) {
         let mut insert = sqlx::QueryBuilder::<sqlx::Postgres>::new(
             "INSERT INTO timer_bucket (shard_id, fire_at, run_key, timer_id, timer_data) ",
@@ -60,18 +65,30 @@ async fn a_look_at_timers_reads_few_rows_however_many_wait() -> Result<()> {
         assert_eq!(look.next, next.map(at), "{place}");
     }
 
-    check_pages(&fixture.pool, "ANALYZE timer_bucket", LIMIT, &|| {
-        let page = |(place, now, _, _)| {
-            let mut arguments = PgArguments::default();
-            let bound = arguments
-                .add(DsqlRunRepository::shard_id_to_uuid(HOME))
-                .and_then(|()| arguments.add(at(now)))
-                .and_then(|()| arguments.add(LIMIT as i64));
-            bound.expect("the arguments of a look can be encoded");
-            let query = sqlx::QueryBuilder::with_arguments(FIRST_DUE_TIMERS, arguments);
-            (place, query)
-        };
-        looks.map(page).into()
-    })
+    // The primary key would find it too, but it has the timers' data.
+    let next = NextTime {
+        index: "idx_timer_bucket_shard_fire",
+        column: "fire_at",
+        parts: 1,
+    };
+    check_pages(
+        &fixture.pool,
+        "ANALYZE timer_bucket",
+        LIMIT,
+        Some(next),
+        &|| {
+            let page = |(place, now, _, _)| {
+                let mut arguments = PgArguments::default();
+                let bound = arguments
+                    .add(DsqlRunRepository::shard_id_to_uuid(HOME))
+                    .and_then(|()| arguments.add(at(now)))
+                    .and_then(|()| arguments.add(LIMIT as i64));
+                bound.expect("the arguments of a look can be encoded");
+                let query = sqlx::QueryBuilder::with_arguments(FIRST_DUE_TIMERS, arguments);
+                (place, query)
+            };
+            looks.map(page).into()
+        },
+    )
     .await
 }

@@ -1,6 +1,8 @@
 //! What the DSQL store tells the loops of the server that writes, against an operator-owned
 //! ephemeral cluster. The loops' own looks find on it what each write left.
 
+#![allow(clippy::print_stderr)] // A live test reports what it cost.
+
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use proptest::{
@@ -146,5 +148,7 @@ async fn dsql_what_is_written_wakes_its_part_and_nothing_else() -> Result<()> {
     section(&format!("{made} writes and the looks after them"));
     assert!(made > STEPS / 2, "most of the steps did nothing");
     let took = OffsetDateTime::now_utc() - started;
-    keep(&format!("{report}They took {took}.\n"))
+    report += &format!("They took {took}.\n");
+    eprint!("{report}");
+    keep(&report)
 }

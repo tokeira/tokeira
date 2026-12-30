@@ -2151,7 +2151,9 @@ pub trait RunRepository: Send + Sync {
     /// after it, so a caller can page through every due timer even while some
     /// of them are fired or deleted.
     ///
-    /// How much this reads depends on `limit`, and not on how many timers wait.
+    /// How much this reads doesn't depend on how many timers are due later. Of those that are
+    /// due it reads up to `limit`, and also any that it leaves out on the way because their
+    /// run isn't published yet.
     async fn list_due_timers_for_shard(
         &self,
         shard_id: ShardId,

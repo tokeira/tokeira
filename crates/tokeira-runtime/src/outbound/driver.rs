@@ -62,8 +62,9 @@ pub(crate) const RETRY_SLOTS: usize = 4096;
 // a row that only the round knows, such as one from before a restart, would never go.
 const ANNOUNCED_IN_FLIGHT: usize = 24;
 const ANNOUNCED_PER_HOME: usize = 6;
-/// How far apart the rounds over the streams are, at least. At each tick the driver also
-/// takes note of the shards that came or went, which asks the store nothing.
+/// How far apart the rounds over the streams begin. Only if every stream rests, a commit
+/// brings the next one forward. In each round the driver also takes note of the shards that
+/// came or went, which asks the store nothing.
 const TICK: Duration = Duration::from_millis(100);
 // After a failed read for one row. The driver reads one page at a time, so during an
 // outage many such rows can't flood storage.
@@ -729,6 +730,8 @@ struct StreamScan {
     /// A stream with a row is due whenever the order comes to it, which is once in a circle
     /// over all streams.
     times: LookTimes<Instant>,
+    /// Whether a commit has written into it since its last read began.
+    named: bool,
     part: LoopPart,
 }
 
@@ -739,6 +742,7 @@ impl StreamScan {
             generation,
             cursor: Cursor::new(kind),
             times: LookTimes::new(TICK, Duration::ZERO, Instant::now()),
+            named: false,
             part: LoopPart::new(BackgroundLoopLabel::Outgoing),
         }
     }
@@ -795,14 +799,27 @@ impl Discovery {
         }
     }
 
+    /// The homes with a stream that doesn't rest.
+    fn homes_at_work(&self) -> BTreeSet<ShardId> {
+        let at_work = self.streams.iter().filter(|(_, scan)| !scan.times.rests());
+        at_work.map(|((home, _), _)| *home).collect()
+    }
+
+    /// Whether every stream rests, and a commit has written into one since its last read.
+    fn is_called_from_rest(&self) -> bool {
+        self.streams.values().any(|scan| scan.named)
+            && self.streams.values().all(|scan| scan.times.rests())
+    }
+
     /// The next stream to read in a round that has read those of `read`. `places` is how far
-    /// the round may still go on in the order.
+    /// the round may still go on in the order, and `spare` says of a home whether one of its
+    /// streams may be read out of turn.
     ///
     /// Streams in the order come first. The order goes on at the same speed whether they are
     /// due or not, so one with work is read once in a full circle, no sooner and no later,
     /// however many others rest or wake up. What the round has left goes to those at rest
-    /// that are due out of their turn, the longest waiting first. If there are too many, the
-    /// order still comes to each of them within one circle.
+    /// that are due out of their turn, the longest waiting first. If there are too many, or
+    /// if their homes have nothing to spare, the order still comes to each within one circle.
     ///
     /// A stream that wakes up again after its read waits for the next round. Otherwise one
     /// that is written to all the time could take every read that is left.
@@ -810,6 +827,7 @@ impl Discovery {
         &mut self,
         places: &mut usize,
         read: &BTreeSet<Stream>,
+        spare: impl Fn(ShardId) -> bool,
         now: Instant,
     ) -> Option<Stream> {
         while *places > 0 {
@@ -821,7 +839,9 @@ impl Discovery {
         }
         self.streams
             .iter()
-            .filter(|(stream, scan)| scan.times.rests() && !read.contains(stream))
+            .filter(|(stream, scan)| {
+                scan.times.rests() && !read.contains(stream) && spare(stream.0)
+            })
             .map(|(stream, scan)| (scan.times.next(), *stream))
             .min()
             .filter(|(due, _)| *due <= now)
@@ -835,11 +855,9 @@ impl Discovery {
             .expect("selected stream exists")
     }
 
-    /// Count a read for one row of the stream, which leaves its scan alone.
-    fn count_look(&self, stream: Stream) {
-        if let Some(scan) = self.streams.get(&stream) {
-            scan.part.look();
-        }
+    /// What counts a read for one row of the stream, which leaves its scan alone.
+    fn part(&self, stream: Stream) -> Option<&LoopPart> {
+        self.streams.get(&stream).map(|scan| &scan.part)
     }
 
     fn next(&mut self) -> Option<Stream> {
@@ -1143,11 +1161,10 @@ async fn run_with_interval<R: RunRepository + 'static, E: Executor>(
     let breakers = executor.breakers().cloned();
     let announced = executor.announced().cloned();
     let mut pass = OutboundPass::new(repo, executor, owner, cancel.clone(), clock, None);
-    let mut tick = tokio::time::interval(interval);
-    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    pass.interval = interval;
     // The select below serves the first source that is ready. While commits come one after
     // the other, attempts can end as fast as the loop takes them, and a wake is there again
-    // as soon as it was answered. The sources further down, such as the tick and a due
+    // as soon as it was answered. The sources further down, such as the next round and a due
     // retry, would then wait for as long as the load lasts. So the loop goes in cycles: each
     // source has one turn in a cycle, and as many attempts can end in it as there are places.
     let mut completions = 0;
@@ -1155,6 +1172,7 @@ async fn run_with_interval<R: RunRepository + 'static, E: Executor>(
     loop {
         pass.refresh_timers();
         let deadline = pass.deadline();
+        let next_round = pass.next_round;
         let probe = breakers
             .as_ref()
             .and_then(|pool| pool.probe_delay(pass.clock.now()));
@@ -1179,7 +1197,12 @@ async fn run_with_interval<R: RunRepository + 'static, E: Executor>(
                 turn = 1;
                 pass.release_moved();
             }
-            _ = tick.tick(), if turn < 2 => {
+            () = async {
+                // A timer goes off with the next whole millisecond, and this may be due now.
+                if next_round > Instant::now() {
+                    tokio::time::sleep_until(next_round).await;
+                }
+            }, if turn < 2 => {
                 turn = 2;
                 pass.discover().await;
             }
@@ -1210,12 +1233,7 @@ async fn run_with_interval<R: RunRepository + 'static, E: Executor>(
             written = wakes.outgoing(), if turn < 5 => {
                 turn = 5;
                 pass.written(written);
-                if pass.may_begin_round() {
-                    // It does all that a tick does, because the tick moves back so that the
-                    // next round keeps its distance from this one.
-                    pass.discover().await;
-                    tick.reset();
-                }
+                pass.answer_call_from_rest();
             }
             // The timer that was set is taken up at the head of the loop.
             _ = async { if let Some(wakeup) = &wakeup { wakeup.notified().await; } else { std::future::pending::<()>().await; } }, if turn < 6 => {
@@ -1263,8 +1281,12 @@ pub(crate) struct OutboundPass<R, E> {
     clock: Arc<dyn Clock>,
     wakes: Arc<StoreWakes>,
     discovery: Discovery,
-    /// When the last round began that read a stream.
-    last_round: Option<Instant>,
+    /// When the next round is due: `interval` after the last one began, whatever led to that
+    /// one and however long it took. With two clocks, one for the ticks and one for the rounds
+    /// that a commit asks for, the order would go on faster at times and slower at others.
+    next_round: Instant,
+    /// [`TICK`], unless a test wants something else.
+    interval: Duration,
     moves: Moves,
     tasks: JoinSet<Result<()>>,
     task_keys: HashMap<Id, Admitted>,
@@ -1299,7 +1321,8 @@ impl<R: RunRepository + 'static, E: Executor> OutboundPass<R, E> {
             cancel,
             clock,
             discovery: Discovery::default(),
-            last_round: None,
+            next_round: Instant::now(),
+            interval: TICK,
             moves,
             tasks: JoinSet::new(),
             task_keys: HashMap::new(),
@@ -1601,6 +1624,7 @@ impl<R: RunRepository + 'static, E: Executor> OutboundPass<R, E> {
             // One of a shard that has only just come isn't there yet. It starts out due.
             if let Some(scan) = self.discovery.streams.get_mut(&(home, stream.into())) {
                 scan.times.wake(now);
+                scan.named = true;
             }
         }
     }
@@ -1615,16 +1639,20 @@ impl<R: RunRepository + 'static, E: Executor> OutboundPass<R, E> {
         }
     }
 
-    /// Whether a round can begin before the next tick.
+    /// Have the next round begin at once if a commit has written into a stream, and all rest.
     ///
-    /// It can't come sooner after the last one than a tick would. While a stream has work,
-    /// each tick has its round, and one in between would bring that stream's turn forward.
-    fn may_begin_round(&self) -> bool {
-        self.last_round.is_none_or(|at| at.elapsed() >= TICK)
-            && self.discovery.streams.values().all(|it| it.times.rests())
+    /// While a stream has work, a round that comes sooner would bring its turn forward. And
+    /// without a free place a round reads nothing, so it would only be due again.
+    fn answer_call_from_rest(&mut self) {
+        if self.tasks.len() < MAX_IN_FLIGHT && self.discovery.is_called_from_rest() {
+            self.next_round = self.next_round.min(Instant::now());
+        }
     }
 
+    /// Take note of the homes that came or went, which asks the store nothing, and go one
+    /// round over the streams.
     async fn discover(&mut self) {
+        self.next_round = Instant::now() + self.interval;
         let Self {
             owner,
             executor,
@@ -1669,6 +1697,8 @@ impl<R: RunRepository + 'static, E: Executor> OutboundPass<R, E> {
 
         self.deliver_ready().await;
         self.visit_streams().await;
+        // A commit may have come after its stream was read.
+        self.answer_call_from_rest();
     }
 
     // A live commit has the descriptor in hand. It shares discovery's
@@ -1755,6 +1785,10 @@ impl<R: RunRepository + 'static, E: Executor> OutboundPass<R, E> {
     async fn visit_streams(&mut self) {
         let began = Instant::now();
         let mut places = self.discovery.visit_budget();
+        // A stream that is read out of turn may take nothing from one that has work and comes
+        // to its turn soon. So its home must have been at rest when the round began, and of
+        // the places for all homes as many stay free as one home can use.
+        let at_work = self.discovery.homes_at_work();
         let mut read = BTreeSet::new();
         let mut follow_ons = Vec::new();
         for _ in 0..VISITS_PER_PASS {
@@ -1768,12 +1802,14 @@ impl<R: RunRepository + 'static, E: Executor> OutboundPass<R, E> {
             // written into it until now. The first call also begins to listen, before
             // anything is read, so that no read can miss a commit unnoticed.
             self.take_written().await;
-            let chosen = self.discovery.next_due(&mut places, &read, Instant::now());
+            let room = at_work.is_empty() || self.tasks.len() + 2 * MAX_PER_HOME <= MAX_IN_FLIGHT;
+            let spare = |home| room && !at_work.contains(&home);
+            let now = Instant::now();
+            let chosen = self.discovery.next_due(&mut places, &read, spare, now);
             let Some(stream) = chosen else {
                 break;
             };
             read.insert(stream);
-            self.last_round = Some(began);
             if let Page::More(limit) = self.visit(stream, began).await {
                 follow_ons.push((stream, limit));
             }
@@ -1796,7 +1832,9 @@ impl<R: RunRepository + 'static, E: Executor> OutboundPass<R, E> {
     /// Read a stream's next page in the round that began at `began`, and decide when the
     /// stream is read again.
     async fn visit(&mut self, stream: Stream, began: Instant) -> Page {
-        self.discovery.scan(stream).times.begin(Instant::now());
+        let scan = self.discovery.scan(stream);
+        scan.times.begin(Instant::now());
+        scan.named = false;
         let page = self.read_page(stream, PageRead::Discovery).await;
         let may_rest = self.wakes.may_rest();
         let scan = self.discovery.scan(stream);
@@ -1820,7 +1858,8 @@ impl<R: RunRepository + 'static, E: Executor> OutboundPass<R, E> {
             clock,
             wakes: _,
             discovery,
-            last_round: _,
+            next_round: _,
+            interval: _,
             moves: _,
             tasks,
             task_keys,
@@ -1852,7 +1891,8 @@ impl<R: RunRepository + 'static, E: Executor> OutboundPass<R, E> {
         };
         let mut targeted;
         let mut published = None;
-        let cursor = match read {
+        // The last is whose look a read of the store is.
+        let (cursor, part) = match read {
             PageRead::Published(work) => {
                 // If the attempt fails, a targeted retry must resume just
                 // before this row, even without a previous descriptor.
@@ -1863,7 +1903,7 @@ impl<R: RunRepository + 'static, E: Executor> OutboundPass<R, E> {
                 };
                 targeted = before.cursor();
                 published = Some(work);
-                &mut targeted
+                (&mut targeted, None)
             }
             PageRead::Conversion(key) => {
                 let Some(state) = nexus
@@ -1876,19 +1916,16 @@ impl<R: RunRepository + 'static, E: Executor> OutboundPass<R, E> {
                 let Some(after) = state.state().consume_deadline(key) else {
                     return Page::Read;
                 };
-                discovery.count_look(stream);
                 targeted = after.cursor();
-                &mut targeted
+                (&mut targeted, discovery.part(stream))
             }
             PageRead::Targeted(cursor) => {
-                discovery.count_look(stream);
                 targeted = cursor;
-                &mut targeted
+                (&mut targeted, discovery.part(stream))
             }
             PageRead::Discovery | PageRead::FollowOn(_) => {
-                let scan = discovery.scan(stream);
-                scan.part.look();
-                &mut scan.cursor
+                let StreamScan { cursor, part, .. } = discovery.scan(stream);
+                (cursor, Some(&*part))
             }
         };
         let new_scan = first_page && cursor.begins_scan();
@@ -1903,7 +1940,13 @@ impl<R: RunRepository + 'static, E: Executor> OutboundPass<R, E> {
             tokio::select! {
                 biased;
                 _ = cancel.cancelled() => return Page::Read,
-                page = cursor.page(repo.as_ref(), stream, limit) => page,
+                page = async {
+                    // Counted as the read is sent, which a cancellation before it prevents.
+                    if let Some(part) = part {
+                        part.look();
+                    }
+                    cursor.page(repo.as_ref(), stream, limit).await
+                } => page,
             }
         };
         let Ok(page) = page else {

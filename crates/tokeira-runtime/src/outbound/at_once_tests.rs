@@ -16,24 +16,29 @@ use std::{
 use tokeira_clock::Clock;
 use tokeira_kernel::{
     Command, CompletionWorkflowTaskStart, HistoryEventKind, ParentClosePolicy, ResetRequest,
-    StartRequest, StartWorkflowTaskRequest, TerminateRequest, WorkflowCommand,
+    SignalRequest, StartRequest, StartWorkflowTaskRequest, TerminateRequest, WorkflowCommand,
     WorkflowIdReusePolicy, WorkflowState, WorkflowTaskCompletedRequest,
 };
+use tokeira_observability::BackgroundLoopLabel;
 use tokeira_storage::{
-    CommitResult, InMemoryStore, IntentKey, IntentKind, OUTBOUND_PAGE_LIMIT, OutgoingStream,
-    RunRepository, ScanBound, StoreWakes, tokio_store_clock,
+    CallFault, CommitResult, InMemoryStore, IntentKey, IntentKind, LeaseCall, OUTBOUND_PAGE_LIMIT,
+    OutgoingStream, PlannedFault, RunRepository, ScanBound, StoreWakes, tokio_store_clock,
 };
 use tokeira_types::{
     ExecutionRef, Memo, NamespaceId, Payload, Payloads, RequestContext, RequestId, RunId, RunKey,
     SearchAttributes, ShardEpoch, ShardId, WorkerIdentity, WorkflowId, WorkflowTaskToken,
     execution_home_bundle,
 };
-use tokio::time::{Instant, sleep};
+use tokio::{
+    sync::mpsc,
+    time::{Instant, advance, sleep, timeout},
+};
 
 use super::{driver::Work, test_repository::TestRepository};
 use crate::{
     LaneConfig, NoopNexusHttpClient, TokeiraRuntime,
     construction::RuntimeConstruction,
+    loop_counts::at_rest,
     nexus::{NexusCompletionDeps, NexusEndpointRegistry},
     runtime::{RuntimeConfig, tests::sample_start_request},
     successor::SuccessorPlan,
@@ -673,6 +678,23 @@ const TURN: Duration = Duration::from_millis(1_700);
 const REST: Duration = Duration::from_secs(60);
 
 impl Server {
+    /// Wait until every part of the loop rests for a minute at a time, and has been looked at
+    /// for the last time just now.
+    async fn rests_for_long(&self, background_loop: BackgroundLoopLabel) {
+        let parts = match background_loop {
+            BackgroundLoopLabel::Timers => SHARDS,
+            // Six kinds of operations, the intents and the publications.
+            BackgroundLoopLabel::Outgoing => SHARDS * 8,
+            other => panic!("the repository doesn't tell of {other:?}"),
+        };
+        let (looks, mut looked) = mpsc::unbounded_channel();
+        *self.repo.looks.lock().unwrap() = Some(looks);
+        for _ in 0..parts as usize * at_rest(REST * 2).len() {
+            while looked.recv().await.unwrap().0 != background_loop {}
+        }
+        *self.repo.looks.lock().unwrap() = None;
+    }
+
     /// How long it takes until the child of a parent can run, and until the parent has the
     /// child's result. The start and the release are two steps, the result is one.
     async fn child_and_result(&self) -> (Duration, Duration) {
@@ -701,14 +723,17 @@ impl Server {
 /// The streams have been empty for long, so nobody reads them. The commit says which one to
 /// read, also if the row itself isn't handed over.
 #[test]
-fn a_child_and_its_result_come_with_the_next_round_when_they_are_not_announced() {
+fn a_child_and_its_result_come_from_rest_when_they_are_not_announced() {
     paused().block_on(async {
         let server = Server::start().await;
         server.runtime.lose_announced_work();
-        sleep(REST * 5).await;
+        server.rests_for_long(BackgroundLoopLabel::Outgoing).await;
         let (started, returned) = server.child_and_result().await;
+        // The start is read at once. The stream that had it isn't found empty before its next
+        // turn, so the release in the same home waits for its own.
+        assert!(started <= TURN + LOOK, "{started:?}");
+        // The child's home has rested until its end, but the parent's still has work.
         let round = Duration::from_millis(100);
-        assert!(started <= round * 2 + LOOK, "{started:?}");
         assert!(returned <= round + LOOK, "{returned:?}");
     });
 }
@@ -722,7 +747,7 @@ fn a_child_and_its_result_also_come_when_every_hint_is_lost() {
         server.runtime.lose_announced_work();
         let wakes = server.store.wakes();
         let mut taken = TakenWakes::new(&wakes).await;
-        sleep(REST * 5).await;
+        server.rests_for_long(BackgroundLoopLabel::Outgoing).await;
         let (started, returned) = server.child_and_result().await;
         // Many streams can be due at once, and then the order comes to each within a turn.
         assert!(
@@ -743,6 +768,72 @@ fn a_child_and_its_result_also_come_when_every_hint_is_lost() {
         );
         assert!(TURN < released && released <= TURN * 2, "{released:?}");
         taken.has_every_wake().await;
+    });
+}
+
+/// The timer is there long before the server hears of it. What came after its time comes after
+/// it in the history, too.
+#[test]
+fn a_timer_fires_in_time_while_its_commit_isnt_answered() {
+    paused().block_on(async {
+        let server = Server::start().await;
+        let run = server.opens("timed", 9).await;
+        server.starts_task(run.run_key).await;
+        server.rests_for_long(BackgroundLoopLabel::Timers).await;
+
+        let held = CallFault::HeldBack {
+            applied: Duration::from_millis(20),
+            answered: Duration::from_millis(1_500),
+            lost: false,
+        };
+        let held = PlannedFault::next(LeaseCall::Commit, held);
+        let planned = held.clone().for_workflow(run.workflow_id.clone());
+        server.store.plan_lease_fault(planned);
+        let due = server.clock.now() + time::Duration::seconds(1);
+        let timer = WorkflowCommand::StartTimer {
+            timer_id: "due".into(),
+            fire_at: due,
+        };
+        let (looks, mut looked) = mpsc::unbounded_channel();
+        *server.repo.looks.lock().unwrap() = Some(looks);
+        let signal = async {
+            // The scanner has found the timer. If it doesn't, the signal comes all the same.
+            let finds = async {
+                let timers = (BackgroundLoopLabel::Timers, ShardId(9));
+                while looked.recv().await.unwrap() != timers || server.clock.now() < due {}
+            };
+            let _ = timeout(Duration::from_millis(1_100), finds).await;
+            advance(Duration::from_millis(200)).await;
+            let now = server.clock.now();
+            let signal = SignalRequest {
+                signal_name: "later".into(),
+                input: Payloads::default(),
+                header: None,
+                links: Vec::new(),
+                request: RequestContext::unattributed(now),
+                now,
+            };
+            server.submit(run.run_key, Command::Signal(signal)).await;
+        };
+        tokio::join!(server.answers_task(run.run_key, vec![timer], false), signal);
+        assert!(held.has_hit());
+
+        let history = server.store.read_history(run.run_key, 0, 100).await;
+        let events = history.unwrap().into_iter();
+        let events: Vec<_> = events
+            .filter_map(|event| match event.kind {
+                HistoryEventKind::TimerFired { .. } => Some(("timer", event.happened_at - due)),
+                HistoryEventKind::WorkflowExecutionSignaled { .. } => {
+                    Some(("signal", event.happened_at - due))
+                }
+                _ => None,
+            })
+            .collect();
+        let expected = [("timer", 0), ("signal", 200)];
+        assert_eq!(
+            events,
+            expected.map(|(name, late)| (name, time::Duration::milliseconds(late)))
+        );
     });
 }
 

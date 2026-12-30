@@ -1,7 +1,11 @@
 //! When the streams of outgoing work are read again: at rest, in trouble, and after a commit.
 
+use tokeira_storage::{CallFault, LeaseCall, PlannedFault};
 use tokeira_types::RequestContext;
-use tokio::{sync::mpsc, task::JoinHandle};
+use tokio::{
+    sync::{mpsc, watch},
+    task::JoinHandle,
+};
 
 use super::*;
 use crate::{
@@ -17,26 +21,39 @@ const CALL: OutgoingStream = OutgoingStream::Operation(OperationKind::NexusStart
 
 type Named = (ShardId, OutgoingStream);
 
+const EVERY_KIND: &[OperationKind] = &[
+    OperationKind::ChildStart,
+    OperationKind::ChildRelease,
+    OperationKind::ExternalSignal,
+    OperationKind::ExternalCancel,
+    OperationKind::NexusStart,
+    OperationKind::NexusCancel,
+];
+
 /// Takes note of every attempt, and lets it fail.
-struct Refuses(mpsc::UnboundedSender<Instant>);
+struct Refuses {
+    kinds: &'static [OperationKind],
+    attempts: mpsc::UnboundedSender<(Instant, Work)>,
+    /// While this is set, the attempts to send a signal don't end.
+    holds_signals: watch::Receiver<bool>,
+}
 
 #[async_trait]
 impl Executor for Refuses {
     fn operation_kinds(&self) -> &'static [OperationKind] {
-        &[
-            OperationKind::ChildStart,
-            OperationKind::ChildRelease,
-            OperationKind::ExternalSignal,
-            OperationKind::ExternalCancel,
-            OperationKind::NexusStart,
-            OperationKind::NexusCancel,
-        ]
+        self.kinds
     }
     fn accepts_intent(&self, _: IntentKind) -> bool {
         true
     }
-    async fn deliver(&self, _: Work, _: Attempt) -> Result<()> {
-        self.0.send(Instant::now()).unwrap();
+    async fn deliver(&self, work: Work, _: Attempt) -> Result<()> {
+        let is_signal = work.stream().1 == SIGNAL.into();
+        // The test may be over.
+        let _ = self.attempts.send((Instant::now(), work));
+        if is_signal {
+            let mut holds = self.holds_signals.clone();
+            holds.wait_for(|holds| !holds).await?;
+        }
         anyhow::bail!("refused by the test")
     }
 }
@@ -48,7 +65,8 @@ struct Driving {
     owner: Arc<RwLock<ShardOwner>>,
     homes: u32,
     pages: mpsc::UnboundedReceiver<OutgoingPage>,
-    attempts: mpsc::UnboundedReceiver<Instant>,
+    attempts: mpsc::UnboundedReceiver<(Instant, Work)>,
+    hold_signals: watch::Sender<bool>,
     cancel: CancellationToken,
     driver: JoinHandle<()>,
     start: Instant,
@@ -61,6 +79,14 @@ impl Driving {
     }
 
     fn with_store(homes: u32, prepare: impl FnOnce(&InMemoryStore)) -> Self {
+        Self::of_kinds(EVERY_KIND, homes, prepare)
+    }
+
+    fn of_kinds(
+        kinds: &'static [OperationKind],
+        homes: u32,
+        prepare: impl FnOnce(&InMemoryStore),
+    ) -> Self {
         let clock: Arc<dyn Clock> = Arc::new(TestClock::new());
         let store = InMemoryStore::with_shard_count(homes).with_clock(clock.clone());
         prepare(&store);
@@ -68,6 +94,7 @@ impl Driving {
         let (sender, pages) = mpsc::unbounded_channel();
         *repo.outgoing_pages.lock().unwrap() = Some(sender);
         let (sender, attempts) = mpsc::unbounded_channel();
+        let (hold_signals, holds_signals) = watch::channel(false);
         let mut owner = ShardOwner::new(homes);
         for home in (0..homes).map(ShardId) {
             owner.record_acquired(home, ShardEpoch(1));
@@ -77,7 +104,11 @@ impl Driving {
         let cancel = CancellationToken::new();
         let driver = tokio::spawn(run(
             repo.clone(),
-            Arc::new(Refuses(sender)),
+            Arc::new(Refuses {
+                kinds,
+                attempts: sender,
+                holds_signals,
+            }),
             owner.clone(),
             cancel.clone(),
             clock.clone(),
@@ -89,6 +120,7 @@ impl Driving {
             homes,
             pages,
             attempts,
+            hold_signals,
             cancel,
             driver,
             start: Instant::now(),
@@ -98,13 +130,18 @@ impl Driving {
 
     /// Go on for `time`, and answer with the looks that began meanwhile.
     async fn go_on(&mut self, time: Duration) -> Vec<OutgoingPage> {
-        tokio::time::sleep(time).await;
+        let end = Instant::now() + time;
         let mut looks = Vec::new();
-        while let Ok(look) = self.pages.try_recv() {
-            looks.push(look);
+        while let Ok(look) = tokio::time::timeout_at(end, self.pages.recv()).await {
+            looks.push(look.unwrap());
         }
         self.looks.extend(&looks);
         looks
+    }
+
+    /// When the next attempt begins.
+    async fn next_attempt(&mut self) -> Instant {
+        self.attempts.recv().await.unwrap().0
     }
 
     /// Commit a row for `stream`. A call to a worker waits for `later` until it is due.
@@ -244,10 +281,10 @@ proptest! {
                         let at = Instant::now();
                         written.push((SIGNAL, at));
                         let run = driving.write((BUSY, SIGNAL), Duration::ZERO).await;
-                        let mut last = driving.attempts.recv().await.unwrap();
+                        let mut last = driving.next_attempt().await;
                         prop_assert!(last <= at + CIRCLE);
                         for failures in 1..times {
-                            let next = driving.attempts.recv().await.unwrap();
+                            let next = driving.next_attempt().await;
                             prop_assert_eq!(next - last, Duration::from_secs(1 << failures));
                             last = next;
                         }
@@ -257,7 +294,7 @@ proptest! {
                         let at = Instant::now();
                         written.push((CALL, at));
                         let run = driving.write((BUSY, CALL), time).await;
-                        let tried = driving.attempts.recv().await.unwrap();
+                        let tried = driving.next_attempt().await;
                         prop_assert!(tried >= at + time && tried <= at + time.max(CIRCLE));
                         driving.clear(run).await;
                         // If a scan has seen it before, a read of its own has found it now.
@@ -409,49 +446,260 @@ async fn a_commit_has_only_its_own_stream_read_and_at_once() {
         (look.at, look.stream, look.rows),
         (committed, stream, Some(1))
     );
-    assert_eq!(driving.attempts.try_recv().unwrap(), committed);
+    assert_eq!(driving.attempts.try_recv().unwrap().0, committed);
     driving.stop().await;
 }
 
+// If no stream has work, a round brings nobody's turn forward, so it needs no distance from the
+// last one. While one has work, the others are read with the next round, and those of its own
+// home when the order comes to them.
 #[tokio::test(start_paused = true)]
-async fn a_round_after_a_commit_keeps_its_distance_from_the_last() {
-    let mut driving = Driving::new(32);
-    driving.go_on(Duration::from_millis(200_030)).await;
-    let committed = Instant::now();
+async fn a_commit_waits_for_the_next_round_only_while_another_stream_has_work() {
     let [first, second, third] = [1, 2, 3].map(|home| (ShardId(home), SIGNAL));
-    driving.touch(first).await;
-    driving.go_on(Duration::from_millis(30)).await;
-    driving.touch(second).await;
-    driving.go_on(Duration::from_millis(470)).await;
-    driving.touch(third).await;
-    driving.go_on(Duration::from_millis(10)).await;
-    let after = driving.looks.iter().filter(|look| look.at >= committed);
-    let after: Vec<_> = after
-        .map(|look| (look.stream, look.at - committed))
-        .collect();
-    let at = [0, 100, 500].map(Duration::from_millis);
-    assert_eq!(after, [(first, at[0]), (second, at[1]), (third, at[2])]);
-    driving.stop().await;
+    for works in [false, true] {
+        let mut driving = Driving::new(32);
+        driving.go_on(Duration::from_millis(200_030)).await;
+        let committed = Instant::now();
+        if works {
+            driving.write((BUSY, SIGNAL), Duration::ZERO).await;
+        } else {
+            driving.touch((BUSY, SIGNAL)).await;
+        }
+        for (stream, later) in [(first, 30), (second, 30), (third, 270)] {
+            driving.go_on(Duration::from_millis(later)).await;
+            driving.touch(stream).await;
+        }
+        driving.touch((BUSY, CANCEL)).await;
+        driving.go_on(Duration::from_millis(1_700)).await;
+        let first_look = |stream| {
+            let looks = driving.looks.iter();
+            let mut looks = looks.filter(|look| look.stream == stream && look.at >= committed);
+            looks.next().unwrap().at - committed
+        };
+        let expected = if works {
+            [100, 100, 400]
+        } else {
+            [30, 60, 330]
+        };
+        assert_eq!(
+            [first, second, third].map(first_look),
+            expected.map(Duration::from_millis),
+            "another stream has work: {works}"
+        );
+        let of_the_same_home = first_look((BUSY, CANCEL)).as_millis();
+        if works {
+            assert!((400..=2_030).contains(&of_the_same_home));
+        } else {
+            assert_eq!(of_the_same_home, 330);
+        }
+        driving.stop().await;
+    }
 }
 
-// The page was read before the commit, so it can't answer for it.
+// The page was read before the commit, so it can't answer for it. The answer took long.
 #[tokio::test(start_paused = true)]
 async fn a_row_that_is_committed_during_a_look_leads_to_another() {
-    let mut driving = Driving::new(1);
-    driving.go_on(Duration::from_secs(200)).await;
-    let (read, answer) = driving.repo.pause(Point::OutgoingPageRead);
-    let began = Instant::now();
-    driving.touch((BUSY, SIGNAL)).await;
-    read.await.unwrap();
-    driving.write((BUSY, SIGNAL), Duration::ZERO).await;
-    answer.send(()).unwrap();
-    let looks = driving.go_on(Duration::from_millis(150)).await;
-    let looks: Vec<_> = looks
-        .iter()
-        .map(|look| (look.at - began, look.rows))
-        .collect();
-    assert_eq!(looks, [(Duration::ZERO, Some(0)), (TICK, Some(1))]);
+    for (committed, answered) in [(0, 0), (5, 90), (5, 150)] {
+        let [committed, answered] = [committed, answered].map(Duration::from_millis);
+        let mut driving = Driving::new(1);
+        driving.go_on(Duration::from_secs(200)).await;
+        let (read, answer) = driving.repo.pause(Point::OutgoingPageRead);
+        let began = Instant::now();
+        driving.touch((BUSY, SIGNAL)).await;
+        read.await.unwrap();
+        driving.go_on(committed).await;
+        driving.write((BUSY, SIGNAL), Duration::ZERO).await;
+        driving.go_on(answered - committed).await;
+        answer.send(()).unwrap();
+        driving.go_on(Duration::from_millis(50)).await;
+        let looks = driving.looks.iter().filter(|look| look.at >= began);
+        let looks: Vec<_> = looks.map(|look| (look.at - began, look.rows)).collect();
+        assert_eq!(looks, [(Duration::ZERO, Some(0)), (answered, Some(1))]);
+        driving.stop().await;
+    }
+}
+
+// A round can take long. The next one counts from its beginning, and so does the one after
+// that. A stream with work is never read twice within a tenth of a second.
+#[tokio::test(start_paused = true)]
+async fn rounds_keep_their_distance_after_a_slow_one() {
+    for (answered, expected) in [(90, [100, 200, 300]), (150, [150, 250, 350])] {
+        let mut driving = Driving::new(1);
+        driving.go_on(Duration::from_secs(200)).await;
+        driving.write((BUSY, SIGNAL), Duration::ZERO).await;
+        driving.go_on(Duration::from_millis(250)).await;
+        let (read, answer) = driving.repo.pause(Point::OutgoingPageRead);
+        read.await.unwrap();
+        let began = Instant::now();
+        driving.go_on(Duration::from_millis(answered)).await;
+        answer.send(()).unwrap();
+        driving.go_on(Duration::from_millis(390 - answered)).await;
+        let looks = driving.scans_of((BUSY, SIGNAL));
+        let looks = looks.iter().filter(|look| look.at > began);
+        let looks: Vec<_> = looks.map(|look| look.at - began).collect();
+        assert_eq!(looks, expected.map(Duration::from_millis), "{answered} ms");
+        driving.stop().await;
+    }
+}
+
+/// Cancellations of one home, one more than fit into its places, and signals of several homes
+/// that commits add later and whose attempts take 200 ms. Answers with the first attempts of
+/// each home's rows of one kind.
+///
+/// Each home has four streams, and four homes make a round. The stream of the signals is the
+/// first of its home in the first circle, so it is found empty. It is the last in the second.
+async fn first_attempts(
+    homes: u32,
+    cancels: ShardId,
+    signals: &[u32],
+    written: Duration,
+    rests: bool,
+) -> BTreeMap<Named, Vec<Duration>> {
+    let kinds = &[OperationKind::ExternalSignal, OperationKind::ExternalCancel];
+    let mut driving = Driving::of_kinds(kinds, homes, |store| {
+        if !rests {
+            store.wakes().never_rest();
+        }
+    });
+    driving.hold_signals.send_replace(true);
+    for _ in 0..=MAX_PER_HOME {
+        driving.write((cancels, CANCEL), Duration::ZERO).await;
+    }
+    driving.go_on(written).await;
+    for home in signals {
+        for _ in 0..MAX_PER_HOME {
+            let stream = (ShardId(*home), SIGNAL);
+            driving.write(stream, Duration::ZERO).await;
+        }
+    }
+    driving.go_on(TICK * 2).await;
+    driving.hold_signals.send_replace(false);
+    driving.go_on(Duration::from_secs(1)).await;
+
+    let mut seen = BTreeSet::new();
+    let mut attempts = BTreeMap::<_, Vec<_>>::new();
+    while let Ok((at, work)) = driving.attempts.try_recv() {
+        if seen.insert(work.key()) {
+            let (home, kind) = work.stream();
+            let kind = if kind == SIGNAL.into() {
+                SIGNAL
+            } else {
+                CANCEL
+            };
+            let attempts = attempts.entry((home, kind)).or_default();
+            attempts.push(at - driving.start);
+        }
+    }
     driving.stop().await;
+    attempts
+}
+
+// A stream that wakes up can bring rows that take the places of a home for long, or the places
+// of all homes. A row that has waited for its turn since before finds its place all the same,
+// as if no stream had rested, and the others come no later than then either.
+#[tokio::test(start_paused = true)]
+async fn rows_that_wake_a_stream_take_no_place_from_a_stream_with_work() {
+    // The ninth cancellation has its turn one circle after the first eight.
+    let cases: [(u32, u32, &[u32], u64, u64); 3] = [
+        // The home's own places. The round before that turn has reads left for its signals.
+        (8, 4, &[4], 150, 300),
+        (8, 4, &[0, 4], 150, 300),
+        // Those of all homes. In the round before, two have their turn, and two don't.
+        (12, 8, &[0, 1, 4, 5], 350, 500),
+    ];
+    for (homes, cancels, signals, written, ninth) in cases {
+        let (cancels, written) = (ShardId(cancels), Duration::from_millis(written));
+        let rested = first_attempts(homes, cancels, signals, written, true).await;
+        let never = first_attempts(homes, cancels, signals, written, false).await;
+        let ninth = Duration::from_millis(ninth);
+        for attempts in [&rested, &never] {
+            let attempts = &attempts[&(cancels, CANCEL)];
+            assert_eq!(attempts[MAX_PER_HOME], ninth, "signals of {signals:?}");
+        }
+        assert_eq!(rested.len(), never.len());
+        for (stream, never) in never {
+            let rested = &rested[&stream];
+            assert_eq!(rested.len(), never.len(), "{stream:?}");
+            let mut both = rested.iter().zip(&never);
+            assert!(both.all(|(rested, never)| rested <= never), "{stream:?}");
+        }
+    }
+}
+
+// The answer to the commit takes long, and its row is there long before. The stream rests.
+#[tokio::test(start_paused = true)]
+async fn a_row_is_found_in_time_while_its_commit_isnt_answered() {
+    for applied in [5, 30, 101, 250] {
+        let mut driving = Driving::new(32);
+        driving.go_on(Duration::from_millis(200_030)).await;
+        let held = CallFault::HeldBack {
+            applied: Duration::from_millis(applied),
+            answered: Duration::from_millis(900),
+            lost: false,
+        };
+        let held = PlannedFault::next(LeaseCall::Commit, held);
+        driving.repo.inner.plan_lease_fault(held.clone());
+        let sent = Instant::now();
+        driving.write((BUSY, SIGNAL), Duration::ZERO).await;
+        assert!(held.has_hit() && sent.elapsed() == Duration::from_millis(900));
+        let tried = driving.next_attempt().await - sent;
+        let applied = Duration::from_millis(applied);
+        assert!(applied <= tried && tried <= applied + TICK, "{tried:?}");
+        driving.stop().await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_look_counts_from_when_its_read_is_sent() {
+    let recorder = DebuggingRecorder::new();
+    let _guard = metrics::set_default_local_recorder(&recorder);
+    let mut counted = 0;
+    let stream = (BUSY, StreamKind::from(SIGNAL));
+    for of_scan in [true, false] {
+        for sent in [false, true] {
+            let clock: Arc<dyn Clock> = Arc::new(TestClock::new());
+            let store = InMemoryStore::default().with_clock(clock.clone());
+            let repo = Arc::new(Repo::with_inner(store));
+            let (attempts, _) = mpsc::unbounded_channel();
+            let (_, holds_signals) = watch::channel(false);
+            let executor = Arc::new(Refuses {
+                kinds: EVERY_KIND,
+                attempts,
+                holds_signals,
+            });
+            let cancel = CancellationToken::new();
+            let mut pass =
+                OutboundPass::new(repo.clone(), executor, owner(), cancel.clone(), clock, None);
+            pass.discover().await;
+            let reads = || repo.outbound_reads.lock().unwrap().len();
+            let (before, looks) = (
+                reads(),
+                loop_counts(&recorder, BackgroundLoopLabel::Outgoing),
+            );
+            assert_eq!(looks.looks, counted + before);
+            let page = if of_scan {
+                PageRead::Discovery
+            } else {
+                PageRead::Targeted(PageStart::Operation(None).cursor())
+            };
+            if sent {
+                // The server stops before the answer.
+                let (read, _answer) = repo.pause(Point::OutgoingPageRead);
+                let stops = async {
+                    read.await.unwrap();
+                    cancel.cancel();
+                };
+                tokio::join!(pass.read_page(stream, page), stops);
+            } else {
+                cancel.cancel();
+                pass.read_page(stream, page).await;
+            }
+            assert_eq!(reads() - before, usize::from(sent));
+            counted += reads();
+            let looks = loop_counts(&recorder, BackgroundLoopLabel::Outgoing).looks;
+            assert_eq!(looks, counted, "of a scan: {of_scan}, sent: {sent}");
+        }
+    }
 }
 
 // A round of reads that each take their time would otherwise pass over what was written since

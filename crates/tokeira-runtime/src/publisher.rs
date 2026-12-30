@@ -151,6 +151,51 @@ pub fn callback_down(delivery: &Result<CompletionDeliveryOutcome>) -> bool {
     )
 }
 
+/// What the run `run_key` records of the attempt to deliver its callback `callback_index` that
+/// ended at `now` with `delivery`. The callback had `attempts` before it.
+pub fn callback_attempted(
+    config: &NexusCompletionRuntimeConfig,
+    run_key: RunKey,
+    callback_index: usize,
+    attempts: u32,
+    delivery: Result<CompletionDeliveryOutcome>,
+    now: OffsetDateTime,
+) -> CompletionCallbackAttemptedRequest {
+    let failed_for_good = |detail: &str| CallbackAttemptOutcome::NonRetryableFailure {
+        failure: attempt_failure_payload(detail, true),
+    };
+    // A retryable status or a pre-flight `Err` (treated as a transient transport
+    // failure): back off, unless the attempt cap is reached.
+    let failed = |detail: String| {
+        let next_attempt = attempts + 1;
+        let max = config.retry_max_attempts;
+        if max != 0 && next_attempt >= max {
+            return failed_for_good(&detail);
+        }
+        // Per-callback jitter seed so distinct callbacks de-correlate their
+        // retries (anti-synchronized-storm), derived from the run key + index.
+        let jitter_seed = (run_key.0.as_u128() as u64) ^ (callback_index as u64).rotate_left(1);
+        CallbackAttemptOutcome::RetryableFailure {
+            failure: attempt_failure_payload(&detail, false),
+            next_attempt_at: deadline_after(
+                now,
+                nexus_completion_backoff(config, next_attempt, jitter_seed),
+            ),
+        }
+    };
+    let outcome = match delivery {
+        Ok(CompletionDeliveryOutcome::Delivered) => CallbackAttemptOutcome::Succeeded,
+        Ok(CompletionDeliveryOutcome::NonRetryableError { detail }) => failed_for_good(&detail),
+        Ok(CompletionDeliveryOutcome::RetryableError { detail }) => failed(detail),
+        Err(error) => failed(format!("nexus completion delivery error: {error}")),
+    };
+    CompletionCallbackAttemptedRequest {
+        callback_index,
+        outcome,
+        now,
+    }
+}
+
 /// Spawn a derived fanout effect with a data-only link to its scheduling span.
 ///
 /// Tokio tasks do not inherit a caller's tracing context. Capturing the W3C
@@ -941,55 +986,14 @@ where
         // Only retryable invocation results count, even when our local
         // attempt cap ends retries (chasm/lib/callback/invocable_outbound.go:31-36 @ v1.32.0).
         permit.finish(callback_down(&delivery), now);
-        let attempt_outcome = match delivery {
-            Ok(CompletionDeliveryOutcome::Delivered) => CallbackAttemptOutcome::Succeeded,
-            Ok(CompletionDeliveryOutcome::NonRetryableError { detail }) => {
-                CallbackAttemptOutcome::NonRetryableFailure {
-                    failure: attempt_failure_payload(&detail, true),
-                }
-            }
-            // A retryable status or a pre-flight `Err` (treated as a transient transport
-            // failure): back off, unless the attempt cap is reached.
-            other => {
-                let detail = match other {
-                    Ok(CompletionDeliveryOutcome::RetryableError { detail }) => detail,
-                    Err(error) => format!("nexus completion delivery error: {error}"),
-                    // Delivered / NonRetryableError already handled above.
-                    Ok(_) => unreachable!("delivered/non-retryable handled above"),
-                };
-                let next_attempt = callback.attempt + 1;
-                let max = self.nexus_completion_config.retry_max_attempts;
-                if max != 0 && next_attempt >= max {
-                    // Attempts exhausted → terminal Failed (design Error Handling).
-                    CallbackAttemptOutcome::NonRetryableFailure {
-                        failure: attempt_failure_payload(&detail, true),
-                    }
-                } else {
-                    // Per-callback jitter seed so distinct callbacks de-correlate their
-                    // retries (anti-synchronized-storm), derived from the run key + index.
-                    let jitter_seed =
-                        (run_key.0.as_u128() as u64) ^ (callback_index as u64).rotate_left(1);
-                    let next_attempt_at = deadline_after(
-                        now,
-                        nexus_completion_backoff(
-                            &self.nexus_completion_config,
-                            next_attempt,
-                            jitter_seed,
-                        ),
-                    );
-                    CallbackAttemptOutcome::RetryableFailure {
-                        failure: attempt_failure_payload(&detail, false),
-                        next_attempt_at,
-                    }
-                }
-            }
-        };
-
-        let command = Command::CompletionCallbackAttempted(CompletionCallbackAttemptedRequest {
+        let command = Command::CompletionCallbackAttempted(callback_attempted(
+            &self.nexus_completion_config,
+            run_key,
             callback_index,
-            outcome: attempt_outcome,
+            callback.attempt,
+            delivery,
             now,
-        });
+        ));
         // Different callbacks may finish together. Retry their metadata CAS,
         // never the HTTP invocation, while retaining the original acquisition,
         // observed callback incarnation and frozen outcome/backoff clock.

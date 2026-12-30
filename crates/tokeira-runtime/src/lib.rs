@@ -47,6 +47,8 @@ pub mod fairness;
 pub mod go_quote;
 pub mod heartbeat;
 pub mod lane;
+#[cfg(test)]
+mod loop_counts;
 pub mod membership;
 pub mod metrics;
 pub mod nexus;

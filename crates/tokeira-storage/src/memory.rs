@@ -983,7 +983,7 @@ impl InMemoryStore {
     /// only of what is written through it. A server never hears of another one's commits, so
     /// where several share a store each needs such a handle.
     pub fn with_own_wakes(mut self) -> Self {
-        self.wakes = Arc::default();
+        self.wakes = Arc::new(self.wakes.for_another_process());
         self
     }
 
@@ -2299,6 +2299,10 @@ impl RunRepository for InMemoryStore {
 
     fn commit_concurrency_ceiling(&self) -> Option<usize> {
         self.commit_concurrency_ceiling
+    }
+
+    fn wakes(&self) -> Arc<StoreWakes> {
+        InMemoryStore::wakes(self)
     }
 
     async fn load_outbound_source(&self, run: RunKey) -> Result<LoadedRun> {

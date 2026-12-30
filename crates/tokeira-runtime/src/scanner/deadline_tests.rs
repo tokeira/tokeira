@@ -560,7 +560,7 @@ async fn a_read_given_up_skips_no_due_timer() {
             };
             // One timer a page, so each read has its own place in the backlog.
             let one = config(1);
-            let mut pass = TimerPass::new(one.scan_interval, now);
+            let mut pass = TimerPass::new(one.scan_interval);
             for read in 0..10 {
                 if read == given_up && inserted {
                     let earlier = row(now - time::Duration::seconds(4), "earlier");
@@ -673,7 +673,7 @@ async fn a_stop_submits_no_further_timer_and_keeps_the_rest_due() {
             submitted.lock().unwrap().push(due.timer_id);
             std::future::ready(Ok(()))
         };
-        let mut pass = TimerPass::new(config.scan_interval, now);
+        let mut pass = TimerPass::new(config.scan_interval);
 
         pass.plan(&owner, &clock);
         pass.run_once(&repo, &owner, &config, &clock, &stop, LANES, &submit)

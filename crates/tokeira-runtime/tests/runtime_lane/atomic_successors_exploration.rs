@@ -514,6 +514,10 @@ impl ExplorationRepo {
 
 #[async_trait]
 impl RunRepository for ExplorationRepo {
+    fn wakes(&self) -> Arc<tokeira_storage::StoreWakes> {
+        self.inner.wakes()
+    }
+
     async fn read_published_preparations(
         &self,
         home: tokeira_types::ShardId,

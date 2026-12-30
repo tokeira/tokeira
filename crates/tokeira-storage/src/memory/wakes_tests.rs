@@ -165,3 +165,13 @@ async fn a_server_hears_only_of_its_own_commits() {
     assert!(!first_ears.kinds().is_empty());
     assert_eq!(second_ears.kinds(), BTreeSet::new());
 }
+
+// A test holds the store that it hands to a server, and not the handle that the server makes
+// of it.
+#[test]
+fn a_server_never_rests_if_its_store_was_told_so() {
+    let store = InMemoryStore::default();
+    assert!(store.clone().with_own_wakes().wakes().may_rest());
+    store.wakes().never_rest();
+    assert!(!store.with_own_wakes().wakes().may_rest());
+}

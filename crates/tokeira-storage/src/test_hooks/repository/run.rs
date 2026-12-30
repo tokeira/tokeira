@@ -6,13 +6,14 @@ use super::{
     resources::{self, named},
 };
 use crate::{
+    StoreWakes,
     api::*,
     recovery_index::{RecoveryCursor, RecoveryPage},
     workflow_dispatch::{WorkflowDiscoveryRange, WorkflowDispatchPage, WorkflowDispatchPosition},
 };
 use anyhow::Result;
 use async_trait::async_trait;
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, sync::Arc};
 use time::OffsetDateTime;
 use tokeira_kernel::{HistoryEvent, LoadedRun, Transition, WorkflowState};
 use tokeira_types::{
@@ -112,6 +113,11 @@ impl<R: RunRepository + 'static> RunRepository for HookedRepository<R> {
             )
             .expect("synchronous store hook requires a task scope");
         self.synchronous(call, || self.inner.commit_concurrency_ceiling())
+    }
+
+    // This hands out what is built with the store and reads nothing, so no hook sees it.
+    fn wakes(&self) -> Arc<StoreWakes> {
+        self.inner.wakes()
     }
 
     async fn read_published_preparations(

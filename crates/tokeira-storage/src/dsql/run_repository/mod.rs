@@ -818,6 +818,10 @@ impl RunRepository for DsqlRunRepository {
         self.director.commit_concurrency_ceiling()
     }
 
+    fn wakes(&self) -> Arc<StoreWakes> {
+        Arc::clone(&self.wakes)
+    }
+
     async fn read_published_preparations(
         &self,
         home: tokeira_types::ShardId,

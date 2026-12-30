@@ -217,7 +217,8 @@ impl<R: RunRepository + 'static> Driver for RuntimePass<R> {
 /// Pass handles for workflow/activity execution, discovery and read projections.
 #[derive(Debug)]
 pub struct ManualPasses {
-    /// Timers: 200 ms fallback, cut short by publications and timer deadlines.
+    /// Timers: every 200 ms at a shard with due timers, else 1 s to 60 s apart, cut short by
+    /// publications and timer deadlines. A pass looks only at the shards that a look is due for.
     pub timers: ManualPass,
     /// Workflow timeouts: 1 s fallback, cut short by tracking changes/deadlines.
     pub workflow_timeouts: ManualPass,

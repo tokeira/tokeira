@@ -9,7 +9,10 @@
 //! caller's `TransitionSeq` against the durable value and returns `Conflict` on
 //! mismatch, so the runtime can reload and retry without distributed locks.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 
 use anyhow::{Result, anyhow};
 use async_trait::async_trait;
@@ -36,7 +39,7 @@ use tokeira_types::{
 use uuid::Uuid;
 
 use crate::{
-    ClaimHolder, FailedTake, NodeSighting, SightingWrite, UpgradeRows,
+    ClaimHolder, FailedTake, NodeSighting, SightingWrite, StoreWakes, UpgradeRows,
     recovery_index::{RecoveryCursor, RecoveryPage},
     workflow_dispatch::{WorkflowDiscoveryRange, WorkflowDispatchPage, WorkflowDispatchPosition},
 };
@@ -1184,6 +1187,13 @@ pub trait RunRepository: Send + Sync {
     fn commit_concurrency_ceiling(&self) -> Option<usize> {
         None
     }
+
+    /// What tells this process's background loops of the rows that are written through this
+    /// repository.
+    ///
+    /// It has no default. A repository around another one that forgot to pass it on would show
+    /// only as work that is found a minute late.
+    fn wakes(&self) -> Arc<StoreWakes>;
 
     /// Discover published generations still owed local timeout reconstruction.
     /// This durable handoff covers a lost publication reply after intent retirement.
@@ -3691,6 +3701,10 @@ where
 
     fn commit_concurrency_ceiling(&self) -> Option<usize> {
         (**self).commit_concurrency_ceiling()
+    }
+
+    fn wakes(&self) -> Arc<StoreWakes> {
+        (**self).wakes()
     }
 
     async fn read_published_preparations(

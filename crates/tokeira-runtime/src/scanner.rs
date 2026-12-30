@@ -4,12 +4,14 @@
 //! looks ahead in *durable* storage and wakes at the next deadline to submit a
 //! `TimerDue` command to the owning lane. The scanner holds no authoritative
 //! state of its own — storage is the source of truth for which timers are due —
-//! so full scans recover a missed notification and duplicated delivery is safe after
+//! so a later look recovers a missed notification and duplicated delivery is safe after
 //! crash or failover. A due row whose run has closed or no longer exists can
 //! never fire, so the scanner deletes it rather than resubmit it on every pass
 //! at the front of the shard's oldest-first batch. A page of due timers is
 //! submitted to its lanes concurrently, each lane's share in fire order
-//! (`submit_due_page`). Second, the deterministic run-to-lane routing
+//! (`submit_due_page`). Each shard is looked at by itself, and one without a due
+//! timer rests ([`LookTimes`]). That is safe in a fleet as well, because only the
+//! shard's owner writes its timers. Second, the deterministic run-to-lane routing
 //! (`lane_index_for_run_key`, `pick_lane_for_run_key`) used by every command
 //! submission path in the runtime, not just timers.
 //!
@@ -19,44 +21,53 @@
 //! function of the run key, so all producers (poll handlers, sweepers, the
 //! timeout scanners) agree on the lane without coordination.
 
+#[cfg(any(test, feature = "test-support"))]
+use tokeira_storage::test_hooks::{Hint, HintGate, Rediscovery, ResourceKey};
+
 use std::{
     collections::{BTreeMap, BTreeSet},
     future::Future,
+    pin::pin,
     sync::{Arc, Mutex, RwLock},
     task::Poll,
 };
 
 use anyhow::Result;
 use time::OffsetDateTime;
-use tokeira_clock::Clock;
+use tokeira_clock::{Clock, look_times::LookTimes};
 use tokeira_kernel::{
     Command, Reject, TimerDueRequest, WORKFLOW_START_DELAY_TIMER_ID,
     WorkflowStartDelayElapsedRequest, WorkflowState,
 };
+use tokeira_observability::{BackgroundLoopLabel, LoopPart};
 use tokeira_storage::{DueTimer, PublicationResult, RunRepository, StaleTimer};
 use tokeira_types::{RunKey, ShardId, dsql_spread_uuid};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    deadline_wake::{DeadlineWake, FullPass},
+    deadline_wake::DeadlineWake,
     lane::{KernelRejected, LaneHandle},
     metrics as runtime_metrics,
     shard::{ShardAcquisition, ShardOwner},
 };
 
+/// How far apart the looks at a shard with due timers are, unless a timer comes due sooner.
+const PACE: std::time::Duration = std::time::Duration::from_millis(200);
+
 /// Configuration knobs for the background timer scanner.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TimerScannerConfig {
-    /// Maximum interval between full storage scans; deadlines wake sooner.
+    /// How far apart the passes over a shard with due timers are. A look also reads the
+    /// timers that come due within this time, and fires each of them when it is due.
     pub scan_interval: tokio::time::Duration,
-    /// Maximum timers loaded from storage per scan cycle.
+    /// Maximum timers loaded from storage per look at a shard.
     pub max_timers_per_scan: usize,
 }
 
 impl Default for TimerScannerConfig {
     fn default() -> Self {
         Self {
-            scan_interval: tokio::time::Duration::from_millis(200),
+            scan_interval: PACE,
             max_timers_per_scan: 100,
         }
     }
@@ -186,7 +197,7 @@ where
     }
 }
 
-/// The identity a failed submission is remembered by until the next full pass.
+/// The identity a failed submission is remembered by until the shard's next pass.
 type FailedTimer = (OffsetDateTime, RunKey, String);
 
 /// What submitting one page of due timers left to the caller.
@@ -364,28 +375,53 @@ pub(crate) async fn scan_due_timers_once_for_shard<R, F, Fut>(
 }
 
 /// Volatile per-shard invalidations shared by commit paths and acquisition.
-/// Storage remains authoritative; losing a notification costs at most a full pass.
+///
+/// Storage remains authoritative. A timer whose notification is lost is found by the next
+/// safety look at its shard, a minute after the last one at the latest.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct TimerWake {
     wake: DeadlineWake,
     changed: Arc<Mutex<BTreeMap<ShardId, OffsetDateTime>>>,
+    #[cfg(any(test, feature = "test-support"))]
+    gate: Arc<std::sync::OnceLock<Arc<dyn HintGate>>>,
 }
 
 impl TimerWake {
     /// Attach once before acquisition or commit paths can announce timers.
     #[cfg(feature = "test-support")]
-    pub(crate) fn set_hint_gate(
-        &self,
-        gate: Option<Arc<dyn tokeira_storage::test_hooks::HintGate>>,
-    ) {
-        self.wake
-            .set_hint_gate(gate, "timer_deadline", "TimerPass::run_once");
+    pub(crate) fn set_hint_gate(&self, gate: Option<Arc<dyn HintGate>>) {
+        if let Some(gate) = gate {
+            self.gate
+                .set(gate)
+                .expect("timer gate attaches once before serving");
+        }
     }
 
     /// Announce timers that are in the store, or may be because the commit's answer was
     /// lost. The listings hide the timers of a prepared run until it is published, so an
     /// announcement before that finds nothing. The cleanup after it changes nothing here.
     pub(crate) fn changed(&self, shard: ShardId, due: OffsetDateTime) {
+        // The time goes with the notification, so that a gate that drops one drops both.
+        tokeira_storage::send_hint!(
+            self.gate.get(),
+            Hint::new(
+                "timer_deadline",
+                ResourceKey::Named {
+                    domain: "component".into(),
+                    key: "timer_deadline".into(),
+                },
+                vec![ResourceKey::Shard(shard)],
+                Rediscovery::Pass("TimerPass::run_once".into()),
+            ),
+            {
+                let wake = self.clone();
+                move || wake.note(shard, due)
+            },
+            self.note(shard, due)
+        );
+    }
+
+    fn note(&self, shard: ShardId, due: OffsetDateTime) {
         let mut changed = self.changed.lock().expect("timer wake lock poisoned");
         changed
             .entry(shard)
@@ -394,8 +430,35 @@ impl TimerWake {
         self.wake.changed(
             Some(due),
             #[cfg(any(test, feature = "test-support"))]
-            || vec![tokeira_storage::test_hooks::ResourceKey::Shard(shard)],
+            Vec::new,
         );
+    }
+
+    /// Wait for the answer to `commit`, which writes a timer of `shard` that is due at `due`,
+    /// and announce the timer again and again until it is there.
+    ///
+    /// The store may have applied the commit long before its answer arrives, and nobody can
+    /// tell. A shard at rest would hear of the timer only then. So it hears of it at the pace
+    /// of a shard that doesn't rest. A timer that isn't due yet costs no look. The caller
+    /// announces the timer once more if the answer says that it may be written.
+    pub(crate) async fn until_answered<F: Future>(
+        &self,
+        shard: ShardId,
+        due: Option<OffsetDateTime>,
+        commit: F,
+    ) -> F::Output {
+        let Some(due) = due else {
+            return commit.await;
+        };
+        let mut commit = pin!(commit);
+        loop {
+            tokio::select! {
+                // An answer that is there makes one more announcement needless.
+                biased;
+                answer = &mut commit => return answer,
+                () = tokio::time::sleep(PACE) => self.changed(shard, due),
+            }
+        }
     }
 
     /// Take what was announced since the scanner last did.
@@ -441,17 +504,110 @@ pub(crate) fn earliest_timer_write(ops: &[tokeira_kernel::TimerOp]) -> Option<Of
         .min()
 }
 
+/// What the scanner remembers of one shard.
+///
+/// It goes through the shard's due timers from the first to the last, a page at a time. One
+/// such pass begins at the earliest one [`TimerScannerConfig::scan_interval`] after the last.
+/// A pass that finds no due timer lets the shard rest.
 #[derive(Debug)]
 struct TimerScan {
     acquisition: ShardAcquisition,
+    times: LookTimes<OffsetDateTime>,
+    part: LoopPart,
+    /// The last timer that this pass has read. The next page begins behind it.
     after: Option<DueTimer>,
-    next: Option<OffsetDateTime>,
-    restart: Option<OffsetDateTime>,
+    /// The timers whose command failed in this pass. The next pass tries them again.
     failed: BTreeSet<FailedTimer>,
+    /// When the next look begins a new pass.
+    pass: OffsetDateTime,
 }
 
-/// Submit durable timers at their deadlines, listing only shards that need work.
-/// Full passes reconcile missed notifications; capped pages continue immediately.
+impl TimerScan {
+    /// A shard that this process has just taken over. Nobody has looked at it, so it is due.
+    fn new(acquisition: ShardAcquisition, pace: std::time::Duration, now: OffsetDateTime) -> Self {
+        Self {
+            acquisition,
+            // Timers are due on time and not at a distance from the last look.
+            times: LookTimes::new(pace, std::time::Duration::ZERO, now),
+            part: LoopPart::new(BackgroundLoopLabel::Timers),
+            after: None,
+            failed: BTreeSet::new(),
+            pass: now,
+        }
+    }
+
+    /// A timer that is due at `due` is in the store, or may be.
+    fn announced(&mut self, due: OffsetDateTime) {
+        self.times.wake(due);
+        // It can sort before the rows that this pass has read. What failed stays remembered.
+        if self
+            .after
+            .as_ref()
+            .is_some_and(|after| due <= after.fire_at)
+        {
+            self.after = None;
+        }
+    }
+
+    /// How long until the next look. Zero means that it is due.
+    ///
+    /// The loop never sets a look further ahead than the pace, or the longest rest. One that
+    /// is further away was set by a clock that has been put back since, so it is due too.
+    fn remaining(&self, pace: std::time::Duration, now: OffsetDateTime) -> std::time::Duration {
+        let longest = if self.times.rests() {
+            self.times.longest_wait()
+        } else {
+            pace
+        };
+        until(self.times.next(), longest, now)
+    }
+
+    /// A look begins. The first one of a pass starts at the first timer again.
+    fn begin(&mut self, pace: std::time::Duration, now: OffsetDateTime) {
+        if until(self.pass, pace, now).is_zero() {
+            self.after = None;
+            self.failed.clear();
+            self.pass = tokeira_kernel::deadline_after(
+                now,
+                time::Duration::try_from(pace).unwrap_or(time::Duration::MAX),
+            );
+        }
+        self.times.begin(now);
+        self.part.look();
+    }
+
+    /// The look found a due timer, failed or was given up. The next one is at `next`.
+    fn busy(&mut self, next: OffsetDateTime) {
+        self.times.busy(next);
+        self.part.set_resting(false);
+    }
+
+    /// The look ended at `now` and found no due timer. The first one comes due at `due`, if
+    /// that is soon.
+    fn rest(&mut self, now: OffsetDateTime, due: Option<OffsetDateTime>) {
+        self.times.nothing(now, due);
+        self.part.set_resting(true);
+    }
+}
+
+/// How long until `at`. Zero if that is past, and also if it is further ahead than `longest`,
+/// because then the clock was put back since `at` was set.
+fn until(
+    at: OffsetDateTime,
+    longest: std::time::Duration,
+    now: OffsetDateTime,
+) -> std::time::Duration {
+    std::time::Duration::try_from(at - now)
+        .ok()
+        .filter(|wait| *wait <= longest)
+        .unwrap_or_default()
+}
+
+/// Submit durable timers when they are due, and list only the shards that a look is due for.
+///
+/// A shard without a due timer rests. It is looked at when a timer comes due that a look or
+/// an announcement has told of, and for safety: a second after the last look, then two, and
+/// so on up to a minute. Pages of a backlog follow each other at once.
 pub(crate) async fn run_timer_scanner<R>(
     repo: Arc<R>,
     lanes: Vec<LaneHandle>,
@@ -505,7 +661,7 @@ pub(crate) async fn run_timer_scanner_with_submit<R, F, Fut>(
         .expect("shard owner lock poisoned")
         .timer_wake
         .clone();
-    let mut pass = TimerPass::new(config.scan_interval, clock.now());
+    let mut pass = TimerPass::new(config.scan_interval);
     // Checked before each wait as well as during it: a pass that gave up its read
     // leaves that shard due at once, and the select below, which has no fixed
     // order, could choose the elapsed wait over the cancellation.
@@ -529,22 +685,28 @@ pub(crate) async fn run_timer_scanner_with_submit<R, F, Fut>(
     }
 }
 
-/// Retains finite page traversal and failed rows across deadline-driven iterations.
+/// The shards of this process, and when each is looked at.
 pub(crate) struct TimerPass {
-    full: FullPass,
+    /// How far apart the passes over a shard with due timers are.
+    pace: std::time::Duration,
     scans: BTreeMap<ShardId, TimerScan>,
 }
 
 impl TimerPass {
-    /// Anchor fallback reconciliation once; early deadline wakes do not reset it.
-    pub(crate) fn new(period: std::time::Duration, now: OffsetDateTime) -> Self {
+    /// A scanner that knows no shard yet. [`plan`](Self::plan) adds those that are active.
+    pub(crate) fn new(pace: std::time::Duration) -> Self {
         Self {
-            full: FullPass::new(period, now),
+            pace,
             scans: BTreeMap::new(),
         }
     }
 
-    /// Refresh acquisition and publication hints before choosing the next bounded wait.
+    /// Take note of the shards that have come or gone and of the timers that were announced,
+    /// and say how long to wait for the next look.
+    ///
+    /// The wait is never longer than the pace. Timers are due by the wall clock, which can
+    /// jump ahead of the clock that the wait is measured on. So the caller comes back that
+    /// often and compares, which asks the store nothing.
     pub(crate) fn plan(
         &mut self,
         owner: &Arc<RwLock<ShardOwner>>,
@@ -564,44 +726,27 @@ impl TimerPass {
             self.scans
                 .retain(|_, scan| owner.acquisition_active(&scan.acquisition));
             for shard in owner.active_shards() {
-                self.scans.entry(shard).or_insert_with(|| TimerScan {
-                    acquisition: owner.acquisition(shard).expect("active acquisition exists"),
-                    after: None,
-                    next: Some(now),
-                    restart: None,
-                    failed: BTreeSet::new(),
+                self.scans.entry(shard).or_insert_with(|| {
+                    let acquisition = owner.acquisition(shard);
+                    TimerScan::new(
+                        acquisition.expect("active acquisition exists"),
+                        self.pace,
+                        now,
+                    )
                 });
             }
             for (shard, due) in wake.take_changed() {
                 if let Some(scan) = self.scans.get_mut(&shard) {
-                    scan.restart = Some(scan.restart.map_or(due, |old| old.min(due)));
+                    scan.announced(due);
                 }
             }
         }
-        if self.full.start(now) {
-            for scan in self.scans.values_mut() {
-                scan.after = None;
-                scan.next = Some(now);
-                scan.failed.clear();
-            }
-        }
-        let next = self
+        let delay = self
             .scans
             .values()
-            .flat_map(|scan| scan.next.into_iter().chain(scan.restart))
-            .min();
-        let delay = next.map_or(self.full.remaining(now), |due| {
-            self.full
-                .remaining(now)
-                .min(std::time::Duration::try_from(due - now).unwrap_or_default())
-        });
-        // Stored dates can exceed the monotonic clock's range. A bounded
-        // segment only replans; due checks still use the unchanged node clock.
-        wake.wake.plan(
-            now,
-            revision,
-            delay.min(std::time::Duration::from_secs(86_400)),
-        )
+            .map(|scan| scan.remaining(self.pace, now))
+            .fold(self.pace, std::time::Duration::min);
+        wake.wake.plan(now, revision, delay)
     }
 
     /// Consume the planned page work, retaining failed rows and unvisited continuation.
@@ -636,44 +781,36 @@ impl TimerPass {
             .expect("shard owner lock poisoned")
             .timer_wake
             .clone();
-        let now = clock.now();
-        wake.wake.start_scan(now);
-        // A full-pass deadline is handled at the top so it resets every cursor.
+        wake.wake.start_scan(clock.now());
+        let pace = self.pace;
         for (shard, scan) in &mut self.scans {
-            if !scan
-                .next
-                .into_iter()
-                .chain(scan.restart)
-                .any(|due| due <= now)
-            {
+            // The looks before this one took time, so each shard has a time of its own.
+            let now = clock.now();
+            if !scan.remaining(pace, now).is_zero() {
                 continue;
             }
-            if !owner
-                .read()
-                .expect("shard owner lock poisoned")
-                .acquisition_active(&scan.acquisition)
-            {
+            let active = |scan: &TimerScan| {
+                owner
+                    .read()
+                    .expect("shard owner lock poisoned")
+                    .acquisition_active(&scan.acquisition)
+            };
+            if !active(scan) {
+                // The next plan drops it.
                 continue;
             }
-            if scan.restart.is_some_and(|due| due <= now) {
-                // A new timer can sort before the page cursor, including mid-backlog.
-                // Failed identities survive this rewind until the next full pass.
-                scan.after = None;
-                scan.restart = None;
-            }
-            scan.next = None;
+            scan.begin(pace, now);
             runtime_metrics::record_scanner_tick("timer", shard.0);
             let horizon = tokeira_kernel::deadline_after(
                 now,
-                time::Duration::try_from(config.scan_interval).unwrap_or(time::Duration::MAX),
+                time::Duration::try_from(pace).unwrap_or(time::Duration::MAX),
             );
             let read = tokio::select! {
                 biased;
                 _ = cancel.cancelled() => {
-                    // The deadline or rewind that made this shard due was
-                    // consumed above. Put it back, or its rows would wait for
-                    // the next full pass; the shards after it are still due.
-                    scan.next = Some(now);
+                    // What made this shard due is answered. Put it back, or its rows would
+                    // wait for the next pass. The shards after it are still due.
+                    scan.busy(now);
                     return;
                 }
                 read = repo.list_due_timers_for_shard(
@@ -683,21 +820,22 @@ impl TimerPass {
                     config.max_timers_per_scan,
                 ) => read,
             };
-            let rows = match read {
-                Ok(look) => look.found,
+            let look = match read {
+                Ok(look) => look,
                 Err(error) => {
                     tracing::warn!(?error, "timer look-ahead failed");
+                    scan.busy(scan.pass);
                     continue;
                 }
             };
             let full_page =
-                config.max_timers_per_scan > 0 && rows.len() == config.max_timers_per_scan;
-            let mut future = false;
+                config.max_timers_per_scan > 0 && look.found.len() == config.max_timers_per_scan;
+            let from_the_first = scan.after.is_none();
+            let mut future = None;
             let mut due_rows = Vec::new();
-            for due in rows {
+            for due in look.found {
                 if due.fire_at > now {
-                    scan.next = Some(due.fire_at);
-                    future = true;
+                    future = Some(due.fire_at);
                     break;
                 }
                 // The cursor passes every due row now, before any submission
@@ -710,7 +848,11 @@ impl TimerPass {
                     due_rows.push(due);
                 }
             }
-            let acquisition = &scan.acquisition;
+            if from_the_first && scan.after.is_none() && active(scan) && repo.wakes().may_rest() {
+                // No timer is due, not even one whose command failed.
+                scan.rest(clock.now(), future.or(look.next));
+                continue;
+            }
             let page = submit_due_page(
                 repo,
                 Some(*shard),
@@ -718,23 +860,16 @@ impl TimerPass {
                 lane_count,
                 now,
                 || {
-                    let active = !cancel.is_cancelled()
-                        && owner
-                            .read()
-                            .expect("shard owner lock poisoned")
-                            .acquisition_active(acquisition);
-                    if active {
+                    let admitted = !cancel.is_cancelled() && active(scan);
+                    if admitted {
                         runtime_metrics::record_scanner_dispatched("timer", shard.0);
                     }
-                    active
+                    admitted
                 },
                 submit,
             )
             .await;
             scan.failed.extend(page.failed);
-            if full_page && !future {
-                scan.next = Some(now);
-            }
             if page.deleted > 0 {
                 runtime_metrics::record_scanner_stale_deleted("timer", shard.0, page.deleted);
             }
@@ -743,9 +878,15 @@ impl TimerPass {
                 // so it may be beyond rows that no lane was given. Start the
                 // shard again: a timer that fired has no row left to find.
                 scan.after = None;
-                scan.next = Some(now);
+                scan.busy(now);
                 return;
             }
+            scan.busy(match future {
+                // More of them may be due.
+                None if full_page => now,
+                None => scan.pass,
+                Some(due) => due.min(scan.pass),
+            });
         }
     }
 }
@@ -919,3 +1060,5 @@ mod tests {
 
 #[cfg(test)]
 mod deadline_tests;
+#[cfg(test)]
+mod rest_tests;

@@ -195,6 +195,8 @@ impl<R: RunRepository + 'static> TokeiraRuntime<R> {
             },
         };
         let second = std::time::Duration::from_secs(1);
+        // `tokeira_clock::look_times::LookTimes::longest_wait`.
+        let longest_rest = 60 * second;
         let discovery = DiscoveryPass::new(
             crate::discovery::WorkflowSource {
                 repo: self.repo.clone(),
@@ -217,13 +219,14 @@ impl<R: RunRepository + 'static> TokeiraRuntime<R> {
         );
         RuntimePasses {
             timers: wrap(
-                State::Timer(TimerPass::new(self.pass_configs.0.scan_interval, now)),
-                self.pass_configs.0.scan_interval,
+                State::Timer(TimerPass::new(self.pass_configs.0.scan_interval)),
+                longest_rest,
                 &[
                     "timer publication",
                     "acquisition",
                     "earliest timer deadline",
                     "page continuation",
+                    "a shard with due timers",
                 ],
                 None,
             ),

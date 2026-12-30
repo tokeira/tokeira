@@ -59,6 +59,10 @@ impl RunRepository for DelayedStore {
         self.inner.commit_concurrency_ceiling()
     }
 
+    fn wakes(&self) -> std::sync::Arc<tokeira_storage::StoreWakes> {
+        self.inner.wakes()
+    }
+
     async fn commit_transition(
         &self,
         run_key: RunKey,

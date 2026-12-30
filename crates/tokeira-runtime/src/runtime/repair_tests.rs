@@ -6,7 +6,7 @@ mod discovery_scheduler_tests;
 use super::*;
 use async_trait::async_trait;
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     sync::atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 use tokeira_kernel::*;
@@ -19,6 +19,8 @@ pub(crate) enum Point {
     StickyPage,
     StickyRead,
     TimerPage,
+    /// After a page of timers was read.
+    TimerPageRead,
     Load,
     Loaded,
     Lookup,
@@ -90,6 +92,8 @@ pub(crate) struct Repo {
     /// Gets the number of timers that each listing of a shard found, once it is read.
     pub(crate) timers_found: Mutex<Option<tokio::sync::mpsc::UnboundedSender<usize>>>,
     pub(crate) timer_fixture: Mutex<Option<BTreeMap<ShardId, Vec<DueTimer>>>>,
+    /// The shards whose timers can't be listed.
+    pub(crate) unlisted_timers: Mutex<BTreeSet<ShardId>>,
     pub(crate) timer_deletes: Mutex<Vec<DueTimer>>,
     pub(crate) outbound_read: tokio::sync::Notify,
     pub(crate) history_reads: AtomicUsize,
@@ -705,6 +709,10 @@ async fn acquisition_drains_an_admitted_lane_commit_before_reading_repair_pages(
 impl RunRepository for Repo {
     fn commit_concurrency_ceiling(&self) -> Option<usize> {
         self.inner.commit_concurrency_ceiling()
+    }
+
+    fn wakes(&self) -> Arc<tokeira_storage::StoreWakes> {
+        self.inner.wakes()
     }
 
     async fn read_published_preparations(
@@ -1434,7 +1442,12 @@ impl RunRepository for Repo {
     ) -> Result<tokeira_storage::DueTimers> {
         self.timer_reads.lock().unwrap().push(shard_id);
         self.hit(Point::TimerPage).await?;
-        if let Some(fixture) = self.timer_fixture.lock().unwrap().as_ref() {
+        anyhow::ensure!(
+            !self.unlisted_timers.lock().unwrap().contains(&shard_id),
+            "injected failure to list the timers of a shard"
+        );
+        let fixture = self.timer_fixture.lock().unwrap().clone();
+        if let Some(fixture) = fixture {
             let mut rows = fixture.get(&shard_id).cloned().unwrap_or_default();
             rows.sort_by_key(|row| (row.fire_at, row.run_key, row.timer_id.clone()));
             let mut times = rows.iter().map(|row| row.fire_at);
@@ -1447,6 +1460,7 @@ impl RunRepository for Repo {
                     })
             });
             rows.truncate(limit);
+            self.hit(Point::TimerPageRead).await?;
             return Ok(tokeira_storage::DueTimers { found: rows, next });
         }
         let look = self

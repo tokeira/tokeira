@@ -33,6 +33,9 @@ use std::{
     sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, RwLock},
 };
 
+#[cfg(any(test, feature = "test-support"))]
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use time::OffsetDateTime;
 use tokeira_kernel::OperationKind;
 #[cfg(any(test, feature = "test-support"))]
@@ -204,6 +207,8 @@ pub struct StoreWakes {
     queues: OnceLock<Arc<Names<Queues>>>,
     #[cfg(any(test, feature = "test-support"))]
     gate: OnceLock<Arc<dyn HintGate>>,
+    #[cfg(any(test, feature = "test-support"))]
+    never_rest: AtomicBool,
 }
 
 /// The notifier of a part that a loop has waited for.
@@ -227,6 +232,35 @@ impl StoreWakes {
     pub fn set_hint_gate(&self, gate: Option<Arc<dyn HintGate>>) {
         if let Some(gate) = gate {
             self.gate.get_or_init(|| gate);
+        }
+    }
+
+    /// Keep every loop of this process at the pace that it has while there is work, so that a
+    /// test can compare it with one whose loops rest. It has to be said before they start.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn never_rest(&self) {
+        self.never_rest.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether a part without work may rest. It always may, except where a test has said
+    /// otherwise.
+    pub fn may_rest(&self) -> bool {
+        #[cfg(any(test, feature = "test-support"))]
+        let never = self.never_rest.load(Ordering::Relaxed);
+        #[cfg(not(any(test, feature = "test-support")))]
+        let never = false;
+        !never
+    }
+
+    /// What tells the loops of another process on the same store. What a test has attached
+    /// goes with it, because the test only reaches the store that it hands to the process.
+    pub(crate) fn for_another_process(&self) -> Self {
+        Self {
+            #[cfg(any(test, feature = "test-support"))]
+            gate: self.gate.clone(),
+            #[cfg(any(test, feature = "test-support"))]
+            never_rest: AtomicBool::new(!self.may_rest()),
+            ..Self::default()
         }
     }
 

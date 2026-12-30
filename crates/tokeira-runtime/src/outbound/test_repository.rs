@@ -279,6 +279,10 @@ impl<R> Deref for TestRepository<R> {
 
 #[async_trait]
 impl<R: RunRepository + 'static> RunRepository for TestRepository<R> {
+    fn wakes(&self) -> std::sync::Arc<tokeira_storage::StoreWakes> {
+        self.inner.wakes()
+    }
+
     async fn read_published_preparations(
         &self,
         home: tokeira_types::ShardId,

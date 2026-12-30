@@ -1,5 +1,5 @@
 //! Which answers to a commit announce its timers. The scanner hears of a stored timer
-//! from nobody else until its next full pass.
+//! from nobody else until its next look for safety.
 
 use super::*;
 use tokeira_kernel::TimerState;
@@ -56,24 +56,27 @@ async fn announced(
     let owner = test_shard_owner();
     // Taking a shard asks for a look at once. That one isn't a commit's.
     owner.read().unwrap().timer_wake.take_changed();
-    // The answer to the caller is for other tests.
-    let _ = handle_message_with_successor(
-        &TimedKernel(kernel, dues),
-        &repo,
-        &owner,
-        &UpdateRegistry::new(),
-        run_key,
-        sample_command("commit"),
-        pair.is_some().then_some(&plan),
-        None,
-        None,
-        None,
-        None,
-        &mut None,
-        0,
-        &mut LaneCache::new(&LaneConfig::default()),
-        &mut None,
-        &SystemClock,
+    // The answer to the caller is for other tests, and it may never come.
+    let _ = tokio::time::timeout(
+        std::time::Duration::from_secs(1),
+        handle_message_with_successor(
+            &TimedKernel(kernel, dues),
+            &repo,
+            &owner,
+            &UpdateRegistry::new(),
+            run_key,
+            sample_command("commit"),
+            pair.is_some().then_some(&plan),
+            None,
+            None,
+            None,
+            None,
+            &mut None,
+            0,
+            &mut LaneCache::new(&LaneConfig::default()),
+            &mut None,
+            &SystemClock,
+        ),
     )
     .await;
     let announced = owner.read().unwrap().timer_wake.take_changed();
@@ -116,8 +119,9 @@ enum Stored {
 }
 
 // A close announces the earliest timer of the two runs, whichever has it, if one commit
-// wrote both.
-#[tokio::test]
+// wrote both. The next run can have another lane, where its timer can fire before the
+// commit is answered.
+#[tokio::test(start_paused = true)]
 async fn a_pair_announces_the_timers_of_both_runs_unless_it_certainly_lost() {
     let refused = PairBehavior::SizeRefused;
     let applied = CommitBehavior::Applied;
@@ -125,6 +129,7 @@ async fn a_pair_announces_the_timers_of_both_runs_unless_it_certainly_lost() {
         (PairBehavior::Applied, applied, Stored::Both),
         (PairBehavior::Duplicate, applied, Stored::Both),
         (PairBehavior::Error, applied, Stored::Both),
+        (PairBehavior::Unanswered, applied, Stored::Both),
         (PairBehavior::Conflict, applied, Stored::Nothing),
         (PairBehavior::FenceLost, applied, Stored::Nothing),
         // The close is committed alone, and the next run has no timer yet.

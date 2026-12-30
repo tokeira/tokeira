@@ -4853,6 +4853,11 @@ pub(crate) mod tests {
 
     #[async_trait]
     impl RunRepository for MockTimerRepo {
+        // Nothing is written here that a loop could be told of.
+        fn wakes(&self) -> Arc<tokeira_storage::StoreWakes> {
+            Arc::default()
+        }
+
         async fn expand_close_batch(
             &self,
             _key: tokeira_storage::IntentKey,

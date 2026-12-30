@@ -3497,6 +3497,16 @@ where
             // result owns two inline states; separate await branches would
             // retain extra large result temporaries on the polling stack.
             let pair = pair_commit(repo, run_key, &transition, successor, outbound, &fence);
+            // The new run can have another lane. Its timer can fire while this commit still
+            // waits for its answer, so the scanner hears of it before that. A timer of this
+            // run couldn't: its command waits behind this one. And the publication of a
+            // prepared run holds up every command of its shard.
+            let timers = shard_owner
+                .read()
+                .expect("shard owner lock poisoned")
+                .timer_wake
+                .clone();
+            let pair = timers.until_answered(execution_home_bundle, timer_due, pair);
             match pair.await {
                 Err(error) => Err(error),
                 Ok(PairCommitResult::Applied {
@@ -4625,6 +4635,8 @@ mod tests {
         Error,
         FenceLost,
         SizeRefused,
+        /// The store may have applied it, and never says.
+        Unanswered,
     }
 
     fn fence_lost() -> anyhow::Error {
@@ -4734,6 +4746,11 @@ mod tests {
 
     #[async_trait]
     impl RunRepository for MockRepo {
+        // No loop runs beside a lane under test, so nobody waits for these.
+        fn wakes(&self) -> Arc<tokeira_storage::StoreWakes> {
+            Arc::default()
+        }
+
         async fn expand_close_batch(
             &self,
             _key: tokeira_storage::IntentKey,
@@ -4795,6 +4812,7 @@ mod tests {
                 PairBehavior::Error => Err(anyhow!("injected pair rejection")),
                 PairBehavior::FenceLost => Err(fence_lost()),
                 PairBehavior::SizeRefused => Ok(PairCommitResult::SizeRefused),
+                PairBehavior::Unanswered => std::future::pending().await,
             }
         }
 

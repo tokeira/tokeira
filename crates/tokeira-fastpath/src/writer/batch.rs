@@ -21,7 +21,7 @@ use tokeira_storage::fast_path::{
 use tokeira_types::{NamespaceId, RunKey};
 use tokio::task::yield_now;
 
-use super::{AT_ONCE, ROWS, Waiting};
+use super::{AT_ONCE, ROWS, Waiting, WriteError};
 use crate::{
     record::{Frame, Layout, NodeChange, Record, StoredCopy, Whole},
     residents::{Resident, Residents, Table, id_of, id_of_start},
@@ -68,6 +68,11 @@ pub struct Room {
 pub enum RunCopy {
     /// Parts of a copy that is too large for one append. They count once the row of the same
     /// version comes.
+    ///
+    /// If parts of another version were left without a row, the writer deletes them with these.
+    /// So what a run has in the store never grows with the number of copies that failed. It
+    /// also means that a copy can only use parts of the last complete copy, and those that it
+    /// has brought itself.
     Parts {
         /// The run.
         run: RunKey,
@@ -93,8 +98,9 @@ pub enum RunCopy {
         body: Vec<u8>,
         /// Parts that the store doesn't have yet, as in [`Self::Parts`].
         parts: Vec<(u16, Vec<u8>)>,
-        /// The version of each of the copy's parts, as in [`StoredCopy::parts`]. The writer
-        /// deletes all other parts of the run.
+        /// The version of each of the copy's parts, as in [`StoredCopy::parts`]: this one, or
+        /// that of a part of the last complete copy. The writer deletes all other parts of the
+        /// run.
         all_parts: Vec<u64>,
         /// What a start decides by, for the row of the run's workflow ID. The writer leaves it
         /// out if a later run has the ID.
@@ -150,7 +156,8 @@ struct Added {
 
 impl Batch {
     /// The first of the changes in `waiting`, at most `most` and as many as go together, in the
-    /// order in which they came. One that is larger than an append goes alone.
+    /// order in which they came. One that is larger than an append goes alone. A deletion that
+    /// would leave rows behind is refused.
     pub(super) fn take(
         waiting: &mut VecDeque<Waiting>,
         most: usize,
@@ -163,10 +170,21 @@ impl Batch {
         {
             let entry = &next.entry;
             let bytes = entry.frame.len() + entry.frame.may_grow();
-            let rows = entry.deletes.as_ref().map_or(0, |read| {
+            let mut rows = 0;
+            if let Some(read) = &entry.deletes {
+                let table = residents.table(log);
+                // Then the run has a copy, and nobody here knows of it.
+                if read.copy.is_none() && !table.has_whole(read.run) {
+                    let refused = WriteError::CopyUnread(read.run);
+                    drop(table);
+                    if let Some(deletion) = waiting.pop_front() {
+                        deletion.answer(Err(refused));
+                    }
+                    continue;
+                }
                 // The copy, and the row of the workflow ID.
-                2 + residents.table(log).rows_of(read).parts.len()
-            });
+                rows = 2 + table.rows_of(read).parts.len();
+            }
             if !batch.fits(bytes, rows, APPEND_BYTES) && !batch.changes.is_empty() {
                 break;
             }
@@ -360,6 +378,15 @@ fn added(copy: RunCopy, log: u8, residents: &Residents) -> Option<Added> {
             if resident.copy().is_some_and(|copy| copy.version >= version) {
                 return None;
             }
+            // Each copy that stays without its row leaves some. If they stayed until the run
+            // goes, there could be more of them by then than one transaction deletes.
+            let others = resident.loose_parts().iter();
+            let others = others.filter(|(of, _)| *of != version);
+            let old_parts = others.map(|(version, part)| PartKey {
+                part: *part,
+                version: *version,
+            });
+            let old_parts = old_parts.collect();
             let record = Record::StoredPart {
                 run,
                 version,
@@ -369,7 +396,7 @@ fn added(copy: RunCopy, log: u8, residents: &Residents) -> Option<Added> {
                 record: small(&record),
                 row: None,
                 parts: of(run, version, parts),
-                old_parts: Vec::new(),
+                old_parts,
             })
         }
         RunCopy::Row {

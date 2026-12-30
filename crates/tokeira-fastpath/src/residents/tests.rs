@@ -314,7 +314,7 @@ fn a_run_that_was_cut_is_the_same_once_its_copy_is_loaded() {
             cut.load(run, key, copy(version), nodes).unwrap();
             let mut whole = table(1, &frames);
             whole
-                .apply(7, &stored(run, copy(version), false, false))
+                .apply(7, &stored(run, copy(version), true, false))
                 .unwrap();
             assert_eq!(cut.runs, whole.runs);
             assert_eq!(cut.needed, whole.needed);
@@ -374,6 +374,21 @@ fn a_tail_can_begin_with_the_parts_of_an_older_copy() {
     assert_eq!(resident.version(), 6);
     assert_eq!(resident.needed_from(), Some(6));
     assert_eq!(resident.loose_parts(), [], "they went when the copy came");
+}
+
+#[test]
+fn the_parts_of_a_newer_copy_take_the_place_of_those_left_over() {
+    let mut world = World::default();
+    let (run, frames, _) = story(&mut world);
+    let mut table = table(1, &frames);
+    let mut loose = |version, numbers: &[u16]| {
+        let record = parts(run, version, numbers.to_vec());
+        table.apply(7, &record).unwrap();
+        table.get(run).unwrap().loose_parts().to_vec()
+    };
+    assert_eq!(loose(3, &[0, 1]), [(3, 0), (3, 1)]);
+    assert_eq!(loose(3, &[2]), [(3, 0), (3, 1), (3, 2)]);
+    assert_eq!(loose(5, &[1]), [(5, 1)]);
 }
 
 #[test]
@@ -477,6 +492,30 @@ fn a_run_that_ran_when_it_was_copied_is_known_as_the_last_one() {
     // Of one that had finished only the store knows.
     assert_eq!(loaded(&[], 6), None);
     assert_eq!(loaded(&frames[5..], 6), None);
+}
+
+/// The copy is of a time when the run still ran, and nothing says any more which run came next.
+/// That there was one is in the end of a chain, or in the record of a copy that came late.
+#[test]
+fn a_run_that_was_followed_is_not_the_last_one_whatever_its_copy_says() {
+    let mut world = World::default();
+    let (first, create) = world.create("a", SMALL, None);
+    let ran = world.after([create.clone()]).remove(&first).unwrap();
+    let end = world.change(first, &ran, LAST);
+    let (second, begins) = world.create("a", LAST, None);
+    let (third, chain) = world.close_and_start(first, &ran, None);
+    let late = stored(first, copy(1), false, false);
+    let tails = [
+        vec![chain, world.deleted(third)],
+        vec![end, begins, late, world.deleted(second)],
+    ];
+    for tail in tails {
+        let mut table = table(2, &tail);
+        let key = world.key(first).clone();
+        table.load(first, key, copy(1), ran.nodes.clone()).unwrap();
+        assert_eq!(table.get(first).unwrap().stage(), &Stage::Owing);
+        assert_eq!(table.last_run(id("a")), None);
+    }
 }
 
 #[test]

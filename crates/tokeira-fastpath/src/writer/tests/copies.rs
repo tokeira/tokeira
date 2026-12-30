@@ -313,10 +313,12 @@ impl Copying {
         (next, self.bench.send(entry(frame)).await)
     }
 
-    /// Delete a run with what its caller finds in the store now, if memory doesn't have it.
+    /// Delete a run with what its caller finds in the store now, if memory doesn't have all of
+    /// it.
     async fn delete(&mut self, workflow_id: &str, run: RunKey) -> Sent {
         let mut deletes = only(run);
-        if self.table().get(run).is_none() {
+        let known = self.table().has_whole(run);
+        if !known {
             let rows = self.bench.store.runs_of(namespace(), usize::MAX);
             let rows = rows.await.unwrap();
             let row = rows.into_iter().find(|row| row.run == run).unwrap();
@@ -340,8 +342,8 @@ impl Copying {
     }
 
     /// What a restart makes of the log from the oldest segment on that memory says is needed,
-    /// with the copies of the runs that are cut.
-    async fn rebuilt(&self) -> Table {
+    /// before it has loaded anything.
+    async fn tail(&self) -> Table {
         let needed = self.table().oldest_needed();
         let (mut table, mut reader) = (Table::default(), FrameReader::default());
         for segment in self.bench.segments().await {
@@ -352,6 +354,12 @@ impl Copying {
                 table.apply(from, &frame).unwrap();
             }
         }
+        table
+    }
+
+    /// The same with the copies of the runs that are cut.
+    async fn rebuilt(&self) -> Table {
+        let mut table = self.tail().await;
         let cut = table.runs().filter(|(_, run)| run.key().is_none());
         let cut: Vec<_> = cut.map(|(run, _)| run).collect();
         for run in cut {
@@ -363,13 +371,18 @@ impl Copying {
 
     /// Stop, and go on with what a restart has. Nothing may be under way.
     async fn restart(self) -> Self {
-        let (table, last) = (self.rebuilt().await, self.last);
+        let table = self.rebuilt().await;
+        let next = self.restart_with(table).await;
+        next.agrees().await;
+        next
+    }
+
+    async fn restart_with(self, table: Table) -> Self {
         self.bench.state.stop(StopReason::ShuttingDown);
         self.bench.task.await.unwrap();
         let mut next = Self::over(self.bench.store, table).await;
         next.bench.world = self.bench.world;
-        next.last = last;
-        next.agrees().await;
+        next.last = self.last;
         next
     }
 
@@ -553,6 +566,165 @@ async fn an_id_is_free_once_its_last_run_is_deleted() {
         it.agrees().await;
         it.restart().await;
     }
+}
+
+/// A is copied while it runs, in parts, and the row comes only once B has the ID. B is gone
+/// before it was ever stored. All that is left of B in the tail is that A isn't the last run.
+#[tokio::test(start_paused = true)]
+async fn an_old_copy_does_not_make_its_run_the_last_one_again() {
+    for chains in [true, false] {
+        // Whether the tail still has the record of the copy when A is loaded, or only the end
+        // of A.
+        for copy_first in [false, true] {
+            let mut it = Copying::new().await;
+            let first = it.started("a", SMALL).await;
+            it.copied(first, What::Parts(1)).await;
+            let what = What::Row {
+                parts: 1,
+                finished: false,
+                visibility_owed: false,
+            };
+            let old_copy = copy_of(&it.table(), first, what);
+            if copy_first {
+                it.wants.given.lock().unwrap().push(old_copy.clone());
+                it.finish([]).await;
+                assert_eq!(it.row_of("a").await, Some(first));
+            }
+            let (second, sent) = if chains {
+                it.chain("a", first).await
+            } else {
+                let end = it.change(first, LAST).await;
+                it.finish([end]).await;
+                it.start("a", SMALL).await
+            };
+            it.finish([sent]).await;
+            if !copy_first {
+                it.wants.given.lock().unwrap().push(old_copy);
+                it.finish([]).await;
+                assert_eq!(it.row_of("a").await, None);
+            }
+            let end = it.change(second, LAST).await;
+            it.finish([end]).await;
+            let deletion = it.delete("a", second).await;
+            it.finish([deletion]).await;
+            assert_eq!(it.refused(), []);
+            assert_eq!(it.row_of("a").await, None);
+            it.agrees().await;
+
+            let tail = it.tail().await;
+            assert_eq!(tail.get(first).unwrap().key(), None, "it is cut");
+            let mut it = it.restart().await;
+            assert_eq!(it.table().last_run(id("a")), None);
+            // It is still there for whoever knows its key.
+            let known = it.table().get(first).map(|run| run.stage().clone());
+            assert_eq!(known, Some(Stage::Owing));
+            assert!(it.bench.store.run(first).await.unwrap().is_some());
+            let third = it.started("a", SMALL).await;
+            it.copied(third, ROW).await;
+            assert_eq!(it.row_of("a").await, Some(third));
+            it.agrees().await;
+            it.restart().await;
+        }
+    }
+}
+
+/// The tail has only the end of the run, so memory knows neither its copy nor its workflow ID.
+#[tokio::test(start_paused = true)]
+async fn a_run_that_is_cut_is_not_deleted_by_its_key_alone() {
+    let mut it = Copying::new().await;
+    let run = it.started("a", SMALL).await;
+    it.copied(run, ROW).await;
+    let end = it.change(run, LAST).await;
+    it.finish([end]).await;
+    let tail = it.tail().await;
+    let mut it = it.restart_with(tail).await;
+    let gone = RunKey(Uuid::from_u128(77));
+    for (run, is_known) in [(run, true), (gone, false)] {
+        assert_eq!(it.table().get(run).is_some(), is_known);
+        let frame = Record::Deleted { run }.frame().unwrap();
+        let deletion = Entry {
+            deletes: Some(only(run)),
+            ..entry(frame)
+        };
+        let (appends, before) = (it.appends.count(), it.table().clone());
+        let held = it.bench.send(deletion).await;
+        assert_eq!(held.await.unwrap(), Err(WriteError::CopyUnread(run)));
+        assert_eq!(it.appends.count(), appends);
+        assert_eq!(*it.table(), before);
+    }
+    assert_eq!(
+        WriteError::CopyUnread(gone).to_string(),
+        "run 00000000-0000-0000-0000-00000000004d can't be deleted by its key alone, because it \
+         isn't loaded. Read its copy in the store first, and name what is there"
+    );
+    assert_eq!(it.row_of("a").await, Some(run));
+
+    // Others that wait with it aren't harmed.
+    let held = it.hold(&[]).await;
+    let frame = Record::Deleted { run }.frame().unwrap();
+    let refused = Entry {
+        deletes: Some(only(run)),
+        ..entry(frame)
+    };
+    let refused = it.bench.send(refused).await;
+    let (_, other) = it.start("b", SMALL).await;
+    it.finish([held, other]).await;
+    assert_eq!(refused.await.unwrap(), Err(WriteError::CopyUnread(run)));
+
+    let deletion = it.delete("a", run).await;
+    it.finish([deletion]).await;
+    assert_eq!(it.row_of("a").await, None);
+    assert_eq!(it.bench.store.run(run).await.unwrap(), None);
+    it.agrees().await;
+    it.restart().await;
+}
+
+/// The store takes the parts of each copy and never its row, while the run goes on.
+#[tokio::test(start_paused = true)]
+async fn copies_that_are_never_finished_leave_no_more_than_one_of_them() {
+    let mut it = Copying::new().await;
+    let run = it.started("a", SMALL).await;
+    let in_parts = What::Row {
+        parts: 3,
+        finished: true,
+        visibility_owed: false,
+    };
+    it.copied(run, in_parts).await;
+    for turn in 0..12_u16 {
+        let step = if turn == 11 { LAST } else { SMALL };
+        let change = it.change(run, step).await;
+        it.finish([change]).await;
+        // The third part is new each time, and those after it are.
+        it.copied(run, What::Parts(3 + turn % 3)).await;
+        it.refuses.store(true, Ordering::Relaxed);
+        it.copied(run, in_parts).await;
+        assert_eq!(it.refused().len(), 1);
+        it.refuses.store(false, Ordering::Relaxed);
+        if turn % 4 == 1 {
+            it.copied(run, What::Whole).await;
+        }
+        let versions = |it: &Copying| {
+            let table = it.table();
+            let run = table.get(run).unwrap();
+            let loose = run.loose_parts().iter().map(|(version, _)| *version);
+            (run.version(), loose.collect::<BTreeSet<_>>())
+        };
+        let (version, of) = versions(&it);
+        assert_eq!(of, BTreeSet::from([version]));
+        let loose = usize::from(1 + turn % 3);
+        assert_eq!(it.bench.store.part_keys().len(), 3 + loose);
+        it.agrees().await;
+        if turn % 3 == 1 {
+            it = it.restart().await;
+            assert_eq!(versions(&it).1, of);
+        }
+    }
+    let deletion = it.delete("a", run).await;
+    it.finish([deletion]).await;
+    assert_eq!(it.bench.store.part_keys(), []);
+    assert_eq!(it.bench.store.run(run).await.unwrap(), None);
+    assert_eq!(it.row_of("a").await, None);
+    it.agrees().await;
 }
 
 /// The copy that writes the row goes with the very append that begins the next run.

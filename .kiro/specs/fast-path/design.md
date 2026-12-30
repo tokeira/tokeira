@@ -439,6 +439,12 @@ enough to know that there is such a row. If run A is stored with the row, B foll
 row, then B's copy has to write a new one. An update would find nothing, DSQL wouldn't say so, and after a restart the
 ID would look free.
 
+A run that still ran when it was copied is the last one of its workflow ID, unless the tail says that another one came
+after it. That is so if it ended in a `CloseAndStart`, or if its `Stored` record says that the last-run row wasn't
+written: a copy can be taken while the run runs and be complete only after the next one has begun. The next one can be
+deleted by the time that a start loads such a copy, and then nothing else says that there was one. The run still answers
+to its run ID, and the workflow ID is free.
+
 If an append has several records and more than one segment, it is one frame that holds the frames of its records. So
 all of them count or none does. The writer can need several transactions for such an append (see The writer), and the
 rows of the other tables come with the last. If the server ended before that, a `Stored` or `Deleted` record in an
@@ -458,8 +464,10 @@ before. It gains the following.
   stored or deleted something since.
   - *Copies* aren't queued. The writer asks the keeper for them, and finds out by itself which rows are new, which older
     parts go, and whether the run is the last of its workflow ID and so writes the last-run row.
-  - *A deletion* names the run. If memory has it, what goes with it comes from there. If not, the run is stored and
-    finished, nobody copies it again, and what the caller has read in the store counts.
+  - *A deletion* names the run. If memory has all of it, what goes with it comes from there. If the run is cut or
+    memory doesn't know it, the run is stored and nobody copies it again before it is loaded. Only the store knows its
+    copy and its workflow ID then, so the caller reads them first, and that counts. A deletion that has only the key of
+    such a run is refused, and nothing goes. Otherwise its rows would stay for ever.
   - *What `Create` says of the last-run row* is made right if a copy of the run before has written the row since.
 - **Changes over 8 MiB.** A frame that doesn't fit goes on in the next append. Until its last byte is durable nothing of
   it is applied, and nothing else goes into that log. If the server dies in between, the next owner's claim follows the
@@ -637,6 +645,11 @@ state, are deleted with it. If the server dies before the final record, the `Sto
 which parts to delete. The log keeps them for as long as it needs the change that made their version, so parts are only
 written of a version that the store has no copy of. An append that is already close to 8 MiB or to 2,500 rows carries no
 stored runs.
+
+If the final record never comes, for example because DSQL refuses the row, the parts are left over. The first parts of
+the next version delete them in the same append, and a reader of their `StoredPart` record forgets them too. So a run
+has such parts of one version at most, however often its copy fails, and its deletion always fits one transaction. A
+copy therefore uses only parts of the last complete copy and those that it has written itself.
 
 **A finished run whose visibility record isn't written yet** is stored in the table of finished runs all the same,
 because the record is nearly always written within a second or two. The run's `Stored` record says that it is owed. That

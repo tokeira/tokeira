@@ -109,8 +109,14 @@ pub struct Entry {
     pub frame: Frame,
     /// For a `Deleted` record, what the caller has read of the run in the store: the table and
     /// the parts of its copy, and its workflow ID with the run itself. All of it counts only as
-    /// far as memory doesn't have the run when the writer puts the append together. For a run
-    /// that memory has, the run is enough.
+    /// far as memory doesn't have the run when the writer puts the append together.
+    ///
+    /// The run alone is enough only if memory has all of it ([`Resident::key`] is there). Of a
+    /// run that is cut, and of one that it doesn't know, memory can't say which rows there are.
+    /// They would stay for ever, so such a deletion is refused
+    /// ([`WriteError::CopyUnread`]).
+    ///
+    /// [`Resident::key`]: crate::residents::Resident::key
     pub deletes: Option<DeleteRun>,
     /// The workflow IDs that nobody else may have until the record is applied. The writer lets
     /// them go then, whether or not the caller is still there.
@@ -138,6 +144,13 @@ pub enum WriteError {
     /// The store takes other changes, but not this one, whenever it is sent.
     #[error("the store refuses this change: {0}")]
     ChangeRefused(String),
+    /// A deletion has only the run's key, and memory doesn't have all of the run. Nothing of it
+    /// is deleted. It works with what the store has of the run ([`Entry::deletes`]).
+    #[error(
+        "run {} can't be deleted by its key alone, because it isn't loaded. Read its copy in the \
+         store first, and name what is there", .0.0
+    )]
+    CopyUnread(RunKey),
     /// The fast path has ended in this process. If the append was under way, the change may be
     /// in the log.
     #[error(transparent)]

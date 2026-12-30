@@ -106,6 +106,7 @@ pub enum Record<'a> {
     },
     /// Some parts of a copy that takes several appends are in the store. They count once the
     /// `Stored` of the same version comes. If that never does, this says what is left over.
+    /// Parts of other versions that were left over before went with the same append.
     StoredPart {
         /// The run.
         run: RunKey,
@@ -121,6 +122,8 @@ pub enum Record<'a> {
         /// The copy.
         copy: StoredCopy,
         /// Whether the row of the run's workflow ID was written with it, and so names this run.
+        /// It is, unless a later run had begun by then. The copy itself can't say that, because
+        /// it can be of a time when this one still ran.
         last_run: bool,
         /// Whether the visibility record of a finished run still has to be written. The log
         /// then needs this record until it is.

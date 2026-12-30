@@ -261,9 +261,11 @@ pub struct Resident {
     /// The `Stored` record that says that the visibility record is still to be written.
     visibility_owed: Option<u64>,
     copy: Option<StoredCopy>,
-    /// Parts of a copy that isn't complete, by version and number.
+    /// Parts of a copy that isn't complete, by version and number. All of them have one version.
     loose_parts: Vec<(u64, u16)>,
-    /// Whether a later run of its workflow ID has begun. That one can be gone again.
+    /// Whether a later run of its workflow ID has begun. That one can be gone again. A run that
+    /// is cut is known to have this only from what the tail says, and its copy can be of a time
+    /// when it was still the last one.
     followed: bool,
     stage: Stage,
     /// The bytes of its data.
@@ -327,7 +329,8 @@ impl Resident {
         self.copy.as_ref()
     }
 
-    /// Parts in the store that no copy names, each with the version that wrote it.
+    /// Parts in the store that no copy names, each with the version that wrote it. That is the
+    /// same for all of them: the first parts of another version take these away.
     #[must_use]
     pub fn loose_parts(&self) -> &[(u64, u16)] {
         &self.loose_parts
@@ -489,6 +492,11 @@ impl Table {
         self.runs.get(&run)
     }
 
+    /// Whether memory has all of `run`, and not only what the tail says of it.
+    pub(crate) fn has_whole(&self, run: RunKey) -> bool {
+        self.get(run).is_some_and(|run| run.key.is_some())
+    }
+
     /// All runs that memory knows, in no order.
     pub fn runs(&self) -> impl Iterator<Item = (RunKey, &Resident)> {
         self.runs.iter().map(|(run, resident)| (*run, resident))
@@ -556,14 +564,22 @@ impl Table {
                 // what is uncovered never adds up to more than the log has.
                 let closing = close.nodes.iter().filter_map(|node| node.rest);
                 let closing = closing.map(<[u8]>::len).sum();
+                let closed = close.run;
                 self.change(from, closing, frame, close)?;
-                self.create(from, bytes - closing, start)
+                self.create(from, bytes - closing, start)?;
+                // The new run may not know the one before by its workflow ID, if that one is cut.
+                if let Some(closed) = self.runs.get_mut(&closed) {
+                    closed.followed = true;
+                }
+                Ok(())
             }
             Record::StoredPart {
                 run,
                 version,
                 parts,
             } => self.update(run, version, |resident| {
+                // The append that brought these took away those of all other versions.
+                resident.loose_parts.retain(|(of, _)| *of == version);
                 let parts = parts.into_iter().map(|part| (version, part));
                 resident.loose_parts.extend(parts);
             }),
@@ -764,6 +780,9 @@ impl Table {
             // Those that the copy doesn't name went when it came.
             resident.loose_parts.clear();
             resident.visibility_owed = visibility_owed.then_some(from);
+            // The copy can be older than the end of the run, and the start of a later one lie
+            // between. If that one is gone when this copy is loaded, nothing else says so.
+            resident.followed |= !last_run;
         })?;
         let resident = &self.runs[&run];
         let bare = resident.is_bare();
@@ -788,8 +807,9 @@ impl Table {
         let Some(id) = id_of(resident) else {
             return;
         };
-        // Memory may have the run before only in part, and then not know that it had the ID. But
-        // such a run is stored, and it was the last one when it was, so the row names it.
+        // Memory may have the run before only in part, and then not know that it had the ID. If
+        // it was the last one when it was stored, the row names it. If it is stored later than
+        // this, its `Stored` record says that it wasn't.
         let before = self.last_run(id).map(|last| last.run).or(row);
         if let Some(before) = before.and_then(|before| self.runs.get_mut(&before)) {
             before.followed = true;

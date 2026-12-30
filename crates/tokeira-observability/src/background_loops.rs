@@ -87,12 +87,11 @@ mod tests {
     use metrics::with_local_recorder;
     use metrics_util::debugging::{DebugValue, DebuggingRecorder};
 
-    use super::*;
+    use super::{BackgroundLoopLabel::*, *};
 
     // Dashboards name them, and the manifest has to know every one.
     #[test]
     fn the_names_of_the_loops_are_those_of_the_manifest() {
-        use BackgroundLoopLabel::*;
         let loops = [
             Timers,
             Outgoing,

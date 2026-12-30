@@ -120,7 +120,8 @@ cost little, so that I can leave it running.
 3. WHILE a part rests, THE loop SHALL make its safety looks.
 4. WHEN a part is woken, THE loop SHALL look at that part only. The other parts SHALL go on resting.
 5. A commit that makes no work for a loop SHALL NOT wake it. Renewing a claim or a lease and a change on the [fast
-   path](../fast-path/requirements.md) are such commits.
+   path](../fast-path/requirements.md) are such commits. A change or a repair that writes a waiting workflow task again
+   as it was is an exception: it MAY wake the loop that looks for the tasks of that queue.
 6. WHILE a server that runs alone is idle, with 32 shards and a worker waiting on one task queue, THE server SHALL send
    fewer than 500 statements a minute to DSQL, those of its claim included and those of the CHASM loops excluded.
 7. WHILE the same server runs one workflow with one activity every ten seconds, ITS loops SHALL send fewer than 2,000

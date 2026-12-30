@@ -22,6 +22,13 @@
 //! log, until [`Table::load`] puts them on top of the copy. A server that has only just started
 //! can answer for all other runs before that.
 //!
+//! # What the store has
+//!
+//! The log also says what the appends did to the other tables. So memory knows for each of its
+//! runs the copy and its parts, those of a copy that isn't complete among them, and for each
+//! workflow ID which run the ID's row names. Between two appends that is exactly what the store
+//! has, and the writer decides by it what the next append does.
+//!
 //! # Locks
 //!
 //! They are always taken in this order:
@@ -48,7 +55,7 @@ use std::{
 use bytes::Bytes;
 use time::OffsetDateTime;
 use tokeira_chasm::{ExecutionKey, LifecycleState};
-use tokeira_storage::fast_path::{IdHash, LOGS};
+use tokeira_storage::fast_path::{DeleteRun, IdHash, LOGS, PartKey};
 use tokeira_types::{RunKey, spread::dsql_spread_uuid};
 use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
 
@@ -233,6 +240,8 @@ pub struct Resident {
     copy: Option<StoredCopy>,
     /// Parts of a copy that isn't complete, by version and number.
     loose_parts: Vec<(u64, u16)>,
+    /// Whether a later run of its workflow ID has begun. That one can be gone again.
+    followed: bool,
     stage: Stage,
     bytes: usize,
     pins: u32,
@@ -248,6 +257,7 @@ impl Resident {
             visibility_owed: None,
             copy: None,
             loose_parts: Vec::new(),
+            followed: false,
             stage,
             bytes: 0,
             pins: 0,
@@ -284,16 +294,27 @@ impl Resident {
         &self.stage
     }
 
-    /// Its newest copy in the store.
+    /// Its newest copy in the store. Nobody knows of one that lies before the tail until it is
+    /// loaded.
     #[must_use]
-    pub fn copy(&self) -> Option<StoredCopy> {
-        self.copy
+    pub fn copy(&self) -> Option<&StoredCopy> {
+        self.copy.as_ref()
     }
 
     /// Parts in the store that no copy names, each with the version that wrote it.
     #[must_use]
     pub fn loose_parts(&self) -> &[(u64, u16)] {
         &self.loose_parts
+    }
+
+    /// All parts that the store is known to have of it, those of its copy and the loose ones.
+    pub(crate) fn stored_parts(&self) -> impl Iterator<Item = PartKey> {
+        let copy = self.copy.iter().flat_map(StoredCopy::part_keys);
+        let loose = self.loose_parts.iter();
+        copy.chain(loose.map(|(version, part)| PartKey {
+            part: *part,
+            version: *version,
+        }))
     }
 
     /// From which segment on the log has to be kept for it. `None` if the log can do without.
@@ -317,12 +338,16 @@ impl Resident {
 
     /// Whether memory can do without it: it has finished and owes nothing, its copy says all of
     /// that, and nobody uses it.
+    ///
+    /// What memory knows of its workflow ID leaves with it. So it can leave only while nobody
+    /// else has the lock of that ID: a start or a deletion that is on its way to the log has
+    /// decided by it, and the writer looks at it once more.
     #[must_use]
     pub fn may_leave(&self) -> bool {
         matches!(self.stage, Stage::Settled { .. })
             && self.pins == 0
             && self.needed_from().is_none()
-            && self.copy.is_some_and(|copy| copy.finished)
+            && self.copy.as_ref().is_some_and(|copy| copy.finished)
     }
 
     /// Make the nodes what `changes` say, and the stage what the root says then.
@@ -397,8 +422,9 @@ const ROOT: &[u8] = b"";
 pub struct LastRun {
     /// The run.
     pub run: RunKey,
-    /// Whether the store has a row for the workflow ID, for this run or for one before it.
-    pub has_row: bool,
+    /// The run that the ID's row in the store names, if there is one. That is this run once a
+    /// copy of it is stored, and an earlier one until then.
+    pub row: Option<RunKey>,
 }
 
 /// How much a log holds.
@@ -415,6 +441,9 @@ pub struct Tail {
 pub struct Table {
     runs: HashMap<RunKey, Resident>,
     ids: HashMap<IdHash, LastRun>,
+    /// For each [`LastRun::row`] the workflow ID. A deletion says only the run, and that one can
+    /// be in no memory.
+    named: HashMap<RunKey, IdHash>,
     /// The runs that the log is still needed for, by where.
     needed: BTreeSet<(u64, RunKey)>,
     /// How much the log holds.
@@ -437,6 +466,39 @@ impl Table {
     #[must_use]
     pub fn last_run(&self, id: IdHash) -> Option<LastRun> {
         self.ids.get(&id).copied()
+    }
+
+    /// What the store has of a run that is to be deleted. `read` is what the caller has read
+    /// there. It counts as far as memory doesn't have the run. That is no older than the truth,
+    /// because the store's rows of a run change only while memory has the run.
+    ///
+    /// The row of the workflow ID goes with the ID's last run whichever run it names, and with
+    /// an earlier run only if it names that one. Memory knows which run the row of a last run
+    /// names, so for the store both are the same question.
+    pub(crate) fn rows_of(&self, read: &DeleteRun) -> DeleteRun {
+        let (run, mut rows) = (read.run, read.clone());
+        let Some(resident) = self.runs.get(&run) else {
+            return rows;
+        };
+        // Of a run that is cut memory may not know the copy, and only the caller has seen it.
+        if resident.copy.is_some() || resident.key.is_some() {
+            rows.copy = resident.copy.as_ref().map(StoredCopy::table);
+            rows.parts.clear();
+        }
+        for part in resident.stored_parts() {
+            if !rows.parts.contains(&part) {
+                rows.parts.push(part);
+            }
+        }
+        if let Some(id) = id_of(resident) {
+            let named = match self.last_run(id) {
+                Some(last) if last.run == run => last.row,
+                Some(last) => last.row.filter(|named| *named == run),
+                None => Some(run),
+            };
+            rows.last_run = named.map(|named| (id, named));
+        }
+        rows
     }
 
     /// The run that needs the log from furthest back, and from where. Everything before that
@@ -481,7 +543,14 @@ impl Table {
             } => self.stored(from, run, copy, last_run, visibility_owed),
             Record::Whole(whole) => self.whole(from, bytes, whole),
             Record::Deleted { run } => {
-                self.remove(run);
+                // The row of its workflow ID went with it, if it named this run. That can be so
+                // although a later run has the ID.
+                if let Some(id) = self.named.get(&run).copied()
+                    && let Some(last) = self.last_run(id)
+                {
+                    self.know(id, Some(LastRun { row: None, ..last }));
+                }
+                self.leave(run);
                 Ok(())
             }
         }
@@ -489,6 +558,10 @@ impl Table {
 
     /// Put the copy of a run into memory, and on top of it what the tail has said since.
     /// `nodes` are those of `copy`. Nothing changes if memory has the run already.
+    ///
+    /// A run that still ran when it was copied is known to be the last one of its workflow ID
+    /// from then on, unless the tail has a later one. Of one that had finished by then nobody
+    /// can say that without a look into the store.
     ///
     /// # Errors
     ///
@@ -522,6 +595,9 @@ impl Table {
         resident.nodes = nodes;
         resident.copy = Some(copy);
         resident.put(run, Vec::new())?;
+        // As long as a run runs, no other can have its workflow ID. So the ID's row was written
+        // with this copy, and it names the run until a later one has come.
+        let was_last = resident.stage == Stage::Running && !resident.followed;
         for frame in &changes {
             let (Record::Change(change) | Record::CloseAndStart { close: change, .. }) =
                 Record::read(frame)?
@@ -529,6 +605,13 @@ impl Table {
                 unreachable!("a run that is cut keeps only its changes");
             };
             resident.put(run, change.nodes)?;
+        }
+        if was_last
+            && let Some(id) = id_of(&resident)
+            && !self.ids.contains_key(&id)
+        {
+            let row = Some(run);
+            self.know(id, Some(LastRun { run, row }));
         }
         self.replace(run, resident);
         Ok(())
@@ -609,7 +692,7 @@ impl Table {
         resident.put(run, create.nodes)?;
         resident.uncovered.push_back(Uncovered { from, bytes });
         resident.key = Some(create.key.into_owned());
-        self.name_last_run(run, &resident, create.had_last_run);
+        self.begin(run, &resident, create.last_run_row);
         self.replace(run, resident);
         Ok(())
     }
@@ -623,14 +706,17 @@ impl Table {
                 return Err(known.other_than(run, version));
             }
             resident.pins = known.pins;
-            resident.loose_parts.clone_from(&known.loose_parts);
+            resident.followed = known.followed;
         }
         resident.put(run, whole.nodes)?;
         resident.uncovered.push_back(Uncovered { from, bytes });
         resident.key = Some(whole.key.into_owned());
         resident.copy = whole.copy;
-        if let Some(had_last_run) = whole.had_last_run {
-            self.name_last_run(run, &resident, had_last_run);
+        resident.loose_parts = whole.loose_parts;
+        if let Some(row) = whole.last_run_row
+            && let Some(id) = id_of(&resident)
+        {
+            self.know(id, Some(LastRun { run, row }));
         }
         self.replace(run, resident);
         Ok(())
@@ -647,32 +733,53 @@ impl Table {
         self.update(run, copy.version, |resident| {
             resident.cover(copy.version);
             resident.copy = Some(copy);
-            resident
-                .loose_parts
-                .retain(|(version, _)| *version != copy.version);
+            // Those that the copy doesn't name went when it came.
+            resident.loose_parts.clear();
             resident.visibility_owed = visibility_owed.then_some(from);
         })?;
         let resident = &self.runs[&run];
+        let bare = resident.is_bare();
         if last_run
             && let Some(id) = id_of(resident)
-            && let Some(last) = self.ids.get_mut(&id)
+            && let Some(last) = self.last_run(id)
         {
-            last.has_row = true;
+            let row = Some(run);
+            self.know(id, Some(LastRun { row, ..last }));
         }
-        if resident.is_bare() && !visibility_owed && resident.loose_parts.is_empty() {
+        if bare && !visibility_owed {
             // Everything that the tail said of this run is in its copy, and nothing is left to
             // do. It is read from the store when somebody asks for it.
-            self.remove(run);
+            self.leave(run);
         }
         Ok(())
     }
 
-    /// `run` is the last one of its workflow ID from now on.
-    fn name_last_run(&mut self, run: RunKey, resident: &Resident, had_row: bool) {
-        if let Some(id) = id_of(resident) {
-            // The store may have got the row of the run before while this start was on its way.
-            let has_row = had_row || self.ids.get(&id).is_some_and(|last| last.has_row);
-            self.ids.insert(id, LastRun { run, has_row });
+    /// `run` is the last one of its workflow ID from now on, and `row` is the run that the ID's
+    /// row names.
+    fn begin(&mut self, run: RunKey, resident: &Resident, row: Option<RunKey>) {
+        let Some(id) = id_of(resident) else {
+            return;
+        };
+        // Memory may have the run before only in part, and then not know that it had the ID. But
+        // such a run is stored, and it was the last one when it was, so the row names it.
+        let before = self.last_run(id).map(|last| last.run).or(row);
+        if let Some(before) = before.and_then(|before| self.runs.get_mut(&before)) {
+            before.followed = true;
+        }
+        self.know(id, Some(LastRun { run, row }));
+    }
+
+    /// `last` is what is known of a workflow ID from now on.
+    fn know(&mut self, id: IdHash, last: Option<LastRun>) {
+        let before = match last {
+            Some(last) => self.ids.insert(id, last),
+            None => self.ids.remove(&id),
+        };
+        if let Some(named) = before.and_then(|before| before.row) {
+            self.named.remove(&named);
+        }
+        if let Some(named) = last.and_then(|last| last.row) {
+            self.named.insert(named, id);
         }
     }
 
@@ -703,15 +810,17 @@ impl Table {
         self.move_needed(run, before, after);
     }
 
-    fn remove(&mut self, run: RunKey) {
+    /// `run` isn't in memory any more. If it was the last one of its workflow ID, memory doesn't
+    /// know the ID any more either.
+    fn leave(&mut self, run: RunKey) {
         let Some(resident) = self.runs.remove(&run) else {
             return;
         };
         self.move_needed(run, resident.needed_from(), None);
         if let Some(id) = id_of(&resident)
-            && self.ids.get(&id).is_some_and(|last| last.run == run)
+            && self.last_run(id).is_some_and(|last| last.run == run)
         {
-            self.ids.remove(&id);
+            self.know(id, None);
         }
     }
 
@@ -726,8 +835,17 @@ impl Table {
 }
 
 /// The workflow ID of a run, if memory knows it.
-fn id_of(resident: &Resident) -> Option<IdHash> {
+pub(crate) fn id_of(resident: &Resident) -> Option<IdHash> {
     let key = resident.key()?;
     let archetype = resident.archetype()?;
+    Some(id_hash(&key.namespace_id, archetype, &key.business_id))
+}
+
+/// The workflow ID of a run that begins. `None` if it has no root, which says of what kind it
+/// is.
+pub(crate) fn id_of_start(start: &Create<'_>) -> Option<IdHash> {
+    let root = start.nodes.iter().find(|node| node.path == ROOT)?;
+    let archetype = root.metadata.component_type_id;
+    let key = &start.key;
     Some(id_hash(&key.namespace_id, archetype, &key.business_id))
 }

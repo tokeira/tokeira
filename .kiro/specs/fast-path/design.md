@@ -80,12 +80,18 @@ flowchart LR
 ### The path of a change
 
 1. The fast path takes the run's lock, computes the change with the kernel, and hands it to the writer of the run's log.
-2. The writer has one append in flight. When that one is durable it takes everything that is waiting, up to 8 MiB, as
-   the next batch. It never waits for company.
+2. The writer has one append in flight. When that one is durable and applied it takes everything that is waiting, up to
+   8 MiB, as the next batch. It never waits for company.
 3. When the batch is durable, its changes are applied to memory in log order. Only then are callers answered, tasks
    handed out, timers set and other services called.
 
-This is the prototype's path, unchanged.
+The prototype goes this way too, with one difference: it sends the next append while it still applies the last one. The
+fast path doesn't. What an append does to stored rows is decided from memory when it is put together, and memory has to
+be exactly what the log is at that moment (see The writer). The price is an estimate. The prototype compared both ways
+once, on one log with 16 cores and 6,000 workflows a second: the durable step took 42.0 ms without the overlap and 34.9
+ms with it. For four logs that comes to an estimated 0.6 to 0.9 ms of a step of 17.5 ms at 6,000 a second, and to 2 to 3
+ms of 21.8 ms at 12,000. Nobody has measured four logs without the overlap. All other figures that were measured on the
+prototype include it.
 
 ### The path of a finished run
 
@@ -380,6 +386,9 @@ and a test keeps them:
   $7::uuid[] FROM own)::uuid[])` finds nothing for a server that isn't the owner. The cast behind the parentheses makes
   the query a single value, so that `ANY` looks into the array. 55 rows take 3 to 4 ms together. With a separate
   `EXISTS (SELECT 1 FROM own)`, or with `RETURNING`, a delete takes 14 to 16 ms.
+- **A deletion takes a last-run row only if the row names the run that the writer says.** `id_hash = ANY((SELECT
+  $10::uuid[] FROM own)::uuid[]) AND run_key = ANY($11::uuid[])` needs no join, because a run key belongs to one
+  workflow ID only. The look-up still goes by the key, and a wrong guess of the writer deletes no other run's row.
 - **Segments are trimmed by range**, `segment >= $8 AND segment < (SELECT $9::bigint FROM own)`. 100 small ones take
   4 ms.
 - **Look-ups go by an array of keys too.** 100 workflow IDs take 1.3 ms.
@@ -387,7 +396,8 @@ and a test keeps them:
   would come back each time.
 - **An append names each row once.** PostgreSQL applies only one change if two parts of a statement touch the same row.
   So the writer merges what an append has for one run or one workflow ID: a deletion beats a copy, and of a chain only
-  the newest run writes the last-run row.
+  the newest run writes the last-run row. Several deletions may name the same last-run row, because all of them stand in
+  one array.
 - **A unique violation is told apart by its constraint.** On the segments' key it means `Taken`. PostgreSQL doesn't
   promise which violation it reports first, so on any other the store looks whether the first segment is there. If it
   is, the answer is `Taken` too, and otherwise `RowExists`. If that look fails, it is `Unknown`.
@@ -410,15 +420,21 @@ A reader never has to guess from the bytes, which a workflow's payload could imi
 |---|---|---|
 | `Claim` | Owner, format version, number of logs | Extended |
 | `Change` | The run, its new version, and what each of its nodes became, as the part it shares with the node before and the new bytes | |
-| `Create` | The same for a run's first change, and whether its workflow ID had a last-run row | Extended |
+| `Create` | The same for a run's first change, and which run the last-run row of its workflow ID names, if there is one | Extended |
 | `CloseAndStart` | A `Change` that closes a run and the `Create` of the next one | Yes |
 | `StoredPart` | The run, a version, and which parts of its copy this append carries | Yes |
-| `Stored` | The run, the version of the copy, the table it is in, its number of parts, whether its last-run row was written, and whether its visibility record is still owed | Yes |
-| `Whole` | A run's whole state, in place of a row that DSQL refused | Yes |
+| `Stored` | The run, the version of the copy, the table it is in, the version of each of its parts, whether its last-run row was written, and whether its visibility record is still owed | Yes |
+| `Whole` | A run's whole state, in place of a row that DSQL refused, and what the store has of it: its copy, the parts that no copy names, and the run that the last-run row names if this is the last run of its ID | Yes |
 | `Deleted` | The run's key only, so that the log keeps nothing of the workflow | Changed |
 
 `Stored` is what lets a start skip work. It tells from the log alone that a run has a copy and how new that is, without
 a look into the tables.
+
+The records also say what each append did to the other tables. So for every run of a tail, memory knows which rows the
+store has of it, and which run the last-run row of its workflow ID names, before and after a restart alike. It isn't
+enough to know that there is such a row. If run A is stored with the row, B follows and A is deleted together with the
+row, then B's copy has to write a new one. An update would find nothing, DSQL wouldn't say so, and after a restart the
+ID would look free.
 
 A record names its execution. That is a workflow run or a run's callback deliveries, which are an execution of their own
 (`callback.rs`). Both are stored, loaded and deleted alike, and "run" below means either.
@@ -428,6 +444,15 @@ A record names its execution. That is a workflow run or a run's callback deliver
 The writer keeps the prototype's rules: one append in flight for each log, changes applied in log order, nobody answered
 before. It gains the following.
 
+- **What an append does to stored rows is decided when it is put together**, from what memory has then. Only the writer
+  brings changes into memory, and it applies one append before it puts the next one together. So at that moment memory
+  is exactly what the log says, and at no other. Whoever queues a change has looked earlier, and an append may have
+  stored or deleted something since.
+  - *Copies* aren't queued. The writer asks the keeper for them, and finds out by itself which rows are new, which older
+    parts go, and whether the run is the last of its workflow ID and so writes the last-run row.
+  - *A deletion* names the run. If memory has it, what goes with it comes from there. If not, the run is stored and
+    finished, nobody copies it again, and what the caller has read in the store counts.
+  - *What `Create` says of the last-run row* is made right if a copy of the run before has written the row since.
 - **Changes over 8 MiB.** A frame that doesn't fit goes on in the next append. Until its last byte is durable nothing of
   it is applied, and nothing else goes into that log. If the server dies in between, the next owner's claim follows the
   cut frame. A reader that meets a segment marked as a claim, or as a new frame, drops the frame that it cuts off. The
@@ -445,7 +470,8 @@ before. It gains the following.
   are numbers, times, UUIDs and bytes, so no text of a workflow can cause this. It is the safety net for a limit that
   nobody has thought of.
 - **A row that exists already.** After `RowExists` the writer sends the append again without its copies, so changes
-  don't wait. The keeper reports the error, looks the rows up by their keys, and stores those runs again as updates.
+  don't wait. The keeper hears of it once that has worked, as it does after `Refused`. It reports the error, looks the
+  rows up by their keys, and puts what it finds into memory, so that the next copies of those runs are updates.
 - **Being replaced.** `NotOwner`, or other bytes under this server's number, stops all four writers.
 
 ### Runs in memory (`tokeira-fastpath/src/residents.rs`)
@@ -461,8 +487,10 @@ struct Resident {
     needed_from: Option<u64>,
     /// The bytes of its changes that no copy covers.
     uncovered: u32,
-    /// The copy in the store: version, table, parts.
+    /// The copy in the store: version, table, and the version of each part.
     copy: Option<Copy>,
+    /// Parts in the store that no copy names, by version and number.
+    loose_parts: Vec<(u64, u16)>,
     stage: Stage,
     bytes: u32,
     pins: u32,
@@ -479,11 +507,20 @@ enum Stage {
     /// Its copy can't be read. Holds the reason.
     Aside(Arc<str>),
 }
+
+/// The last run of a workflow ID.
+struct LastRun {
+    run: RunKey,
+    /// The run that the ID's last-run row names, if there is one: this run once a copy of it
+    /// is stored, and an earlier one until then.
+    row: Option<RunKey>,
+}
 ```
 
 - **Dropping.** A run may leave memory when it is `Settled`, the log needs nothing of it, its copy is in the table of
-  finished runs, and nobody has it pinned. Dropping also clears it from the CHASM engine's timers and from the run
-  index. The least recently used go first, when the cache of settled runs passes its bound.
+  finished runs, nobody has it pinned, and nobody has the lock of its workflow ID, because what memory knows of the ID
+  goes with it. Dropping also clears it from the CHASM engine's timers and from the run index. The least recently used
+  go first, when the cache of settled runs passes its bound.
 - **Owing.** A finished run that owes something stays in memory, and counts with the running workflows towards their
   share. So a visibility store that falls behind leads to refused starts and not to full memory.
 - **Looking up.** Every read of a run goes through one place. If the run isn't there, that place reads the store, once
@@ -502,13 +539,15 @@ in `workflow.rs`).
 ### The keeper (`tokeira-fastpath/src/keeper.rs`)
 
 One keeper for each log decides what to store and what to trim. It has no clock. It works while an append would leave
-the tail over its bound, and when the deletion pass asks it to. Memory holds for each run where its oldest change is
+the tail over its bound, and when the deletion pass asks it to. The writer asks it each time it puts an append together,
+and once more when the keeper wakes it although no change waits. Memory holds for each run where its oldest change is
 that no copy covers, and how many bytes such changes take.
 
 1. It takes the run with the lowest `needed_from`.
-2. It copies the run as of its last durable change, version *v*, and gives the writer the row together with a `Stored`
-   record that names *v*. It takes no lock, so the run goes on meanwhile. Changes after *v* stay needed. If the run is
-   deleted before the append is put together, the writer leaves the copy out.
+2. It copies the run as of its last durable change, version *v*, and gives the copy to the writer. The writer adds the
+   `Stored` record, which names *v*, and all that depends on which rows the store has (see The writer). The keeper takes
+   no lock, so the run goes on meanwhile. Changes after *v* stay needed. The writer leaves the copy out if the run is
+   gone by then or goes with the same append.
 3. It repeats that until the copies of this append cover one and a quarter times as many bytes of changes as the append
    adds, or until the tail is back within its bound.
 
@@ -554,8 +593,10 @@ append with its commit.
 of its parts. The parts hold its history in order, each as much as fits. History only grows, so a full part never
 changes, and a new copy writes only the last part and what came after it. Otherwise a running workflow of 50 MiB would
 be written whole at each turn of the tail. The final `Stored` record makes the parts count, and parts that the new list
-doesn't name are deleted after that. If the server dies before the final record, the `StoredPart` records tell the next
-owner which parts to delete. An append that is already close to 8 MiB or to 2,500 rows carries no stored runs.
+doesn't name are deleted with it. If the server dies before the final record, the `StoredPart` records tell the next
+owner which parts to delete. The log keeps them for as long as it needs the change that made their version, so parts are
+only written of a version that the store has no copy of. An append that is already close to 8 MiB or to 2,500 rows
+carries no stored runs.
 
 **A finished run whose visibility record isn't written yet** is stored in the table of finished runs all the same,
 because the record is nearly always written within a second or two. The run's `Stored` record says that it is owed. That
@@ -696,12 +737,16 @@ that each segment of the tail makes, so that a trim can write the count that bel
 ### Deletion (`tokeira-fastpath/src/deletion.rs`)
 
 **On request.** A finished run is deleted with one `Deleted` record, and the same append deletes its rows: the copy and
-its parts, its callback deliveries, and the last-run row if it still names this run. The call is answered when that is
-durable. A running workflow is first terminated, with v1.32.0's reason and identity (`deleteworkflow/api.go @ v1.32.0`).
-The same change marks it for deletion, and the call is answered then. It is deleted once it has reported to its parent
-and applied its parent-close policy. A finished run that hasn't done so yet is marked in the same way. v1.32.0 waits for
-the same two things and not for callbacks (`transfer_queue_task_executor_base.go @ v1.32.0`). A crash in between loses
-nothing, because the mark is in the run.
+its parts, its callback deliveries, and the last-run row. That row goes with the last run of the workflow ID, whichever
+run it names. The ID is free then, even if an earlier run still exists, as it is in v1.32.0 once the current run is
+deleted (`DeleteCurrentWorkflowExecution`, `common/persistence/sql/execution.go @ v1.32.0`). An earlier run takes the
+row with it only if the row names that run. Whoever deletes a run has the lock of its workflow ID until the deletion is
+applied, so no start decides by a run that is on its way out. The call is answered when the record is durable. A running
+workflow is first terminated, with v1.32.0's reason and identity (`deleteworkflow/api.go @ v1.32.0`). The same change
+marks it for deletion, and the call is answered then. It is deleted once it has reported to its parent and applied its
+parent-close policy. A finished run that hasn't done so yet is marked in the same way. v1.32.0 waits for the same two
+things and not for callbacks (`transfer_queue_task_executor_base.go @ v1.32.0`). A crash in between loses nothing,
+because the mark is in the run.
 
 **At the end of retention.** The time to delete a run is computed when it closes, from the retention that its namespace
 has at that moment, as v1.32.0 does (`task_generator.go:339-355 @ v1.32.0`). The fast path keeps one time in memory:

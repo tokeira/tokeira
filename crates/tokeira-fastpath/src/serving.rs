@@ -25,7 +25,7 @@ use uuid::Uuid;
 
 use crate::{
     residents::{IdGuard, Residents},
-    writer::{Entry, FIRST_PAUSE, PATIENCE, Queue, WriteError, Writer, report_tail},
+    writer::{CopySource, Entry, FIRST_PAUSE, PATIENCE, Queue, WriteError, Writer, report_tail},
 };
 
 mod start;
@@ -98,6 +98,7 @@ type Holds = dyn Fn() -> bool + Send + Sync;
 /// The logs of a store and what memory knows of them, for the one server that uses the store.
 pub struct Logs {
     store: Arc<dyn FastPathStore>,
+    copies: Arc<dyn CopySource>,
     holds: Arc<Holds>,
     state: Arc<State>,
     residents: Arc<Residents>,
@@ -118,14 +119,16 @@ impl fmt::Debug for Logs {
 impl Logs {
     /// The logs of `store`, closed. `holds` says whether this server still holds the claim of
     /// the node. A start asks it before it takes anything over, before each page that it reads,
-    /// and once more before it serves.
+    /// and once more before it serves. `copies` says which runs the writers copy into the store.
     #[must_use]
     pub fn new(
         store: Arc<dyn FastPathStore>,
+        copies: Arc<dyn CopySource>,
         holds: impl Fn() -> bool + Send + Sync + 'static,
     ) -> Arc<Self> {
         Arc::new(Self {
             store,
+            copies,
             holds: Arc::new(holds),
             state: Arc::new(State::new(Serving::Closed)),
             residents: Arc::default(),
@@ -198,6 +201,14 @@ impl Logs {
         self.queue(log).await?.write(entry).await
     }
 
+    /// Have the writer of `log` ask the [`CopySource`] now, although no change may come for a
+    /// long time. This does nothing while the logs aren't open: each writer asks when it begins.
+    pub fn wake(&self, log: u8) {
+        if let Some(queues) = self.queues.get() {
+            queues[usize::from(log)].wake();
+        }
+    }
+
     /// Take no more calls, and come back once the appends under way have ended and everybody is
     /// answered. After that this server can give up its claim. If it was still taking the logs
     /// over, what it has sent for that may arrive later. The next server gets over that.
@@ -265,6 +276,7 @@ impl Logs {
             *self.residents.table(log) = read.table;
             let writer = Writer {
                 store: self.store.clone(),
+                copies: self.copies.clone(),
                 residents: self.residents.clone(),
                 state: self.state.clone(),
                 log,

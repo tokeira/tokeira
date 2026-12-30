@@ -301,7 +301,7 @@ impl Fixture {
                     version: run.version,
                 })
                 .collect(),
-            last_run: run.last_run.as_ref().map(|last| last.id),
+            last_run: run.last_run.as_ref().map(|last| (last.id, run.run)),
         };
         let deleted: Vec<_> = self.finished[..RUNS].iter().map(gone).collect();
         let deleted_parts: Vec<_> = self.in_parts[..RUNS].iter().map(gone).collect();
@@ -574,7 +574,7 @@ impl Fixture {
                     run: row.run,
                     copy: Some(row.place.table()),
                     parts: row.parts,
-                    last_run: ids.get(&row.run).copied(),
+                    last_run: ids.get(&row.run).map(|id| (*id, row.run)),
                 })
                 .collect();
             let segments = segments(self.next, 1, CHANGE);

@@ -1,11 +1,15 @@
 use std::{collections::BTreeMap, time::Duration};
 
 use tokeira_chasm::ChasmNode;
+use tokeira_storage::fast_path::RunTable;
 use tokio::{sync::oneshot, time::timeout};
 use uuid::Uuid;
 
 use super::*;
-use crate::testing::{ARCHETYPE, NAMESPACE, State, Step, World};
+use crate::{
+    record::Frame,
+    testing::{self, ARCHETYPE, NAMESPACE, State, Step, World},
+};
 
 const SMALL: Step = Step {
     bytes: 40,
@@ -20,11 +24,11 @@ fn copy(version: u64) -> StoredCopy {
     StoredCopy {
         version,
         finished: false,
-        parts: 0,
+        parts: Vec::new(),
     }
 }
 
-fn stored(run: RunKey, copy: StoredCopy, last_run: bool, visibility_owed: bool) -> Bytes {
+fn stored(run: RunKey, copy: StoredCopy, last_run: bool, visibility_owed: bool) -> Frame {
     let record = Record::Stored {
         run,
         copy,
@@ -34,7 +38,7 @@ fn stored(run: RunKey, copy: StoredCopy, last_run: bool, visibility_owed: bool) 
     record.frame().unwrap()
 }
 
-fn parts(run: RunKey, version: u64, parts: Vec<u16>) -> Bytes {
+fn parts(run: RunKey, version: u64, parts: Vec<u16>) -> Frame {
     let record = Record::StoredPart {
         run,
         version,
@@ -44,7 +48,7 @@ fn parts(run: RunKey, version: u64, parts: Vec<u16>) -> Bytes {
 }
 
 /// A table that has taken in `frames`, each in a segment of its own, from `first` on.
-fn table(first: u64, frames: &[Bytes]) -> Table {
+fn table(first: u64, frames: &[Frame]) -> Table {
     let mut table = Table::default();
     for (number, frame) in (first..).zip(frames) {
         table.apply(number, frame).unwrap();
@@ -61,9 +65,13 @@ fn data_of(nodes: &Nodes) -> usize {
     data.map(Vec::len).sum()
 }
 
+fn bytes_of(frames: &[Frame]) -> usize {
+    frames.iter().map(|frame| frame.len()).sum()
+}
+
 /// A run of six versions, the last one closed, with its frames and its states.
-fn story(world: &mut World) -> (RunKey, Vec<Bytes>, Vec<State>) {
-    let (run, frame) = world.create("order", SMALL, false);
+fn story(world: &mut World) -> (RunKey, Vec<Frame>, Vec<State>) {
+    let (run, frame) = world.create("order", SMALL, None);
     let mut frames = vec![frame];
     let mut states = Vec::new();
     for version in 1..=6 {
@@ -98,8 +106,7 @@ fn a_run_is_what_its_changes_make_it() {
     }
     let resident = table.get(run).unwrap();
     assert_eq!(resident.needed_from(), Some(10));
-    let bytes: usize = frames.iter().map(Bytes::len).sum();
-    assert_eq!(resident.uncovered_bytes(), bytes);
+    assert_eq!(resident.uncovered_bytes(), bytes_of(&frames));
     assert_eq!(table.oldest_needed(), Some((10, run)));
 }
 
@@ -117,9 +124,8 @@ fn a_copy_covers_the_changes_up_to_its_version_and_no_others() {
         assert_eq!(resident.needed_from(), from);
         assert_eq!(table.oldest_needed(), from.map(|from| (from, run)));
         let left = &frames[usize::try_from(version).unwrap()..];
-        let bytes: usize = left.iter().map(Bytes::len).sum();
-        assert_eq!(resident.uncovered_bytes(), bytes);
-        assert_eq!(resident.copy(), Some(copy(version)));
+        assert_eq!(resident.uncovered_bytes(), bytes_of(left));
+        assert_eq!(resident.copy(), Some(&copy(version)));
         assert_eq!(resident.version(), 6);
     }
 }
@@ -127,8 +133,8 @@ fn a_copy_covers_the_changes_up_to_its_version_and_no_others() {
 #[test]
 fn the_run_whose_change_is_oldest_holds_the_log() {
     let mut world = World::default();
-    let (first, create) = world.create("a", SMALL, false);
-    let (second, other) = world.create("b", SMALL, false);
+    let (first, create) = world.create("a", SMALL, None);
+    let (second, other) = world.create("b", SMALL, None);
     let now = world.after([create.clone()]).remove(&first).unwrap();
     let change = world.change(first, &now, SMALL);
     let mut table = table(1, &[create, other, change]);
@@ -170,10 +176,11 @@ fn a_run_that_was_cut_is_the_same_once_its_copy_is_loaded() {
         for version in begins - 1..=6 {
             let mut cut = table(begins, tail);
             let resident = cut.get(run).unwrap();
-            assert!(matches!(resident.stage(), Stage::Cut { changes } if changes == tail));
+            let changes = tail.iter().cloned().map(Bytes::from).collect();
+            assert_eq!(resident.stage(), &Stage::Cut { changes });
             assert_eq!(resident.version(), 6);
             assert_eq!(resident.needed_from(), Some(begins));
-            assert_eq!(resident.bytes(), tail.iter().map(Bytes::len).sum::<usize>());
+            assert_eq!(resident.bytes(), bytes_of(tail));
 
             let copied = &states[usize::try_from(version).unwrap() - 1];
             let (key, nodes) = (world.key(run).clone(), copied.nodes.clone());
@@ -239,7 +246,7 @@ fn a_tail_can_begin_with_the_parts_of_an_older_copy() {
     let resident = table.get(run).unwrap();
     assert_eq!(resident.version(), 6);
     assert_eq!(resident.needed_from(), Some(6));
-    assert_eq!(resident.loose_parts(), [(4, 0), (4, 1)]);
+    assert_eq!(resident.loose_parts(), [], "they went when the copy came");
 }
 
 #[test]
@@ -260,7 +267,7 @@ fn a_run_that_is_in_its_copy_needs_no_memory() {
 #[test]
 fn a_run_can_begin_again_after_its_deletion() {
     let mut world = World::default();
-    let (run, create) = world.create("a", SMALL, false);
+    let (run, create) = world.create("a", SMALL, None);
     let deleted = world.deleted(run);
     let mut table = table(1, &[create.clone(), deleted.clone(), create.clone()]);
     assert_eq!(table.get(run).unwrap().needed_from(), Some(3));
@@ -274,9 +281,9 @@ fn a_run_can_begin_again_after_its_deletion() {
 #[test]
 fn a_chain_counts_each_byte_of_its_frame_once() {
     let mut world = World::default();
-    let (first, create) = world.create("a", SMALL, false);
+    let (first, create) = world.create("a", SMALL, None);
     let now = world.after([create.clone()]).remove(&first).unwrap();
-    let (second, chain) = world.close_and_start(first, &now, false);
+    let (second, chain) = world.close_and_start(first, &now, None);
     let states = world.after([create.clone(), chain.clone()]);
     let table = table(1, &[create.clone(), chain.clone()]);
     let (closed, started) = (table.get(first).unwrap(), table.get(second).unwrap());
@@ -293,31 +300,63 @@ fn a_chain_counts_each_byte_of_its_frame_once() {
 #[test]
 fn the_last_run_of_an_id_is_the_one_that_was_started_last() {
     let mut world = World::default();
-    let (first, create) = world.create("a", LAST, false);
-    let (second, again) = world.create("a", SMALL, false);
+    let (first, create) = world.create("a", LAST, None);
+    let (second, again) = world.create("a", LAST, Some(first));
+    let (third, once_more) = world.create("a", SMALL, Some(first));
     let mut table = table(1, &[create]);
-    let last = |table: &Table| table.last_run(id("a")).map(|last| (last.run, last.has_row));
-    assert_eq!(last(&table), Some((first, false)));
+    let last = |table: &Table| table.last_run(id("a")).map(|last| (last.run, last.row));
+    assert_eq!(last(&table), Some((first, None)));
     assert_eq!(table.last_run(id("b")), None);
-    // Its row is written while the start of the next run is on its way.
-    table
-        .apply(2, &stored(first, copy(1), true, false))
-        .unwrap();
-    assert_eq!(last(&table), Some((first, true)));
-    table.apply(3, &again).unwrap();
-    assert_eq!(last(&table), Some((second, true)));
-    // The one before isn't the last any more, so its end changes nothing.
-    table.apply(4, &world.deleted(first)).unwrap();
-    assert_eq!(last(&table), Some((second, true)));
-    table.apply(5, &world.deleted(second)).unwrap();
-    assert_eq!(last(&table), None);
+    let mut takes = |from, record: Frame| {
+        table.apply(from, &record).unwrap();
+        last(&table)
+    };
+    let row_of = |run| stored(run, copy(1), true, false);
+    assert_eq!(takes(2, row_of(first)), Some((first, Some(first))));
+    assert_eq!(takes(3, again), Some((second, Some(first))));
+    assert_eq!(takes(4, once_more), Some((third, Some(first))));
+    // The end of a run that isn't the last takes the row with it only if the row names it.
+    let end_of_second = world.deleted(second);
+    assert_eq!(takes(5, end_of_second), Some((third, Some(first))));
+    let end_of_first = world.deleted(first);
+    assert_eq!(takes(6, end_of_first), Some((third, None)));
+    assert_eq!(takes(7, row_of(third)), Some((third, Some(third))));
+    let end_of_third = world.deleted(third);
+    assert_eq!(takes(8, end_of_third), None);
+    assert_eq!(table, Table::default());
+}
+
+/// A run that runs is the last one of its ID. Nobody else has to look that up.
+#[test]
+fn a_run_that_ran_when_it_was_copied_is_known_as_the_last_one() {
+    let mut world = World::default();
+    let (run, frames, states) = story(&mut world);
+    let (next, begins) = world.create("order", SMALL, Some(run));
+    let key = world.key(run).clone();
+    let loaded = |tail: &[Frame], version: u64| {
+        let mut table = table(6, tail);
+        let nodes = states[usize::try_from(version).unwrap() - 1].nodes.clone();
+        table.load(run, key.clone(), copy(version), nodes).unwrap();
+        table.last_run(id("order")).map(|last| (last.run, last.row))
+    };
+    let its_row = Some((run, Some(run)));
+    assert_eq!(loaded(&[], 3), its_row);
+    // It closes in the tail.
+    assert_eq!(loaded(&frames[5..], 5), its_row);
+    // A later one can have come and gone.
+    let with_next = [frames[5].clone(), begins, world.deleted(next)];
+    assert_eq!(loaded(&with_next[..2], 5), Some((next, Some(run))));
+    assert_eq!(loaded(&with_next, 5), None);
+    // Of one that had finished only the store knows.
+    assert_eq!(loaded(&[], 6), None);
+    assert_eq!(loaded(&frames[5..], 6), None);
 }
 
 #[test]
 fn a_run_that_was_written_again_as_a_whole_is_needed_from_there() {
     let mut world = World::default();
     let (run, mut frames, states) = story(&mut world);
-    let again = world.whole(run, &states[5], None, Some(copy(3)));
+    let again = world.whole(run, &states[5], None, Some(copy(3)), &[(5, 1)]);
     frames.push(again.clone());
     let residents = Arc::new(Residents::default());
     *residents.table(2) = table(1, &frames[..6]);
@@ -328,19 +367,94 @@ fn a_run_that_was_written_again_as_a_whole_is_needed_from_there() {
     assert_eq!(resident.needed_from(), Some(7));
     assert_eq!(resident.uncovered_bytes(), again.len());
     assert_eq!(resident.nodes(), &states[5].nodes);
-    assert_eq!(resident.copy(), Some(copy(3)));
+    assert_eq!(resident.copy(), Some(&copy(3)));
     assert_eq!(resident.pins, 1);
     // It names no last run, because a later one has the ID.
     let alone = self::table(7, &[again]);
     assert_eq!(alone.last_run(id("order")), None);
-    assert_eq!(alone.get(run).unwrap().nodes(), resident.nodes());
+    let rebuilt = alone.get(run).unwrap();
+    assert_eq!(rebuilt.nodes(), resident.nodes());
+    // The record that said so before can be trimmed.
+    assert_eq!(rebuilt.loose_parts(), [(5, 1)]);
+}
+
+/// What goes with a run, and what only the caller can know of it.
+#[test]
+fn a_deletion_takes_what_the_store_has_of_a_run() {
+    let mut world = World::default();
+    let (run, mut frames, states) = story(&mut world);
+    let id = id("order");
+    let key = |part, version| PartKey { part, version };
+    let read = DeleteRun {
+        run,
+        copy: Some(RunTable::Active),
+        parts: vec![key(0, 1), key(1, 1)],
+        last_run: Some((id, run)),
+    };
+    // Memory has nothing of it, or not its copy.
+    assert_eq!(Table::default().rows_of(&read), read);
+    assert_eq!(table(6, &frames[5..]).rows_of(&read), read);
+    let mut tail = vec![frames[5].clone(), parts(run, 6, vec![1])];
+    let with_loose = |parts: &[PartKey]| [parts, &[key(1, 6)]].concat();
+    let mut expected = DeleteRun {
+        parts: with_loose(&read.parts),
+        ..read.clone()
+    };
+    assert_eq!(table(6, &tail).rows_of(&read), expected);
+    // It is there as a whole. What the caller has read is of no interest any more.
+    let copied = StoredCopy {
+        parts: vec![1, 5],
+        ..copy(5)
+    };
+    frames.push(stored(run, copied.clone(), true, false));
+    frames.push(parts(run, 6, vec![1]));
+    expected.parts = with_loose(&[key(0, 1), key(1, 5)]);
+    let nothing = testing::only(run);
+    assert_eq!(table(1, &frames).rows_of(&nothing), expected);
+    // The tail says which copy it is, although it has no more of the run.
+    tail.insert(1, stored(run, copied.clone(), true, false));
+    assert_eq!(table(6, &tail).rows_of(&read), expected);
+    let mut loaded = table(6, &tail);
+    let nodes = states[4].nodes.clone();
+    loaded
+        .load(run, world.key(run).clone(), copied, nodes)
+        .unwrap();
+    assert_eq!(loaded.rows_of(&nothing), expected);
+    // Nothing was stored.
+    assert_eq!(table(1, &frames[..6]).rows_of(&read), nothing);
+}
+
+/// The row of a workflow ID goes with the last run, whichever it names, and with an earlier run
+/// only if it names that.
+#[test]
+fn a_deletion_takes_the_row_of_an_id_that_would_have_no_run() {
+    let mut world = World::default();
+    let (first, create) = world.create("a", LAST, None);
+    let (second, again) = world.create("a", LAST, Some(first));
+    let named = |table: &Table, run| {
+        let rows = table.rows_of(&testing::only(run));
+        rows.last_run.map(|(row, run)| {
+            assert_eq!(row, id("a"));
+            run
+        })
+    };
+    let row_of = |run| stored(run, copy(1), true, false);
+    let mut table = table(1, &[create, row_of(first), again]);
+    assert_eq!(named(&table, first), Some(first));
+    assert_eq!(named(&table, second), Some(first), "the ID is free then");
+    table.apply(4, &row_of(second)).unwrap();
+    assert_eq!(named(&table, first), None);
+    assert_eq!(named(&table, second), Some(second));
+    // Once the last one is gone, nobody knows what a deletion of the other finds.
+    table.apply(5, &world.deleted(second)).unwrap();
+    assert_eq!(named(&table, first), Some(first));
 }
 
 #[test]
 fn a_record_that_does_not_fit_is_refused() {
     let mut world = World::default();
     let (run, frames, states) = story(&mut world);
-    let refused = |frames: &[Bytes], next: &Bytes| table(1, frames).apply(9, next).unwrap_err();
+    let refused = |frames: &[Frame], next: &Frame| table(1, frames).apply(9, next).unwrap_err();
     let other = |version, found| Mismatch::Version {
         run,
         version,
@@ -356,7 +470,7 @@ fn a_record_that_does_not_fit_is_refused() {
     // Copies of what never was.
     let early = stored(run, copy(4), false, false);
     assert_eq!(refused(&frames[..2], &early), other(4, 2));
-    let whole = world.whole(run, &states[3], None, None);
+    let whole = world.whole(run, &states[3], None, None, &[]);
     assert_eq!(refused(&frames[..2], &whole), other(4, 2));
     assert_eq!(refused(&frames[..5], &whole), other(4, 5));
     assert_eq!(

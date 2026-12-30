@@ -21,10 +21,12 @@ use tokio::{
 };
 
 use super::{
-    Act, IDS, LAST, Logs, SMALL, Serving, StopReason, WriteError, act, agrees, crash,
-    on_a_paused_clock, served, tables,
+    Act, IDS, LAST, Logs, SMALL, Serving, StopReason, WriteError, act, agrees, crash, logs_of,
+    served, tables,
 };
-use crate::testing::{Script, Step, Turn, World, frames_of, never, segments_of, states_of, turns};
+use crate::testing::{
+    Script, Step, Turn, World, frames_of, never, on_a_paused_clock, segments_of, states_of, turns,
+};
 
 /// What happens next.
 #[derive(Clone, Copy, Debug)]
@@ -176,7 +178,7 @@ impl History {
         let number = self.newest.fetch_add(1, Ordering::Relaxed) + 1;
         let newest = self.newest.clone();
         let holds = move || newest.load(Ordering::Relaxed) == number;
-        let server = Logs::new(Arc::new(self.store.with_faults(Arc::new(script))), holds);
+        let server = logs_of(Arc::new(self.store.with_faults(Arc::new(script))), holds);
         own.set(Arc::downgrade(&server)).unwrap();
         server.open();
         server

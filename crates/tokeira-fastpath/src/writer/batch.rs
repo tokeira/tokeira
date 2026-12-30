@@ -1,0 +1,453 @@
+//! Puts together what goes into the store as one append.
+//!
+//! **What an append does to stored rows is decided here, and only here.** Whether a row is new,
+//! what a deletion takes with it, and which run the row of a workflow ID names can all change
+//! with every append. Only the writer brings appends into memory, and it does so before it puts
+//! the next one together. So at this moment, and at no other, memory is exactly what the store
+//! has. Whoever queues a change has looked earlier, and can be wrong by now.
+//!
+//! The copies of runs come first in an append, and the changes after them.
+
+use std::{
+    borrow::Cow,
+    collections::{BTreeSet, HashMap, HashSet, VecDeque},
+    fmt::Debug,
+};
+
+use bytes::Bytes;
+use tokeira_storage::fast_path::{
+    APPEND_BYTES, AppendError, DeleteRun, IdHash, PartKey, Place, RunPart, StoreLastRun, StoreRun,
+};
+use tokeira_types::{NamespaceId, RunKey};
+use tokio::task::yield_now;
+
+use super::{AT_ONCE, ROWS, Waiting};
+use crate::{
+    record::{Frame, NodeChange, Record, StoredCopy, Whole},
+    residents::{Resident, Residents, Table, id_of, id_of_start},
+};
+
+/// Says which runs are to be copied into the store with the next append.
+///
+/// The writer asks when it puts an append together, also when no change waits: then the copies
+/// are an append of their own, and the writer asks again after it until there are none
+/// ([`Queue::wake`](super::Queue::wake)). It doesn't ask while it sends changes one by one, or
+/// if they leave no room.
+///
+/// The source decides by what memory has then. So it finds out from memory, too, what became of
+/// the copies that it gave before.
+pub trait CopySource: Debug + Send + Sync {
+    /// The copies for the next append of `log`, whose changes take `bytes` bytes and `rows` rows
+    /// already. An append has room for [`APPEND_BYTES`] and for some 2,490 rows, and what
+    /// doesn't fit is left out.
+    ///
+    /// A run is copied as of a change that is durable. Whether the store has rows for it by now
+    /// is not the source's concern. The writer knows, and leaves out a copy of a run that is
+    /// gone or goes with the same append.
+    fn copies(&self, log: u8, residents: &Residents, bytes: usize, rows: usize) -> Vec<RunCopy>;
+
+    /// The store has refused an append for `why`, and took it without the copies of `runs`. At
+    /// least one of these is to blame. If the source gives all of them again as they were, the
+    /// next append fails in the same way.
+    fn refused(&self, log: u8, runs: &[RunKey], why: &AppendError);
+}
+
+/// What one append has of a run's copy.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RunCopy {
+    /// Parts of a copy that is too large for one append. They count once the row of the same
+    /// version comes.
+    Parts {
+        /// The run.
+        run: RunKey,
+        /// The version that is being copied. If the store has a copy of that one already, the
+        /// writer leaves the parts out.
+        version: u64,
+        /// The parts, each with its number. Those that memory has among the run's loose parts
+        /// ([`Resident::loose_parts`]) with this version are in the store already, and it
+        /// doesn't take them twice.
+        parts: Vec<(u16, Vec<u8>)>,
+    },
+    /// The row, which makes the copy complete.
+    Row {
+        /// The run.
+        run: RunKey,
+        /// The version that is copied.
+        version: u64,
+        /// The namespace.
+        namespace: NamespaceId,
+        /// Where the copy goes.
+        place: Place,
+        /// The run, or what of it isn't in the parts.
+        body: Vec<u8>,
+        /// Parts that the store doesn't have yet, as in [`Self::Parts`].
+        parts: Vec<(u16, Vec<u8>)>,
+        /// The version of each of the copy's parts, as in [`StoredCopy::parts`]. The writer
+        /// deletes all other parts of the run.
+        all_parts: Vec<u64>,
+        /// What a start decides by, for the row of the run's workflow ID. The writer leaves it
+        /// out if a later run has the ID.
+        last_run: Vec<u8>,
+        /// Whether the visibility record of a finished run still has to be written.
+        visibility_owed: bool,
+    },
+    /// All of a run into the log, because the store refuses its rows. The writer takes it from
+    /// memory. It can be larger than an append. Then it goes alone and before the changes that
+    /// wait.
+    Whole {
+        /// The run.
+        run: RunKey,
+    },
+}
+
+impl RunCopy {
+    /// The run that this is of.
+    #[must_use]
+    pub fn run(&self) -> RunKey {
+        match self {
+            Self::Parts { run, .. } | Self::Row { run, .. } | Self::Whole { run } => *run,
+        }
+    }
+}
+
+/// What one append makes durable. A single record that is larger than an append takes several.
+#[derive(Debug, Default)]
+pub(super) struct Batch {
+    /// The records of the copies.
+    records: Vec<Frame>,
+    /// What they are of.
+    pub(super) copied: Vec<RunKey>,
+    /// The changes, with those who wait for them.
+    pub(super) changes: Vec<Waiting>,
+    pub(super) stored: Vec<StoreRun>,
+    pub(super) parts: Vec<RunPart>,
+    pub(super) deleted: Vec<DeleteRun>,
+    /// The workflow IDs whose rows are written, and the run that each names from then on.
+    named: HashMap<IdHash, RunKey>,
+    /// How much of an append is used.
+    bytes: usize,
+    rows: usize,
+}
+
+/// What a copy adds.
+struct Added {
+    record: Frame,
+    row: Option<StoreRun>,
+    parts: Vec<RunPart>,
+    old_parts: Vec<PartKey>,
+}
+
+impl Batch {
+    /// The first of the changes in `waiting`, at most `most` and as many as go together, in the
+    /// order in which they came. One that is larger than an append goes alone.
+    pub(super) fn take(
+        waiting: &mut VecDeque<Waiting>,
+        most: usize,
+        log: u8,
+        residents: &Residents,
+    ) -> Self {
+        let mut batch = Self::default();
+        while batch.changes.len() < most
+            && let Some(next) = waiting.front()
+        {
+            let entry = &next.entry;
+            let bytes = entry.frame.len() + entry.frame.may_grow();
+            let rows = entry.deletes.as_ref().map_or(0, |read| {
+                // The copy, and the row of the workflow ID.
+                2 + residents.table(log).rows_of(read).parts.len()
+            });
+            if !batch.fits(bytes, rows) && !batch.changes.is_empty() {
+                break;
+            }
+            batch.bytes += bytes;
+            batch.rows += rows;
+            batch.changes.extend(waiting.pop_front());
+        }
+        batch
+    }
+
+    fn fits(&self, bytes: usize, rows: usize) -> bool {
+        self.bytes + bytes <= APPEND_BYTES && self.rows + rows <= ROWS
+    }
+
+    /// Whether there is nothing to send.
+    pub(super) fn is_empty(&self) -> bool {
+        self.records.is_empty() && self.changes.is_empty()
+    }
+
+    /// The records in the order in which they go into the log.
+    pub(super) fn frames(&self) -> impl Iterator<Item = &Bytes> {
+        let changes = self.changes.iter().map(|waiting| &waiting.entry.frame);
+        self.records.iter().chain(changes).map(|frame| &**frame)
+    }
+
+    /// The records of the copies, which nobody waits for, and the changes.
+    pub(super) fn into_parts(self) -> (Vec<Frame>, Vec<Waiting>) {
+        (self.records, self.changes)
+    }
+
+    /// The same changes without any copy. What they do to stored rows has to be decided again.
+    pub(super) fn without_copies(self) -> Self {
+        Self {
+            changes: self.changes,
+            ..Self::default()
+        }
+    }
+
+    /// Ask `source` for copies, and take in those that fit. If one can only go alone, the
+    /// changes go back to where they were, in front of all in `waiting`.
+    pub(super) fn add_copies(
+        &mut self,
+        source: &dyn CopySource,
+        log: u8,
+        residents: &Residents,
+        waiting: &mut VecDeque<Waiting>,
+    ) {
+        if self.bytes >= APPEND_BYTES || self.rows >= ROWS {
+            return;
+        }
+        let gone = self.changes.iter().filter_map(|change| {
+            let read = change.entry.deletes.as_ref()?;
+            Some(read.run)
+        });
+        // Their rows would stay in the store for ever.
+        let gone: HashSet<RunKey> = gone.collect();
+        for copy in source.copies(log, residents, self.bytes, self.rows) {
+            let (run, is_whole) = (copy.run(), matches!(copy, RunCopy::Whole { .. }));
+            // An append names each row once.
+            if gone.contains(&run) || self.copied.contains(&run) {
+                continue;
+            }
+            let Some(added) = added(copy, log, residents) else {
+                continue;
+            };
+            let (bytes, rows) = added.size();
+            if self.fits(bytes, rows) {
+                self.bytes += bytes;
+                self.rows += rows;
+                self.add(run, added);
+            } else if is_whole || self.is_empty() {
+                // Changes can come without a pause, and this would never find a place beside
+                // them. Something that is too large for any append goes alone, too, so that the
+                // store says so.
+                for change in self.changes.drain(..).rev() {
+                    waiting.push_front(change);
+                }
+                *self = Self::default();
+                self.add(run, added);
+                return;
+            }
+        }
+    }
+
+    fn add(&mut self, run: RunKey, added: Added) {
+        self.copied.push(run);
+        self.records.push(added.record);
+        if let Some(last_run) = added.row.as_ref().and_then(|row| row.last_run.as_ref()) {
+            self.named.insert(last_run.id, run);
+        }
+        self.stored.extend(added.row);
+        self.parts.extend(added.parts);
+        if !added.old_parts.is_empty() {
+            self.deleted.push(DeleteRun {
+                run,
+                copy: None,
+                parts: added.old_parts,
+                last_run: None,
+            });
+        }
+    }
+
+    /// Decide what the changes do to stored rows, and what they say of them.
+    pub(super) async fn decide(&mut self, log: u8, residents: &Residents) {
+        for (index, change) in self.changes.iter_mut().enumerate() {
+            let entry = &mut change.entry;
+            if let Some(read) = &entry.deletes {
+                let mut rows = residents.table(log).rows_of(read);
+                // If a copy writes the row of the ID, it is that of a later run, and the row
+                // names that one when this append is durable.
+                rows.last_run = rows.last_run.filter(|(id, _)| !self.named.contains_key(id));
+                self.deleted.push(rows);
+            } else if entry.frame.may_grow() > 0 {
+                let named = |id| match self.named.get(&id) {
+                    Some(run) => Some(Some(*run)),
+                    None => residents.table(log).last_run(id).map(|last| last.row),
+                };
+                correct(&mut entry.frame, named);
+            }
+            if index % AT_ONCE == AT_ONCE - 1 {
+                yield_now().await;
+            }
+        }
+    }
+}
+
+/// Make the record of a run that begins say which run the row of its workflow ID names.
+///
+/// The caller has said what it saw when it decided to begin the run. A copy of the run before
+/// can have written the row since. If the log had the older answer, the first copy of the new
+/// run would take the row for new after a restart. `named` is `None` for an ID that memory
+/// doesn't know. Nobody has written its row then, and what the caller has read still counts.
+fn correct(frame: &mut Frame, named: impl FnOnce(IdHash) -> Option<Option<RunKey>>) {
+    let bytes = Bytes::clone(frame);
+    let Ok(mut record) = Record::read(&bytes) else {
+        // Memory can't take it in either, and that ends the fast path with a reason.
+        return;
+    };
+    let (Record::Create(start) | Record::CloseAndStart { start, .. }) = &mut record else {
+        return;
+    };
+    let named = id_of_start(start).and_then(named);
+    if let Some(named) = named
+        && named != start.last_run_row
+    {
+        start.last_run_row = named;
+        *frame = record
+            .frame()
+            .expect("a record that had a length has one with a key more");
+    }
+}
+
+/// What `copy` adds to an append, as memory is now. `None` if memory doesn't have the run as a
+/// whole: it is gone, or nobody can have copied it.
+fn added(copy: RunCopy, log: u8, residents: &Residents) -> Option<Added> {
+    let table = residents.table(log);
+    let resident = table.get(copy.run()).filter(|run| run.key().is_some())?;
+    let of = |run, version, parts: Vec<(u16, Vec<u8>)>| {
+        let parts = parts.into_iter().map(move |(part, body)| RunPart {
+            run,
+            part,
+            version,
+            body,
+        });
+        parts.collect::<Vec<_>>()
+    };
+    match copy {
+        RunCopy::Parts {
+            run,
+            version,
+            parts,
+        } => {
+            // The log keeps the record of these parts for as long as it needs the change that
+            // made their version. Once a copy covers that one, a restart wouldn't know of them,
+            // and their rows would stay for ever.
+            if resident.copy().is_some_and(|copy| copy.version >= version) {
+                return None;
+            }
+            let record = Record::StoredPart {
+                run,
+                version,
+                parts: parts.iter().map(|(part, _)| *part).collect(),
+            };
+            Some(Added {
+                record: small(&record),
+                row: None,
+                parts: of(run, version, parts),
+                old_parts: Vec::new(),
+            })
+        }
+        RunCopy::Row {
+            run,
+            version,
+            namespace,
+            place,
+            body,
+            parts,
+            all_parts,
+            last_run,
+            visibility_owed,
+        } => {
+            let last_run = last_run_of(&table, run, resident).map(|(id, row)| StoreLastRun {
+                id,
+                body: last_run,
+                replaces: row.is_some(),
+            });
+            let row = StoreRun {
+                run,
+                namespace,
+                version,
+                place,
+                parts: u16::try_from(all_parts.len()).unwrap_or(u16::MAX),
+                body,
+                replaces: resident.copy().map(StoredCopy::table),
+                last_run,
+            };
+            let copy = StoredCopy {
+                version,
+                finished: matches!(place, Place::Finished { .. }),
+                parts: all_parts,
+            };
+            let mut old_parts: BTreeSet<_> = resident.stored_parts().collect();
+            for part in copy.part_keys() {
+                old_parts.remove(&part);
+            }
+            let record = Record::Stored {
+                run,
+                copy,
+                last_run: row.last_run.is_some(),
+                visibility_owed,
+            };
+            Some(Added {
+                record: small(&record),
+                row: Some(row),
+                parts: of(run, version, parts),
+                old_parts: old_parts.into_iter().collect(),
+            })
+        }
+        RunCopy::Whole { run } => {
+            let last_run_row = last_run_of(&table, run, resident).map(|(_, row)| row);
+            // Writing 50 MiB of history takes a while, and others need the table.
+            let resident = resident.clone();
+            drop(table);
+            let nodes = resident.nodes().iter();
+            let record = Record::Whole(Whole {
+                run,
+                key: Cow::Borrowed(resident.key()?),
+                version: resident.version(),
+                last_run_row,
+                copy: resident.copy().cloned(),
+                loose_parts: resident.loose_parts().to_vec(),
+                nodes: nodes
+                    .map(|(path, node)| NodeChange::whole(path, node))
+                    .collect(),
+            });
+            Some(Added {
+                record: record.frame().expect("a run has less than 4 GiB"),
+                row: None,
+                parts: Vec::new(),
+                old_parts: Vec::new(),
+            })
+        }
+    }
+}
+
+/// The workflow ID of `run` and the run that the ID's row names, if `run` is the ID's last.
+fn last_run_of(
+    table: &Table,
+    run: RunKey,
+    resident: &Resident,
+) -> Option<(IdHash, Option<RunKey>)> {
+    let id = id_of(resident)?;
+    let last = table.last_run(id).filter(|last| last.run == run)?;
+    Some((id, last.row))
+}
+
+/// The frame of a record that has nothing of what is in a run.
+fn small(record: &Record<'_>) -> Frame {
+    record.frame().expect("a list of parts is small")
+}
+
+impl Added {
+    /// How many bytes and how many rows it takes.
+    fn size(&self) -> (usize, usize) {
+        let last_run = self.row.as_ref().and_then(|row| row.last_run.as_ref());
+        let parts = self.parts.iter().map(|part| part.body.len());
+        let bytes = self.record.len()
+            + self.row.as_ref().map_or(0, |row| row.body.len())
+            + last_run.map_or(0, |last_run| last_run.body.len())
+            + parts.sum::<usize>();
+        // The copy's row can move from one table to the other.
+        let rows = 2 * usize::from(self.row.is_some()) + usize::from(last_run.is_some());
+        (bytes, rows + self.parts.len() + self.old_parts.len())
+    }
+}

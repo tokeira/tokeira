@@ -56,7 +56,7 @@ impl Everything {
             run: RunKey(next()),
             copy: Some(table),
             parts: [0, 1].map(|part| PartKey { part, version: 1 }).to_vec(),
-            last_run: Some(IdHash(next())),
+            last_run: Some((IdHash(next()), RunKey(next()))),
         });
         Self {
             segments: [5, 6].map(|number| Segment {
@@ -158,6 +158,12 @@ fn each_part_of_an_append_has_the_form_that_dsql_is_fast_with() {
                 let (_, keys) = statement.split_once(" = ANY((SELECT $").unwrap();
                 // The cast behind the parentheses makes one value of what is in them.
                 assert!(keys.contains("::uuid[] FROM own)::uuid[])"), "{part}");
+                if name == "ids_gone" {
+                    // Which run a row names is only looked at once its key has found it.
+                    let (_, named) = keys.split_once(" FROM own)::uuid[]) AND ").unwrap();
+                    assert!(named.starts_with("run_key = ANY($"), "{part}");
+                    assert!(named.ends_with("::uuid[]))"), "{part}");
+                }
             }
             _ => panic!("an unknown part: {part}"),
         }

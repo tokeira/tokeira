@@ -278,7 +278,7 @@ pub struct IdHash(pub Uuid);
 ///
 /// It names each row once. PostgreSQL applies only one change if two parts of a statement touch
 /// the same row, and doesn't say which. So the caller merges what it has for a run or for a
-/// workflow ID.
+/// workflow ID. Only [`DeleteRun::last_run`] can name the same row more than once.
 #[derive(Clone, Copy, Debug)]
 pub struct Append<'a> {
     /// The log that the segments go to, and that every stored run here belongs to.
@@ -417,7 +417,7 @@ pub struct PartKey {
     pub version: u64,
 }
 
-/// The rows of a run that go. Each of them has to exist.
+/// The rows of a run that go. Its copy and its parts have to exist.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DeleteRun {
     /// The run.
@@ -426,8 +426,16 @@ pub struct DeleteRun {
     pub copy: Option<RunTable>,
     /// Parts of the run.
     pub parts: Vec<PartKey>,
-    /// The row of the run's workflow ID, if it names this run.
-    pub last_run: Option<IdHash>,
+    /// The run's workflow ID and a run. The ID's row goes if it names that run, and otherwise
+    /// stays as it is. So a caller that doesn't know which run the row names can't take the row
+    /// of another one. Several runs of one ID can go in one append, each with the ID, if no copy
+    /// in it writes the ID's row.
+    ///
+    /// It is the deleted run, or an older one of the ID if the deleted run was the ID's last and
+    /// wasn't stored itself. Once the last run is deleted, a start finds nothing for the ID,
+    /// whatever older runs there are (`DeleteWorkflowExecution`,
+    /// `service/history/shard/context_impl.go @ v1.32.0`).
+    pub last_run: Option<(IdHash, RunKey)>,
 }
 
 /// What a start decides by for one workflow ID.
@@ -608,8 +616,12 @@ impl Append<'_> {
             return refuse(format!("the append has {bytes} bytes"));
         }
 
+        // Several runs of one workflow ID can go at once, each with the ID. The ID's row goes at
+        // most once, with the one that it names.
+        let gone = self.deleted.iter().filter_map(|gone| gone.last_run);
+        let last_runs: HashSet<_> = gone.map(|(id, _)| Row::LastRun(id)).collect();
         let mut rows = HashSet::new();
-        for row in self.rows() {
+        for row in self.rows().chain(last_runs) {
             if !rows.insert(row) {
                 return refuse(format!("the append names {row:?} twice"));
             }
@@ -665,7 +677,8 @@ impl Append<'_> {
             .map(Vec::as_slice)
     }
 
-    /// Every row that the append writes or deletes, besides those of the log.
+    /// Every row that the append writes or deletes, besides those of the log and those that go
+    /// with [`DeleteRun::last_run`].
     fn rows(&self) -> impl Iterator<Item = Row> {
         let stored = self.stored.iter().flat_map(|run| {
             let table = run.place.table();
@@ -687,9 +700,7 @@ impl Append<'_> {
         let deleted = self.deleted.iter().flat_map(|gone| {
             let copy = gone.copy.map(|table| Row::Run(table, gone.run));
             let parts = gone.parts.iter().map(|key| Row::Part(gone.run, *key));
-            copy.into_iter()
-                .chain(parts)
-                .chain(gone.last_run.map(Row::LastRun))
+            copy.into_iter().chain(parts)
         });
         stored.chain(parts).chain(deleted)
     }

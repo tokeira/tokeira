@@ -4,23 +4,24 @@ use std::sync::{
 };
 
 use metrics_util::debugging::{DebugValue, DebuggingRecorder};
-use time::OffsetDateTime;
+use tokeira_chasm::{ChasmNode, NodeMetadata, VersionedTransition};
 use tokeira_storage::fast_path::{
-    Call, Fault, IdHash, InMemoryFastPathStore, Place, RunTable, Step as At,
+    Call, Fault, IdHash, InMemoryFastPathStore, PartKey, RunTable, Step as At,
 };
-use tokeira_types::NamespaceId;
 use tokio::sync::Semaphore;
 
 use super::*;
 use crate::{
-    record::{FrameReader, Record, StoredCopy},
+    record::{Change, FrameReader, NodeChange, Record},
     residents::Table,
     serving::Serving,
     testing::{
-        Script, State as RunState, Step, Turn, World, frames_of, never, now, segments_of,
-        states_of, taken, turns,
+        NoCopies, Script, State as RunState, Step, Turn, World, frames_of, never, now, only,
+        segments_of, states_of, taken, turns,
     },
 };
+
+mod copies;
 
 const LOG: u8 = 2;
 const OWNER: Uuid = Uuid::from_u128(0xA);
@@ -55,11 +56,23 @@ impl Bench {
     }
 
     async fn with(store: InMemoryFastPathStore, faulty: InMemoryFastPathStore) -> Self {
+        Self::copying(store, faulty, Arc::new(NoCopies), Table::default()).await
+    }
+
+    /// The same with a source of copies, and with what memory has at the beginning.
+    async fn copying(
+        store: InMemoryFastPathStore,
+        faulty: InMemoryFastPathStore,
+        copies: Arc<dyn CopySource>,
+        table: Table,
+    ) -> Self {
         let next = taken(&store, LOG, OWNER).await;
         let residents = Arc::new(Residents::default());
+        *residents.table(LOG) = table;
         let state = Arc::new(State::new(Serving::Serving));
         let writer = Writer {
             store: Arc::new(faulty),
+            copies,
             residents: residents.clone(),
             state: state.clone(),
             log: LOG,
@@ -86,7 +99,7 @@ impl Bench {
     }
 
     async fn create(&mut self, workflow_id: &str, step: Step) -> (RunKey, Sent) {
-        let (run, frame) = self.world.create(workflow_id, step, false);
+        let (run, frame) = self.world.create(workflow_id, step, None);
         (run, self.send(entry(frame)).await)
     }
 
@@ -128,10 +141,10 @@ impl Bench {
 
 type Sent = JoinHandle<Result<(), WriteError>>;
 
-fn entry(frame: Bytes) -> Entry {
+fn entry(frame: Frame) -> Entry {
     Entry {
         frame,
-        rows: Rows::None,
+        deletes: None,
         guard: None,
     }
 }
@@ -266,7 +279,7 @@ async fn the_workflow_id_is_free_once_the_change_is_applied_even_if_the_caller_i
     let (_, gate, script) = gated();
     let mut bench = Bench::new(script).await;
     let id = IdHash(Uuid::from_u128(5));
-    let (run, frame) = bench.world.create("a", SMALL, false);
+    let (run, frame) = bench.world.create("a", SMALL, None);
     let mut entry = entry(frame);
     entry.guard = Some(bench.residents.lock(&[id]).await);
     let sent = bench.send(entry).await;
@@ -470,9 +483,9 @@ async fn a_change_that_the_store_refuses_harms_no_other() {
     let mut sent = Vec::new();
     let mut runs = Vec::new();
     for (index, workflow_id) in ["a", "b", "c", "d", "e"].into_iter().enumerate() {
-        let (run, frame) = bench.world.create(workflow_id, SMALL, false);
+        let (run, frame) = bench.world.create(workflow_id, SMALL, None);
         if index == 2 {
-            bad.lock().unwrap().push(frame.clone());
+            bad.lock().unwrap().push(Bytes::clone(&frame));
         }
         let queue = bench.queue.clone();
         sent.push(tokio::spawn(async move { queue.write(entry(frame)).await }));
@@ -489,143 +502,6 @@ async fn a_change_that_the_store_refuses_harms_no_other() {
         assert_eq!(bench.now(runs[index]).is_some(), index != 2);
     }
     assert_eq!(bench.frames().await.len(), 4);
-    bench.agrees().await;
-}
-
-/// A copy of `run`, for an `Entry` with the record that says so.
-fn copy_of(run: RunKey, version: u64) -> Entry {
-    let record = Record::Stored {
-        run,
-        copy: StoredCopy {
-            version,
-            finished: false,
-            parts: 0,
-        },
-        last_run: false,
-        visibility_owed: false,
-    };
-    let row = StoreRun {
-        run,
-        namespace: NamespaceId::new(),
-        version,
-        place: Place::Active {
-            due_at: OffsetDateTime::UNIX_EPOCH,
-        },
-        parts: 0,
-        body: vec![7; 100],
-        replaces: None,
-        last_run: None,
-    };
-    Entry {
-        frame: record.frame().unwrap(),
-        rows: Rows::Copy {
-            run,
-            row: Some(row),
-            parts: Vec::new(),
-            old_parts: Vec::new(),
-        },
-        guard: None,
-    }
-}
-
-#[tokio::test(start_paused = true)]
-async fn a_copy_that_the_store_refuses_holds_up_no_change() {
-    let (appends, gate, script) = gated();
-    let store = InMemoryFastPathStore::default();
-    let script = move |call: Call<'_>, at| match (call, at) {
-        (Call::Append(append), At::Read) if !append.stored.is_empty() => now(Some(Fault::Refused)),
-        _ => script(call, at),
-    };
-    let faulty = store.with_faults(Arc::new(Script(script)));
-    let mut bench = Bench::with(store, faulty).await;
-    let (run, first) = bench.create("a", SMALL).await;
-    gate.add_permits(1);
-    assert_eq!(first.await.unwrap(), Ok(()));
-    let (_, before) = bench.create("b", SMALL).await;
-    let copy = bench.send(copy_of(run, 1)).await;
-    let (_, after) = bench.create("c", SMALL).await;
-    let (_, last) = bench.create("d", SMALL).await;
-    gate.add_permits(10);
-    let refused = WriteError::CopyRefused("the store was told to refuse this".into());
-    assert_eq!(copy.await.unwrap(), Err(refused));
-    for change in [before, after, last] {
-        assert_eq!(change.await.unwrap(), Ok(()));
-    }
-    // Both changes that were with the copy go together again.
-    assert_eq!(appends.count(), 4);
-    assert_eq!(bench.residents.table(LOG).get(run).unwrap().copy(), None);
-    assert_eq!(bench.store.run(run).await.unwrap(), None);
-    bench.agrees().await;
-}
-
-#[tokio::test(start_paused = true)]
-async fn a_copy_that_exists_already_holds_up_no_change() {
-    let (_, gate, script) = gated();
-    let mut bench = Bench::new(script).await;
-    let (run, first) = bench.create("a", SMALL).await;
-    let copy = bench.send(copy_of(run, 1)).await;
-    gate.add_permits(2);
-    assert_eq!(first.await.unwrap(), Ok(()));
-    // The copy came when the run wasn't there yet.
-    assert_eq!(copy.await.unwrap(), Ok(()));
-    let (_, before) = bench.create("b", SMALL).await;
-    let again = bench.send(copy_of(run, 1)).await;
-    let (_, with_it) = bench.create("c", SMALL).await;
-    gate.add_permits(10);
-    assert_eq!(again.await.unwrap(), Err(WriteError::CopyExists));
-    assert_eq!(before.await.unwrap(), Ok(()));
-    assert_eq!(with_it.await.unwrap(), Ok(()));
-    bench.agrees().await;
-}
-
-#[tokio::test(start_paused = true)]
-async fn the_copy_of_a_deleted_run_stays_out() {
-    let (appends, gate, script) = gated();
-    let mut bench = Bench::new(script).await;
-    let (run, first) = bench.create("a", SMALL).await;
-    gate.add_permits(1);
-    assert_eq!(first.await.unwrap(), Ok(()));
-    let (_, busy) = bench.create("b", SMALL).await;
-    // Both wait for the same append.
-    let copy = bench.send(copy_of(run, 1)).await;
-    let mut deletion = entry(bench.world.deleted(run));
-    deletion.rows = Rows::Deletion(DeleteRun {
-        run,
-        copy: None,
-        parts: Vec::new(),
-        last_run: None,
-    });
-    let deletion = bench.send(deletion).await;
-    gate.add_permits(10);
-    assert_eq!(busy.await.unwrap(), Ok(()));
-    assert_eq!(copy.await.unwrap(), Err(WriteError::RunDeleted));
-    assert_eq!(deletion.await.unwrap(), Ok(()));
-    // This one comes when the run is gone.
-    let copy = bench.send(copy_of(run, 1)).await;
-    assert_eq!(copy.await.unwrap(), Err(WriteError::RunDeleted));
-    assert_eq!(appends.count(), 3);
-    assert_eq!(bench.store.run(run).await.unwrap(), None);
-    bench.agrees().await;
-}
-
-#[tokio::test(start_paused = true)]
-async fn a_deletion_takes_the_rows_of_the_run_with_it() {
-    let mut bench = Bench::new(|_, _| now(None)).await;
-    let (run, sent) = bench.create("a", SMALL).await;
-    assert_eq!(sent.await.unwrap(), Ok(()));
-    let copy = bench.send(copy_of(run, 1)).await;
-    assert_eq!(copy.await.unwrap(), Ok(()));
-    assert!(bench.store.run(run).await.unwrap().is_some());
-    let mut deletion = entry(bench.world.deleted(run));
-    deletion.rows = Rows::Deletion(DeleteRun {
-        run,
-        copy: Some(RunTable::Active),
-        parts: Vec::new(),
-        last_run: None,
-    });
-    let deletion = bench.send(deletion).await;
-    assert_eq!(deletion.await.unwrap(), Ok(()));
-    assert_eq!(bench.store.run(run).await.unwrap(), None);
     bench.agrees().await;
 }
 
@@ -671,8 +547,8 @@ async fn a_server_that_was_replaced_stops_and_tells_everybody() {
         let script = taken_over(store.clone(), 0, step, fault);
         let faulty = store.with_faults(Arc::new(Script(script)));
         let mut bench = Bench::with(store, faulty).await;
-        let (run, frame) = bench.world.create("a", SMALL, false);
-        let (_, other) = bench.world.create("b", SMALL, false);
+        let (run, frame) = bench.world.create("a", SMALL, None);
+        let (_, other) = bench.world.create("b", SMALL, None);
         let queue = bench.queue.clone();
         let first = tokio::spawn(async move { queue.write(entry(frame)).await });
         yield_now().await;
@@ -830,6 +706,7 @@ async fn a_server_that_stops_does_not_wait_for_a_store_that_is_gone() {
 fn waiting(entries: Vec<Entry>) -> Task {
     let writer = Writer {
         store: Arc::new(InMemoryFastPathStore::default()),
+        copies: Arc::new(NoCopies),
         residents: Arc::default(),
         state: Arc::new(State::new(Serving::Serving)),
         log: LOG,
@@ -847,31 +724,47 @@ fn waiting(entries: Vec<Entry>) -> Task {
     task
 }
 
+/// The record of a change whose frame has exactly this many bytes.
+fn sized(bytes: usize) -> Frame {
+    let node = ChasmNode {
+        metadata: NodeMetadata::new(1, None, VersionedTransition::default()),
+        data: None,
+    };
+    let data = vec![0; bytes];
+    let with = |bytes| {
+        let mut node = NodeChange::whole(b"", &node);
+        node.rest = Some(&data[..bytes]);
+        let change = Change {
+            run: RunKey(OWNER),
+            version: 2,
+            nodes: vec![node],
+        };
+        Record::Change(change).frame().unwrap()
+    };
+    // What says how long the data is can itself be a byte shorter for less of it.
+    let most = bytes + bytes - with(bytes).len();
+    let mut found = (most..=most + 1).map(with);
+    found.find(|frame| frame.len() == bytes).unwrap()
+}
+
 #[test]
 fn an_append_has_no_more_than_the_store_takes() {
-    let frame = |mib: usize| entry(Bytes::from(vec![0; mib * 1024 * 1024]));
+    let frame = |mib: usize| entry(sized(mib * 1024 * 1024));
     let with_parts = |parts: u16| {
         let key = |part| PartKey { part, version: 1 };
         Entry {
-            rows: Rows::Deletion(DeleteRun {
-                run: RunKey(OWNER),
+            deletes: Some(DeleteRun {
                 copy: Some(RunTable::Finished),
                 parts: (0..parts).map(key).collect(),
-                last_run: None,
+                ..only(RunKey(OWNER))
             }),
-            ..entry(Bytes::from_static(b"frame"))
+            ..entry(sized(100))
         }
-    };
-    let with_body = |mib: usize| {
-        let mut copy = copy_of(RunKey(OWNER), 1);
-        if let Rows::Copy { row: Some(row), .. } = &mut copy.rows {
-            row.body = vec![0; mib * 1024 * 1024];
-        }
-        copy
     };
     let batches = |entries| {
         let mut task = waiting(entries);
-        let sizes = std::iter::from_fn(|| Some(task.batch().len()).filter(|size| *size > 0));
+        let size = |batch: Batch| batch.changes.len();
+        let sizes = std::iter::from_fn(|| Some(size(task.batch())).filter(|size| *size > 0));
         sizes.collect::<Vec<_>>()
     };
     assert_eq!(
@@ -879,7 +772,14 @@ fn an_append_has_no_more_than_the_store_takes() {
         [3, 1]
     );
     assert_eq!(batches(vec![frame(1), frame(20), frame(1)]), [1, 1, 1]);
-    assert_eq!(batches(vec![frame(4), with_body(4), frame(1)]), [1, 2]);
+    // The writer can make the start of a run longer than it is.
+    let start = World::default().create("a", SMALL, None).1;
+    let beside = |spare| {
+        let bytes = APPEND_BYTES - start.len() - spare;
+        batches(vec![entry(start.clone()), entry(sized(bytes))])
+    };
+    assert_eq!(beside(16), [1, 1]);
+    assert_eq!(beside(17), [2]);
     let many = |parts| (0..3).map(|_| with_parts(parts)).collect::<Vec<_>>();
     assert_eq!(batches(many(1_300)), [1, 1, 1]);
     assert_eq!(batches(many(1_243)), [2, 1]);

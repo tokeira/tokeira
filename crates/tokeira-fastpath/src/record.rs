@@ -40,7 +40,7 @@
 //! The recorded files in `testdata/` hold one frame of each kind. A release has to read what the
 //! ones before it wrote, so a file is never changed, and a new form gets files of its own.
 
-use std::{borrow::Cow, collections::BTreeMap};
+use std::{borrow::Cow, collections::BTreeMap, ops::Deref};
 
 use bytes::{Bytes, BytesMut};
 use serde::{Deserialize, Serialize, Serializer};
@@ -48,7 +48,7 @@ use tokeira_chasm::{ChasmNode, ExecutionKey, NodeMetadata};
 use tokeira_runtime::fingerprint32;
 use tokeira_storage::{
     NodeWrite,
-    fast_path::{Begins, FORMAT, LOGS, Segment, VALUE_BYTES},
+    fast_path::{Begins, FORMAT, LOGS, PartKey, RunTable, Segment, VALUE_BYTES},
 };
 use tokeira_types::RunKey;
 use uuid::Uuid;
@@ -97,13 +97,13 @@ pub enum Record<'a> {
         /// The numbers of the parts.
         parts: Vec<u16>,
     },
-    /// The store has a copy of a run.
+    /// The store has a copy of a run, and no other parts of the run than those of the copy.
     Stored {
         /// The run.
         run: RunKey,
         /// The copy.
         copy: StoredCopy,
-        /// Whether the row of the run's workflow ID was written with it.
+        /// Whether the row of the run's workflow ID was written with it, and so names this run.
         last_run: bool,
         /// Whether the visibility record of a finished run still has to be written. The log
         /// then needs this record until it is.
@@ -137,15 +137,19 @@ pub struct Create<'a> {
     pub run: RunKey,
     /// Whose run it is.
     pub key: Cow<'a, ExecutionKey>,
-    /// Whether the store had a row for the workflow ID. Whoever stores the run has to know
-    /// whether that row is new.
-    pub had_last_run: bool,
+    /// The run that the workflow ID's row in the store names once this record is durable, or
+    /// `None` if the ID has no row. It is an earlier run. Whoever stores this one, or deletes
+    /// that one, has to know.
+    ///
+    /// The caller says what it has decided by. If an append has written the row since, the
+    /// writer sets this right.
+    pub last_run_row: Option<RunKey>,
     /// All nodes of the run, the root among them.
     #[serde(borrow)]
     pub nodes: Vec<NodeChange<'a>>,
 }
 
-/// A run with everything in it.
+/// A run with everything in it, and with everything that the log has said of its rows.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Whole<'a> {
     /// The run.
@@ -154,24 +158,50 @@ pub struct Whole<'a> {
     pub key: Cow<'a, ExecutionKey>,
     /// Of which of its changes this is the state.
     pub version: u64,
-    /// `None` if a later run has the workflow ID. Otherwise as [`Create::had_last_run`].
-    pub had_last_run: Option<bool>,
+    /// As [`Create::last_run_row`], where the row can name this run too. `None` if this isn't
+    /// known to be the last run of its workflow ID.
+    pub last_run_row: Option<Option<RunKey>>,
     /// The older copy that the store still has, if there is one.
     pub copy: Option<StoredCopy>,
+    /// Parts in the store that no copy names, each with the version that wrote it and its
+    /// number. The records that said so can be trimmed once this one is there.
+    pub loose_parts: Vec<(u64, u16)>,
     /// All nodes of the run, the root among them.
     #[serde(borrow)]
     pub nodes: Vec<NodeChange<'a>>,
 }
 
 /// A copy of a run in the store.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StoredCopy {
     /// Of which of the run's changes it is the state.
     pub version: u64,
     /// Whether it is in the table of the finished runs, which owe nothing.
     pub finished: bool,
-    /// How many parts it has beside its row.
-    pub parts: u16,
+    /// For each of the parts that it has beside its row the version that wrote it, by the
+    /// numbers of the parts. A copy goes on using the parts of the one before that didn't
+    /// change. Whoever deletes the run has to name all of them.
+    pub parts: Vec<u64>,
+}
+
+impl StoredCopy {
+    /// The table that has it.
+    #[must_use]
+    pub fn table(&self) -> RunTable {
+        if self.finished {
+            RunTable::Finished
+        } else {
+            RunTable::Active
+        }
+    }
+
+    /// The keys of its parts.
+    pub fn part_keys(&self) -> impl Iterator<Item = PartKey> {
+        let versions = self.parts.iter().copied();
+        (0..)
+            .zip(versions)
+            .map(|(part, version)| PartKey { part, version })
+    }
 }
 
 /// What became of one node. Its data is the first `keep` bytes that it had, and then `rest`.
@@ -229,6 +259,18 @@ impl<'a> NodeChange<'a> {
             keep: length(keep)?,
             rest: data.map(|data| &data[keep..]),
         })
+    }
+
+    /// All of a node, as if there had been none.
+    #[must_use]
+    pub fn whole(path: &'a [u8], node: &'a ChasmNode) -> Self {
+        Self {
+            path,
+            metadata: Cow::Borrowed(&node.metadata),
+            was: None,
+            keep: 0,
+            rest: node.data.as_deref(),
+        }
     }
 
     /// Make the node in `nodes` what this change says.
@@ -345,19 +387,56 @@ pub enum RecordError {
     ShortClaim(usize),
 }
 
+/// A record as a log takes it. Only [`Record::frame`] makes one, so nobody can queue bytes that
+/// a restart couldn't read.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Frame {
+    bytes: Bytes,
+    may_grow: usize,
+}
+
+impl Frame {
+    /// How many bytes longer the frame can get when the writer sets [`Create::last_run_row`]
+    /// right. 0 if the record begins no run.
+    pub(crate) fn may_grow(&self) -> usize {
+        self.may_grow
+    }
+}
+
+impl From<Frame> for Bytes {
+    fn from(frame: Frame) -> Self {
+        frame.bytes
+    }
+}
+
+impl Deref for Frame {
+    type Target = Bytes;
+
+    fn deref(&self) -> &Bytes {
+        &self.bytes
+    }
+}
+
 impl Record<'_> {
     /// The frame of this record.
     ///
     /// # Errors
     ///
     /// If it has 4 GiB or more.
-    pub fn frame(&self) -> Result<Bytes, RecordError> {
+    pub fn frame(&self) -> Result<Frame, RecordError> {
         let mut frame = vec![0; LENGTH_BYTES];
         frame.push(FORM);
         let mut frame = postcard::to_extend(self, frame).map_err(RecordError::Unwritable)?;
         let follow = length(frame.len() - LENGTH_BYTES)?;
         frame[..LENGTH_BYTES].copy_from_slice(&follow.to_le_bytes());
-        Ok(frame.into())
+        Ok(Frame {
+            bytes: frame.into(),
+            may_grow: match self {
+                // The key of the run in `Create::last_run_row`, and how long that is.
+                Self::Create(_) | Self::CloseAndStart { .. } => 17,
+                _ => 0,
+            },
+        })
     }
 }
 

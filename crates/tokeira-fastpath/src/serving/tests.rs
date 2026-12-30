@@ -25,10 +25,9 @@ use crate::{
     record::{Claim, log_for},
     residents::{Table, id_hash},
     testing::{
-        ARCHETYPE, NAMESPACE, Script, State as RunState, Step, Turn, World, frames_of, never, now,
-        segments_of, states_of, taken, turns,
+        ARCHETYPE, NAMESPACE, NoCopies, Script, State as RunState, Step, Turn, World, frames_of,
+        never, now, on_a_paused_clock, only, segments_of, states_of, taken, turns,
     },
-    writer::Rows,
 };
 
 mod history;
@@ -72,6 +71,7 @@ async fn act(
     let log = log_for(NAMESPACE, workflow_id);
     let id = id_hash(NAMESPACE, ARCHETYPE, workflow_id);
     let guard = logs.lock(log, &[id]).await.ok()?;
+    let mut deletes = None;
     let frame = {
         let table = logs.residents().table(log);
         let last = table.last_run(id);
@@ -84,32 +84,42 @@ async fn act(
         let mut world = world.lock().unwrap();
         match (act, last) {
             (Act::Start(_), Some((_, state))) if runs(&state) => return None,
-            (Act::Start(step), _) => world.create(workflow_id, step, false).1,
+            (Act::Start(step), _) => world.create(workflow_id, step, None).1,
             (Act::Change(step), Some((run, state))) if runs(&state) => {
                 world.change(run, &state, step)
             }
             (Act::Chain, Some((run, state))) if runs(&state) => {
-                world.close_and_start(run, &state, false).1
+                world.close_and_start(run, &state, None).1
             }
-            (Act::Delete, Some((run, state))) if !runs(&state) => world.deleted(run),
+            (Act::Delete, Some((run, state))) if !runs(&state) => {
+                deletes = Some(only(run));
+                world.deleted(run)
+            }
             _ => return None,
         }
     };
     let entry = Entry {
         frame: frame.clone(),
-        rows: Rows::None,
+        deletes,
         guard: Some(guard),
     };
-    Some((frame, logs.write(log, entry).await))
+    Some((Bytes::clone(&frame), logs.write(log, entry).await))
 }
 
 /// Workflow IDs of which each log has some.
 const IDS: [&str; 12] = ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l"];
 
 fn served(store: InMemoryFastPathStore) -> Arc<Logs> {
-    let logs = Logs::new(Arc::new(store), || true);
+    let logs = logs_of(Arc::new(store), || true);
     logs.open();
     logs
+}
+
+fn logs_of(
+    store: Arc<dyn FastPathStore>,
+    holds: impl Fn() -> bool + Send + Sync + 'static,
+) -> Arc<Logs> {
+    Logs::new(store, Arc::new(NoCopies), holds)
 }
 
 /// Do as a client asks. It has to work.
@@ -202,7 +212,7 @@ async fn a_restart_finds_what_was_there() {
 #[tokio::test(start_paused = true)]
 async fn nothing_is_touched_until_a_namespace_asks() {
     let store = InMemoryFastPathStore::default();
-    let logs = Logs::new(Arc::new(store.clone()), || true);
+    let logs = logs_of(Arc::new(store.clone()), || true);
     turns().await;
     assert_eq!(logs.serving(), Serving::Closed);
     assert_eq!(store.logs().await.unwrap(), []);
@@ -262,7 +272,7 @@ async fn only_the_server_with_the_claim_of_the_node_takes_the_logs() {
         }
         now(None)
     })));
-    let second = Logs::new(Arc::new(faulty), move || holds.load(Ordering::Relaxed));
+    let second = logs_of(Arc::new(faulty), move || holds.load(Ordering::Relaxed));
     second.open();
     assert_eq!(second.ready().await, Err(WriteError::Opening));
     assert_eq!(store.logs().await.unwrap(), before);
@@ -351,7 +361,7 @@ async fn a_start_has_all_that_is_before_its_claims_or_comes_to_nothing() {
             let before = served(store.clone());
             fill(&before, &world).await;
             before.shut_down().await;
-            let frame = world.lock().unwrap().create("another", LAST, false).1;
+            let frame = world.lock().unwrap().create("another", LAST, None).1;
 
             let holds = Arc::new(AtomicBool::new(true));
             let (clean, lost) = (store.clone(), holds.clone());
@@ -473,7 +483,7 @@ async fn a_start_does_not_follow_a_busy_server_for_ever() {
         let (Call::Segments { log: 0, .. }, At::Sent) = (call, at) else {
             return now(None);
         };
-        let frame = world.lock().unwrap().create("a", LAST, false).1;
+        let frame = world.lock().unwrap().create("a", LAST, None).1;
         let (clean, next) = (clean.clone(), next.clone());
         Box::pin(async move {
             let mut number = next.load(Ordering::Relaxed);
@@ -507,7 +517,7 @@ async fn a_server_that_comes_in_between_two_steps_has_the_logs() {
         before.shut_down().await;
 
         let holds = Arc::new(AtomicBool::new(true));
-        let other = Logs::new(Arc::new(store.clone()), || true);
+        let other = logs_of(Arc::new(store.clone()), || true);
         let (comes, theirs) = (other.clone(), world.clone());
         let lost = holds.clone();
         let (steps, script) = at_step(number, move |_, _| {
@@ -522,7 +532,7 @@ async fn a_server_that_comes_in_between_two_steps_has_the_logs() {
             })
         });
         let faulty = store.with_faults(Arc::new(Script(script)));
-        let slow = Logs::new(Arc::new(faulty), move || holds.load(Ordering::Relaxed));
+        let slow = logs_of(Arc::new(faulty), move || holds.load(Ordering::Relaxed));
         slow.open();
         let _ = slow.ready().await;
         if steps.load(Ordering::Relaxed) <= number {
@@ -731,7 +741,7 @@ async fn a_start_that_loses_a_log_while_it_reads_begins_again() {
     fill(&before, &world).await;
     before.shut_down().await;
     let id = IDS.into_iter().find(|id| log_for(NAMESPACE, id) == 0);
-    let frame = world.lock().unwrap().create(id.unwrap(), LAST, true).1;
+    let frame = world.lock().unwrap().create(id.unwrap(), LAST, None).1;
     let came = Arc::new(AtomicBool::new(false));
     let (clean, comes) = (store.clone(), came.clone());
     let faulty = store.with_faults(Arc::new(Script(move |call: Call<'_>, at| {
@@ -768,7 +778,7 @@ async fn a_log_with_a_gap_stops_the_fast_path() {
             breaks: Some((1, number, Break::Missing)),
             ..Foreign::new(store.with_faults(faults(short_pages, |_, _| now(None))))
         };
-        let second = Logs::new(Arc::new(foreign), || true);
+        let second = logs_of(Arc::new(foreign), || true);
         second.open();
         let why = format!("segment {number} is missing");
         let diverged = WriteError::Stopped(StopReason::Diverged { log: 1, why });
@@ -787,7 +797,7 @@ async fn a_segment_in_an_unknown_form_stops_the_fast_path() {
         breaks: Some((2, 2, Break::UnknownForm)),
         ..Foreign::new(store)
     };
-    let second = Logs::new(Arc::new(foreign), || true);
+    let second = logs_of(Arc::new(foreign), || true);
     second.open();
     let begun = Instant::now();
     let answer = second.ready().await;
@@ -818,7 +828,7 @@ async fn a_tail_is_read_over_a_slow_connection() {
             speed,
             ..Foreign::new(store.clone())
         });
-        let second = Logs::new(foreign.clone(), || true);
+        let second = logs_of(foreign.clone(), || true);
         second.open();
         while second.ready().await == Err(WriteError::Opening) {}
         agrees(&second, &store, &world).await;
@@ -845,7 +855,7 @@ async fn pages_grow_again_when_they_come_quickly() {
         now(None)
     })));
     let foreign = Arc::new(Foreign::new(faulty));
-    let second = Logs::new(foreign.clone(), || true);
+    let second = logs_of(foreign.clone(), || true);
     second.open();
     while second.ready().await == Err(WriteError::Opening) {}
     agrees(&second, &store, &world).await;
@@ -1141,13 +1151,6 @@ async fn contents(store: &InMemoryFastPathStore) -> (Vec<LogRow>, Vec<Vec<Segmen
     (store.logs().await.unwrap(), segments)
 }
 
-/// Run `test` on a paused clock.
-fn on_a_paused_clock<T>(test: impl Future<Output = T>) -> T {
-    let mut runtime = tokio::runtime::Builder::new_current_thread();
-    let runtime = runtime.enable_time().start_paused(true).build().unwrap();
-    runtime.block_on(test)
-}
-
 proptest! {
     // Feature: fast-path, Property 21
     // For any version and number of logs in a store, the fast path serves it and reads all of
@@ -1168,7 +1171,7 @@ proptest! {
             let before = contents(&store).await;
 
             let foreign = Arc::new(Foreign { says, ..Foreign::new(store.clone()) });
-            let second = Logs::new(foreign.clone(), || true);
+            let second = logs_of(foreign.clone(), || true);
             second.open();
             let known = |(format, logs)| format <= FORMAT && logs == u16::from(LOGS);
             if says.into_iter().all(known) {

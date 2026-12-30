@@ -361,7 +361,7 @@ async fn runs_are_stored_moved_and_deleted(store: &dyn FastPathStore) -> Result<
         run: done.run,
         copy: Some(RunTable::Finished),
         parts: Vec::new(),
-        last_run: Some(ids[2]),
+        last_run: Some((ids[2], done.run)),
     };
     log.write(Rows {
         stored: &[closed.clone(), went_on.clone(), next.clone()],
@@ -385,27 +385,49 @@ async fn runs_are_stored_moved_and_deleted(store: &dyn FastPathStore) -> Result<
         [to_delete(1, &closed, &[])]
     );
 
-    // The whole namespace goes, the finished runs first.
+    // A run goes whose ID has a newer one, and a run whose ID has no row. The caller doesn't
+    // know, and nothing happens to the rows of the others.
+    let gone = [(&went_on, ids[1]), (&owing, ids[3])].map(|(run, id)| DeleteRun {
+        run: run.run,
+        copy: Some(RunTable::Active),
+        parts: Vec::new(),
+        last_run: Some((id, run.run)),
+    });
+    log.write(Rows {
+        deleted: &gone,
+        ..Rows::default()
+    })
+    .await?;
+    assert_eq!(
+        store.last_runs(&ids).await?,
+        [last(&closed), last(&next), None, None]
+    );
+    assert_eq!(store.run(went_on.run).await?, None);
+
+    // The whole namespace goes, the finished runs first, and with them a run that wasn't
+    // stored. Each ID is named twice: once more with the same run, because the run that wasn't
+    // stored was the ID's last, and once more with a run that its row doesn't name.
     let left = store.runs_of(namespace, 9).await?;
-    assert_eq!(left.len(), 4);
+    assert_eq!(left.len(), 2);
     assert_eq!(left[0], to_delete(1, &closed, &[]));
     assert_eq!(store.runs_of(namespace, 1).await?, left[..1]);
     let other = NamespaceId(Uuid::new_v4());
     assert_eq!(store.runs_of(other, 9).await?, []);
-    assert!(left.contains(&to_delete(1, &owing, &[])));
-    let gone: Vec<_> = left
-        .iter()
-        .map(|run| DeleteRun {
-            run: run.run,
-            copy: Some(run.place.table()),
-            parts: Vec::new(),
-            last_run: match run.run {
-                run if run == closed.run => Some(ids[0]),
-                run if run == next.run => Some(ids[1]),
-                _ => None,
-            },
-        })
-        .collect();
+    assert_eq!(left[1], to_delete(1, &next, &[]));
+    let gone = left.iter().map(|run| DeleteRun {
+        run: run.run,
+        copy: Some(run.place.table()),
+        parts: Vec::new(),
+        last_run: Some((ids[usize::from(run.run == next.run)], run.run)),
+    });
+    let run = RunKey(Uuid::new_v4());
+    let not_stored = [(ids[0], closed.run), (ids[1], run)].map(|last_run| DeleteRun {
+        run,
+        copy: None,
+        parts: Vec::new(),
+        last_run: Some(last_run),
+    });
+    let gone: Vec<_> = gone.chain(not_stored).collect();
     log.write(Rows {
         deleted: &gone,
         ..Rows::default()
@@ -574,7 +596,7 @@ impl Everything {
                 run: going.run,
                 copy: Some(RunTable::Finished),
                 parts: vec![key(0, 1)],
-                last_run: Some(ids[1]),
+                last_run: Some((ids[1], going.run)),
             }],
             parts: [part(new.run, 0, 1)],
             before: [moving, staying, going],
@@ -615,7 +637,7 @@ impl Everything {
                 } else {
                     Vec::new()
                 },
-                last_run,
+                last_run: last_run.map(|id| (id, run.run)),
             })
             .collect()
     }
@@ -774,7 +796,7 @@ async fn a_late_append_changes_nothing(
         run: run.run,
         copy: Some(RunTable::Active),
         parts: vec![key(0, 1)],
-        last_run: Some(id),
+        last_run: Some((id, run.run)),
     };
     log.write(Rows {
         deleted: &[gone],
@@ -1123,7 +1145,7 @@ fn an_append_names_each_row_once() {
     twice(
         std::slice::from_ref(&run),
         &[],
-        &[gone(None, &[], Some(IdHash(Uuid::nil())))],
+        &[gone(None, &[], Some((IdHash(Uuid::nil()), run.run)))],
     );
     let new = part(run.run, 0, 1);
     twice(&[], &[new.clone(), new.clone()], &[]);
@@ -1161,7 +1183,7 @@ proptest! {
                 run: RunKey(Uuid::new_v4()),
                 copy: Some(RunTable::Active),
                 parts: vec![key(0, 1), key(1, 1)],
-                last_run: Some(IdHash(Uuid::new_v4())),
+                last_run: Some((IdHash(Uuid::new_v4()), RunKey(Uuid::new_v4()))),
             }).collect(),
             trim: trimmed.map(|trimmed| trim(first - trimmed as u64, first)),
         };
@@ -1220,30 +1242,25 @@ fn panic_of<T>(call: impl Future<Output = T>) -> String {
     *panic.downcast::<String>().unwrap()
 }
 
-/// Send `append` to a store with one active run in log 0 whose workflow ID has a row, and say
-/// what the store panicked with.
-fn wrong_guess(append: impl Fn(&StoreRun, IdHash) -> (Vec<StoreRun>, Vec<DeleteRun>)) -> String {
+/// Send `append` to a store with one active run in log 0, and say what the store panicked with.
+fn wrong_guess(append: impl Fn(&StoreRun) -> (Vec<StoreRun>, Vec<DeleteRun>)) -> String {
     wrong_guess_for(0, append)
 }
 
 fn wrong_guess_for(
     log: u8,
-    append: impl Fn(&StoreRun, IdHash) -> (Vec<StoreRun>, Vec<DeleteRun>),
+    append: impl Fn(&StoreRun) -> (Vec<StoreRun>, Vec<DeleteRun>),
 ) -> String {
     panic_of(async {
         let store = InMemoryFastPathStore::default();
-        let id = IdHash(Uuid::new_v4());
-        let run = StoreRun {
-            last_run: last_run(id, "", false),
-            ..copy(NamespaceId(Uuid::new_v4()), active(1), 1)
-        };
+        let run = copy(NamespaceId(Uuid::new_v4()), active(1), 1);
         let rows = Rows {
             stored: std::slice::from_ref(&run),
             ..Rows::default()
         };
         let mut first = Writer::start(&store, 0).await.unwrap();
         first.write(rows).await.unwrap();
-        let (stored, deleted) = append(&run, id);
+        let (stored, deleted) = append(&run);
         let rows = Rows {
             stored: &stored,
             deleted: &deleted,
@@ -1289,25 +1306,23 @@ fn a_wrong_guess_of_what_a_log_has_is_loud() {
 #[cfg(debug_assertions)]
 fn a_change_or_deletion_of_a_row_that_is_not_there_is_loud() {
     let other = copy(NamespaceId(Uuid::new_v4()), active(1), 1);
-    let gone = |run: &StoreRun, copy, parts: &[PartKey], last_run| DeleteRun {
+    let gone = |run: &StoreRun, copy, parts: &[PartKey]| DeleteRun {
         run: run.run,
         copy,
         parts: parts.to_vec(),
-        last_run,
+        last_run: None,
     };
     let missing = [
         // A copy that is in the other table, or in none.
-        wrong_guess(|run, _| {
+        wrong_guess(|run| {
             let replaces = Some(RunTable::Finished);
-            let last_run = None;
             let run = StoreRun {
                 replaces,
-                last_run,
                 ..run.clone()
             };
             (vec![run], Vec::new())
         }),
-        wrong_guess(|_, _| {
+        wrong_guess(|_| {
             let replaces = Some(RunTable::Active);
             let run = StoreRun {
                 replaces,
@@ -1315,7 +1330,7 @@ fn a_change_or_deletion_of_a_row_that_is_not_there_is_loud() {
             };
             (vec![run], Vec::new())
         }),
-        wrong_guess(|_, _| {
+        wrong_guess(|_| {
             let last_run = last_run(IdHash(Uuid::nil()), "", true);
             let run = StoreRun {
                 last_run,
@@ -1323,42 +1338,21 @@ fn a_change_or_deletion_of_a_row_that_is_not_there_is_loud() {
             };
             (vec![run], Vec::new())
         }),
-        wrong_guess(|run, _| {
-            (
-                Vec::new(),
-                vec![gone(run, Some(RunTable::Finished), &[], None)],
-            )
-        }),
-        wrong_guess(|run, _| (Vec::new(), vec![gone(run, None, &[key(0, 1)], None)])),
-        wrong_guess(|run, _| {
-            let id = Some(IdHash(Uuid::nil()));
-            (Vec::new(), vec![gone(run, None, &[], id)])
-        }),
+        wrong_guess(|run| (Vec::new(), vec![gone(run, Some(RunTable::Finished), &[])])),
+        wrong_guess(|run| (Vec::new(), vec![gone(run, None, &[key(0, 1)])])),
     ];
     for why in missing {
         assert!(why.contains("doesn't exist"), "{why}");
     }
-    let why = wrong_guess(|_, id| {
-        let copy = Some(RunTable::Active);
-        let other = StoreRun {
-            run: RunKey(Uuid::nil()),
-            ..other.clone()
-        };
-        let mut gone = gone(&other, copy, &[], Some(id));
-        gone.copy = None;
-        (Vec::new(), vec![gone])
-    });
-    assert!(why.contains("names another run"), "{why}");
 
     // A copy can't take its run to another log or namespace, not even with its table.
     for place in [active(2), finished(EPOCH)] {
         let next = |run: &StoreRun| StoreRun {
             place,
             replaces: Some(RunTable::Active),
-            last_run: None,
             ..run.clone()
         };
-        let namespace = wrong_guess(|run, _| {
+        let namespace = wrong_guess(|run| {
             let namespace = NamespaceId(Uuid::nil());
             let run = StoreRun {
                 namespace,
@@ -1366,7 +1360,7 @@ fn a_change_or_deletion_of_a_row_that_is_not_there_is_loud() {
             };
             (vec![run], Vec::new())
         });
-        let log = wrong_guess_for(1, |run, _| (vec![next(run)], Vec::new()));
+        let log = wrong_guess_for(1, |run| (vec![next(run)], Vec::new()));
         for why in [namespace, log] {
             assert!(why.contains("another log or namespace"), "{why}");
         }

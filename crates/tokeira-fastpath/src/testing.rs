@@ -20,7 +20,8 @@ use tokeira_chasm::{
 use tokeira_storage::{
     ExpectedVersion, NodeWrite,
     fast_path::{
-        Begins, Call, FastPathStore, Fault, Faults, InMemoryFastPathStore, Segment, Step as At,
+        AppendError, Begins, Call, DeleteRun, FastPathStore, Fault, Faults, InMemoryFastPathStore,
+        Segment, Step as At,
     },
 };
 use tokeira_types::RunKey;
@@ -28,8 +29,9 @@ use tokio::task::yield_now;
 use uuid::Uuid;
 
 use crate::{
-    record::{Change, Claim, Create, NodeChange, Nodes, Record, StoredCopy, Whole},
-    residents::Table,
+    record::{Change, Claim, Create, Frame, NodeChange, Nodes, Record, StoredCopy, Whole},
+    residents::{Residents, Table},
+    writer::{CopySource, RunCopy},
 };
 
 /// The namespace of all runs here.
@@ -59,6 +61,7 @@ type Effect = (RunKey, Option<State>);
 /// Everything that a test has made.
 #[derive(Debug, Default)]
 pub(crate) struct World {
+    /// By the frame, without what it says of stored rows. The writer can set that right.
     effects: HashMap<Bytes, Vec<Effect>>,
     keys: BTreeMap<RunKey, ExecutionKey>,
     /// Counts what was made, so that no two frames are the same.
@@ -74,16 +77,16 @@ impl World {
         &mut self,
         workflow_id: &str,
         step: Step,
-        had_last_run: bool,
-    ) -> (RunKey, Bytes) {
+        last_run_row: Option<RunKey>,
+    ) -> (RunKey, Frame) {
         let (run, writes) = self.begin(workflow_id, step);
-        let frame = Record::Create(first(run, &self.keys[&run], &writes, had_last_run));
+        let frame = Record::Create(first(run, &self.keys[&run], &writes, last_run_row));
         let frame = frame.frame().unwrap();
         self.remember(&frame, vec![(run, Some(state(1, None, writes)))]);
         (run, frame)
     }
 
-    pub(crate) fn change(&mut self, run: RunKey, before: &State, step: Step) -> Bytes {
+    pub(crate) fn change(&mut self, run: RunKey, before: &State, step: Step) -> Frame {
         let writes = self.write(Some(before), step);
         let frame = Record::Change(change(run, before, &writes))
             .frame()
@@ -97,15 +100,15 @@ impl World {
         &mut self,
         run: RunKey,
         before: &State,
-        had_last_run: bool,
-    ) -> (RunKey, Bytes) {
+        last_run_row: Option<RunKey>,
+    ) -> (RunKey, Frame) {
         let step = |closes| Step { bytes: 40, closes };
         let close = self.write(Some(before), step(true));
         let workflow_id = self.keys[&run].business_id.clone();
         let (next, start) = self.begin(&workflow_id, step(false));
         let frame = Record::CloseAndStart {
             close: change(run, before, &close),
-            start: first(next, &self.keys[&next], &start, had_last_run),
+            start: first(next, &self.keys[&next], &start, last_run_row),
         };
         let frame = frame.frame().unwrap();
         let closed = state(before.version + 1, Some(before), close);
@@ -114,45 +117,57 @@ impl World {
         (next, frame)
     }
 
+    /// All of a run, which is known to be the last of its workflow ID if `last_run_row` says
+    /// which run the ID's row names.
     pub(crate) fn whole(
-        &mut self,
+        &self,
         run: RunKey,
         now: &State,
-        had_last_run: Option<bool>,
+        last_run_row: Option<Option<RunKey>>,
         copy: Option<StoredCopy>,
-    ) -> Bytes {
-        let writes: Vec<_> = now
-            .nodes
-            .iter()
-            .map(|(path, node)| node_write(path, node.metadata.clone(), node.data.clone()))
-            .collect();
-        let nodes = writes
-            .iter()
-            .map(|write| NodeChange::new(write, None).unwrap());
-        let frame = Record::Whole(Whole {
+        loose_parts: &[(u64, u16)],
+    ) -> Frame {
+        let nodes = now.nodes.iter();
+        let record = Record::Whole(Whole {
             run,
             key: Cow::Borrowed(&self.keys[&run]),
             version: now.version,
-            had_last_run,
+            last_run_row,
             copy,
-            nodes: nodes.collect(),
+            loose_parts: loose_parts.to_vec(),
+            nodes: nodes
+                .map(|(path, node)| NodeChange::whole(path, node))
+                .collect(),
         });
-        let frame = frame.frame().unwrap();
-        self.remember(&frame, vec![(run, Some(now.clone()))]);
-        frame
+        record.frame().unwrap()
     }
 
-    pub(crate) fn deleted(&mut self, run: RunKey) -> Bytes {
+    pub(crate) fn deleted(&mut self, run: RunKey) -> Frame {
         let frame = Record::Deleted { run }.frame().unwrap();
-        self.effects.insert(frame.clone(), vec![(run, None)]);
+        self.effects.insert(Bytes::clone(&frame), vec![(run, None)]);
         frame
     }
 
     /// What the runs are if a log holds these frames, in this order.
-    pub(crate) fn after(&self, frames: impl IntoIterator<Item = Bytes>) -> BTreeMap<RunKey, State> {
+    pub(crate) fn after(
+        &self,
+        frames: impl IntoIterator<Item = impl Into<Bytes>>,
+    ) -> BTreeMap<RunKey, State> {
         let mut runs = BTreeMap::new();
-        for frame in frames {
-            for (run, state) in self.effects.get(&frame).into_iter().flatten() {
+        for frame in frames.into_iter().map(Into::into) {
+            if let Record::Whole(whole) = Record::read(&frame).unwrap() {
+                let state = State {
+                    version: whole.version,
+                    nodes: nodes_of(whole.nodes),
+                };
+                let before = runs.insert(whole.run, state.clone());
+                assert!(
+                    before.is_none_or(|before| before == state),
+                    "it is what the run was"
+                );
+                continue;
+            }
+            for (run, state) in self.effects.get(&bare(&frame)).into_iter().flatten() {
                 match state {
                     Some(state) => runs.insert(*run, state.clone()),
                     None => runs.remove(run),
@@ -163,7 +178,7 @@ impl World {
     }
 
     fn remember(&mut self, frame: &Bytes, effects: Vec<Effect>) {
-        let before = self.effects.insert(frame.clone(), effects);
+        let before = self.effects.insert(bare(frame), effects);
         assert!(before.is_none(), "no two changes are the same");
     }
 
@@ -201,6 +216,24 @@ impl World {
         }
         writes
     }
+}
+
+/// A frame without what it says of stored rows.
+fn bare(frame: &Bytes) -> Bytes {
+    let mut record = Record::read(frame).unwrap();
+    if let Record::Create(start) | Record::CloseAndStart { start, .. } = &mut record {
+        start.last_run_row = None;
+    }
+    Bytes::clone(&record.frame().unwrap())
+}
+
+/// The nodes that a list with all of them says.
+pub(crate) fn nodes_of(all: Vec<NodeChange<'_>>) -> Nodes {
+    let nodes = all.into_iter().map(|node| {
+        let (metadata, data) = (node.metadata.into_owned(), node.rest.map(<[u8]>::to_vec));
+        (node.path.to_vec(), ChasmNode { metadata, data })
+    });
+    nodes.collect()
 }
 
 fn metadata(made: u32, state: Option<LifecycleState>) -> NodeMetadata {
@@ -245,7 +278,7 @@ fn first<'a>(
     run: RunKey,
     key: &'a ExecutionKey,
     writes: &'a [NodeWrite],
-    had_last_run: bool,
+    last_run_row: Option<RunKey>,
 ) -> Create<'a> {
     let nodes = writes
         .iter()
@@ -253,7 +286,7 @@ fn first<'a>(
     Create {
         run,
         key: Cow::Borrowed(key),
-        had_last_run,
+        last_run_row,
         nodes: nodes.collect(),
     }
 }
@@ -266,6 +299,30 @@ fn state(version: u64, before: Option<&State>, writes: Vec<NodeWrite>) -> State 
             .map(|write| (write.encoded_path, write.node)),
     );
     State { version, nodes }
+}
+
+/// What the caller says of a run that memory has, when it deletes it.
+pub(crate) fn only(run: RunKey) -> DeleteRun {
+    DeleteRun {
+        run,
+        copy: None,
+        parts: Vec::new(),
+        last_run: None,
+    }
+}
+
+/// A source that never has a copy.
+#[derive(Debug)]
+pub(crate) struct NoCopies;
+
+impl CopySource for NoCopies {
+    fn copies(&self, _: u8, _: &Residents, _: usize, _: usize) -> Vec<RunCopy> {
+        Vec::new()
+    }
+
+    fn refused(&self, _: u8, runs: &[RunKey], _: &AppendError) {
+        panic!("nobody has copied {runs:?}");
+    }
 }
 
 /// What a [`Script`] does at one step of a call. It has nothing of the call any more, so it can
@@ -359,6 +416,13 @@ pub(crate) fn states_of(table: &Table) -> BTreeMap<RunKey, State> {
         (run, State { version, nodes })
     });
     runs.collect()
+}
+
+/// Run `test` on a paused clock.
+pub(crate) fn on_a_paused_clock<T>(test: impl Future<Output = T>) -> T {
+    let mut runtime = tokio::runtime::Builder::new_current_thread();
+    let runtime = runtime.enable_time().start_paused(true).build().unwrap();
+    runtime.block_on(test)
 }
 
 /// Let every task go on as far as it can without time passing.

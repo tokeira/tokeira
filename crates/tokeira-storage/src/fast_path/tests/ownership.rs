@@ -315,7 +315,7 @@ impl View {
                     run,
                     copy: Some(known.table),
                     parts: known.parts,
-                    last_run: is_last.then_some(id),
+                    last_run: is_last.then_some((id, run)),
                 });
                 if is_last {
                     self.last_runs.remove(&id);
@@ -420,7 +420,8 @@ impl Model {
             for key in &gone.parts {
                 self.parts.remove(&(gone.run, *key));
             }
-            if let Some(id) = gone.last_run {
+            if let Some((id, named)) = gone.last_run {
+                assert_eq!(self.last_runs[&id].run, named, "a server reads it first");
                 self.last_runs.remove(&id);
             }
         }

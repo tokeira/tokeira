@@ -13,14 +13,25 @@
 //! the last one on. If that never comes, the log has the beginning of a frame that goes nowhere,
 //! and a reader drops it.
 //!
+//! # One append after the other
+//!
+//! The writer puts an append together only once the one before is in memory. Memory is then
+//! exactly what the log and the other tables have, and by that it decides what the append does
+//! to stored rows: which copies of runs go with it, what a deletion takes with it, and which run
+//! the row of a workflow ID names (the module `batch`). If it began while the last append is
+//! still being applied, it would decide by what was, and nobody would notice before a restart.
+//! So nothing is under way while an append is applied and answered. That costs a part of the
+//! time that an append takes, and it is the price of the rule.
+//!
 //! # When an append doesn't work
 //!
 //! - **It isn't known whether it did.** The writer reads the log from the append's first number
 //!   on. If its own bytes are there, the append is durable. If others are there, another server
 //!   has the log. If nothing is, it sends the same append again, after a pause that grows.
 //! - **The store refuses the content, or has a row that was taken for new.** The writer sends
-//!   the changes again without the copies of runs that were to go with them. If the store still
-//!   refuses, it sends them one by one, so that only the one that is to blame gets an error.
+//!   the changes again without the copies of runs that were to go with them, and tells the
+//!   source of the copies if that works. If the store still refuses, it sends the changes one by
+//!   one, so that only the one that is to blame gets an error.
 //! - **The log belongs to somebody else.** All writers stop.
 //!
 //! An append that is in doubt stays the same until it is known what became of it. An attempt
@@ -31,36 +42,33 @@
 //! Once an append has been tried for five seconds, everybody who isn't in it is refused at once,
 //! until one works. Those who are in it wait, because nobody knows yet what to tell them.
 
-use std::{
-    collections::{HashSet, VecDeque},
-    mem,
-    pin::pin,
-    sync::Arc,
-    time::Duration,
-};
+use std::{collections::VecDeque, mem, pin::pin, sync::Arc, time::Duration};
 
 use bytes::Bytes;
 use metrics::{counter, gauge, histogram};
 use tokeira_storage::fast_path::{
-    APPEND_BYTES, APPEND_ROWS, Append, AppendError, DeleteRun, FastPathStore, PartKey, RunPart,
-    Segment, StoreRun, VALUE_BYTES,
+    APPEND_BYTES, APPEND_ROWS, Append, AppendError, DeleteRun, FastPathStore, Segment, VALUE_BYTES,
 };
 use tokeira_types::RunKey;
 use tokio::{
-    sync::{mpsc, oneshot, watch},
+    sync::{Notify, mpsc, oneshot, watch},
     task::{JoinHandle, yield_now},
     time::{Instant, sleep, sleep_until, timeout},
 };
 use uuid::Uuid;
 
 use crate::{
-    record::Layout,
+    record::{Frame, Layout},
     residents::{IdGuard, Residents, Tail},
     serving::{State, StopReason},
 };
 
+mod batch;
 #[cfg(test)]
 mod tests;
+
+use batch::Batch;
+pub use batch::{CopySource, RunCopy};
 
 /// How long one call of the store may take, how long an append may fail before others are
 /// refused, and the longest pause between two attempts.
@@ -83,63 +91,23 @@ const APPEND_FAILURES: &str = "tokeira_fastpath_append_failures_total";
 const TAIL_BYTES: &str = "tokeira_fastpath_tail_bytes";
 const TAIL_SEGMENTS: &str = "tokeira_fastpath_tail_segments";
 
-/// A record on its way into a log.
+/// A change on its way into a log: a `Change`, a `Create`, a `CloseAndStart` or a `Deleted`
+/// record. The writer makes the other ones itself, with the rows that they speak of.
 #[derive(Debug)]
 pub struct Entry {
     /// The record's frame.
-    pub frame: Bytes,
-    /// What becomes durable with it.
-    pub rows: Rows,
+    pub frame: Frame,
+    /// For a `Deleted` record, what the caller has read of the run in the store: the table and
+    /// the parts of its copy, and its workflow ID with the run itself. All of it counts only as
+    /// far as memory doesn't have the run when the writer puts the append together. For a run
+    /// that memory has, the run is enough.
+    pub deletes: Option<DeleteRun>,
     /// The workflow IDs that nobody else may have until the record is applied. The writer lets
     /// them go then, whether or not the caller is still there.
+    ///
+    /// Whoever deletes a run has that of its ID in here, or holds it until this is answered. A
+    /// start decides by the ID's last run, and must not do so while that one goes.
     pub guard: Option<IdGuard>,
-}
-
-/// The rows that go with a record.
-#[derive(Debug, Default)]
-pub enum Rows {
-    /// None.
-    #[default]
-    None,
-    /// A copy of a run, or parts of one, for a `Stored` or a `StoredPart` record. The change of
-    /// the run is in the log already, so if the store won't take the copy, the writer goes on
-    /// without.
-    Copy {
-        /// The run.
-        run: RunKey,
-        /// The row of the copy, if this makes the copy complete.
-        row: Option<StoreRun>,
-        /// Parts of the copy.
-        parts: Vec<RunPart>,
-        /// Parts of the copy before, which this one replaces.
-        old_parts: Vec<PartKey>,
-    },
-    /// What the store has of a run that goes, for a `Deleted` record.
-    Deletion(DeleteRun),
-}
-
-impl Rows {
-    /// How many bytes and how many rows they add to an append.
-    fn size(&self) -> (usize, usize) {
-        match self {
-            Self::None => (0, 0),
-            Self::Copy {
-                row,
-                parts,
-                old_parts,
-                ..
-            } => {
-                let last_run = row.as_ref().and_then(|row| row.last_run.as_ref());
-                let bytes = row.as_ref().map_or(0, |row| row.body.len())
-                    + last_run.map_or(0, |last| last.body.len())
-                    + parts.iter().map(|part| part.body.len()).sum::<usize>();
-                // The copy's row can move from one table to the other.
-                let rows = 2 * usize::from(row.is_some()) + usize::from(last_run.is_some());
-                (bytes, rows + parts.len() + old_parts.len())
-            }
-            Self::Deletion(gone) => (0, 2 + gone.parts.len()),
-        }
-    }
 }
 
 /// Why a record isn't in the log, or why nobody knows whether it is.
@@ -160,17 +128,6 @@ pub enum WriteError {
     /// The store takes other changes, but not this one, whenever it is sent.
     #[error("the store refuses this change: {0}")]
     ChangeRefused(String),
-    /// The store has refused an append that had this copy in it. It may have been another one
-    /// in the same append.
-    #[error("the store refuses a copy: {0}")]
-    CopyRefused(String),
-    /// A row of a copy was taken for new and exists. It may have been that of another copy in
-    /// the same append.
-    #[error("a copy was taken for new, and has rows in the store already")]
-    CopyExists,
-    /// The run was deleted before its copy was on its way.
-    #[error("the run of this copy is deleted")]
-    RunDeleted,
     /// The fast path has ended in this process. If the append was under way, the change may be
     /// in the log.
     #[error(transparent)]
@@ -182,11 +139,17 @@ pub enum WriteError {
 pub struct Queue {
     log: u8,
     entries: mpsc::UnboundedSender<Waiting>,
+    copies_wanted: Arc<Notify>,
     trouble: watch::Receiver<Option<Arc<str>>>,
     state: Arc<State>,
 }
 
 impl Queue {
+    /// Have the writer ask its [`CopySource`] now, although no change may come for a long time.
+    pub fn wake(&self) {
+        self.copies_wanted.notify_one();
+    }
+
     /// Make `entry` durable and bring it into memory. Dropping this call changes nothing about
     /// what becomes of the entry.
     ///
@@ -232,17 +195,13 @@ impl Waiting {
         // The caller may be gone. What it asked for is done all the same.
         let _ = self.answer.send(answer);
     }
-
-    fn is_copy(&self) -> bool {
-        matches!(self.entry.rows, Rows::Copy { .. })
-    }
 }
 
 /// Why an append didn't become durable.
 #[derive(Debug)]
 enum NotDurable {
-    Refused(String),
-    RowExists,
+    /// It is refused, or has a row that exists, and would be each time.
+    Never(AppendError),
     Stopped(StopReason),
 }
 
@@ -250,6 +209,7 @@ enum NotDurable {
 #[derive(Debug)]
 pub(crate) struct Writer {
     pub(crate) store: Arc<dyn FastPathStore>,
+    pub(crate) copies: Arc<dyn CopySource>,
     pub(crate) residents: Arc<Residents>,
     pub(crate) state: Arc<State>,
     pub(crate) log: u8,
@@ -271,6 +231,7 @@ impl Writer {
         let queue = Queue {
             log: self.log,
             entries,
+            copies_wanted: Arc::default(),
             trouble: trouble.subscribe(),
             state: self.state.clone(),
         };
@@ -278,6 +239,7 @@ impl Writer {
             label: self.log.to_string(),
             writer: self,
             arrivals,
+            copies_wanted: queue.copies_wanted.clone(),
             waiting: VecDeque::new(),
             one_by_one: 0,
             deadline: Instant::now(),
@@ -294,6 +256,8 @@ struct Task {
     /// The log's number as the metrics have it.
     label: String,
     arrivals: mpsc::UnboundedReceiver<Waiting>,
+    /// Says that the source of the copies is to be asked, although no change waits.
+    copies_wanted: Arc<Notify>,
     /// What is no longer in the queue, and in no append yet.
     waiting: VecDeque<Waiting>,
     /// How many of these go alone, from the first on.
@@ -312,22 +276,23 @@ impl Task {
             if let Some(reason) = state.stopped() {
                 break reason;
             }
-            if self.waiting.is_empty() {
-                let arrival = tokio::select! {
-                    biased;
-                    reason = state.until_stopped() => break reason,
-                    arrival = self.arrivals.recv() => arrival,
-                };
-                let Some(arrival) = arrival else {
-                    // Nobody can write any more, and nobody waits.
-                    return;
-                };
-                self.waiting.push_back(arrival);
-            }
             self.take_arrivals();
             let batch = self.batch();
-            if let Err(reason) = self.write(batch).await {
-                break state.stop(reason);
+            if !batch.is_empty() {
+                if let Err(reason) = self.write(batch).await {
+                    break state.stop(reason);
+                }
+                continue;
+            }
+            tokio::select! {
+                biased;
+                reason = state.until_stopped() => break reason,
+                arrival = self.arrivals.recv() => match arrival {
+                    Some(arrival) => self.waiting.push_back(arrival),
+                    // Nobody can write any more, and nobody waits.
+                    None => return,
+                },
+                () = self.copies_wanted.notified() => {}
             }
         };
         for waiting in self.waiting.drain(..) {
@@ -346,147 +311,84 @@ impl Task {
         }
     }
 
-    /// What goes together, in the order in which it came. One entry that is larger than an
-    /// append goes alone.
-    fn batch(&mut self) -> Vec<Waiting> {
-        let mut most = usize::MAX;
+    /// What goes together: changes that wait, and copies of runs beside them.
+    fn batch(&mut self) -> Batch {
+        let (log, residents) = (self.writer.log, &self.writer.residents);
         if self.one_by_one > 0 {
             self.one_by_one -= 1;
-            most = 1;
+            return Batch::take(&mut self.waiting, 1, log, residents);
         }
-        let mut batch = Vec::new();
-        let (mut bytes, mut rows) = (0, 0);
-        while let Some(next) = self.waiting.front() {
-            let (more_bytes, more_rows) = next.entry.rows.size();
-            bytes += more_bytes + next.entry.frame.len();
-            rows += more_rows;
-            let full = bytes > APPEND_BYTES || rows > ROWS || batch.len() == most;
-            if full && !batch.is_empty() {
-                break;
-            }
-            batch.extend(self.waiting.pop_front());
-        }
+        let mut batch = Batch::take(&mut self.waiting, usize::MAX, log, residents);
+        batch.add_copies(&*self.writer.copies, log, residents, &mut self.waiting);
         batch
     }
 
     /// Bring `batch` into the log and into memory, and answer everybody in it. A change that
     /// the store may refuse for another one's sake goes back to those that wait.
-    async fn write(&mut self, batch: Vec<Waiting>) -> Result<(), StopReason> {
-        let mut batch = self.without_deleted(batch);
-        while !batch.is_empty() {
+    async fn write(&mut self, mut batch: Batch) -> Result<(), StopReason> {
+        let log = self.writer.log;
+        let (copies, residents) = (self.writer.copies.clone(), self.writer.residents.clone());
+        let mut left_out: Option<(Vec<RunKey>, _)> = None;
+        loop {
+            batch.decide(log, &residents).await;
             let (appends, begins) = lay_out(self.writer.next, &batch);
             let begun = Instant::now();
-            let why = match self.append(&appends, &mut batch).await {
+            let why = match self.append(&appends, &batch).await {
                 Ok(()) => {
                     self.count(&batch, begun);
-                    return self.apply(batch, &begins).await;
+                    self.apply(batch, &begins).await?;
+                    if let Some((runs, why)) = left_out {
+                        copies.refused(log, &runs, &why);
+                    }
+                    return Ok(());
                 }
+                Err(NotDurable::Never(why)) => why,
                 Err(NotDurable::Stopped(reason)) => {
-                    for waiting in batch {
-                        waiting.answer(Err(reason.clone().into()));
-                    }
-                    return Err(reason);
-                }
-                Err(why) => why,
-            };
-            let (copies, changes): (Vec<_>, Vec<_>) = batch.into_iter().partition(Waiting::is_copy);
-            batch = changes;
-            match why {
-                _ if !copies.is_empty() => {
-                    let error = match why {
-                        NotDurable::Refused(why) => WriteError::CopyRefused(why),
-                        _ => WriteError::CopyExists,
-                    };
-                    for copy in copies {
-                        copy.answer(Err(error.clone()));
-                    }
-                }
-                NotDurable::Refused(why) if batch.len() == 1 => {
-                    for change in batch.drain(..) {
-                        change.answer(Err(WriteError::ChangeRefused(why.clone())));
-                    }
-                }
-                NotDurable::Refused(_) => {
-                    self.one_by_one = batch.len();
-                    for change in batch.drain(..).rev() {
-                        self.waiting.push_front(change);
-                    }
-                }
-                _ => {
-                    let why = "the store has a row for an append that adds none".to_owned();
-                    let log = self.writer.log;
-                    let reason = StopReason::Diverged { log, why };
-                    for change in batch {
+                    for change in batch.changes {
                         change.answer(Err(reason.clone().into()));
                     }
                     return Err(reason);
                 }
+            };
+            if batch.copied.is_empty() {
+                return self.refused(batch.changes, why);
             }
+            if batch.changes.is_empty() {
+                copies.refused(log, &batch.copied, &why);
+                return Ok(());
+            }
+            // A change can be to blame as well. That shows when it is sent without them.
+            left_out = Some((mem::take(&mut batch.copied), why));
+            batch = batch.without_copies();
+        }
+    }
+
+    /// Find out which of `changes` it is that the store won't take.
+    fn refused(&mut self, mut changes: Vec<Waiting>, why: AppendError) -> Result<(), StopReason> {
+        let AppendError::Refused(why) = why else {
+            let why = "the store has a row for an append that adds none".to_owned();
+            let log = self.writer.log;
+            let reason = StopReason::Diverged { log, why };
+            for change in changes {
+                change.answer(Err(reason.clone().into()));
+            }
+            return Err(reason);
+        };
+        if let [_] = changes.as_slice() {
+            for change in changes {
+                change.answer(Err(WriteError::ChangeRefused(why.clone())));
+            }
+            return Ok(());
+        }
+        self.one_by_one = changes.len();
+        for change in changes.drain(..).rev() {
+            self.waiting.push_front(change);
         }
         Ok(())
     }
 
-    /// `batch` without the copies of runs that are deleted by now or go with this very append.
-    /// Their rows would stay in the store for ever.
-    fn without_deleted(&self, batch: Vec<Waiting>) -> Vec<Waiting> {
-        if !batch.iter().any(Waiting::is_copy) {
-            return batch;
-        }
-        let deletions = batch
-            .iter()
-            .filter_map(|waiting| match &waiting.entry.rows {
-                Rows::Deletion(gone) => Some(gone.run),
-                _ => None,
-            });
-        let deleted: HashSet<RunKey> = deletions.collect();
-        let mut left = Vec::with_capacity(batch.len());
-        for waiting in batch {
-            match waiting.entry.rows {
-                Rows::Copy { run, .. } if deleted.contains(&run) || !self.knows(run) => {
-                    waiting.answer(Err(WriteError::RunDeleted));
-                }
-                _ => left.push(waiting),
-            }
-        }
-        left
-    }
-
-    fn knows(&self, run: RunKey) -> bool {
-        let table = self.writer.residents.table(self.writer.log);
-        table.get(run).is_some()
-    }
-
-    /// Make all `appends` durable, and with the last one the rows of `batch`. The copies are
-    /// taken out of it, because they are sent only once.
-    async fn append(
-        &mut self,
-        appends: &[Vec<Segment>],
-        batch: &mut [Waiting],
-    ) -> Result<(), NotDurable> {
-        let (mut stored, mut parts, mut deleted) = (Vec::new(), Vec::new(), Vec::new());
-        for waiting in batch {
-            match &mut waiting.entry.rows {
-                Rows::None => {}
-                Rows::Copy {
-                    run,
-                    row,
-                    parts: new_parts,
-                    old_parts,
-                } => {
-                    stored.extend(row.take());
-                    parts.append(new_parts);
-                    if !old_parts.is_empty() {
-                        deleted.push(DeleteRun {
-                            run: *run,
-                            copy: None,
-                            parts: mem::take(old_parts),
-                            last_run: None,
-                        });
-                    }
-                }
-                Rows::Deletion(gone) => deleted.push(gone.clone()),
-            }
-        }
+    /// Make all `appends` durable, and with the last one what `batch` does to other rows.
+    async fn append(&mut self, appends: &[Vec<Segment>], batch: &Batch) -> Result<(), NotDurable> {
         let (log, owner) = (self.writer.log, self.writer.owner);
         let mut left = appends.len();
         for segments in appends {
@@ -502,9 +404,9 @@ impl Task {
                 trim: None,
             };
             if left == 0 {
-                append.stored = &stored;
-                append.parts = &parts;
-                append.deleted = &deleted;
+                append.stored = &batch.stored;
+                append.parts = &batch.parts;
+                append.deleted = &batch.deleted;
             }
             self.make_durable(append).await?;
             self.writer.next += segments.len() as u64;
@@ -531,13 +433,9 @@ impl Task {
             let (kind, why) = describe(&error);
             self.failed(kind, attempt, &why);
             match error {
-                AppendError::Refused(why) => {
+                AppendError::Refused(_) | AppendError::RowExists => {
                     self.works();
-                    return Err(NotDurable::Refused(why));
-                }
-                AppendError::RowExists => {
-                    self.works();
-                    return Err(NotDurable::RowExists);
+                    return Err(NotDurable::Never(error));
                 }
                 AppendError::NotOwner => {
                     let why = "the store took this server for another one";
@@ -662,10 +560,19 @@ impl Task {
 
     /// Bring a durable batch into memory in the order of the log, and answer each entry once it
     /// is there.
-    async fn apply(&mut self, batch: Vec<Waiting>, begins: &[u64]) -> Result<(), StopReason> {
+    async fn apply(&mut self, batch: Batch, begins: &[u64]) -> Result<(), StopReason> {
         let log = self.writer.log;
+        let (records, changes) = batch.into_parts();
+        let (of_records, begins) = begins.split_at(records.len());
         let mut stopped = None;
-        for (index, (waiting, from)) in batch.into_iter().zip(begins).enumerate() {
+        for (record, from) in records.iter().zip(of_records) {
+            let mut table = self.writer.residents.table(log);
+            if let Err(mismatch) = table.apply(*from, record) {
+                let why = mismatch.to_string();
+                stopped.get_or_insert(StopReason::Diverged { log, why });
+            }
+        }
+        for (index, (waiting, from)) in changes.into_iter().zip(begins).enumerate() {
             if stopped.is_none() {
                 let mut table = self.writer.residents.table(log);
                 if let Err(mismatch) = table.apply(*from, &waiting.entry.frame) {
@@ -695,11 +602,11 @@ impl Task {
         self.newest_error = Some(error.to_owned());
     }
 
-    fn count(&self, batch: &[Waiting], begun: Instant) {
+    fn count(&self, batch: &Batch, begun: Instant) {
         let label = || self.label.clone();
-        let bytes: usize = batch.iter().map(|waiting| waiting.entry.frame.len()).sum();
+        let bytes: usize = batch.frames().map(Bytes::len).sum();
         histogram!(APPEND_SECONDS, "log" => label()).record(begun.elapsed().as_secs_f64());
-        histogram!(APPEND_CHANGES, "log" => label()).record(batch.len() as f64);
+        histogram!(APPEND_CHANGES, "log" => label()).record(batch.changes.len() as f64);
         histogram!(APPENDED_BYTES, "log" => label()).record(bytes as f64);
     }
 
@@ -718,20 +625,19 @@ pub(crate) fn report_tail(log: &str, tail: Tail) {
     gauge!(TAIL_SEGMENTS, "log" => log.to_owned()).set(tail.segments as f64);
 }
 
-/// The segments of the appends that `batch` takes, from number `first` on, and for each entry
+/// The segments of the appends that `batch` takes, from number `first` on, and for each record
 /// from which number on the log has to be kept for it.
-fn lay_out(first: u64, batch: &[Waiting]) -> (Vec<Vec<Segment>>, Vec<u64>) {
-    let frames = || batch.iter().map(|waiting| &waiting.entry.frame);
-    let bytes: usize = frames().map(Bytes::len).sum();
+fn lay_out(first: u64, batch: &Batch) -> (Vec<Vec<Segment>>, Vec<u64>) {
+    let bytes: usize = batch.frames().map(Bytes::len).sum();
     if bytes <= APPEND_BYTES {
         let mut layout = Layout::new(first, bytes);
-        let begins = frames().map(|frame| layout.frame(frame)).collect();
+        let begins = batch.frames().map(|frame| layout.frame(frame)).collect();
         return (vec![layout.segments()], begins);
     }
-    // One change that is larger than an append. It is alone.
+    // One record that is larger than an append. It is alone.
     let mut appends = Vec::new();
     let mut next = first;
-    for piece in frames().flat_map(|frame| frame.chunks(APPEND_BYTES)) {
+    for piece in batch.frames().flat_map(|frame| frame.chunks(APPEND_BYTES)) {
         let mut layout = Layout::new(next, piece.len());
         if appends.is_empty() {
             layout.frame(piece);

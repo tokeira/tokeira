@@ -83,10 +83,10 @@ fn with_each_record(mut each: impl FnMut(&str, &Record<'_>)) {
     let mut closed = write(b"", 2, Some(b"started, and closed".to_vec()));
     closed.node.metadata.lifecycle_state = Some(LifecycleState::Completed);
 
-    let create = |run, key, had_last_run| Create {
+    let create = |run, key, last_run_row| Create {
         run,
         key: Cow::Owned(key),
-        had_last_run,
+        last_run_row,
         nodes: vec![
             NodeChange::new(&began, None).unwrap(),
             NodeChange::new(&child, None).unwrap(),
@@ -100,19 +100,19 @@ fn with_each_record(mut each: impl FnMut(&str, &Record<'_>)) {
     let copy = StoredCopy {
         version: 300,
         finished: true,
-        parts: 2,
+        parts: vec![120, 300],
     };
 
     each("change", &Record::Change(change.clone()));
     each(
         "create",
-        &Record::Create(create(run(1), first.clone(), false)),
+        &Record::Create(create(run(1), first.clone(), None)),
     );
     each(
         "close-and-start",
         &Record::CloseAndStart {
             close: change,
-            start: create(run(2), next, true),
+            start: create(run(2), next, Some(run(1))),
         },
     );
     each(
@@ -127,7 +127,7 @@ fn with_each_record(mut each: impl FnMut(&str, &Record<'_>)) {
         "stored",
         &Record::Stored {
             run: run(1),
-            copy,
+            copy: copy.clone(),
             last_run: true,
             visibility_owed: true,
         },
@@ -138,8 +138,9 @@ fn with_each_record(mut each: impl FnMut(&str, &Record<'_>)) {
             run: run(1),
             key: Cow::Owned(first),
             version: 301,
-            had_last_run: Some(true),
+            last_run_row: Some(Some(run(1))),
             copy: Some(copy),
+            loose_parts: vec![(301, 1)],
             nodes: vec![
                 NodeChange::new(&closed, None).unwrap(),
                 NodeChange::new(&child, None).unwrap(),
@@ -169,7 +170,7 @@ fn claim() -> Claim {
 fn the_recorded_files_are_what_this_release_writes_and_reads() {
     with_each_record(|name, record| {
         let file = fs::read(recorded(name)).unwrap();
-        assert_eq!(record.frame().unwrap(), file, "{name}");
+        assert_eq!(**record.frame().unwrap(), file[..], "{name}");
         assert_eq!(&Record::read(&file).unwrap(), record, "{name}");
     });
     let file = fs::read(recorded("claim")).unwrap();

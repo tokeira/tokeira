@@ -319,11 +319,10 @@ impl Rows {
             for row in copy.into_iter().chain(parts) {
                 writes.push(self.old_row(Write::Delete(row))?);
             }
-            if let Some(id) = gone.last_run {
-                writes.push(self.old_row(Write::Delete(Row::LastRun(id)))?);
-                if self.last_runs[&id].run != gone.run {
-                    return Err(wrong_guess(Row::LastRun(id), "names another run"));
-                }
+            if let Some((id, named)) = gone.last_run
+                && self.last_runs.get(&id).is_some_and(|row| row.run == named)
+            {
+                writes.push(Write::Delete(Row::LastRun(id)));
             }
         }
         if let Some(trim) = append.trim {
@@ -526,6 +525,14 @@ impl InMemoryFastPathStore {
             page.truncate(faults.page(call, page.len()).max(1));
         }
         page
+    }
+
+    /// The keys of all parts, those that belong to no stored run among them. The trait has no
+    /// call that shows these.
+    #[cfg(any(test, feature = "test-support"))]
+    #[must_use]
+    pub fn part_keys(&self) -> Vec<(RunKey, PartKey)> {
+        self.read(|rows| rows.parts.keys().copied().collect())
     }
 
     /// Every row as it is now.

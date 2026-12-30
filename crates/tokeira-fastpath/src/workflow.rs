@@ -20,7 +20,7 @@
 //! | an activity attempt starts | pure [`ActivityTimeout`] for start-to-close, heartbeat |
 //! | `DispatchOp::SignalExternalWorkflow`, `RequestCancelExternalWorkflow`, `StartChildWorkflow` | side-effect [`CrossRunEffect`] |
 //! | a `ChildWorkflowExecutionStarted` event | side-effect [`CrossRunEffect::ReleaseChild`] |
-//! | a close: `DispatchOp::TerminateChild`, `CancelChild`, an `ABANDON` child's release, a child's result | side-effect [`CrossRunEffect`], also written to [`WorkflowData::post_close`] |
+//! | a close: `DispatchOp::TerminateChild`, `CancelChild`, a child whose start may be on its way, an `ABANDON` child's release, a child's result | side-effect [`CrossRunEffect`], also written to [`WorkflowData::post_close`] |
 //! | `DispatchOp::ScheduleNexusOperation` | side-effect [`CrossRunEffect::NexusStart`]; on the first, pure [`NexusTimeout`] at the operation's first deadline |
 //! | `DispatchOp::CancelNexusOperation` | side-effect [`CrossRunEffect::NexusCancel`] |
 //! | a Nexus operation starts | pure [`NexusTimeout`] at its start-to-close deadline |
@@ -78,10 +78,9 @@ use tokeira_chasm::{
 use tokeira_chasm_derive::Component;
 use tokeira_kernel::{
     ActivityResolution, ActivityResolvedRequest, ActivityStartRequest, ActivityState, BasicKernel,
-    ChildStartSeed, Command, HistoryEvent, Kernel as _, LoadedRun,
-    NexusCancellationAttemptedRequest, NexusOperationCancellationState,
-    NexusOperationResolvedRequest, NexusResolution, Reject, RetryState, StartRequest, Transition,
-    WorkflowState, deadline_after, forget_lost_updates,
+    Command, HistoryEvent, Kernel as _, LoadedRun, NexusCancellationAttemptedRequest,
+    NexusOperationCancellationState, NexusOperationResolvedRequest, NexusResolution, Reject,
+    RetryState, StartRequest, Transition, WorkflowState, deadline_after, forget_lost_updates,
 };
 use tokeira_runtime::{
     ActivityHeartbeatOutcome, retained_activity_failure, retry::ActivityFailure, worker_stamp,
@@ -448,68 +447,6 @@ impl WorkflowRun {
                     .map_err(|e| ChasmError::Internal(format!("decode a post-close effect: {e}")))
             })
             .collect()
-    }
-
-    /// Choose, once, the identity the start of the child initiated at
-    /// `initiated_event_id` uses: the seed already committed, or else
-    /// `candidate`, committed now. `None` once the child is started or failed.
-    ///
-    /// Every attempt at the start (a retry, a restart's redelivery) reuses the
-    /// winner, so the child is started with one run id and one request id
-    /// however often the start is tried. The normal engine commits its seed
-    /// the same way, by hand, as metadata the kernel does not author
-    /// (`tokeira-runtime`, `publisher/outbound/child.rs` `drive_child_start`).
-    pub fn seed_child(
-        &mut self,
-        initiated_event_id: i64,
-        candidate: &ChildStartSeed,
-        ctx: &mut dyn MutableContext,
-    ) -> Result<Option<ChildStartSeed>, ChasmError> {
-        let Some(mut state) = self.state()? else {
-            return Ok(None);
-        };
-        if !state.is_open() || !unstarted_child(&state, initiated_event_id) {
-            return Ok(None);
-        }
-        let outbound = state.outbound.as_mut().ok_or_else(|| {
-            ChasmError::Internal("a fast-path run has no outbound metadata".into())
-        })?;
-        if let Some(seed) = outbound.child_seeds.get(&initiated_event_id) {
-            return Ok(Some(seed.clone()));
-        }
-        outbound
-            .child_seeds
-            .insert(initiated_event_id, candidate.clone());
-        state.transition_seq = state.transition_seq.next();
-        self.data_mut()?.state =
-            encode_workflow_state(&state).map_err(internal("encode workflow state"))?;
-        ctx.mark_dirty()?;
-        Ok(Some(candidate.clone()))
-    }
-
-    /// Drop the release of the child initiated at `initiated_event_id` once the
-    /// child holds it: the normal engine does the same, by hand
-    /// (`publisher/outbound/child.rs` `drive_child_release`). The commit drops
-    /// the [`CrossRunEffect::ReleaseChild`] task with it.
-    pub fn forget_child_release(
-        &mut self,
-        initiated_event_id: i64,
-        ctx: &mut dyn MutableContext,
-    ) -> Result<(), ChasmError> {
-        let Some(mut state) = self.state()? else {
-            return Ok(());
-        };
-        let removed = state
-            .outbound
-            .as_mut()
-            .and_then(|outbound| outbound.child_releases.remove(&initiated_event_id));
-        if removed.is_none() {
-            return Ok(());
-        }
-        state.transition_seq = state.transition_seq.next();
-        self.data_mut()?.state =
-            encode_workflow_state(&state).map_err(internal("encode workflow state"))?;
-        ctx.mark_dirty()
     }
 
     /// Whether the run's status is closed, whatever it still owes.

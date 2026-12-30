@@ -14,16 +14,16 @@ use super::*;
 use crate::testing::workflows::complete_workflow;
 
 /// The next run in the tests that name it themselves.
-const NEXT: u128 = 3;
+pub(super) const NEXT: u128 = 3;
 
 impl Server {
-    async fn event(&self, run: RunKey, event_id: i64) -> HistoryEvent {
+    pub(super) async fn event(&self, run: RunKey, event_id: i64) -> HistoryEvent {
         let events = self.history(run, event_id - 1, 1).await.unwrap();
         events.into_iter().next().unwrap().0
     }
 
     /// The event that closed `run`.
-    async fn close_of(&self, run: RunKey) -> HistoryEvent {
+    pub(super) async fn close_of(&self, run: RunKey) -> HistoryEvent {
         let last = self.state_of(run).await.last_event_id;
         self.event(run, last).await
     }
@@ -58,7 +58,7 @@ impl Server {
     }
 
     /// The worker of `run` completes its task with `commands`.
-    async fn complete_run(&self, run: RunKey, commands: Vec<WorkflowCommand>) {
+    pub(super) async fn complete_run(&self, run: RunKey, commands: Vec<WorkflowCommand>) {
         let task = self.task().await;
         assert_eq!(task.run_key, run);
         let req = completion(&self.state_of(run).await, commands, self.now());
@@ -71,7 +71,7 @@ fn run_with(id: RunId) -> RunKey {
     RunKey::derive(NAMESPACE_ID, &WorkflowId(WORKFLOW.into()), id).on_fast_path()
 }
 
-fn attempts(maximum_attempts: u32) -> RetryPolicy {
+pub(super) fn attempts(maximum_attempts: u32) -> RetryPolicy {
     RetryPolicy {
         initial_interval: time::Duration::seconds(1),
         backoff_coefficient: 2.0,
@@ -81,7 +81,7 @@ fn attempts(maximum_attempts: u32) -> RetryPolicy {
     }
 }
 
-fn continue_as_new(retry_policy: Option<RetryPolicy>) -> WorkflowCommand {
+pub(super) fn continue_as_new(retry_policy: Option<RetryPolicy>) -> WorkflowCommand {
     WorkflowCommand::ContinueAsNew {
         inherit_build_id: false,
         new_run_id: RunId(Uuid::from_u128(NEXT)),
@@ -105,7 +105,7 @@ fn boom() -> Payload {
     Payload::new(b"boom".to_vec())
 }
 
-fn fail_workflow() -> WorkflowCommand {
+pub(super) fn fail_workflow() -> WorkflowCommand {
     WorkflowCommand::FailWorkflow { failure: boom() }
 }
 

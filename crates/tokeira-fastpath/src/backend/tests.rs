@@ -17,11 +17,14 @@ use tokeira_runtime::{
 };
 use tokeira_storage::fast_path::{Call, Fault, InMemoryFastPathStore, Step as At};
 use tokeira_types::{ExecutionStatus, QueueKey, TaskKind, TaskQueueName};
-use tokio::{task::JoinHandle, time::Instant};
+use tokio::{
+    task::JoinHandle,
+    time::{Instant, sleep},
+};
 
 use super::*;
 use crate::testing::{
-    NoCopies, Script, now as at_once, turns,
+    NoCopies, Script, Turn, turns,
     workflows::{
         self, NAMESPACE_ID, QUEUE, completion, kinds_of, payloads, request, run_key,
         signal_request, worker,
@@ -30,8 +33,10 @@ use crate::testing::{
 
 mod activities;
 mod chains;
+mod children;
 mod clients;
 mod completion;
+mod cross_run;
 mod polls;
 mod queries;
 mod restarts;
@@ -63,6 +68,10 @@ struct Server {
     down: Arc<AtomicBool>,
     /// Whether the store can't be reached any more once it has written something.
     loses_an_answer: Arc<AtomicBool>,
+    /// Whether the answer to the next write gets lost. The store can be reached all the same.
+    loses_only_an_answer: Arc<AtomicBool>,
+    /// Whether an append is on its way for ten milliseconds, so that others come in between.
+    takes_time: Arc<AtomicBool>,
     /// How often this server has called it.
     calls: Arc<AtomicUsize>,
     clock: Clock,
@@ -98,14 +107,27 @@ impl Server {
         let (down, loses_an_answer) = <(Arc<AtomicBool>, Arc<AtomicBool>)>::default();
         let (is_down, count) = (down.clone(), calls.clone());
         let loses = loses_an_answer.clone();
-        let faults = Script(move |_: Call<'_>, step| {
+        let loses_only_an_answer = Arc::<AtomicBool>::default();
+        let loses_only = loses_only_an_answer.clone();
+        let takes_time = Arc::<AtomicBool>::default();
+        let slow = takes_time.clone();
+        let faults = Script(move |call: Call<'_>, step| -> Turn {
             if step == At::Sent {
                 count.fetch_add(1, Ordering::Relaxed);
             }
             if step == At::Written && loses.swap(false, Ordering::Relaxed) {
                 is_down.store(true, Ordering::Relaxed);
             }
-            at_once(is_down.load(Ordering::Relaxed).then_some(Fault::NoAnswer))
+            let lost = step == At::Written && loses_only.swap(false, Ordering::Relaxed);
+            let on_its_way = step == At::Sent && matches!(call, Call::Append(_));
+            let takes = on_its_way && slow.load(Ordering::Relaxed);
+            let is_down = is_down.clone();
+            Box::pin(async move {
+                if takes {
+                    sleep(Duration::from_millis(10)).await;
+                }
+                (lost || is_down.load(Ordering::Relaxed)).then_some(Fault::NoAnswer)
+            })
         });
         let logs = Logs::new(
             Arc::new(store.with_faults(Arc::new(faults))),
@@ -127,6 +149,8 @@ impl Server {
             store,
             down,
             loses_an_answer,
+            loses_only_an_answer,
+            takes_time,
             calls,
             clock,
             queries,

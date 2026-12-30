@@ -8,9 +8,9 @@
 use anyhow::Result;
 use tokeira_kernel::{
     Command, LoadedRun, Reject, ResetStickyRequest, TerminateOnWorkflowTaskFailedRequest,
-    Transition, UpdateProtocolBody, VersioningBehavior, WorkflowCommand, WorkflowState,
-    WorkflowTaskCompletedRequest, WorkflowTaskFailedCause, WorkflowTaskFailedRequest,
-    WorkflowTaskType,
+    Transition, UpdateProtocolBody, VersioningBehavior, WorkflowCommand, WorkflowIdReusePolicy,
+    WorkflowState, WorkflowTaskCompletedRequest, WorkflowTaskFailedCause,
+    WorkflowTaskFailedRequest, WorkflowTaskType,
 };
 use tokeira_runtime::{
     CompletionDeployment, ContinueAsNewError, KernelRejected, QueryAnswers, StartedActivityTask,
@@ -23,13 +23,14 @@ use tokeira_runtime::{
     },
 };
 use tokeira_types::{
-    BuildId, DeploymentId, LogicalTaskSeq, Payload, QueueKey, RequestContext, TaskKind, Uuid,
-    WorkerIdentity, WorkflowTaskToken,
+    BuildId, DeploymentId, LogicalTaskSeq, NamespaceId, Payload, QueueKey, RequestContext,
+    TaskKind, Uuid, WorkerIdentity, WorkflowTaskToken,
 };
 
 use super::{
     Arc, FastPath, NotOnFastPath, Step, WorkflowRun, bytes_of_history,
     chains::{completion_command, refuse_successor},
+    clients::TERMINATING_START,
     decided,
     polls::{Schedule, started_activity_task, started_workflow_task, sticky_of},
     rejection, state_of,
@@ -433,9 +434,11 @@ fn judge(
     req: &WorkflowTaskCompletedRequest,
     deployment: CompletionDeployment,
 ) -> Result<LoadedRun> {
-    let loaded = LoadedRun::Existing(state_of(run)?);
+    let state = state_of(run)?;
+    let namespace_id = state.namespace_id;
+    let loaded = LoadedRun::Existing(state);
     validate_completion_version(&loaded, req, deployment)?;
-    if let Err(refused) = refuse_commands(req) {
+    if let Err(refused) = refuse_commands(req, namespace_id) {
         validate_completion_task(loaded, req.clone())?;
         return Err(refused.into());
     }
@@ -443,8 +446,14 @@ fn judge(
 }
 
 /// Refuse a completion with something that the fast path can't do as v1.32.0 does. Nothing of it
-/// happens, and its task stays with the worker.
-fn refuse_commands(req: &WorkflowTaskCompletedRequest) -> Result<(), NotOnFastPath> {
+/// happens, and its task stays with the worker. `own` is the namespace of the workflow.
+///
+/// v1.32.0 refuses commands for another namespace as well, unless it is configured otherwise
+/// (`system.enableCrossNamespaceCommands`, `common/dynamicconfig/constants.go:144 @ v1.32.0`).
+fn refuse_commands(
+    req: &WorkflowTaskCompletedRequest,
+    own: NamespaceId,
+) -> Result<(), NotOnFastPath> {
     let versioned = req.deployment_version.is_some()
         || req.versioning_behavior != VersioningBehavior::Unspecified
         || req
@@ -459,13 +468,26 @@ fn refuse_commands(req: &WorkflowTaskCompletedRequest) -> Result<(), NotOnFastPa
     }
     for command in &req.commands {
         let feature = match command.semantic_command() {
-            WorkflowCommand::StartChildWorkflow { .. } => "a child workflow",
-            WorkflowCommand::SignalExternalWorkflowExecution { .. } => {
-                "a signal from one workflow to another"
+            WorkflowCommand::StartChildWorkflow {
+                versioning_override: Some(Ok(_)),
+                ..
+            } => "worker versioning",
+            WorkflowCommand::StartChildWorkflow {
+                reuse_policy: WorkflowIdReusePolicy::TerminateIfRunning,
+                ..
+            } => TERMINATING_START,
+            WorkflowCommand::StartChildWorkflow {
+                namespace_id: target,
+                ..
             }
-            WorkflowCommand::RequestCancelExternalWorkflowExecution { .. } => {
-                "the cancellation of a workflow by another one"
+            | WorkflowCommand::SignalExternalWorkflowExecution {
+                target_namespace_id: target,
+                ..
             }
+            | WorkflowCommand::RequestCancelExternalWorkflowExecution {
+                target_namespace_id: target,
+                ..
+            } if *target != own => "a command for another namespace",
             WorkflowCommand::ScheduleNexusOperation { .. } => "a Nexus operation",
             _ => continue,
         };

@@ -1,5 +1,5 @@
-//! What a start still owes to the workflows that it has found: their deadlines, and the tasks
-//! that no worker had started.
+//! What a start still owes to the workflows that it has found: their deadlines, the tasks that no
+//! worker had started, and what they do to other workflows.
 //!
 //! Calls don't wait for this. A run answers as soon as the logs serve, and what v1.32.0 would
 //! have forgotten is left out whenever somebody reads it ([`load`]). So this goes on in the
@@ -15,7 +15,11 @@ use tokeira_storage::fast_path::LOGS;
 use tokeira_types::RunKey;
 use tokio::task::yield_now;
 
-use super::{Arc, FastPath, load, state_of};
+use super::{
+    Arc, FastPath,
+    cross_run::{self, Debt},
+    load, state_of,
+};
 use crate::{record::ROOT, residents::Stage, serving::Logs, workflow::nanos};
 
 /// Wait until `logs` serve, and give the runs of `fast` then what they are owed.
@@ -23,17 +27,53 @@ pub(super) async fn resume(fast: Weak<FastPath>, logs: Arc<Logs>) {
     if logs.until_serving().await.is_err() {
         return;
     }
+    // There can be many of either kind, and neither waits for the other.
+    tokio::join!(run_again(&fast, &logs), pay_debts(&fast, &logs));
+}
+
+/// The runs of a log that are at `stage`.
+fn runs_at(logs: &Logs, log: u8, stage: &Stage) -> Vec<RunKey> {
+    let table = logs.residents().table(log);
+    let runs = table
+        .runs()
+        .filter(|(_, resident)| resident.stage() == stage);
+    runs.map(|(run, _)| run).collect()
+}
+
+/// Have the runs that have closed do what they owe to other workflows. An earlier server can have
+/// done it, and what it was done to shows that.
+async fn pay_debts(fast: &Weak<FastPath>, logs: &Logs) {
+    for log in 0..LOGS {
+        for run in runs_at(logs, log, &Stage::Owing) {
+            let found = {
+                let table = logs.residents().table(log);
+                let resident = table.get(run);
+                resident.and_then(|it| Some((it.key()?.clone(), load(run, it))))
+            };
+            let Some((key, loaded)) = found else {
+                continue;
+            };
+            match loaded.and_then(|loaded| Ok(loaded.run.post_close()?)) {
+                Ok(owed) => {
+                    for effect in owed {
+                        cross_run::begin(fast.clone(), key.clone(), effect, Debt::Inherited);
+                    }
+                }
+                Err(error) => {
+                    tracing::error!(?key, %error, "what a workflow owes to others can't be read");
+                }
+            }
+            yield_now().await;
+        }
+    }
+}
+
+/// Give the runs that go on their deadlines and tasks back.
+async fn run_again(fast: &Weak<FastPath>, logs: &Logs) {
     let mut runs = Vec::new();
     for log in 0..LOGS {
-        let running: Vec<_> = logs
-            .residents()
-            .table(log)
-            .runs()
-            .filter(|(_, resident)| *resident.stage() == Stage::Running)
-            .map(|(run, _)| run)
-            .collect();
-        for run in running {
-            if let Some((_, root)) = as_calls_see_it(&logs, log, run) {
+        for run in runs_at(logs, log, &Stage::Running) {
+            if let Some((_, root)) = as_calls_see_it(logs, log, run) {
                 runs.push((due_at(&root), log, run));
             }
             // To decode a run takes a while, and there can be many.
@@ -48,7 +88,7 @@ pub(super) async fn resume(fast: Weak<FastPath>, logs: Arc<Logs>) {
         };
         // It may have changed or ended by now. If one of its tasks is handed over twice, only the
         // first worker can start it.
-        if let Some((key, Read { root, .. })) = as_calls_see_it(&logs, log, run) {
+        if let Some((key, Read { root, .. })) = as_calls_see_it(logs, log, run) {
             let now = fast.engine.now();
             fast.engine
                 .rebuild_execution(&key, &root, now, &*fast.dispatch, &mut stats)

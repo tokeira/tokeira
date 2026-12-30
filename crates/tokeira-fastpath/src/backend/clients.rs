@@ -18,6 +18,9 @@ use super::{
     place, polls::started_workflow_task, state_of,
 };
 
+/// What a client or a parent asks for that would end a workflow to use its ID.
+pub(super) const TERMINATING_START: &str = "terminating a running workflow to start a new one";
+
 impl FastPath {
     /// Start a workflow.
     ///
@@ -145,11 +148,6 @@ impl FastPath {
     }
 
     /// Signal a run.
-    ///
-    /// A signal that the run has taken already succeeds and changes nothing, before anything else
-    /// is looked at and also if the run has closed (`signalworkflow/api.go:45-57 @ v1.32.0`). A
-    /// run that is about to close refuses a new one, unless it has as many signals as it can have,
-    /// because then the kernel's answer counts (`signal_workflow_util.go:53-70 @ v1.32.0`).
     pub async fn signal(
         self: &Arc<Self>,
         run_key: RunKey,
@@ -158,14 +156,7 @@ impl FastPath {
         let key = self.key_of(run_key).await?;
         let request_id = req.request.request_id.0.clone();
         self.apply_unless(&key, Command::Signal(req), |run| {
-            let state = state_of(run)?;
-            if run.has_signal(&request_id)? {
-                return Ok(Some(state));
-            }
-            if state.signal_count < MAXIMUM_SIGNALS_PER_EXECUTION && run.closing()? {
-                return Err(WorkflowClosing.into());
-            }
-            Ok(None)
+            signal_answered(run, &request_id)
         })
         .await
     }
@@ -185,10 +176,6 @@ impl FastPath {
     }
 
     /// Ask a run to cancel itself.
-    ///
-    /// If it has closed or has been asked before, that succeeds and changes nothing. Between
-    /// those two, a run of another chain than the caller names is refused
-    /// (`requestcancelworkflow/api.go:46-80 @ v1.32.0`).
     pub async fn request_cancel(
         self: &Arc<Self>,
         run_key: RunKey,
@@ -197,13 +184,42 @@ impl FastPath {
         let key = self.key_of(run_key).await?;
         let chain = req.first_execution_run_id.clone().unwrap_or_default();
         self.apply_unless(&key, Command::Cancel(req), |run| {
-            let state = state_of(run)?;
-            let named = chain.is_empty() || chain == state.first_run().0.to_string();
-            let repeats = !state.is_open() || (state.cancel_requested && named);
-            Ok(repeats.then_some(state))
+            cancel_answered(run, &chain)
         })
         .await
     }
+}
+
+/// What a signal is answered that changes nothing. `None` if the kernel has to decide.
+///
+/// A signal that the run has taken already succeeds, before anything else is looked at and also if
+/// the run has closed (`signalworkflow/api.go:45-57 @ v1.32.0`). A run that is about to close
+/// refuses a new one, unless it has as many signals as it can have, because then the kernel's
+/// answer counts (`signal_workflow_util.go:53-70 @ v1.32.0`).
+pub(super) fn signal_answered(
+    run: &WorkflowRun,
+    request_id: &str,
+) -> Result<Option<WorkflowState>> {
+    let state = state_of(run)?;
+    if run.has_signal(request_id)? {
+        return Ok(Some(state));
+    }
+    if state.signal_count < MAXIMUM_SIGNALS_PER_EXECUTION && run.closing()? {
+        return Err(WorkflowClosing.into());
+    }
+    Ok(None)
+}
+
+/// What a cancel request is answered that changes nothing. `None` if the kernel has to decide.
+///
+/// If the run has closed or has been asked before, the request succeeds. Between those two, a run
+/// of another chain than the caller names is refused, which the kernel does
+/// (`requestcancelworkflow/api.go:46-80 @ v1.32.0`). `chain` is empty if the caller names none.
+pub(super) fn cancel_answered(run: &WorkflowRun, chain: &str) -> Result<Option<WorkflowState>> {
+    let state = state_of(run)?;
+    let named = chain.is_empty() || chain == state.first_run().0.to_string();
+    let repeats = !state.is_open() || (state.cancel_requested && named);
+    Ok(repeats.then_some(state))
 }
 
 /// Refuse a start that the fast path can't carry out as v1.32.0 does, before anything is written.
@@ -278,7 +294,7 @@ pub(super) fn resolve_conflict(
                 first_execution_run_id: state.first_run(),
             })),
             WorkflowIdConflictPolicy::TerminateExisting => Err(NotOnFastPath {
-                feature: "terminating a running workflow to start a new one",
+                feature: TERMINATING_START,
             }
             .into()),
         };

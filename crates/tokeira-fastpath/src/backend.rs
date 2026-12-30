@@ -21,7 +21,8 @@
 //!
 //! What clients ask for is in [`clients`], [`updates`] and [`queries`]. Workers are asked for in
 //! [`polls`], and their answers are in [`completion`] and [`activities`]. How a workflow goes on in
-//! another run is in [`chains`].
+//! another run is in [`chains`]. What a run does to other workflows is in [`cross_run`], and for
+//! children in [`children`].
 
 use std::{fmt, sync::Arc};
 
@@ -60,8 +61,10 @@ use crate::{
 
 mod activities;
 mod chains;
+mod children;
 mod clients;
 mod completion;
+mod cross_run;
 mod opening;
 mod polls;
 mod queries;
@@ -97,7 +100,9 @@ pub struct FastPathConfig {
     /// Queries that wait until a workflow task is done. The edge has the same registry: it gives
     /// a started task those that can ride along.
     pub buffered_queries: BufferedQueryRegistry,
-    /// The names of namespaces, for metrics. Without it nothing is counted that has a name.
+    /// The names of namespaces, for metrics and for what a workflow records about others. It also
+    /// says that a namespace is gone. Without it nothing is counted that has a name, events leave
+    /// the names out, and every namespace is there.
     pub namespace_names: Option<Arc<dyn NexusNamespaceResolver>>,
     /// Whether an activity that asks for it may start together with the completion that schedules
     /// it (`system.enableActivityEagerExecution`, on by default,
@@ -218,6 +223,8 @@ impl FastPath {
             eager_activities: config.eager_activities,
             _stops_timers: stop_timers.clone().drop_guard(),
         });
+        fast.dispatch
+            .register(Arc::new(cross_run::CrossRun(Arc::downgrade(&fast))))?;
         timers::run(&fast, stop_timers);
         tokio::spawn(opening::resume(Arc::downgrade(&fast), logs));
         Ok(fast)
@@ -421,7 +428,21 @@ impl FastPath {
         command: Command,
         answered: impl FnOnce(&WorkflowRun) -> Result<Option<WorkflowState>>,
     ) -> Result<WorkflowState> {
-        self.change(
+        self.ready().await?;
+        let guard = self.lock(key).await?;
+        self.apply_locked(guard, key, command, answered).await
+    }
+
+    /// [`Self::apply_unless`] for a caller that has the lock of the workflow ID already.
+    async fn apply_locked(
+        self: &Arc<Self>,
+        guard: IdGuard,
+        key: &ExecutionKey,
+        command: Command,
+        answered: impl FnOnce(&WorkflowRun) -> Result<Option<WorkflowState>>,
+    ) -> Result<WorkflowState> {
+        self.change_locked(
+            guard,
             key,
             |run, ctx| match answered(run)? {
                 Some(state) => Ok(Step::Keep(state)),

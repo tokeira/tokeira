@@ -21,6 +21,7 @@
 //!   nothing that grows with the number of workflows.
 
 pub mod backend;
+mod child;
 mod matching;
 pub mod metrics;
 pub mod nodes;
@@ -30,10 +31,6 @@ pub mod serving;
 pub mod successor;
 #[cfg(test)]
 mod testing;
-#[allow(
-    dead_code,
-    reason = "a completion uses a part of it, and the calls that make updates come next"
-)]
 mod updates;
 pub mod workflow;
 pub mod writer;

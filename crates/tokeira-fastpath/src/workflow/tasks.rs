@@ -7,7 +7,8 @@ use serde::{Deserialize, Serialize};
 use time::{Duration, OffsetDateTime};
 use tokeira_chasm::{ChasmError, Task, TaskKind, task_type_id_for_fqn};
 use tokeira_kernel::{
-    ActivityResolution, ActivityState, DispatchOp, RetryState, Transition, deadline_after,
+    ActivityResolution, ActivityState, DispatchOp, ParentClosePolicy, RetryState, Transition,
+    deadline_after,
 };
 use tokeira_runtime::{TimeoutViolation, final_timeout_failure};
 use tokeira_types::{NamespaceId, RunId, WorkflowId};
@@ -136,9 +137,11 @@ pub enum CrossRunEffect {
     /// Let a started child's first workflow task be scheduled. v1.32.0 creates
     /// it only once the parent has recorded `ChildWorkflowExecutionStarted`
     /// (`createFirstWorkflowTask`, :1437 there); the kernel holds the child
-    /// behind a gate until then. Owed while this run holds the release; after
-    /// the close only for an `ABANDON` child, the one case v1.32.0 still
-    /// releases for a closed parent.
+    /// behind a gate until then. It stays with this run until the child has
+    /// ended, because the child shows whether it is done, and a change of its
+    /// own would write this run's whole state again. After the close it is
+    /// owed only for an `ABANDON` child, the one case v1.32.0 still releases
+    /// for a closed parent.
     ReleaseChild {
         /// The child's initiated event.
         initiated_event_id: i64,
@@ -148,6 +151,11 @@ pub enum CrossRunEffect {
     ChildResult,
     /// Apply a child's parent close policy once this run closed
     /// (`processParentClosePolicy`, :1854-1926 there).
+    ///
+    /// This run can close while the start of a child is on its way. v1.32.0
+    /// doesn't have that case: it holds the parent's lock until the start is
+    /// recorded. Here the close treats such a child as if its start had been
+    /// recorded just before. If there turns out to be no child, nothing is owed.
     ParentClose {
         /// The child's namespace.
         namespace_id: NamespaceId,
@@ -156,8 +164,9 @@ pub enum CrossRunEffect {
         /// The child's first run: the policy applies to whichever run of its
         /// chain is current.
         child_run_id: RunId,
-        /// Terminate the child; otherwise request its cancellation.
-        terminate: bool,
+        /// What to do. `ABANDON` is only owed to a child whose start was on its
+        /// way: its first workflow task still has to be let go.
+        policy: ParentClosePolicy,
     },
     /// Call attempt `attempt` of the Nexus operation scheduled at
     /// `scheduled_event_id` and record its outcome (`executeInvocationTask`,

@@ -1,37 +1,73 @@
-use tokeira_kernel::{WorkflowTaskFailedCause, WorkflowTaskHeartbeat};
+use tokeira_kernel::{
+    ParentClosePolicy, VersioningOverride, WorkflowIdReusePolicy, WorkflowTaskFailedCause,
+    WorkflowTaskHeartbeat,
+};
 use tokeira_runtime::{InvalidWorkflowCommand, WorkflowTaskHeartbeatTimedOut};
+use tokeira_types::Uuid;
 
-use super::*;
+use super::{
+    children::start_child,
+    cross_run::{cancel, signal},
+    *,
+};
 use crate::testing::workflows::{complete_workflow, schedule_activity, token};
 
 /// Commands that the fast path doesn't carry out yet, with what it says of them.
 fn missing_commands() -> Vec<(&'static str, WorkflowCommand)> {
-    let to = WorkflowId("another".into());
+    let elsewhere = |mut command: WorkflowCommand| {
+        if let WorkflowCommand::SignalExternalWorkflowExecution {
+            target_namespace_id: to,
+            ..
+        }
+        | WorkflowCommand::RequestCancelExternalWorkflowExecution {
+            target_namespace_id: to,
+            ..
+        }
+        | WorkflowCommand::StartChildWorkflow {
+            namespace_id: to, ..
+        } = &mut command
+        {
+            *to = NamespaceId(Uuid::from_u128(9));
+        }
+        command
+    };
+    let child = |change: fn(&mut WorkflowCommand)| start_child(ParentClosePolicy::Abandon, change);
+    let foreign = "a command for another namespace";
     vec![
+        (foreign, elsewhere(signal("another", None, false))),
+        (foreign, elsewhere(cancel("another", None, false))),
+        (foreign, elsewhere(child(|_| {}))),
         (
-            "a signal from one workflow to another",
-            WorkflowCommand::SignalExternalWorkflowExecution {
-                target_namespace_id: NAMESPACE_ID,
-                target_namespace: None,
-                target_workflow_id: to.clone(),
-                target_run_id: None,
-                signal_name: "s".into(),
-                input: payloads("signal"),
-                header: None,
-                control: String::new(),
-                child_workflow_only: false,
-            },
+            "terminating a running workflow to start a new one",
+            child(|command| {
+                if let WorkflowCommand::StartChildWorkflow { reuse_policy, .. } = command {
+                    *reuse_policy = WorkflowIdReusePolicy::TerminateIfRunning;
+                }
+            }),
         ),
         (
-            "the cancellation of a workflow by another one",
-            WorkflowCommand::RequestCancelExternalWorkflowExecution {
-                target_namespace_id: NAMESPACE_ID,
-                target_namespace: None,
-                target_workflow_id: to,
-                target_run_id: None,
-                reason: String::new(),
-                control: String::new(),
-                child_workflow_only: false,
+            "worker versioning",
+            child(|command| {
+                if let WorkflowCommand::StartChildWorkflow {
+                    versioning_override,
+                    ..
+                } = command
+                {
+                    *versioning_override = Some(Ok(VersioningOverride::AutoUpgrade));
+                }
+            }),
+        ),
+        (
+            "a Nexus operation",
+            WorkflowCommand::ScheduleNexusOperation {
+                operation_id: "operation".into(),
+                endpoint: "endpoint".into(),
+                service: "service".into(),
+                operation: "work".into(),
+                input: payloads("operation-input"),
+                schedule_to_close_timeout: None,
+                schedule_to_start_timeout: None,
+                start_to_close_timeout: None,
             },
         ),
     ]

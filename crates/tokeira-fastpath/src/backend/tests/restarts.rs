@@ -262,6 +262,70 @@ async fn deadlines_that_fall_due_while_the_store_is_away_are_done_after_that() {
     assert_eq!(in_doubt.join_all().await.len(), ids.len());
 }
 
+// The store has the change, and its answer gets lost. The writer reads the log, finds what it has
+// written, and the change counts with everything that belongs to it. Nobody restarts the server or
+// calls it again for that run.
+#[tokio::test(start_paused = true)]
+async fn a_deadline_that_was_stored_without_an_answer_is_kept() {
+    let loses_the_next_answer = |server: &Server| {
+        assert!(!server.loses_only_an_answer.swap(true, Ordering::Relaxed));
+        server.calls.load(Ordering::Relaxed)
+    };
+    // The write was sent once, its answer got lost, and then the log was read.
+    let has_read_the_log = |server: &Server, calls: usize| {
+        assert!(!server.loses_only_an_answer.load(Ordering::Relaxed));
+        assert_eq!(server.calls.load(Ordering::Relaxed), calls + 2);
+    };
+    // The event that the deadline has brought came at that time.
+    let came = async |server: &Server, kind: &str, began: OffsetDateTime, after: i64| {
+        let kinds = server.kinds().await;
+        let found = kinds.iter().rposition(|it| it == kind);
+        let found = found.unwrap_or_else(|| panic!("no {kind} in {kinds:?}"));
+        let event = server.event(run_key(WORKFLOW, RUN), found as i64 + 1).await;
+        let late = event.happened_at - began - time::Duration::seconds(after);
+        assert!(
+            !late.is_negative() && late <= time::Duration::milliseconds(2),
+            "{kind} came {late} too late"
+        );
+    };
+
+    // The start of a workflow task, which has ten seconds.
+    let server = Server::new();
+    server.begin().await;
+    let calls = loses_the_next_answer(&server);
+    server.task().await;
+    has_read_the_log(&server, calls);
+    let began = server.now();
+    sleep(Duration::from_secs(11)).await;
+    came(&server, "WorkflowTaskTimedOut", began, 10).await;
+
+    // The start of an activity, which has thirty seconds and one attempt.
+    let server = Server::new();
+    server.begin().await;
+    server.task().await;
+    let mut activity = schedule_activity();
+    if let WorkflowCommand::ScheduleActivity { retry_policy, .. } = &mut activity {
+        *retry_policy = None;
+    }
+    server.complete(vec![activity]).await;
+    let calls = loses_the_next_answer(&server);
+    server.activity_task().await.unwrap();
+    has_read_the_log(&server, calls);
+    let began = server.now();
+    sleep(Duration::from_secs(31)).await;
+    came(&server, "ActivityTaskTimedOut", began, 30).await;
+
+    // A new workflow, which has a second.
+    let server = Server::new();
+    server.ready().await.unwrap();
+    let calls = loses_the_next_answer(&server);
+    server.begin_with_a_second(WORKFLOW).await;
+    has_read_the_log(&server, calls);
+    let began = server.now();
+    sleep(Duration::from_secs(2)).await;
+    came(&server, "WorkflowExecutionTimedOut", began, 1).await;
+}
+
 // The client goes away while its start is on its way to the store. The start counts all the same,
 // and so does what follows from it.
 #[tokio::test(start_paused = true)]

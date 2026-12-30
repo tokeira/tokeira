@@ -30,7 +30,7 @@ use super::{
         WorkflowTaskTimeout, heartbeat_deadline, speculative_timeout,
     },
 };
-use crate::successor::continues;
+use crate::{child::child_run, successor::continues};
 
 /// What `transition` adds to the run for good, and `signal_id` with it; `None` if nothing.
 fn batch(transition: &Transition, signal_id: String) -> Result<Option<Batch>, ChasmError> {
@@ -206,7 +206,10 @@ impl WorkflowRun {
                     namespace_id: *namespace_id,
                     child_workflow_id: child_workflow_id.clone(),
                     child_run_id: *child_run_id,
-                    terminate: matches!(op, DispatchOp::TerminateChild { .. }),
+                    policy: match op {
+                        DispatchOp::TerminateChild { .. } => ParentClosePolicy::Terminate,
+                        _ => ParentClosePolicy::RequestCancel,
+                    },
                 }),
                 DispatchOp::ScheduleNexusOperation {
                     operation_id,
@@ -600,9 +603,9 @@ pub(super) fn retry_decision(
 
 /// What a closing transition leaves owed beyond the kernel's own effects: the
 /// release of each started `ABANDON` child (the kernel keeps only those
-/// releases at the close, `apply_parent_close_policy`), and, for the last run
-/// of a child's chain, its result to the parent. The normal engine derives
-/// the same obligations from a close (`tokeira-storage`, `outbound.rs`).
+/// releases at the close, `apply_parent_close_policy`), the close policy of
+/// each child whose start may be on its way ([`CrossRunEffect::ParentClose`]),
+/// and, for the last run of a child's chain, its result to the parent.
 fn closing_effects(transition: &Transition) -> Vec<CrossRunEffect> {
     let state = &transition.next_state;
     let mut effects: Vec<CrossRunEffect> = state
@@ -617,6 +620,20 @@ fn closing_effects(transition: &Transition) -> Vec<CrossRunEffect> {
             initiated_event_id: release.initiating_event,
         })
         .collect();
+    let children = state.closed_children_for_describe.iter().flatten();
+    effects.extend(
+        children
+            .filter(|child| child.run_id.is_none())
+            .map(|child| {
+                CrossRunEffect::ParentClose {
+                    // A child runs in the namespace of its parent.
+                    namespace_id: state.namespace_id,
+                    child_workflow_id: child.workflow_id.clone(),
+                    child_run_id: child_run(state.run_key, child.initiated_event_id),
+                    policy: child.parent_close_policy,
+                }
+            }),
+    );
     let goes_on = transition
         .history_events
         .iter()

@@ -154,12 +154,14 @@ impl<R: RunRepository + 'static> Executor for Recovery<R> {
             .spawn(async move {
                 let _exclusive = exclusive;
                 attempt.validate(&owner)?;
-                owner
-                    .write()
-                    .expect("shard owner lock poisoned")
-                    .invalidate_published_states();
-                let result = repo
-                    .publish_prepared_run(token.clone(), attempt.fence.clone())
+                let timers = {
+                    let mut owner = owner.write().expect("shard owner lock poisoned");
+                    owner.invalidate_published_states();
+                    owner.timer_wake.clone()
+                };
+                let publication = repo.publish_prepared_run(token.clone(), attempt.fence.clone());
+                let result = timers
+                    .until_answered(intent.source_home, timer_due, publication)
                     .await;
                 let timer_due = crate::scanner::published_timer(timer_due, &result);
                 {

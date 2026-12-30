@@ -42,6 +42,7 @@ use tokeira_kernel::{
 use tokeira_observability::{BackgroundLoopLabel, LoopPart};
 use tokeira_storage::{DueTimer, PublicationResult, RunRepository, StaleTimer};
 use tokeira_types::{RunKey, ShardId, dsql_spread_uuid};
+use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use crate::{
@@ -441,6 +442,10 @@ impl TimerWake {
     /// tell. A shard at rest would hear of the timer only then. So it hears of it at the pace
     /// of a shard that doesn't rest. A timer that isn't due yet costs no look. The caller
     /// announces the timer once more if the answer says that it may be written.
+    ///
+    /// That also counts where the commit holds up the timer's own command. A look notes when
+    /// it found the timer due, and history gets that time. What is queued after the timer
+    /// stays behind it.
     pub(crate) async fn until_answered<F: Future>(
         &self,
         shard: ShardId,
@@ -513,6 +518,8 @@ pub(crate) fn earliest_timer_write(ops: &[tokeira_kernel::TimerOp]) -> Option<Of
 struct TimerScan {
     acquisition: ShardAcquisition,
     times: LookTimes<OffsetDateTime>,
+    /// When the last look ended, on a clock that nobody can put back.
+    looked: Instant,
     part: LoopPart,
     /// The last timer that this pass has read. The next page begins behind it.
     after: Option<DueTimer>,
@@ -529,6 +536,7 @@ impl TimerScan {
             acquisition,
             // Timers are due on time and not at a distance from the last look.
             times: LookTimes::new(pace, std::time::Duration::ZERO, now),
+            looked: Instant::now(),
             part: LoopPart::new(BackgroundLoopLabel::Timers),
             after: None,
             failed: BTreeSet::new(),
@@ -552,14 +560,16 @@ impl TimerScan {
     /// How long until the next look. Zero means that it is due.
     ///
     /// The loop never sets a look further ahead than the pace, or the longest rest. One that
-    /// is further away was set by a clock that has been put back since, so it is due too.
+    /// is further away was set by a clock that has been put back since, so it is due too. A
+    /// smaller step back can't be seen that way, and several could put the look off for ever.
+    /// So the time since the last look counts as well, by a clock that only goes forward.
     fn remaining(&self, pace: std::time::Duration, now: OffsetDateTime) -> std::time::Duration {
         let longest = if self.times.rests() {
             self.times.longest_wait()
         } else {
             pace
         };
-        until(self.times.next(), longest, now)
+        until(self.times.next(), longest, now).min(longest.saturating_sub(self.looked.elapsed()))
     }
 
     /// A look begins. The first one of a pass starts at the first timer again.
@@ -573,12 +583,12 @@ impl TimerScan {
             );
         }
         self.times.begin(now);
-        self.part.look();
     }
 
     /// The look found a due timer, failed or was given up. The next one is at `next`.
     fn busy(&mut self, next: OffsetDateTime) {
         self.times.busy(next);
+        self.looked = Instant::now();
         self.part.set_resting(false);
     }
 
@@ -586,6 +596,7 @@ impl TimerScan {
     /// that is soon.
     fn rest(&mut self, now: OffsetDateTime, due: Option<OffsetDateTime>) {
         self.times.nothing(now, due);
+        self.looked = Instant::now();
         self.part.set_resting(true);
     }
 }
@@ -813,12 +824,18 @@ impl TimerPass {
                     scan.busy(now);
                     return;
                 }
-                read = repo.list_due_timers_for_shard(
-                    *shard,
-                    horizon,
-                    scan.after.as_ref(),
-                    config.max_timers_per_scan,
-                ) => read,
+                read = async {
+                    // Counted as the read is sent, which a cancellation before it prevents.
+                    scan.part.look();
+                    let after = scan.after.as_ref();
+                    repo.list_due_timers_for_shard(
+                        *shard,
+                        horizon,
+                        after,
+                        config.max_timers_per_scan,
+                    )
+                    .await
+                } => read,
             };
             let look = match read {
                 Ok(look) => look,

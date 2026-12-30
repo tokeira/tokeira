@@ -53,6 +53,7 @@ struct Scanner {
     repo: Repo,
     owner: Arc<RwLock<ShardOwner>>,
     clock: WallClock,
+    cancel: CancellationToken,
     pass: TimerPass,
     start: Instant,
     looks: Vec<Look>,
@@ -75,6 +76,7 @@ impl Scanner {
             repo,
             owner: Arc::new(RwLock::new(owner)),
             clock: WallClock::default(),
+            cancel: CancellationToken::new(),
             pass: TimerPass::new(PACE),
             start: Instant::now(),
             looks: Vec::new(),
@@ -123,7 +125,7 @@ impl Scanner {
                     ..TimerScannerConfig::default()
                 },
                 &self.clock,
-                &CancellationToken::new(),
+                &self.cancel,
                 4,
                 &submit,
             )
@@ -378,6 +380,57 @@ async fn a_clock_that_is_put_back_makes_no_wait_longer_than_a_minute() {
     }
 }
 
+// Each step leaves less than a minute until the look by the new time, so nothing shows that the
+// clock was put back. The look is due 123 seconds after the start.
+#[tokio::test(start_paused = true)]
+async fn a_rest_ends_in_time_however_often_the_clock_is_put_back() {
+    let once = vec![(113, 40)];
+    let again_and_again = (80..400).step_by(10).map(|at| (at, 10)).collect();
+    for steps in [once, again_and_again] {
+        let mut scanner = Scanner::new(2);
+        for (at, back) in steps {
+            scanner.go_on(at * SECOND - scanner.start.elapsed()).await;
+            scanner.clock.jump(-time::Duration::seconds(back));
+        }
+        scanner.go_on(400 * SECOND - scanner.start.elapsed()).await;
+        for shard in [BUSY, ShardId(1)] {
+            let looks = scanner.looks_at(shard);
+            assert_eq!(looks[..8], at_rest(123 * SECOND), "{shard:?}");
+            assert!(looks.windows(2).all(|two| two[1] - two[0] <= 60 * SECOND));
+            assert!(looks[looks.len() - 1] >= 340 * SECOND);
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_look_counts_from_when_its_read_is_sent() {
+    let recorder = DebuggingRecorder::new();
+    let _guard = metrics::set_default_local_recorder(&recorder);
+    let mut counted = 0;
+    for sent in [false, true] {
+        let mut scanner = Scanner::new(1);
+        let cancel = scanner.cancel.clone();
+        let wait = scanner.pass.plan(&scanner.owner, &scanner.clock);
+        assert_eq!(wait, Duration::ZERO, "the shard is due");
+        if sent {
+            // The scanner stops before the answer.
+            let (read, _answer) = scanner.repo.pause(Point::TimerPageRead);
+            let stops = async {
+                read.await.unwrap();
+                cancel.cancel();
+            };
+            tokio::join!(scanner.look(), stops);
+        } else {
+            cancel.cancel();
+            scanner.look().await;
+        }
+        assert_eq!(scanner.looks.len(), usize::from(sent));
+        counted += scanner.looks.len();
+        let looks = loop_counts(&recorder, BackgroundLoopLabel::Timers).looks;
+        assert_eq!(looks, counted, "sent: {sent}");
+    }
+}
+
 // The look has read the rows before the timer was written. So it can't answer for it.
 #[tokio::test(start_paused = true)]
 async fn a_timer_that_is_announced_during_a_look_leads_to_another() {
@@ -428,10 +481,13 @@ async fn a_shard_that_goes_away_leaves_the_gauge_and_comes_back_due() {
 #[tokio::test(start_paused = true)]
 async fn a_scanner_at_rest_ends_at_once() {
     let scanner = Scanner::new(3);
-    let repo = Arc::new(scanner.repo);
-    let cancel = CancellationToken::new();
+    let (start, cancel) = (scanner.start, scanner.cancel);
+    // Its store has no timer, and says when it was read.
+    *scanner.repo.timer_fixture.lock().unwrap() = None;
+    let (finds, mut found) = tokio::sync::mpsc::unbounded_channel();
+    *scanner.repo.timers_found.lock().unwrap() = Some(finds);
     let running = tokio::spawn(run_timer_scanner_with_submit(
-        repo.clone(),
+        Arc::new(scanner.repo),
         scanner.owner,
         TimerScannerConfig::default(),
         cancel.clone(),
@@ -439,9 +495,11 @@ async fn a_scanner_at_rest_ends_at_once() {
         4,
         |_, _| std::future::ready(Ok(())),
     ));
-    tokio::time::sleep(100 * SECOND).await;
-    assert_eq!(repo.timer_reads.lock().unwrap().len(), 3 * 7);
+    for _ in 0..3 * at_rest(63 * SECOND).len() {
+        found.recv().await.unwrap();
+    }
     let stopped = Instant::now();
+    assert_eq!(stopped - start, 63 * SECOND);
     cancel.cancel();
     running.await.unwrap();
     assert_eq!(stopped.elapsed(), Duration::ZERO);

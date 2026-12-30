@@ -24,8 +24,8 @@
 //! another run is in `chains`.
 //!
 //! What a run asks for and somebody else has to do is a debt of the run (`debts`). It is about
-//! other workflows (`cross_run`) and children (`children`), and about those who hear of its end
-//! (`callbacks`).
+//! other workflows (`cross_run`) and children (`children`), about calls over Nexus (`nexus`), and
+//! about those who hear of its end (`callbacks`).
 
 use std::{fmt, sync::Arc};
 

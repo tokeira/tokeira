@@ -417,13 +417,17 @@ impl WorkflowRun {
                 scheduled_event_id,
                 attempt,
             } => pending_nexus(&state, *scheduled_event_id).is_some_and(|op| {
-                !op.started && op.attempt == *attempt && op.next_attempt_at.is_none()
+                !op.started
+                    && op.attempt == *attempt
+                    && op.next_attempt_at.is_none()
+                    && !op.delivery_stopped
             }),
             CrossRunEffect::NexusCancel {
                 scheduled_event_id,
                 requested_event_id,
                 attempt,
             } => pending_nexus(&state, *scheduled_event_id)
+                .filter(|op| !op.delivery_stopped)
                 .and_then(|op| op.cancellation.as_ref())
                 .is_some_and(|cancel| {
                     cancel.requested_event_id == *requested_event_id

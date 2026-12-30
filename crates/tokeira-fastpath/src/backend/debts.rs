@@ -11,7 +11,7 @@
 
 use std::{sync::Weak, time::Duration};
 
-use anyhow::{Result, bail};
+use anyhow::Result;
 use async_trait::async_trait;
 use time::OffsetDateTime;
 use tokeira_chasm::{ExecutionKey, ScheduledTask, Task as _};
@@ -19,7 +19,7 @@ use tokeira_runtime::{WorkflowClosing, chasm::SideEffectExecutor};
 use tokeira_types::Uuid;
 use tokio::time::sleep;
 
-use super::{Arc, FastPath, WorkflowRun, unless_missing};
+use super::{Arc, FastPath, WorkflowRun, nexus::NexusCall, unless_missing};
 use crate::workflow::{CrossRunEffect, cross_run_type};
 
 /// The first pause before failed work is tried again. Each later one is twice as long.
@@ -73,6 +73,9 @@ pub(super) trait Work: Send + 'static {
 
     /// What it is, for a log.
     fn name(&self) -> String;
+
+    /// The fast path has stopped, and there is no further attempt.
+    async fn stop(&mut self) {}
 }
 
 /// How the work goes on.
@@ -109,10 +112,11 @@ async fn work_off(fast: Weak<FastPath>, mut work: impl Work) {
         let logs = held.logs.clone();
         drop(held);
         tokio::select! {
-            _ = logs.until_stopped() => return,
+            _ = logs.until_stopped() => break,
             () = sleep(pause) => {}
         }
     }
+    work.stop().await;
 }
 
 /// The pauses before failed work is tried again.
@@ -162,8 +166,11 @@ impl Work for OnRuns {
             CrossRunEffect::ChildResult => fast.report_to_parent(source, effect).await?,
             CrossRunEffect::ParentClose { .. } => fast.close_child(source, effect, *debt).await?,
             CrossRunEffect::DeliverCallbacks => fast.deliver_callbacks(source).await?,
+            // A call takes longer and has a state of its own.
             CrossRunEffect::NexusStart { .. } | CrossRunEffect::NexusCancel { .. } => {
-                bail!("the fast path doesn't take what asks for this")
+                if let Some(call) = NexusCall::new(source, effect) {
+                    spawn(Arc::downgrade(fast), call);
+                }
             }
         }
         Ok(Next::Done)

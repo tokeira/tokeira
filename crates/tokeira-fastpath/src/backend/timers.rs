@@ -240,7 +240,7 @@ impl SideEffectExecutor for ActivityTasks {
     }
 }
 
-fn namespace_of(key: &ExecutionKey) -> Result<NamespaceId> {
+pub(super) fn namespace_of(key: &ExecutionKey) -> Result<NamespaceId> {
     let namespace = Uuid::parse_str(&key.namespace_id);
     Ok(NamespaceId(namespace.with_context(|| {
         format!("the namespace of an execution is {:?}", key.namespace_id)

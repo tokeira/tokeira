@@ -1,6 +1,6 @@
 use tokeira_kernel::{
     ParentClosePolicy, VersioningOverride, WorkflowIdReusePolicy, WorkflowTaskFailedCause,
-    WorkflowTaskHeartbeat,
+    WorkflowTaskHeartbeat, limits::SYSTEM_NEXUS_ENDPOINT,
 };
 use tokeira_runtime::{InvalidWorkflowCommand, WorkflowTaskHeartbeatTimedOut};
 use tokeira_types::Uuid;
@@ -8,6 +8,7 @@ use tokeira_types::Uuid;
 use super::{
     children::start_child,
     cross_run::{cancel, signal},
+    nexus::schedule_operation,
     *,
 };
 use crate::testing::workflows::{complete_workflow, schedule_activity, token};
@@ -58,17 +59,8 @@ fn missing_commands() -> Vec<(&'static str, WorkflowCommand)> {
             }),
         ),
         (
-            "a Nexus operation",
-            WorkflowCommand::ScheduleNexusOperation {
-                operation_id: "operation".into(),
-                endpoint: "endpoint".into(),
-                service: "service".into(),
-                operation: "work".into(),
-                input: payloads("operation-input"),
-                schedule_to_close_timeout: None,
-                schedule_to_start_timeout: None,
-                start_to_close_timeout: None,
-            },
+            "the system's own Nexus endpoint",
+            schedule_operation(SYSTEM_NEXUS_ENDPOINT, None),
         ),
     ]
 }

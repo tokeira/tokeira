@@ -38,6 +38,7 @@ mod children;
 mod clients;
 mod completion;
 mod cross_run;
+mod nexus;
 mod polls;
 mod queries;
 mod restarts;

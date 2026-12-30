@@ -55,7 +55,8 @@ impl NexusCompletionClient for Receiver {
     }
 }
 
-struct Named;
+/// The one namespace has a name.
+pub(super) struct Named;
 
 #[async_trait]
 impl NexusNamespaceResolver for Named {

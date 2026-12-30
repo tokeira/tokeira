@@ -10,7 +10,7 @@ use tokeira_kernel::{
     Command, LoadedRun, Reject, ResetStickyRequest, TerminateOnWorkflowTaskFailedRequest,
     Transition, UpdateProtocolBody, VersioningBehavior, WorkflowCommand, WorkflowIdReusePolicy,
     WorkflowState, WorkflowTaskCompletedRequest, WorkflowTaskFailedCause,
-    WorkflowTaskFailedRequest, WorkflowTaskType,
+    WorkflowTaskFailedRequest, WorkflowTaskType, limits::SYSTEM_NEXUS_ENDPOINT,
 };
 use tokeira_runtime::{
     CompletionDeployment, ContinueAsNewError, KernelRejected, QueryAnswers, StartedActivityTask,
@@ -489,7 +489,11 @@ fn refuse_commands(
                 target_namespace_id: target,
                 ..
             } if *target != own => "a command for another namespace",
-            WorkflowCommand::ScheduleNexusOperation { .. } => "a Nexus operation",
+            WorkflowCommand::ScheduleNexusOperation { endpoint, .. }
+                if endpoint == SYSTEM_NEXUS_ENDPOINT =>
+            {
+                "the system's own Nexus endpoint"
+            }
             _ => continue,
         };
         return Err(NotOnFastPath { feature });

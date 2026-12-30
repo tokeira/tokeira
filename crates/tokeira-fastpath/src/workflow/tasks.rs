@@ -172,7 +172,8 @@ pub enum CrossRunEffect {
     /// `scheduled_event_id` and record its outcome (`executeInvocationTask`,
     /// `components/nexusoperations/executors.go:162` @ v1.32.0). Owed while the
     /// operation is unstarted, not backing off, and at that attempt, the same
-    /// fence v1.32.0's `InvocationTask.Validate` applies (`tasks.go:98` there).
+    /// fence v1.32.0's `InvocationTask.Validate` applies (`tasks.go:98` there),
+    /// and until too many of its answers couldn't be written to history.
     NexusStart {
         /// The operation's scheduled event.
         scheduled_event_id: i64,
@@ -182,7 +183,8 @@ pub enum CrossRunEffect {
     /// Deliver attempt `attempt` of the cancellation requested at
     /// `requested_event_id` to the started Nexus operation scheduled at
     /// `scheduled_event_id` (`executeCancelationTask`, there). Owed while that
-    /// cancellation is scheduled and at that attempt.
+    /// cancellation is scheduled and at that attempt, and as long as its answers
+    /// can be written.
     NexusCancel {
         /// The operation's scheduled event.
         scheduled_event_id: i64,

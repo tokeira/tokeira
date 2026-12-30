@@ -73,7 +73,9 @@ only due later is remembered by its time.
 | It found nothing again | Twice as long after as the time before, up to one minute |
 
 Two things bring the next look forward: a wake-up, and the next due time if the loop knows one. After such a look the
-waiting times start again at one second.
+waiting times start again at one second. A look asks for due times up to two minutes ahead, and the next look isn't
+planned beyond that, however long the last one took. Only the shortest distance between two looks comes first, if both
+can't be kept.
 
 A wake-up doesn't always mean "this instant". A workflow of a few steps makes about seven commits within a moment, and a
 pass over the visibility records for each of them would cost more than today. So most loops keep their pace as the
@@ -196,8 +198,19 @@ for a later time is kept too.
 
 Two wake-ups for one part can be merged into the earlier one. If the later one's row is committed after that look
 begins, it wakes the part again. If it is committed before, the look sees the row, and the part stays busy. If the look
-passes over it because it isn't due yet, the look reports its due time. This is why each look at work that can lie in
-the future also returns the next due time: timers, schedules and activities.
+passes over it because it isn't due yet, that look or a later one reports its due time. This is why each look at work
+that can lie in the future also returns the next due time: timers, schedules and activities.
+
+**A look returns that time only if it is at most two minutes ahead**, on both stores alike (`LOOK_AHEAD`). A part never
+rests for longer than a minute, so a time further away wouldn't change the next look, and a later look finds it. The
+limit is there for the cost. Even for one row DSQL reads a page of about 100 index entries (0.019 DPU). A range without
+any costs 0.001 DPU, and most ranges are empty then.
+
+The two minutes count from the beginning of the look, and the rest counts from its end. So `nothing` plans the next look
+no later than the end of the range that the last one asked for. Then neither a look that takes long nor a clock that
+jumps ahead during it can hide a due time. If that range ends before the shortest distance to the next look is over, the
+distance comes first, and work that is due in between waits for its end. With a range of one minute alone, every look
+would cut the rest after it short.
 
 ### What the store tells (`crates/tokeira-storage/src/wakes.rs`)
 
@@ -211,7 +224,8 @@ pub struct StoreWakes { /* private */ }
 pub(crate) struct Written { /* private */ }
 
 impl StoreWakes {
-    /// Called once the transaction is over, unless it certainly wrote nothing.
+    /// Called once the transaction is over, unless it certainly wrote nothing. Called earlier too if the answer to the
+    /// commit takes longer than a second or the caller goes away before it.
     pub(crate) fn tell(&self, written: Written);
     /// Wait until a visibility record was written into `partition`.
     pub async fn image(&self, partition: u32);
@@ -241,7 +255,23 @@ impl StoreWakes {
   forgotten some day, and the only sign would be work that is a minute late. The store writes each kind of row in one or
   two places.
 - **When it tells.** After the commit has succeeded, and also when its outcome is unknown, because the rows may be
-  there. A commit that lost against another one has written nothing and tells nothing.
+  there. A commit that was certainly refused, because it lost against another one or was too large, has written nothing
+  and tells nothing.
+- **A commit whose answer takes longer than a second.** The store may have applied it already, and only the answer is
+  lost. So the loops are told before the outcome is known, once a second from the first second on, and once more when
+  the answer comes. A certain refusal then adds no wake-up, and the loops have looked in vain.
+- **A caller that goes away during the commit.** Nobody reads the answer then. The store may have applied the commit
+  already, or it may do so seconds later. So the names stay with the connection. The loops are told when the caller
+  goes, once a second while the connection settles, and once more when it has settled, or when it is closed because it
+  didn't settle within five seconds.
+- **A commit that is applied even after that.** It is found by the looks that follow the last wake-up: each waits longer
+  than the one before, first one second, then two, then four. So it can be found later than today by about as long as it
+  came after the closing, and never by more than a minute. If the store refuses the commit after its caller has gone,
+  the loops look in vain.
+- **A row that is written again as it was.** Every commit of a run with a waiting workflow task writes the task's row
+  again, and so does a repair. Neither asks what was there, because no earlier row may decide what is delivered. So the
+  task names its queue, or its shard if it is sticky, whether or not it changed. That costs one look, at the start of a
+  server, which looks at every part then anyway, or at a run that is changing.
 - **Nothing is lost between two looks.** Tokio's `Notify` keeps one permit if nobody waits, and the streams stay in the
   set until they are taken. A loop that is busy doesn't have to listen. It hears of it when it begins to rest, at the
   price of one more look.
@@ -256,8 +286,10 @@ A renewed claim or lease and a change on the fast path write none of these rows,
 
 - Each shard gets a `LookTimes`. The common full pass every 200 ms goes away.
 - A look reads the timers that are due within 200 ms, at most 100, as today. The same statement also returns the time of
-  the first timer after those, from the same index with `LIMIT 1`. The loop waits for exactly that time. So a safety
-  look is only there for a lost wake-up, however far away the next timer is.
+  the first timer in the two minutes after those, from an index with `LIMIT 1`. The loop waits for exactly that time. A
+  timer further away is found by a later look, because no shard rests for longer than a minute.
+- The loop waits by the wall clock, because timers are due by it. That clock can jump ahead while the loop waits. So
+  every 200 ms, today's pace, it compares its clock with the time of the next look. That asks the store nothing.
 - `TimerWake` stays. A committed timer that is due before the planned look moves it. One that is due later is only
   remembered and costs no look.
 - Today a timer is announced only if the commit's answer arrives. It must be announced also if the outcome is unknown,
@@ -309,16 +341,17 @@ In a fleet a record can come from another server, so the projectors keep today's
 /// What a look has found.
 pub struct DueSchedules {
     pub found: Vec<FoundSchedule>,
-    /// How long until the next one is due, by the store's clock.
+    /// How long until the next one is due, by the store's clock. `None` if none comes due
+    /// within two minutes.
     pub next_in: Option<Duration>,
 }
 
 async fn due_schedules(&self, owner: &str) -> Result<DueSchedules>;
 ```
 
-The statement that finds the due schedules also returns, for each of the 16 buckets, the first time after now. It reads
-it from the same index with `LIMIT 1`, so a look still sends two statements and its cost doesn't depend on how many
-schedules there are. No migration is needed.
+The statement that finds the due schedules also returns, for each of the 16 buckets, the first time in the two minutes
+after now, by the store's clock. It reads it from the same index with `LIMIT 1`, so a look still sends two statements
+and its cost doesn't depend on how many schedules there are. No migration is needed.
 
 The loop measures the wait on its own monotonic clock, as it does for all times of schedules. The time of a schedule
 that this server holds is the end of its lease. A look at that time finds nothing, because the lease was renewed.
@@ -335,7 +368,7 @@ that this server holds is the end of its lease. A look at that time finds nothin
 - This also covers a task that was never offered: after a reset, after a failure on the way to the task queue, and after
   a commit whose answer was lost. Discovery finds these today as well, within about a second.
 - An activity that waits for its next attempt is stored with its due time, and the wake-up carries that time. A look at
-  activities also returns the next due time after now, from the same index with `LIMIT 1`.
+  activities also returns the next due time in the two minutes after now, from the same index with `LIMIT 1`.
 - The first page of workflow tasks is read by one plain statement, as those of sticky tasks and activities are already.
 - A queue without a waiting poll isn't looked at, as today. Its next look stays due, so the first poll that comes gets
   it at once. A name that no poll has registered is dropped when the loop takes it.
@@ -363,8 +396,8 @@ look, and the three small loops keep their pace.
 
 | Name | Labels | Meaning |
 |---|---|---|
-| `tokeira_background_looks_total` | `loop` | Looks that a loop has made |
-| `tokeira_background_parts_resting` | `loop` | Parts of a loop that rest now |
+| `tokeira_background_loop_looks_total` | `loop` | Looks that a loop has made |
+| `tokeira_background_loop_parts_resting` | `loop` | Parts of a loop that rest now |
 
 `loop` is one of `timers`, `outgoing`, `sticky`, `visibility`, `schedules`, `workflow_tasks`, `activity_tasks`,
 `task_queue_settings`, `batches` and `namespaces`. The names are in `tokeira-observability`. A part that goes away, with
@@ -421,8 +454,11 @@ work says so. A wake-up that arrives during a look SHALL lead to another look.
 
 *For any* sequence of commits on either store, each row that a loop could find after a commit and not before it, or that
 becomes due later, SHALL belong to a part that the commit named, with a time at most one second after the row can be
-worked on. Each named part SHALL have such a row or a changed one. The same SHALL hold for a commit whose outcome is
-unknown to the caller, if it was applied. A renewed claim or lease and a change on the fast path SHALL name nothing.
+worked on. Each named part SHALL have such a row, a changed one, or a waiting workflow task that the commit or a repair
+wrote again: that one names its queue whether or not it changed. The same SHALL hold for a commit whose outcome is
+unknown to the caller, if it was applied. A commit whose answer takes longer than a second SHALL be told of before its
+outcome is known. A commit whose caller learnt within that second that it was certainly refused, a renewed claim or
+lease and a change on the fast path SHALL name nothing. A certain refusal after that second SHALL add no wake-up.
 
 **Validates: Requirements 1.4, 1.5, 2.1**
 
@@ -492,7 +528,7 @@ No error of this feature reaches a client.
 | A wake-up is lost | The next safety look finds the work |
 | An outgoing call or a handover fails | Its row stays and keeps its part at today's pace |
 | The wall clock is put back | No wait gets longer than `longest_wait` |
-| The wall clock is put forward | Timers are due earlier, as today |
+| The wall clock is put forward | Timers are due earlier, as today. A shard at rest notices within 200 ms |
 | The process is stopped | The loops end at once, whether they rest or not |
 
 When a store that was down answers again, a resting part is not behind: it had no work when it went to rest, and every

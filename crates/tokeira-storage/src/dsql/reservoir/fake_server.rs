@@ -75,6 +75,8 @@ struct HotRows {
 pub(super) struct Wire {
     closed: AtomicBool,
     holding: AtomicBool,
+    /// Whatever the server runs, it answers nothing any more.
+    silent: AtomicBool,
     changed: Notify,
     in_transaction: AtomicBool,
     syncs: AtomicUsize,
@@ -90,6 +92,8 @@ pub(super) struct Wire {
     /// The row a prepared statement containing the text returns.
     rows: Mutex<Vec<(&'static str, Vec<Column>)>>,
     hot_rows: Mutex<HotRows>,
+    /// The SQLSTATE and the message with which each `COMMIT` is refused.
+    refusal: Mutex<Option<[&'static str; 2]>>,
     /// The server is done with the connection.
     ended: AtomicBool,
 }
@@ -99,6 +103,7 @@ impl Default for Wire {
         Self {
             closed: AtomicBool::new(false),
             holding: AtomicBool::new(false),
+            silent: AtomicBool::new(false),
             changed: Notify::new(),
             in_transaction: AtomicBool::new(false),
             syncs: AtomicUsize::new(0),
@@ -109,6 +114,7 @@ impl Default for Wire {
             blocked: Notify::new(),
             rows: Mutex::default(),
             hot_rows: Mutex::default(),
+            refusal: Mutex::default(),
             ended: AtomicBool::new(false),
         }
     }
@@ -131,6 +137,11 @@ impl Wire {
     /// Have every prepared statement that contains `text` return `row`.
     pub(super) fn answer(&self, text: &'static str, row: Vec<Column>) {
         self.rows.lock().unwrap().push((text, row));
+    }
+
+    /// Refuse every `COMMIT` from now on with this SQLSTATE and message.
+    pub(super) fn refuse_commits(&self, code: &'static str, message: &'static str) {
+        *self.refusal.lock().unwrap() = Some([code, message]);
     }
 
     /// The runs whose hot rows a committed transaction wrote, in order.
@@ -186,6 +197,12 @@ impl Wire {
     pub(super) fn release(&self) {
         self.holding.store(false, Ordering::SeqCst);
         self.changed.notify_waiters();
+    }
+
+    /// Run the statement that is held. Its answer never comes, nor any after it.
+    pub(super) fn release_without_answer(&self) {
+        self.silent.store(true, Ordering::SeqCst);
+        self.release();
     }
 
     pub(super) fn in_transaction(&self) -> bool {
@@ -403,6 +420,9 @@ async fn serve(mut socket: TcpStream, wire: &Wire) {
             b'X' => return,
             _ => continue,
         }
+        if wire.silent.load(Ordering::SeqCst) {
+            return wire.closed().await;
+        }
         if socket.write_all(&reply).await.is_err() {
             return;
         }
@@ -424,6 +444,11 @@ fn query(reply: &mut Vec<u8>, wire: &Wire, body: &[u8]) {
         wire.in_transaction.store(false, Ordering::SeqCst);
         let mut hot_rows = wire.hot_rows.lock().unwrap();
         let written = std::mem::take(&mut hot_rows.written);
+        if let Some([code, said]) = *wire.refusal.lock().unwrap() {
+            let refusal = format!("SERROR\0VERROR\0C{code}\0M{said}\0\0");
+            message(reply, b'E', refusal.as_bytes());
+            return ready_for_query(reply, wire);
+        }
         hot_rows.committed.extend(written);
         "COMMIT"
     } else {

@@ -172,7 +172,8 @@ async fn workflow_dispatch_live_query_plans() -> Result<()> {
                 .as_ref()
                 .map(|_| tokeira_types::BuildId("explain-build".into()));
             let home = ShardId(batch);
-            super::workflow_dispatch::maintain(&mut tx, &template, home).await?;
+            let mut written = Written::default();
+            super::workflow_dispatch::maintain(&mut tx, &mut written, &template, home).await?;
             if index < 8192 {
                 positions[(index % 2) as usize].push(
                     crate::derive_workflow_dispatch(&template, home)
@@ -506,7 +507,8 @@ impl Backend for Fixture {
 
     async fn seed_stale_row(&self, state: &WorkflowState) -> Result<()> {
         let mut tx = self.pool.begin().await?;
-        super::workflow_dispatch::maintain(&mut tx, state, self.repair_home).await?;
+        let mut written = Written::default();
+        super::workflow_dispatch::maintain(&mut tx, &mut written, state, self.repair_home).await?;
         // A row written outside a commit is sound only beside an unknown record,
         // as every such production writer leaves it (`dsql-derived-row-record`
         // Requirement 3); otherwise the next commit trusts a record that says

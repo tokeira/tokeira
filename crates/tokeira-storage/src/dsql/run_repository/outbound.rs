@@ -309,6 +309,7 @@ pub(super) fn plan_operations(
 /// plan the read would have produced (`dsql-derived-row-record`).
 pub(super) async fn maintain_operations(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    written: &mut Written,
     state: &WorkflowState,
     home: ShardId,
     used: WriteCost,
@@ -342,7 +343,7 @@ pub(super) async fn maintain_operations(
     );
     let upserted = !upserts.is_empty();
     for row in upserts {
-        write_operation_row(tx, &row).await?;
+        write_operation_row(tx, written, &row).await?;
     }
     delete_operations(tx, deletes).await?;
     Ok(OperationRows { upserted, remain })
@@ -350,8 +351,10 @@ pub(super) async fn maintain_operations(
 
 pub(super) async fn write_operation_row(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    written: &mut Written,
     row: &OperationRow,
 ) -> Result<()> {
+    written.operation(row);
     let key = row.incarnation.key;
     sqlx::query("INSERT INTO run_operation (source_run_key,kind,initiating_event_id,source_home,requested_event_id,attempt,due_at,target_namespace,target_workflow_id)
             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9) ON CONFLICT (source_run_key,kind,initiating_event_id) DO UPDATE SET
@@ -366,8 +369,10 @@ pub(super) async fn write_operation_row(
 
 pub(super) async fn insert_intent(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    written: &mut Written,
     row: &IntentRow,
 ) -> Result<()> {
+    written.intent(row);
     let bytes = crate::outbound::intent_codec::encode(&row.payload)?;
     let parts = value_parts::split(&bytes);
     // No upsert: a conflicting immutable key means the caller failed its source
@@ -391,6 +396,7 @@ pub(super) async fn insert_intent(
 /// `may_hold_operations` comes from the run's derived-row record.
 pub(super) async fn maintain(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    written: &mut Written,
     transition: &Transition,
     home: ShardId,
     extra_intents: &[IntentRow],
@@ -409,10 +415,10 @@ pub(super) async fn maintain(
     let intents = close_batch::batch_close(intents, WriteBudget::TRANSACTION)?;
     let used = close_batch::intents_cost(&intents)?;
     for row in intents {
-        insert_intent(tx, &row).await?;
+        insert_intent(tx, written, &row).await?;
     }
     Ok(
-        maintain_operations(tx, state, home, used, may_hold_operations)
+        maintain_operations(tx, written, state, home, used, may_hold_operations)
             .await?
             .remain,
     )
@@ -675,6 +681,7 @@ impl DsqlRunRepository {
         if let Some(lost) = Self::check_fence(&mut tx, &fence, run).await? {
             return Err(lost.into());
         }
+        let mut written = Written::default();
         if let Some(state) = read_source(&mut tx, run).await? {
             self.check_repaired_state(&state, home)?;
             // The source read doesn't bring back the derived-row record, so an
@@ -682,7 +689,8 @@ impl DsqlRunRepository {
             // rows that differ from what the stored state wants, which a commit
             // under the same derivation already wrote, so this rarely writes
             // (`dsql-derived-row-record` Requirement 3.5).
-            if maintain_operations(&mut tx, &state, home, WriteCost::default(), true)
+            let used = WriteCost::default();
+            if maintain_operations(&mut tx, &mut written, &state, home, used, true)
                 .await?
                 .upserted
             {
@@ -714,7 +722,7 @@ impl DsqlRunRepository {
                 .collect::<Result<Vec<_>>>()?;
             delete_operations(&mut tx, keys).await?;
         }
-        tx.commit().await?;
+        commit_and_tell(tx, &self.wakes, written).await?;
         Ok(())
     }
 
@@ -735,13 +743,14 @@ impl DsqlRunRepository {
         };
         fence.ensure_home(batch.source_home)?;
         let rows = close_batch::expansion(&batch, WriteBudget::TRANSACTION)?;
+        let mut written = Written::default();
         for row in rows {
-            insert_intent(&mut tx, &row).await?;
+            insert_intent(&mut tx, &mut written, &row).await?;
         }
         // Concurrent expanders both delete this exact key, so OCC permits only
         // one page to commit. A retry of a committed key observes absence.
         delete_intent(&mut tx, key).await?;
-        tx.commit().await?;
+        commit_and_tell(tx, &self.wakes, written).await?;
         Ok(true)
     }
 

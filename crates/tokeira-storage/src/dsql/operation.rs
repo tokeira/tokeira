@@ -37,7 +37,9 @@
 //! settled. That matters because the server may still be busy with the
 //! statement, and for longer than a checkout waits. Were the admission released
 //! first, the next operation would be admitted on a connection that isn't there,
-//! and refused although the pool is only busy.
+//! and refused although the pool is only busy. If the statement is a `COMMIT`,
+//! what it wrote for the background loops stays with the connection too, and
+//! they are told of it until that is settled or closed (`commit_wakes`).
 //!
 //! The marks of an operation that failed or panicked land after its permit
 //! dropped, so the connection may already be back in the ready stack; that is
@@ -64,7 +66,7 @@
 use std::{
     future::Future,
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, MutexGuard, PoisonError,
         atomic::{AtomicBool, AtomicU8, Ordering},
     },
 };
@@ -72,6 +74,7 @@ use std::{
 use tokeira_observability::statement_accounting;
 use tracing::Span;
 
+use super::commit_wakes::UnderWay;
 use crate::{
     ConflictsExhausted, PersistenceCapacityExhausted, StorageClosed, is_store_outage,
     outage::breaks_connection,
@@ -112,37 +115,76 @@ const ROTATED: u8 = 1 << 2;
 /// - *Rotated*: its replacement is in service; it is retired wherever the
 ///   reservoir next meets it.
 #[derive(Clone, Debug, Default)]
-pub(crate) struct ConnectionFlags(Arc<AtomicU8>);
+pub(crate) struct ConnectionFlags {
+    marks: Arc<AtomicU8>,
+    /// The commit that was under way when its caller went away. Nobody reads
+    /// how it ends, so the background loops are told of it until the connection
+    /// is settled or closed (`commit_wakes`).
+    left: Arc<Mutex<Option<UnderWay>>>,
+}
 
 impl ConnectionFlags {
     pub(crate) fn mark_broken(&self) {
-        self.0.fetch_or(BROKEN, Ordering::AcqRel);
+        self.marks.fetch_or(BROKEN, Ordering::AcqRel);
     }
 
     pub(crate) fn is_broken(&self) -> bool {
-        self.0.load(Ordering::Acquire) & BROKEN != 0
+        self.marks.load(Ordering::Acquire) & BROKEN != 0
     }
 
     pub(crate) fn mark_unsettled(&self) {
-        self.0.fetch_or(UNSETTLED, Ordering::AcqRel);
+        self.marks.fetch_or(UNSETTLED, Ordering::AcqRel);
     }
 
     pub(crate) fn is_unsettled(&self) -> bool {
-        self.0.load(Ordering::Acquire) & UNSETTLED != 0
+        self.marks.load(Ordering::Acquire) & UNSETTLED != 0
     }
 
     /// Clear the unsettled mark once the settler has read every owed reply
     /// and rolled back.
     pub(crate) fn settled(&self) {
-        self.0.fetch_and(!UNSETTLED, Ordering::AcqRel);
+        self.marks.fetch_and(!UNSETTLED, Ordering::AcqRel);
+        self.commit_over();
     }
 
     pub(crate) fn mark_rotated(&self) {
-        self.0.fetch_or(ROTATED, Ordering::AcqRel);
+        self.marks.fetch_or(ROTATED, Ordering::AcqRel);
     }
 
     pub(crate) fn is_rotated(&self) -> bool {
-        self.0.load(Ordering::Acquire) & ROTATED != 0
+        self.marks.load(Ordering::Acquire) & ROTATED != 0
+    }
+
+    /// Tell the loops of a commit whose caller went away, and keep it until it
+    /// is over.
+    pub(super) fn leave_commit(&self, commit: UnderWay) {
+        // If the caller unwinds, its permit gives the connection back before
+        // the operation marks it. Without this mark it could serve again, and
+        // nobody would end the commit.
+        self.mark_unsettled();
+        commit.tell();
+        // A connection has one transaction at a time, so this is the only one.
+        *self.left() = Some(commit);
+    }
+
+    /// Tell the loops again of a commit that was left and isn't over.
+    pub(crate) fn tell_of_left_commit(&self) {
+        if let Some(commit) = &*self.left() {
+            commit.tell();
+        }
+    }
+
+    /// Whatever was under way on the connection is over: it is settled, or
+    /// closed. Dropping the commit tells the loops.
+    pub(crate) fn commit_over(&self) {
+        let commit = self.left().take();
+        drop(commit);
+    }
+
+    fn left(&self) -> MutexGuard<'_, Option<UnderWay>> {
+        // Each critical section only reads, puts or takes the commit, so it is
+        // whole.
+        self.left.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -290,6 +332,21 @@ pub(crate) fn note_checkout(flags: &ConnectionFlags) {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .push(flags.clone());
     });
+}
+
+/// The flags of the connection that the current operation holds: the last one
+/// it checked out, because it holds one at a time. `None` if it has none of the
+/// reservoir's.
+pub(crate) fn checked_out() -> Option<ConnectionFlags> {
+    // `try_with` fails only outside a scope, where nothing is registered.
+    let last = OPERATION.try_with(|operation| {
+        let checkouts = operation
+            .checkouts
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        checkouts.last().cloned()
+    });
+    last.ok().flatten()
 }
 
 /// What an operation's result says about the connections it used.

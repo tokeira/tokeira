@@ -183,6 +183,7 @@ impl ActivityDiscoverySource for PausedPage {
             }],
             last_examined: Some(self.row.position()),
             exhausted: true,
+            next_due: None,
         })
     }
     async fn resolve(&self, row: &ActivityDispatchRow) -> Result<Option<DispatchableActivityTask>> {

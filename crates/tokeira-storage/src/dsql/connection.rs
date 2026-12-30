@@ -35,7 +35,7 @@ use tokio::{
 
 use crate::{
     ConnectionDirector, DbClass, PersistenceCapacityExhausted, StorageClosed, StorageSignals,
-    answer::stand_in_line, metrics,
+    StoreWakes, answer::stand_in_line, metrics,
 };
 
 use super::{
@@ -713,6 +713,8 @@ pub struct DsqlConnectionDirector {
     mode: Mode,
     /// Operation-class admission over the reservoir's connections.
     admission: Arc<ClassAdmission>,
+    /// See [`Self::wakes`].
+    wakes: Arc<StoreWakes>,
     /// See [`Self::commit_concurrency_ceiling`].
     commit_ceiling: usize,
     /// Number of permits currently holding a physical connection.
@@ -767,6 +769,7 @@ impl DsqlConnectionDirector {
             reservoir,
             mode,
             admission,
+            wakes: Arc::default(),
             commit_ceiling,
             in_flight,
             in_flight_changed: Arc::new(Notify::new()),
@@ -782,6 +785,14 @@ impl DsqlConnectionDirector {
     /// commits record into, for the engine's start admission to drain.
     pub fn signals(&self) -> Arc<StorageSignals> {
         Arc::clone(self.admission.signals())
+    }
+
+    /// What tells this process's background loops of the rows that this process writes.
+    ///
+    /// Every repository over this director shares it, because a process has one director,
+    /// also when it builds its repositories a second time.
+    pub fn wakes(&self) -> Arc<StoreWakes> {
+        Arc::clone(&self.wakes)
     }
 
     /// Warm connections available for immediate checkout, reported to the

@@ -17,7 +17,7 @@ use crate::{
     write_budget::{DSQL_MAX_ROWS_PER_TRANSACTION, DSQL_MEASURED_BYTES_PER_TRANSACTION, WriteCost},
 };
 
-mod contract;
+pub(crate) mod contract;
 
 const CREATED: OffsetDateTime = datetime!(2023-11-14 22:13:20.5 UTC);
 

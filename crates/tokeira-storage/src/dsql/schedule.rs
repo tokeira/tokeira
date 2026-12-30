@@ -18,6 +18,7 @@ use anyhow::{Result, bail};
 use async_trait::async_trait;
 use sqlx::{PgConnection, Row, postgres::PgRow};
 use time::OffsetDateTime;
+use tokeira_clock::look_times::LOOK_AHEAD;
 use tokeira_types::NamespaceId;
 use uuid::Uuid;
 
@@ -29,15 +30,17 @@ use crate::{
     DbClass,
     record_lease::{LeaseClaim, RecordWrite},
     schedule::{
-        AcceptedChange, Decision, DueSchedule, FoundSchedule, ListedSchedule, NewSchedule, RowRead,
-        RowWrite, SCHEDULE_ASKED_LIMIT, SCHEDULE_DUE_PER_BUCKET, SCHEDULE_LIST_LIMIT,
-        SCHEDULE_WAKE_BUCKETS, ScheduleColumns, ScheduleCreate, ScheduleDocuments,
-        ScheduleHandover, ScheduleHead, ScheduleLoad, ScheduleName, ScheduleRepository,
-        ScheduleRow, ScheduleVersion, StoredSchedule, ValueParts, decide_accept, decide_claim,
-        decide_commit, decide_create, decide_delete, decide_release, decide_renew, decode_listing,
-        fill_values, node_number, order_due, read_schedule, wake_bucket,
+        AcceptedChange, Decision, DueSchedule, DueSchedules, FoundSchedule, ListedSchedule,
+        NewSchedule, RowRead, RowWrite, SCHEDULE_ASKED_LIMIT, SCHEDULE_DUE_PER_BUCKET,
+        SCHEDULE_LIST_LIMIT, SCHEDULE_WAKE_BUCKETS, ScheduleColumns, ScheduleCreate,
+        ScheduleDocuments, ScheduleHandover, ScheduleHead, ScheduleLoad, ScheduleName,
+        ScheduleRepository, ScheduleRow, ScheduleVersion, StoredSchedule, ValueParts,
+        decide_accept, decide_claim, decide_commit, decide_create, decide_delete, decide_release,
+        decide_renew, decode_listing, fill_values, node_number, order_due, read_schedule,
+        wake_bucket,
     },
     value_parts::numbered_parts,
+    wakes::{StoreWakes, Written},
 };
 
 /// How often one write reads the row again after another came first. A schedule's row has
@@ -57,8 +60,11 @@ const SELECT_ROW: &str = "SELECT schedule_key, version, conflict_token, wake_at,
      FROM tokeira_schedule
      WHERE namespace_id = $1 AND schedule_id = $2";
 
-/// One range of `idx_schedule_wake` for each bucket. A single range over all of them would
-/// have to read every due row to find the earliest.
+/// Two ranges of `idx_schedule_wake` for each bucket: those that are due, and the first that
+/// comes due within [`LOOK_AHEAD`], which has only its time. A single range over all buckets
+/// would have to read every row to find the earliest. The second range has an end because
+/// DSQL reads a page of 100 entries even for one row, and next to nothing where there are
+/// none.
 ///
 /// The range is the only condition. DSQL stops reading at the limit when it can test every
 /// condition in the index, and with one that it can't, on the lease for example, it reads
@@ -69,13 +75,22 @@ const SELECT_ROW: &str = "SELECT schedule_key, version, conflict_token, wake_at,
 /// whole table by its primary key for as long as it takes that for a small one. The version
 /// is left out, because each write of a schedule would then write the index too.
 pub(crate) static SELECT_DUE: LazyLock<String> = LazyLock::new(|| {
+    let ahead = LOOK_AHEAD.as_secs();
     let bucket = |bucket| {
         format!(
-            "(SELECT wake_bucket, wake_at, namespace_id, schedule_id, schedule_key
+            "(SELECT wake_bucket, wake_at, namespace_id, schedule_id, schedule_key,
+                     now() AS store_time
               FROM tokeira_schedule
               WHERE wake_bucket = {bucket}::SMALLINT AND wake_at <= now()
               ORDER BY wake_at
-              LIMIT {SCHEDULE_DUE_PER_BUCKET})"
+              LIMIT {SCHEDULE_DUE_PER_BUCKET})
+             UNION ALL
+             (SELECT wake_bucket, wake_at, NULL, NULL, NULL, now()
+              FROM tokeira_schedule
+              WHERE wake_bucket = {bucket}::SMALLINT AND wake_at > now()
+                AND wake_at <= now() + INTERVAL '{ahead} seconds'
+              ORDER BY wake_at
+              LIMIT 1)"
         )
     };
     let buckets: Vec<_> = (0..SCHEDULE_WAKE_BUCKETS).map(bucket).collect();
@@ -98,12 +113,17 @@ pub(crate) static SELECT_ASKED: LazyLock<String> = LazyLock::new(|| {
 #[derive(Debug)]
 pub struct DsqlScheduleRepository {
     director: Arc<dyn DsqlConnectionAcquirer>,
+    /// The director's, which every commit tells what it has written.
+    wakes: Arc<StoreWakes>,
 }
 
 impl DsqlScheduleRepository {
     /// Reuse the server's pool and connection budgets.
     pub fn new(director: Arc<DsqlConnectionDirector>) -> Self {
-        Self { director }
+        Self {
+            wakes: director.wakes(),
+            director,
+        }
     }
 
     async fn read(
@@ -165,10 +185,12 @@ impl DsqlScheduleRepository {
 
     async fn write_row(
         connection: &mut PgConnection,
+        written: &mut Written,
         name: &ScheduleName,
         exists: bool,
         write: &RowWrite<'_>,
     ) -> Result<()> {
+        write.name_in(written);
         let columns = ScheduleColumns::encode(&write.head)?;
         let query = if exists {
             // The bucket follows from the name.
@@ -285,6 +307,7 @@ impl DsqlScheduleRepository {
         for _ in 0..WRITE_ATTEMPTS {
             let mut permit = self.director.acquire(class).await?;
             let mut tx = permit.begin().await?;
+            let mut written = Written::default();
             let attempt: Result<Attempt<T>> = async {
                 let row = Self::read(&mut tx, name, read).await?;
                 let key = row.as_ref().map(|row| row.head.key);
@@ -301,7 +324,8 @@ impl DsqlScheduleRepository {
                         Attempt::Unchanged(answer)
                     }
                     (Decision::Write(write, answer), key) => {
-                        Self::write_row(&mut tx, name, key.is_some(), &write).await?;
+                        let exists = key.is_some();
+                        Self::write_row(&mut tx, &mut written, name, exists, &write).await?;
                         Self::write_values(&mut tx, &write).await?;
                         Attempt::Written(answer)
                     }
@@ -312,7 +336,7 @@ impl DsqlScheduleRepository {
                 })
             }
             .await;
-            if let Some(answer) = finish(tx, attempt).await? {
+            if let Some(answer) = finish(tx, attempt, Some((&self.wakes, written))).await? {
                 return Ok(answer);
             }
         }
@@ -405,7 +429,7 @@ impl ScheduleRepository for DsqlScheduleRepository {
         .await
     }
 
-    async fn due_schedules(&self, owner: &str) -> Result<Vec<FoundSchedule>> {
+    async fn due_schedules(&self, owner: &str) -> Result<DueSchedules> {
         in_operation(
             tracing::debug_span!("dsql.schedule.due_schedules"),
             async move {
@@ -420,18 +444,26 @@ impl ScheduleRepository for DsqlScheduleRepository {
                         asked.push(Self::found(&row, None)?);
                     }
                 }
-                let due = sqlx::query(SELECT_DUE.as_str())
+                let (mut due, mut next_in) = (Vec::new(), None);
+                for row in sqlx::query(SELECT_DUE.as_str())
                     .fetch_all(permit.connection()?)
                     .await?
-                    .iter()
-                    .map(|row| {
-                        Ok(DueSchedule {
-                            bucket: row.try_get("wake_bucket")?,
-                            found: Self::found(row, row.try_get("wake_at")?)?,
-                        })
-                    })
-                    .collect::<Result<_>>()?;
-                Ok(order_due(owner, asked, due))
+                {
+                    let wake_at: OffsetDateTime = row.try_get("wake_at")?;
+                    // The first of a bucket that isn't due yet comes without its schedule.
+                    if row.try_get::<Option<Uuid>, _>("schedule_key")?.is_none() {
+                        let store_time: OffsetDateTime = row.try_get("store_time")?;
+                        let wait = (wake_at - store_time).unsigned_abs();
+                        next_in = Some(next_in.map_or(wait, |next_in| wait.min(next_in)));
+                        continue;
+                    }
+                    due.push(DueSchedule {
+                        bucket: row.try_get("wake_bucket")?,
+                        found: Self::found(&row, Some(wake_at))?,
+                    });
+                }
+                let found = order_due(owner, asked, due);
+                Ok(DueSchedules { found, next_in })
             },
         )
         .await

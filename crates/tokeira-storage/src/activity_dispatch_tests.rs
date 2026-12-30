@@ -1010,12 +1010,12 @@ pub(crate) fn ordered_cases(repo: &dyn RunRepository, runtime: &tokio::runtime::
                 runtime.block_on(async {
                     let mut transition = fresh_transition(RunKey::new());
                     let cutoff = OffsetDateTime::UNIX_EPOCH + Duration::seconds(1_700_000_000);
+                    let at = |delta| cutoff + Duration::microseconds(2 * delta);
                     let mut expected = BTreeMap::new();
                     for (index, delta) in times.iter().copied().enumerate() {
                         let mut activity =
                             pending_activity(&format!("ordered-{index}"), index as i64 + 5);
-                        activity.current_attempt_scheduled_at =
-                            Some(cutoff + Duration::microseconds(delta));
+                        activity.current_attempt_scheduled_at = Some(at(delta));
                         if delta <= 0 {
                             let key = tokeira_types::dsql_spread_uuid(&[
                                 b"activity-dispatch",
@@ -1024,7 +1024,7 @@ pub(crate) fn ordered_cases(repo: &dyn RunRepository, runtime: &tokio::runtime::
                             ]);
                             expected.insert(
                                 crate::ActivityDispatchPosition {
-                                    dispatch_at: cutoff + Duration::microseconds(delta),
+                                    dispatch_at: at(delta),
                                     key,
                                 },
                                 activity.activity_id.clone(),
@@ -1035,6 +1035,17 @@ pub(crate) fn ordered_cases(repo: &dyn RunRepository, runtime: &tokio::runtime::
                             .activities
                             .insert(activity.activity_id.clone(), activity);
                     }
+                    let later = times.iter().copied().filter(|delta| *delta > 0).min();
+                    let later = later.map(at);
+                    // One in another queue is due before all of those.
+                    let mut elsewhere = pending_activity("elsewhere", 3);
+                    elsewhere.task_queue = TaskQueueName("another".into());
+                    elsewhere.current_attempt_scheduled_at =
+                        Some(cutoff + Duration::microseconds(1));
+                    transition
+                        .next_state
+                        .activities
+                        .insert(elsewhere.activity_id.clone(), elsewhere);
                     let run_key = transition.next_state.run_key;
                     let CommitResult::Applied {
                         new_state: mut state,
@@ -1049,6 +1060,20 @@ pub(crate) fn ordered_cases(repo: &dyn RunRepository, runtime: &tokio::runtime::
                         namespace_id: state.namespace_id,
                         queue_name: TaskQueueName("activity-contract".into()),
                     };
+                    // The first page tells of the first one from two minutes before it is due.
+                    let first = times.iter().copied().min().map(at).unwrap();
+                    let ahead = Duration::minutes(2);
+                    for (before, next) in
+                        [(ahead, Some(first)), (ahead + Duration::MICROSECOND, None)]
+                    {
+                        let size = NonZeroU32::new(page_size).unwrap();
+                        let page = repo
+                            .list_activity_dispatch_page(&range, first - before, None, size)
+                            .await
+                            .unwrap();
+                        prop_assert!(page.candidates.is_empty() && page.exhausted);
+                        prop_assert_eq!(page.next_due, next);
+                    }
                     let mut after = None;
                     let mut seen = BTreeMap::new();
                     let mut deleted = false;
@@ -1063,6 +1088,7 @@ pub(crate) fn ordered_cases(repo: &dyn RunRepository, runtime: &tokio::runtime::
                             .await
                             .unwrap();
                         prop_assert!(page.candidates.len() <= page_size.min(64) as usize);
+                        prop_assert_eq!(page.next_due, later.filter(|_| after.is_none()));
                         let count = page.candidates.len();
                         for candidate in page.candidates {
                             prop_assert!(after.is_none_or(|p| candidate.position > p));

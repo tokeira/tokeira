@@ -17,17 +17,20 @@ use uuid::Uuid;
 use super::StoreState;
 use crate::{
     InMemoryStore,
+    api::look_ahead,
     record_lease::{LeaseClaim, RecordWrite},
     schedule::{
-        AcceptedChange, Decision, DueSchedule, FoundSchedule, ListedSchedule, NewSchedule, RowRead,
-        RowWrite, SCHEDULE_ASKED_LIMIT, SCHEDULE_DUE_PER_BUCKET, SCHEDULE_LIST_LIMIT,
-        SCHEDULE_WAKE_BUCKETS, ScheduleColumns, ScheduleCreate, ScheduleDocuments,
-        ScheduleHandover, ScheduleHead, ScheduleLoad, ScheduleName, ScheduleRepository,
-        ScheduleRow, ScheduleVersion, StoredSchedule, ValueParts, decide_accept, decide_claim,
-        decide_commit, decide_create, decide_delete, decide_release, decide_renew, decode_listing,
-        fill_values, node_number, order_due, read_schedule, wake_bucket,
+        AcceptedChange, Decision, DueSchedule, DueSchedules, FoundSchedule, ListedSchedule,
+        NewSchedule, RowRead, RowWrite, SCHEDULE_ASKED_LIMIT, SCHEDULE_DUE_PER_BUCKET,
+        SCHEDULE_LIST_LIMIT, SCHEDULE_WAKE_BUCKETS, ScheduleColumns, ScheduleCreate,
+        ScheduleDocuments, ScheduleHandover, ScheduleHead, ScheduleLoad, ScheduleName,
+        ScheduleRepository, ScheduleRow, ScheduleVersion, StoredSchedule, ValueParts,
+        decide_accept, decide_claim, decide_commit, decide_create, decide_delete, decide_release,
+        decide_renew, decode_listing, fill_values, node_number, order_due, read_schedule,
+        wake_bucket,
     },
     value_parts::numbered_parts,
+    wakes::Written,
 };
 
 /// A schedule's row.
@@ -79,7 +82,13 @@ impl StoreState {
         values
     }
 
-    fn write_schedule(&mut self, name: &ScheduleName, write: RowWrite<'_>) -> Result<()> {
+    fn write_schedule(
+        &mut self,
+        written: &mut Written,
+        name: &ScheduleName,
+        write: RowWrite<'_>,
+    ) -> Result<()> {
+        write.name_in(written);
         let columns = ScheduleColumns::encode(&write.head)?;
         let key = columns.schedule_key;
         let stored: BTreeSet<Uuid> = if write.changes_values() {
@@ -161,6 +170,21 @@ impl InMemoryStore {
         }
     }
 
+    #[cfg(test)]
+    pub(super) async fn schedule_times(
+        &self,
+        namespace_id: NamespaceId,
+    ) -> Vec<crate::wakes::contract::ScheduleTimes> {
+        let store = self.inner.lock().await;
+        let rows = store.schedules.iter();
+        rows.filter(|(name, _)| name.namespace_id == namespace_id)
+            .map(|(name, StoredRow { columns, .. })| {
+                let times = (columns.wake_at, columns.asked_at);
+                (name.schedule_id.clone(), columns.version, times.0, times.1)
+            })
+            .collect()
+    }
+
     async fn change_schedule<'a, T>(
         &self,
         name: &ScheduleName,
@@ -174,7 +198,9 @@ impl InMemoryStore {
         Ok(match decide(row, now)? {
             Decision::Leave(answer) => answer,
             Decision::Write(write, answer) => {
-                store.write_schedule(name, *write)?;
+                let mut written = Written::default();
+                store.write_schedule(&mut written, name, *write)?;
+                self.finish(store, written);
                 answer
             }
             Decision::Remove(answer) => {
@@ -215,11 +241,14 @@ impl ScheduleRepository for InMemoryStore {
         .await
     }
 
-    async fn due_schedules(&self, owner: &str) -> Result<Vec<FoundSchedule>> {
+    async fn due_schedules(&self, owner: &str) -> Result<DueSchedules> {
         let store = self.inner.lock().await;
         let now = self.clock.now();
+        let end = look_ahead(now);
         let node = Some(node_number(owner));
         let (mut asked, mut due) = (Vec::new(), Vec::new());
+        let mut next: Option<OffsetDateTime> = None;
+        // One pass for all three. It holds the lock that every other call waits for.
         for (name, row) in &store.schedules {
             let columns = &row.columns;
             let found = |due_since| FoundSchedule {
@@ -232,11 +261,15 @@ impl ScheduleRepository for InMemoryStore {
                 asked.push((columns.asked_at, own, found(None)));
             }
             // The wake time is the only condition, as it is on DSQL.
-            if columns.wake_at.is_some_and(|wake_at| wake_at <= now) {
-                due.push(DueSchedule {
+            match columns.wake_at {
+                Some(wake_at) if wake_at <= now => due.push(DueSchedule {
                     bucket: wake_bucket(name),
                     found: found(columns.wake_at),
-                });
+                }),
+                Some(wake_at) if wake_at <= end => {
+                    next = Some(next.map_or(wake_at, |next| next.min(wake_at)));
+                }
+                _ => {}
             }
         }
         asked.sort_by_key(|(asked_at, _, _)| *asked_at);
@@ -251,7 +284,10 @@ impl ScheduleRepository for InMemoryStore {
             *room -= usize::from(fits);
             fits
         });
-        Ok(order_due(owner, asked, due))
+        Ok(DueSchedules {
+            found: order_due(owner, asked, due),
+            next_in: next.map(|next| (next - now).unsigned_abs()),
+        })
     }
 
     async fn claim_schedule(

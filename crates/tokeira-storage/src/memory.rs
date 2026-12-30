@@ -38,14 +38,14 @@ use crate::lease::{
 };
 use anyhow::Result;
 use async_trait::async_trait;
-use time::{OffsetDateTime, PrimitiveDateTime};
+use time::{Duration, OffsetDateTime, PrimitiveDateTime};
 use tokeira_kernel::{BasicKernel, LoadedRun, ReplayContext, TimerOp, Transition, WorkflowState};
 use tokeira_types::{
     ExecutionRef, GenerationCounter, IncarnationId, NamespaceId, QueueKey, RequestId, RunId,
     RunKey, ShardEpoch, ShardId, TaskKind, TransitionSeq, WorkflowId, WorkflowRuleRecord,
     data_version::{DataVersion, own_data_version},
 };
-use tokio::sync::{Mutex, watch};
+use tokio::sync::{Mutex, MutexGuard, watch};
 
 #[cfg(test)]
 use crate::DeliveryOrder;
@@ -77,6 +77,8 @@ mod successor;
 #[cfg(test)]
 pub(crate) mod successor_tests;
 mod transition;
+#[cfg(test)]
+mod wakes_tests;
 #[cfg(feature = "test-support")]
 mod witness;
 
@@ -86,24 +88,24 @@ mod activity_dispatch_tests;
 #[cfg(test)]
 mod atomic_successors_tests;
 use crate::{
-    FailedTake, FinishWrite, NodeSighting, PlacementProgress, SharedForms, SharedFormsHandle,
-    SightingWrite, TimerPosition, UpgradeRows,
+    FailedTake, FinishWrite, IntentRow, NodeSighting, OperationRow, PlacementProgress, SharedForms,
+    SharedFormsHandle, SightingWrite, TimerPosition, UpgradeRows,
     api::{
         ActivityDispatchIdentity, AttributedHistoryEvent, BacklogEntry, BacklogPersistError,
         BulkWritePhase, BundleLease, CommitResult, ConflictToken, ConnectionDirector,
         ControlRepository, CurrentExecutionConflictPolicy, DbClass, DbPermit, DeleteRunRequest,
         DeleteRunResult, DeploymentCasResult, DeploymentKey, DeploymentName,
         DispatchableActivityTask, DispatchableWorkflowTask, DueActivityDispatch, DueTimer,
-        GenerationAdvanceResult, LeaseFenceLost, LeaseOutcome, LeaseRepository, ProjectionImageKey,
-        ProjectionLog, ProjectionPage, ProjectionRecord, ProvenancePut, RequestRecord,
-        RunBulkWrite, RunHistoryStats, RunLookup, RunRepository, StaleTimer, StoredTaskQueueConfig,
-        StoredTaskQueueConfigKey, StoredWorkerDeployment, TaskQueueConfigCasResult,
-        TaskQueueConfigRepository, TransitionAuditRecord, WorkerDeploymentRepository,
-        WorkerDeploymentVersionKey, WorkerTaskProvenance, WorkerTaskProvenanceError,
-        WorkerTaskProvenanceStore, WorkflowRuleCreateResult, WorkflowRuleDeleteResult, WriteFence,
-        deleted_workflow_projection_context, dispatchable_workflow_task,
-        prepare_workflow_projection, seed_workflow_projection_accumulator,
-        workflow_is_open_and_pinned_to_version,
+        DueTimers, GenerationAdvanceResult, LeaseFenceLost, LeaseOutcome, LeaseRepository,
+        ProjectionImageKey, ProjectionLog, ProjectionPage, ProjectionRecord, ProvenancePut,
+        RequestRecord, RunBulkWrite, RunHistoryStats, RunLookup, RunRepository, StaleTimer,
+        StoredTaskQueueConfig, StoredTaskQueueConfigKey, StoredWorkerDeployment,
+        TaskQueueConfigCasResult, TaskQueueConfigRepository, TransitionAuditRecord,
+        WorkerDeploymentRepository, WorkerDeploymentVersionKey, WorkerTaskProvenance,
+        WorkerTaskProvenanceError, WorkerTaskProvenanceStore, WorkflowRuleCreateResult,
+        WorkflowRuleDeleteResult, WriteFence, deleted_workflow_projection_context,
+        dispatchable_workflow_task, prepare_workflow_projection,
+        seed_workflow_projection_accumulator, workflow_is_open_and_pinned_to_version,
     },
     codec::{
         ExtensionSection, apply_state_extension, decode_exact, decode_extension, encode_extension,
@@ -114,6 +116,7 @@ use crate::{
     recovery_index::{
         RecoveryCursor, RecoveryPage, RecoveryPhase, read_candidate_page, recovery_needed,
     },
+    wakes::{StoreWakes, Written},
     workflow_dispatch::{
         WorkflowDiscoveryRange, WorkflowDispatchPage, WorkflowDispatchPosition,
         WorkflowDispatchRow, derive_workflow_dispatch,
@@ -153,6 +156,9 @@ pub struct InMemoryStore {
     /// [`InMemoryStore::with_own_lease_faults`] gives a handle its own, so a
     /// harness can fail the calls of one node of several.
     lease_faults: Arc<lease_faults::LeaseFaults>,
+    /// What this handle's writes tell its process's background loops. Clones share it;
+    /// [`InMemoryStore::with_own_wakes`] gives a handle its own.
+    wakes: Arc<StoreWakes>,
     /// Whether a commit of one run waits, as if the database didn't answer.
     /// Clones share it; see [`InMemoryStore::stall_commits`].
     commit_stall: Arc<watch::Sender<bool>>,
@@ -546,10 +552,36 @@ impl StoreState {
         }
     }
 
-    fn append_projection_record(&mut self, record: ProjectionRecord) {
+    // A background loop looks for each of the rows that the next five methods put. Every
+    // write puts them through these, so that `written` names them all. A restored snapshot
+    // doesn't, because no loop runs yet.
+
+    fn append_projection_record(&mut self, written: &mut Written, record: ProjectionRecord) {
+        written.image(record.partition_id);
         let key = projection_log_key(&record);
         self.latest_projection_keys.insert(record.run_key, key);
         self.projection_log.insert(key, record);
+    }
+
+    fn put_workflow_task(&mut self, written: &mut Written, row: WorkflowDispatchRow) {
+        written.workflow_task(&row);
+        self.workflow_dispatch.insert(row);
+    }
+
+    fn put_activity_task(&mut self, written: &mut Written, row: ActivityDispatchEntry) {
+        written.activity_task(&row.task.queue, row.dispatch_at);
+        let key = (row.task.run_key, row.task.activity_id.clone());
+        self.activity_dispatch.insert(key, row);
+    }
+
+    fn put_operation(&mut self, written: &mut Written, row: OperationRow) {
+        written.operation(&row);
+        self.outbound_operations.insert(row.incarnation.key, row);
+    }
+
+    fn put_intent(&mut self, written: &mut Written, row: IntentRow) {
+        written.intent(&row);
+        self.outbound_intents.insert(row.key, row);
     }
 
     fn rebuild_projection_indexes(&mut self) {
@@ -866,6 +898,7 @@ impl InMemoryStore {
             clock: system_clock(),
             identities: Arc::new(tokeira_types::RandomIdentities),
             lease_faults: Arc::default(),
+            wakes: Arc::default(),
             commit_stall: Arc::new(watch::Sender::new(false)),
             commit_concurrency_ceiling: None,
             shared_forms: SharedFormsHandle::new(SharedForms::Current),
@@ -944,6 +977,27 @@ impl InMemoryStore {
     pub fn with_own_lease_faults(mut self) -> Self {
         self.lease_faults = Arc::default();
         self
+    }
+
+    /// This handle on the same store, with [`InMemoryStore::wakes`] of its own, which hear
+    /// only of what is written through it. A server never hears of another one's commits, so
+    /// where several share a store each needs such a handle.
+    pub fn with_own_wakes(mut self) -> Self {
+        self.wakes = Arc::default();
+        self
+    }
+
+    /// What tells a process's background loops of the rows that are written through this
+    /// handle and its clones.
+    pub fn wakes(&self) -> Arc<StoreWakes> {
+        Arc::clone(&self.wakes)
+    }
+
+    /// End a write: give the lock back, and then tell what was written. A loop that is woken
+    /// finds the rows and doesn't have to wait for the lock.
+    fn finish(&self, store: MutexGuard<'_, StoreState>, written: Written) {
+        drop(store);
+        self.wakes.tell(written);
     }
 
     /// Make every lease renewal through this handle, and its clones, wait
@@ -1229,6 +1283,7 @@ impl InMemoryStore {
             clock: system_clock(),
             identities: Arc::new(tokeira_types::RandomIdentities),
             lease_faults: Arc::default(),
+            wakes: Arc::default(),
             commit_stall: Arc::new(watch::Sender::new(false)),
             commit_concurrency_ceiling: None,
             shared_forms: SharedFormsHandle::new(SharedForms::Current),
@@ -3049,7 +3104,8 @@ impl RunRepository for InMemoryStore {
         // acquisition, as they share DSQL's transaction: no reader can observe
         // the run removed without its anti-resurrection record, and the rows the
         // purge removes later are already unreachable.
-        store.append_projection_record(tombstone.clone());
+        let mut written = Written::default();
+        store.append_projection_record(&mut written, tombstone.clone());
         if store.current_open.get(&workflow_key) == Some(&run_key) {
             store.current_open.remove(&workflow_key);
         }
@@ -3075,6 +3131,7 @@ impl RunRepository for InMemoryStore {
                 phase: BulkWritePhase::Purging,
             },
         );
+        self.finish(store, written);
 
         Ok(DeleteRunResult::Deleted { tombstone })
     }
@@ -3301,6 +3358,7 @@ impl RunRepository for InMemoryStore {
                 model.write(&[cost.bytes, *principals]);
             }
             store.commit_bulk_transaction(&model);
+            let mut written = Written::default();
             for index in page {
                 if let Some(batch) = batches.get(index) {
                     store
@@ -3344,12 +3402,11 @@ impl RunRepository for InMemoryStore {
                 } else {
                     let row = &activities[index - batches.len() - timers.len()];
                     let activity = &successor_state.activities[&row.incarnation.activity_id];
-                    store.activity_dispatch.insert(
-                        (successor_run_key, activity.activity_id.clone()),
-                        ActivityDispatchEntry::from_row(row, activity),
-                    );
+                    let row = ActivityDispatchEntry::from_row(row, activity);
+                    store.put_activity_task(&mut written, row);
                 }
             }
+            self.finish(store, written);
         }
 
         // The final transaction makes the successor visible and current, only
@@ -3382,8 +3439,9 @@ impl RunRepository for InMemoryStore {
         model.write(&[]);
         model.delete(1);
         store.commit_bulk_transaction(&model);
+        let mut written = Written::default();
         if let Some(row) = dispatch {
-            store.workflow_dispatch.insert(row);
+            store.put_workflow_task(&mut written, row);
         } else {
             store.workflow_dispatch.remove(&successor_run_key);
         }
@@ -3412,6 +3470,7 @@ impl RunRepository for InMemoryStore {
         // under this lock so instrumentation never needs a racing follow-up load.
         #[cfg(feature = "test-support")]
         crate::test_hooks::record_read(successor_run_key, Some(successor_state.transition_seq));
+        self.finish(store, written);
 
         Ok(())
     }
@@ -3448,12 +3507,14 @@ impl RunRepository for InMemoryStore {
             }
             None
         };
+        let mut written = Written::default();
         if let Some(row) = row {
             row.validate()?;
-            store.workflow_dispatch.insert(row);
+            store.put_workflow_task(&mut written, row);
         } else {
             store.workflow_dispatch.remove(&run_key);
         }
+        self.finish(store, written);
         Ok(())
     }
 
@@ -3665,19 +3726,30 @@ impl RunRepository for InMemoryStore {
         let store = self.inner.lock().await;
         let digest = range.lookup_key();
         let limit = limit.get().min(crate::ACTIVITY_DISPATCH_PAGE_LIMIT) as usize;
+        let end = crate::api::look_ahead(cutoff);
+        let mut next_due = None;
         let mut entries: Vec<_> = store
             .activity_dispatch
             .values()
+            .filter(|entry| {
+                entry.task.queue.namespace_id == range.namespace_id
+                    && entry.queue_key.as_ref() == Some(&digest)
+            })
             .filter_map(|entry| {
                 let position = crate::ActivityDispatchPosition {
                     dispatch_at: entry.dispatch_at,
                     key: entry.key,
                 };
-                (entry.task.queue.namespace_id == range.namespace_id
-                    && entry.queue_key.as_ref() == Some(&digest)
-                    && entry.dispatch_at <= cutoff
-                    && after.is_none_or(|after| position > after))
-                .then_some((position, entry))
+                if entry.dispatch_at > cutoff {
+                    // Only the first page says it.
+                    if after.is_none() && entry.dispatch_at <= end {
+                        let first = next_due.get_or_insert(entry.dispatch_at);
+                        *first = entry.dispatch_at.min(*first);
+                    }
+                    return None;
+                }
+                let behind = after.is_none_or(|after| position > after);
+                behind.then_some((position, entry))
             })
             .collect();
         entries.sort_unstable_by_key(|(position, _)| *position);
@@ -3687,6 +3759,7 @@ impl RunRepository for InMemoryStore {
         Ok(crate::ActivityDispatchPage {
             last_examined: entries.last().map(|(position, _)| *position),
             exhausted: entries.len() < limit,
+            next_due,
             candidates: entries
                 .into_iter()
                 .map(|(position, entry)| crate::ActivityDispatchCandidate {
@@ -4210,18 +4283,23 @@ impl RunRepository for InMemoryStore {
         now: OffsetDateTime,
         after: Option<&DueTimer>,
         limit: usize,
-    ) -> Result<Vec<DueTimer>> {
+    ) -> Result<DueTimers> {
+        if limit == 0 {
+            return Ok(DueTimers::default());
+        }
         let store = self.inner.lock().await;
         let shard = shard_uuid(shard_id);
+        // The first place that a timer of this time can have.
+        let at = |fire_at| {
+            Bound::Included(TimerPosition {
+                shard,
+                fire_at,
+                run_key: RunKey(uuid::Uuid::nil()),
+                timer_id: String::new(),
+            })
+        };
         let from = after.map_or_else(
-            || {
-                Bound::Included(TimerPosition {
-                    shard,
-                    fire_at: PrimitiveDateTime::MIN.assume_utc(),
-                    run_key: RunKey(uuid::Uuid::nil()),
-                    timer_id: String::new(),
-                })
-            },
+            || at(PrimitiveDateTime::MIN.assume_utc()),
             |after| {
                 Bound::Excluded(TimerPosition {
                     shard,
@@ -4235,11 +4313,13 @@ impl RunRepository for InMemoryStore {
         // key), so a cursor resumes the same way in both stores. The timer
         // scanner reads this at least five times a second under the store's one
         // lock, so it stops at the first timer that isn't due, however many wait.
-        let due = store
-            .timer_bucket
-            .range((from, Bound::Unbounded))
-            .inspect(|_| dispatch_rows::look_at_row())
-            .take_while(|(position, _)| position.shard == shard && position.fire_at <= now)
+        let rows = |from| {
+            let rows = store.timer_bucket.range((from, Bound::Unbounded));
+            rows.inspect(|_| dispatch_rows::look_at_row())
+                .take_while(|(position, _)| position.shard == shard)
+        };
+        let found = rows(from)
+            .take_while(|(position, _)| position.fire_at <= now)
             .take(limit)
             .map(|(position, timer)| DueTimer {
                 run_key: position.run_key,
@@ -4247,9 +4327,15 @@ impl RunRepository for InMemoryStore {
                 fire_at: timer.fire_at,
             })
             .collect::<Vec<_>>();
+        // A search of its own, because the walk above can end before it gets there.
+        let later = now.checked_add(Duration::NANOSECOND);
+        let later = later.filter(|_| after.is_none());
+        let next = later.and_then(|later| rows(at(later)).next());
+        let next = next.map(|(position, _)| position.fire_at);
+        let next = next.filter(|next| *next <= crate::api::look_ahead(now));
         #[cfg(feature = "test-support")]
-        store.observe_runs(due.iter().map(|timer| timer.run_key));
-        Ok(due)
+        store.observe_runs(found.iter().map(|timer| timer.run_key));
+        Ok(DueTimers { found, next })
     }
 
     async fn delete_due_timer_if_matches(
@@ -6667,7 +6753,8 @@ mod tests {
         let all = store
             .list_due_timers_for_shard(ShardId(0), due_at, None, 10)
             .await
-            .unwrap();
+            .unwrap()
+            .found;
         let key = |timer: &DueTimer| (timer.fire_at, timer.run_key, timer.timer_id.clone());
         assert_eq!(all.len(), 3);
         assert!(all.windows(2).all(|pair| key(&pair[0]) < key(&pair[1])));
@@ -6679,7 +6766,7 @@ mod tests {
                 .list_due_timers_for_shard(ShardId(0), due_at, after.as_ref(), 1)
                 .await
                 .unwrap();
-            let Some(row) = page.into_iter().next() else {
+            let Some(row) = page.found.into_iter().next() else {
                 break;
             };
             paged.push(row.clone());
@@ -6697,7 +6784,7 @@ mod tests {
             .list_due_timers_for_shard(ShardId(0), due_at, Some(&all[0]), 10)
             .await
             .unwrap();
-        assert_eq!(rest, all[1..]);
+        assert_eq!(rest.found, all[1..]);
     }
 
     /// A cursor resumes the due activity-dispatch listing strictly after the
@@ -9068,7 +9155,8 @@ mod tests {
                             usize::MAX,
                         )
                         .await
-                        .unwrap();
+                        .unwrap()
+                        .found;
                     assert_eq!(
                         timers.len(),
                         expected_runs.len(),

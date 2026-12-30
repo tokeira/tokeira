@@ -5,10 +5,13 @@
 //! says nothing about whether the write still fits, so the caller reads the row again in a
 //! new transaction and judges it again.
 
+use std::sync::Arc;
+
 use anyhow::Result;
 use sqlx::{Postgres, Transaction};
 
-use super::DsqlRunRepository;
+use super::{DsqlRunRepository, commit_wakes::commit_and_tell};
+use crate::wakes::{StoreWakes, Written};
 
 /// What one attempt did before its transaction ends, with the answer for the caller.
 #[derive(Debug)]
@@ -21,19 +24,29 @@ pub(super) enum Attempt<T> {
 
 /// End the transaction of `attempt`. `None` means that another writer came first, and that
 /// the row has to be judged again.
+///
+/// `written` is what the attempt wrote and whom to tell of it, for rows that a background
+/// loop looks for.
 pub(super) async fn finish<T>(
     tx: Transaction<'_, Postgres>,
     attempt: Result<Attempt<T>>,
+    written: Option<(&Arc<StoreWakes>, Written)>,
 ) -> Result<Option<T>> {
     let error = match attempt {
         Ok(Attempt::Unchanged(answer)) => {
             tx.rollback().await?;
             return Ok(Some(answer));
         }
-        Ok(Attempt::Written(answer)) => match tx.commit().await {
-            Ok(()) => return Ok(Some(answer)),
-            Err(error) => error.into(),
-        },
+        Ok(Attempt::Written(answer)) => {
+            let committed = match written {
+                Some((wakes, written)) => commit_and_tell(tx, wakes, written).await,
+                None => tx.commit().await,
+            };
+            match committed {
+                Ok(()) => return Ok(Some(answer)),
+                Err(error) => error.into(),
+            }
+        }
         Err(error) if came_second(&error) => {
             tx.rollback().await?;
             return Ok(None);
@@ -48,16 +61,18 @@ pub(super) async fn finish<T>(
     }
 }
 
+fn came_second(error: &anyhow::Error) -> bool {
+    error.downcast_ref().is_some_and(lost_to_another)
+}
+
 /// Whether `error` says that another writer came first. DSQL can say so at any statement,
 /// a read included, and at the commit. Two inserts of one key can also meet as a duplicate
 /// key.
-fn came_second(error: &anyhow::Error) -> bool {
-    error.downcast_ref().is_some_and(|error: &sqlx::Error| {
-        DsqlRunRepository::is_serialization_failure(error)
-            || error
-                .as_database_error()
-                .is_some_and(|error| error.is_unique_violation())
-    })
+pub(super) fn lost_to_another(error: &sqlx::Error) -> bool {
+    DsqlRunRepository::is_serialization_failure(error)
+        || error
+            .as_database_error()
+            .is_some_and(|error| error.is_unique_violation())
 }
 
 #[cfg(all(test, feature = "test-support"))]

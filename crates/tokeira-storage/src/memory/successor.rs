@@ -57,8 +57,10 @@ impl InMemoryStore {
             });
         }
         let prepared = transition::prepare_with_intents(&store, run, closing, vec![intent])?;
-        let state = transition::write(&mut store, run, prepared);
+        let mut written = Written::default();
+        let state = transition::write(&mut store, &mut written, run, prepared);
         store.successor_reservations.insert(workflow, reservation);
+        self.finish(store, written);
         Ok(CommitResult::Applied { new_state: state })
     }
 }

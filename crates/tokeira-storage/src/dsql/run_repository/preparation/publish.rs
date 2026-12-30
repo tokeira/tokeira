@@ -80,10 +80,12 @@ impl DsqlRunRepository {
         stage::verify(&mut tx, &token, &publication.new_run).await?;
         super::super::successor::settle_publication(&mut tx, &publication).await?;
         let mut participants = Vec::new();
+        let mut written = Written::default();
         for (transition, (size, parts, derived)) in publication.participants.iter().zip(prior) {
             let mut state = transition.next_state.clone();
             super::super::commit::write_transition(
                 &mut tx,
+                &mut written,
                 state.run_key,
                 token.home,
                 self.projection_partition_count,
@@ -98,6 +100,7 @@ impl DsqlRunRepository {
         }
         super::super::commit::write_prepared_transition(
             &mut tx,
+            &mut written,
             token.target_run,
             token.home,
             self.projection_partition_count,
@@ -114,7 +117,8 @@ impl DsqlRunRepository {
             .bind(PUBLISHED)
             .execute(&mut *tx)
             .await?;
-        tx.commit().await?;
+        written.publication(token.home);
+        commit_and_tell(tx, &self.wakes, written).await?;
         Ok(PublicationResult::Applied {
             participants,
             new_run: Box::new(new_state),

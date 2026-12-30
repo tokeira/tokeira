@@ -45,7 +45,9 @@
 //! - **A caller giving up never costs a connection.** A connection returned in
 //!   the middle of an exchange is *unsettled* (`operation`): the settler reads
 //!   every reply still owed, rolls back, and returns it to the ready stack. It
-//!   closes one that fails to settle within `SETTLE_TIMEOUT`.
+//!   closes one that fails to settle within `SETTLE_TIMEOUT`. Either ends a
+//!   `COMMIT` that the caller left under way, and until then the background
+//!   loops are told of it once a second (`commit_wakes`).
 //! - **A class admission travels with its connection.** It is released only
 //!   once the connection is back in the ready stack, or retired. Releasing it
 //!   first would let the next caller of that class find the stack empty while
@@ -82,6 +84,7 @@ use crate::metrics;
 use super::{
     DSQL_MAX_CONNECTION_DURATION, DSQL_MAX_TRANSACTION, MIN_TARGET, PhysicalConnectionFactory,
     ReservoirConfig,
+    commit_wakes::telling_until,
     connection::{ClassPermit, WindowMax},
     connection_factory::create_within_timeout,
     ledger::{Ledger, LedgerView, NodeUse, PROBE_TIMEOUT, Priority, Refusal, Withheld},
@@ -738,7 +741,10 @@ impl Shared {
 fn retire(entry: ReservoirEntry, reason: &'static str) {
     metrics::record_dsql_reservoir_connection_age(reason, entry.created_at.elapsed());
     metrics::record_dsql_pool_connection_retired(reason);
+    // Others can hold the flags for longer than the connection lives.
+    let flags = entry.flags.clone();
     drop(entry);
+    flags.commit_over();
 }
 
 /// The way back into a reservoir for a connection a caller checked out.
@@ -1963,7 +1969,9 @@ async fn settle_one(shared: &Shared, job: Settle) {
         mut entry,
         class_permit,
     } = job;
-    match tokio::time::timeout(SETTLE_TIMEOUT, settle(&mut entry.connection)).await {
+    let settling = tokio::time::timeout(SETTLE_TIMEOUT, settle(&mut entry.connection));
+    let settled = telling_until(settling, || entry.flags.tell_of_left_commit()).await;
+    match settled {
         Ok(Ok(())) => {
             entry.flags.settled();
             entry.state = EntryState::Ready;

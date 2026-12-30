@@ -196,6 +196,8 @@ fn checked_pair(
     Box::pin(async move {
         let mut pair = Box::new(SqlPair {
             tx: fixture.pool.begin().await?,
+            wakes: Arc::default(),
+            written: Written::default(),
             closing_state: closing.next_state.clone(),
             successor_state: successor.next_state.clone(),
             closing,

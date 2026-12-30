@@ -325,7 +325,7 @@ impl DsqlBatchOperationRepository {
                 Ok(Attempt::Written(BatchOperationCreate::Created(row)))
             }
             .await;
-            if let Some(answer) = finish(tx, attempt).await? {
+            if let Some(answer) = finish(tx, attempt, None).await? {
                 return Ok(answer);
             }
         }
@@ -361,7 +361,7 @@ impl DsqlBatchOperationRepository {
                 Ok(Attempt::Written(RecordWrite::Applied(row)))
             }
             .await;
-            if let Some(answer) = finish(tx, attempt).await? {
+            if let Some(answer) = finish(tx, attempt, None).await? {
                 return Ok(answer);
             }
         }
@@ -386,7 +386,7 @@ impl DsqlBatchOperationRepository {
                 Ok(Attempt::Written(RecordWrite::Applied(())))
             }
             .await;
-            if let Some(answer) = finish(tx, attempt).await? {
+            if let Some(answer) = finish(tx, attempt, None).await? {
                 return Ok(answer);
             }
         }
@@ -414,7 +414,7 @@ impl DsqlBatchOperationRepository {
                 Ok(Attempt::Written(()))
             }
             .await;
-            if finish(tx, attempt).await?.is_some() {
+            if finish(tx, attempt, None).await?.is_some() {
                 return Ok(());
             }
         }

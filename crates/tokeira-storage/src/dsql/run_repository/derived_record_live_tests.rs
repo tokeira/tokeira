@@ -239,12 +239,13 @@ async fn derived_record_live_an_older_release_commit_leaves_it_unknown() -> Resu
         .bind(None::<i32>)
         .execute(&mut *tx)
         .await?;
-    super::workflow_dispatch::maintain(&mut tx, &older, shard).await?;
+    let mut written = Written::default();
+    super::workflow_dispatch::maintain(&mut tx, &mut written, &older, shard).await?;
     for row in crate::derive_activity_dispatch(&older, shard)?.values() {
-        super::activity_dispatch::upsert(&mut tx, row).await?;
+        super::activity_dispatch::upsert(&mut tx, &mut written, row).await?;
     }
     for row in crate::derive_operations(&older, shard)? {
-        super::outbound::write_operation_row(&mut tx, &row).await?;
+        super::outbound::write_operation_row(&mut tx, &mut written, &row).await?;
     }
     tx.commit().await?;
     assert_eq!(held(&fixture, older.run_key).await?, shape(true, 2, 1));

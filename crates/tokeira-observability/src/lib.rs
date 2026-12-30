@@ -20,6 +20,7 @@
 //! embedding binaries do not end up in a permanently poisoned process.
 
 pub mod accept;
+pub mod background_loops;
 pub mod config;
 pub mod http;
 pub mod labels;
@@ -41,18 +42,20 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use thiserror::Error;
 
 pub use accept::AcceptFailures;
+pub use background_loops::{BACKGROUND_LOOKS_TOTAL, BACKGROUND_PARTS_RESTING, LoopPart};
 pub use config::{
     LogFormat, ObservabilityRuntime, OtlpMetricsConfig, OtlpProtocol, ProcessObservabilityConfig,
     ServiceName, TraceExportConfig,
 };
 pub use http::{ConfigSnapshot, ObservabilityHttpState, spawn_observability_server};
 pub use labels::{
-    AutoscalerLoopLabel, BoundedLabel, ClusterStatusLabel, ControllerCasOutcomeLabel, DbClassLabel,
-    EmbeddedOperationLabel, EmbeddedStorageModeLabel, ErrorClassLabel, NominationOutcomeLabel,
-    NotShardOwnerOperationLabel, OutcomeLabel, OwnershipOutcomeLabel, ProjectionErrorKindLabel,
-    ProjectionFailureKindLabel, ProjectionOutcomeLabel, QueryBufferOutcomeLabel,
-    QueryDispatchOutcomeLabel, QueryDispatchPathLabel, RetryOutcomeLabel, ScalingDirectionLabel,
-    SchemaOutcomeLabel, ServiceLabel, StorageOperationLabel, bounded_metric_label,
+    AutoscalerLoopLabel, BackgroundLoopLabel, BoundedLabel, ClusterStatusLabel,
+    ControllerCasOutcomeLabel, DbClassLabel, EmbeddedOperationLabel, EmbeddedStorageModeLabel,
+    ErrorClassLabel, NominationOutcomeLabel, NotShardOwnerOperationLabel, OutcomeLabel,
+    OwnershipOutcomeLabel, ProjectionErrorKindLabel, ProjectionFailureKindLabel,
+    ProjectionOutcomeLabel, QueryBufferOutcomeLabel, QueryDispatchOutcomeLabel,
+    QueryDispatchPathLabel, RetryOutcomeLabel, ScalingDirectionLabel, SchemaOutcomeLabel,
+    ServiceLabel, StorageOperationLabel, bounded_metric_label,
 };
 pub use latency::LatencyHistogram;
 pub use manifest::{

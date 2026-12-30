@@ -1500,7 +1500,18 @@ Missing configuration fails an explicitly selected run.
 
 ## Schedules
 
-The schedule contract creates, loads, claims, renews, commits and deletes schedules, and
+The schedule contract first writes 11,000 schedules and reads the plans of two looks. The
+look for due ones must read two ranges of `idx_schedule_wake` for each of the 16 buckets,
+one for those that are due and one for the next time within two minutes, and the look for a
+node's own requests one range of `idx_schedule_asked`. No step of either plan may filter,
+or return more rows than its limit: 16 for the due ones of a bucket, one for its next time
+and 64 for the node. Each bucket is checked by itself and must have both ranges. Two buckets
+have nothing within the two minutes, and there the second range may not read a single entry.
+DSQL's lowest step, the B-tree scan, reads an index in pages of 100 entries. It may read one
+page of each range, although one bucket has more than 1,000 schedules that are due. The test
+deletes the 11,000 schedules again.
+
+Then the contract creates, loads, claims, renews, commits and deletes schedules, and
 checks that a write naming an earlier life, version or claim is refused each time. It
 accepts requests while another node holds the lease, loses a commit's answer before and
 after the write, and repeats requests after a deletion. It stores a definition of 2 MiB
@@ -1508,13 +1519,7 @@ and counts the parts that each write leaves. A schedule ID of 977 bytes, the lon
 is, must fit the table's key and both indexes. Pairs of callers then create and claim one
 schedule at the same moment, and a request meets a commit. Exactly one of each pair must
 succeed, without an error to the other. A lease is left to end by itself, which takes 30
-seconds, and the schedule must then come due without another write. Last, among 11,000
-schedules, the look for due ones must read one range of `idx_schedule_wake` for each of
-the 16 buckets, and the look for a node's own requests one range of `idx_schedule_asked`.
-No step of either plan may filter, or return more rows than its limit: 16 for each bucket
-and 64 for the node. DSQL's lowest step, the B-tree scan, reads an index in pages of 100
-entries. It may read one page of each range, although one bucket has more than 1,000
-schedules that are due.
+seconds, and the schedule must then come due without another write.
 
 Both contracts check these plans twice, with the planner's statistics as they are after
 the rows were written, and again after `ANALYZE`. Set `TOKEIRA_LOOK_PLAN_OUTPUT` to a file
@@ -1528,10 +1533,41 @@ cargo nextest run -p tokeira-storage --features dsql --locked --profile dsql-liv
 ```
 
 Select an ephemeral cluster with `TOKEIRA_DSQL_TEST_DATABASE_URL`, and one that no server
-uses: the contract takes every due schedule it finds. The entry applies the embedded
+uses. Schedules of others that come due within the hour would change the plans, and the
+contract would take them. So the test fails before it writes a schedule if it finds one. Run
+it before other tests that leave schedules on the cluster. The entry applies the embedded
 migrations before testing, including V140 (schedules), V141 (their wake times), V142
 (their large values) and V143 (the requests that wait for a node). Missing configuration
 fails an explicitly selected run.
+
+## Next due times and wake-ups
+
+A look for due timers or activity tasks also returns when the next one is due, if that is
+within two minutes. `a_look_at_timers_reads_few_rows_however_many_wait` writes 4,002
+timers of two shards and explains the look at one shard from five places. The other
+shard's timers come half a second earlier. `activity_dispatch_live_query_plans` explains
+the look at a queue with 8,192 tasks from four places, beside its other checks. The part of
+a plan that finds the next time must read one index alone and return one row. For timers
+that may be `idx_timer_bucket_shard_fire` or the primary key, since both begin with the
+shard and the time. The test prints which one it was. Each step of that part must be in the
+plan and have run once. Where nothing comes due within two minutes, each must say that it
+read nothing. What is due must come from exactly one other range of such an index, which
+ends at the present and has no filter. No step may sort more than a page. The plans are
+checked before and after `ANALYZE`, and `TOKEIRA_LOOK_PLAN_OUTPUT` keeps them.
+
+`dsql_what_is_written_wakes_its_part_and_nothing_else` makes every kind of write that a
+background loop looks for, and then 36 generated ones. After each, the looks say what they
+find, and the write must have told the loops of that and of nothing else. Only a waiting
+workflow task that was written again as it was may be told of too. `--no-capture` shows
+how many statements the test sent and how long it took.
+
+```bash
+cargo nextest run -p tokeira-storage --features dsql-integration --locked --profile dsql-live --run-ignored all --no-tests fail --no-capture -E 'test(a_look_at_timers_reads_few_rows) | test(activity_dispatch_live_query_plans) | test(dsql_what_is_written_wakes_its_part)'
+```
+
+Select an ephemeral cluster with `TOKEIRA_DSQL_TEST_DATABASE_URL`, and one that no server
+uses. What the tests write stays there. Missing configuration fails an explicitly selected
+run.
 
 ## Outbound scans
 

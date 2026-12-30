@@ -218,8 +218,10 @@ impl DsqlRunRepository {
                 if transition.expected_seq == TransitionSeq::ZERO {
                     super::preparation::claim_creation(&mut tx, run_key, run_key.0).await?;
                 }
+                let mut written = Written::default();
                 write_transition(
                     &mut tx,
+                    &mut written,
                     run_key,
                     shard_id,
                     self.projection_partition_count,
@@ -238,7 +240,8 @@ impl DsqlRunRepository {
                             .bind(incarnation.requested_event).bind(i64::from(incarnation.attempt)).execute(&mut *tx).await?;
                     }
                 }
-                tx.commit().await.inspect_err(|error| {
+                let outcome = commit_and_tell(tx, &self.wakes, written).await;
+                outcome.inspect_err(|error| {
                     // A lost serialization race is contention, not a failed commit.
                     if !Self::is_serialization_failure(error) {
                         tokeira_observability::mark_error_biased_sample(
@@ -308,6 +311,7 @@ pub(super) type LockedHot = (i64, Option<i64>, Option<i32>, Option<i16>, Option<
 /// whose hot row is absent or whose record is unknown.
 pub(super) async fn write_transition(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    written: &mut Written,
     run_key: RunKey,
     shard_id: ShardId,
     projection_partition_count: u32,
@@ -319,6 +323,7 @@ pub(super) async fn write_transition(
 ) -> Result<()> {
     write_transition_mode(
         tx,
+        written,
         run_key,
         shard_id,
         projection_partition_count,
@@ -336,6 +341,7 @@ pub(super) async fn write_transition(
 /// Reserve space for frozen successor intents in the same close transaction.
 pub(super) async fn write_transition_with_intents(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    written: &mut Written,
     run_key: RunKey,
     shard_id: ShardId,
     projection_partition_count: u32,
@@ -348,6 +354,7 @@ pub(super) async fn write_transition_with_intents(
 ) -> Result<()> {
     write_transition_mode(
         tx,
+        written,
         run_key,
         shard_id,
         projection_partition_count,
@@ -368,6 +375,7 @@ pub(super) async fn write_transition_with_intents(
 /// rows before it, which the commit must read.
 pub(super) async fn write_prepared_transition(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    written: &mut Written,
     run_key: RunKey,
     shard_id: ShardId,
     projection_partition_count: u32,
@@ -376,6 +384,7 @@ pub(super) async fn write_prepared_transition(
 ) -> Result<()> {
     write_transition_mode(
         tx,
+        written,
         run_key,
         shard_id,
         projection_partition_count,
@@ -392,6 +401,7 @@ pub(super) async fn write_prepared_transition(
 
 async fn write_transition_mode(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    written: &mut Written,
     run_key: RunKey,
     shard_id: ShardId,
     projection_partition_count: u32,
@@ -414,6 +424,7 @@ async fn write_transition_mode(
     // paired commits, so every publication authors its obligations atomically.
     let operations_remain = super::outbound::maintain(
         tx,
+        written,
         transition,
         shard_id,
         extra_intents,
@@ -502,6 +513,7 @@ async fn write_transition_mode(
     }
     super::workflow_dispatch::write(
         tx,
+        written,
         state.run_key,
         shard_id,
         wanted_workflow.as_ref(),
@@ -554,6 +566,7 @@ async fn write_transition_mode(
     }
     super::activity_dispatch::maintain(
         tx,
+        written,
         state.run_key,
         wanted_activities,
         may_hold(prior_derived, DerivedKinds::ACTIVITY_DISPATCH),
@@ -594,6 +607,7 @@ async fn write_transition_mode(
     // from the committed run image rather than an incomplete stream of patches.
     insert_projection_log(
         tx,
+        written,
         run_key,
         state.transition_seq,
         projection_partition_count,
@@ -851,15 +865,20 @@ pub(super) async fn upsert_current_execution_start(
     Ok(())
 }
 
-async fn insert_projection_log(
+/// The one statement that writes a visibility record: a transition's, or the last one of a run
+/// that is deleted.
+pub(super) async fn insert_projection_log(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    written: &mut Written,
     run_key: RunKey,
     transition_seq: TransitionSeq,
     projection_partition_count: u32,
     context_data: &[u8],
 ) -> Result<()> {
     let value = value_parts::split(context_data);
-    let partition = i32::try_from(partition_for(run_key, projection_partition_count))?;
+    let partition = partition_for(run_key, projection_partition_count);
+    written.image(partition);
+    let partition = i32::try_from(partition)?;
     sqlx::query(
         "INSERT INTO projection_log
          (partition_id, fanout, run_key, transition_seq, context_data, ops_data, created_at, context_parts)

@@ -172,6 +172,7 @@ pub(super) fn prepare_with_intents(
 
 pub(super) fn write(
     store: &mut StoreState,
+    written: &mut Written,
     run_key: RunKey,
     prepared: PreparedTransition,
 ) -> WorkflowState {
@@ -193,10 +194,10 @@ pub(super) fn write(
         store.outbound_operations.remove(&key);
     }
     for row in operations {
-        store.outbound_operations.insert(row.incarnation.key, row);
+        store.put_operation(written, row);
     }
     for row in intents {
-        store.outbound_intents.insert(row.key, row);
+        store.put_intent(written, row);
     }
     let workflow_key = (state.namespace_id, state.workflow_id.0.clone());
     // The History Size advances with the batch it accounts for, under the
@@ -264,9 +265,8 @@ pub(super) fn write(
         .activity_dispatch
         .retain(|(key, id), _| *key != run_key || activity_dispatch.contains_key(id));
     for (id, desired) in activity_dispatch {
-        let key = (run_key, id);
-        if store.activity_dispatch.get(&key) != Some(&desired) {
-            store.activity_dispatch.insert(key, desired);
+        if store.activity_dispatch.get(&(run_key, id)) != Some(&desired) {
+            store.put_activity_task(written, desired);
         }
     }
 
@@ -294,9 +294,7 @@ pub(super) fn write(
     // Every fallible preparation completed before either map changes. The
     // same lock protects state and derived intent from partial observation.
     match workflow_dispatch {
-        Some(row) => {
-            store.workflow_dispatch.insert(row);
-        }
+        Some(row) => store.put_workflow_task(written, row),
         None => {
             store.workflow_dispatch.remove(&run_key);
         }
@@ -327,13 +325,14 @@ pub(super) fn write(
     // image. Emitting a row for every committed transition keeps the
     // in-memory reference store aligned with DSQL and prevents visibility
     // freshness from depending on whether the kernel emitted a legacy delta.
-    store.append_projection_record(ProjectionRecord {
+    let image = ProjectionRecord {
         partition_id: partition_for(run_key),
         fanout: 1,
         run_key,
         transition_seq: state.transition_seq,
         context,
-    });
+    };
+    store.append_projection_record(written, image);
 
     store.run_shard_map.insert(run_key, execution_home);
 
@@ -449,8 +448,10 @@ impl InMemoryStore {
         pair_checkpoint(&mut store, 6)?;
         // Publication cannot fail or yield. Both complete write sets have been
         // prepared, and readers cannot acquire the lock between these writes.
-        let closing_state = write(&mut store, run_key, closing);
-        let successor_state = write(&mut store, successor_run_key, successor);
+        let mut written = Written::default();
+        let closing_state = write(&mut store, &mut written, run_key, closing);
+        let successor_state = write(&mut store, &mut written, successor_run_key, successor);
+        self.finish(store, written);
         Ok(PairCommitResult::Applied {
             closing_state,
             successor_state,

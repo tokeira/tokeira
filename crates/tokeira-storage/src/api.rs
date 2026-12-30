@@ -17,6 +17,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 use time::OffsetDateTime;
+use tokeira_clock::look_times::LOOK_AHEAD;
 use tokeira_kernel::{
     ActivityOp, CurrentRunSeen, DispatchOp, HistoryEvent, LoadedRun, RequestIdInfo, RetiredField,
     TimerOp, Transition, WorkflowState,
@@ -2150,13 +2151,17 @@ pub trait RunRepository: Send + Sync {
     /// `after`, a timer an earlier call returned, resumes the listing strictly
     /// after it, so a caller can page through every due timer even while some
     /// of them are fired or deleted.
+    ///
+    /// How much this reads doesn't depend on how many timers are due later. Of those that are
+    /// due it reads up to `limit`, and also any that it leaves out on the way because their
+    /// run isn't published yet.
     async fn list_due_timers_for_shard(
         &self,
         shard_id: ShardId,
         now: OffsetDateTime,
         after: Option<&DueTimer>,
         limit: usize,
-    ) -> Result<Vec<DueTimer>>;
+    ) -> Result<DueTimers>;
 
     /// Delete one due timer row, but only if the durable row is still the one
     /// `timer` was read as: the same run, timer id and fire time.
@@ -2558,6 +2563,25 @@ pub struct DueTimer {
     /// The fire time the row was read with; with the run and timer id it
     /// names the exact row, so a conditional delete spares a replacement.
     pub fire_at: OffsetDateTime,
+}
+
+/// A look at a shard's timers.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct DueTimers {
+    /// Those that are due, or a page of them.
+    pub found: Vec<DueTimer>,
+    /// When the first timer that isn't due yet comes due, if that is within [`LOOK_AHEAD`].
+    /// Only a look that begins at the first timer asks for it.
+    ///
+    /// It can belong to a run that is still being written in parts. The look at that time
+    /// then doesn't find it, because such a run's timers are left out until it is published.
+    pub next: Option<OffsetDateTime>,
+}
+
+/// The last time that a look for what is due at `now` reports as that of the next work.
+pub(crate) fn look_ahead(now: OffsetDateTime) -> OffsetDateTime {
+    let ahead = time::Duration::try_from(LOOK_AHEAD);
+    now.saturating_add(ahead.expect("a few minutes are in range"))
 }
 
 /// Sweep entry for reconstructing workflow timeout tracking
@@ -4252,7 +4276,7 @@ where
         now: OffsetDateTime,
         after: Option<&DueTimer>,
         limit: usize,
-    ) -> Result<Vec<DueTimer>> {
+    ) -> Result<DueTimers> {
         (**self)
             .list_due_timers_for_shard(shard_id, now, after, limit)
             .await

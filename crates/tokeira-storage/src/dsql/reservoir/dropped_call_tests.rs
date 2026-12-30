@@ -3,8 +3,12 @@
 //!
 //! Each test runs one call of the run repository on a pool of one connection,
 //! whose server holds the call's statement until the test says how it ends. The
-//! clock is paused only while a caller or the settler waits for its limit.
+//! clock is paused only while a caller, the settler or a background loop waits
+//! for its time.
 
+use std::collections::BTreeSet;
+
+use tokeira_clock::look_times::LookTimes;
 use tokeira_types::{
     GenerationCounter, IncarnationId, Memo, Payloads, RunKey, ShardEpoch, ShardId,
     data_version::DATA_VERSION,
@@ -20,7 +24,12 @@ use crate::{
     ConnectionDirector, ControlRepository, CurrentExecutionConflictPolicy, DbClass, LastTake,
     LeaseRepository, NodeSighting, PairCommitResult, RunRepository, WriteFence,
     atomic_successors_test_support::{pair, start},
-    dsql::{DsqlConnectionDirector, DsqlPermit, DsqlRunRepository, MigrationRunner},
+    dsql::{
+        DsqlConnectionDirector, DsqlPermit, DsqlRunRepository, MigrationRunner,
+        commit_wakes::commit_and_tell,
+        operation::{checked_out, in_operation},
+    },
+    wakes::{Written, contract::Ears},
 };
 
 /// A run repository on a pool of one connection.
@@ -59,6 +68,11 @@ impl Store {
         }
     }
 
+    /// The background loops of the server that writes here.
+    fn ears(&self) -> Ears {
+        Ears::new(self.director.wakes(), 1, 1)
+    }
+
     async fn acquire(&self) -> anyhow::Result<DsqlPermit> {
         ConnectionDirector::acquire(&*self.director, DbClass::Read).await
     }
@@ -88,16 +102,45 @@ impl Store {
     /// statement. The next one gets it once the server has answered and the
     /// transaction is over.
     async fn assert_free_only_once_settled(&self, case: &str) {
+        self.assert_not_handed_out(case).await;
+        self.assert_settles(case).await;
+    }
+
+    async fn assert_not_handed_out(&self, case: &str) {
         tokio::time::pause();
         let early = self.acquire().await;
         tokio::time::resume();
         assert!(early.is_err(), "{case}: handed out in mid-statement");
+    }
 
+    async fn assert_settles(&self, case: &str) {
         self.wire.release();
         let next = self.acquire().await;
         assert!(next.is_ok(), "{case}: {:?}", next.err());
         assert!(!self.wire.in_transaction(), "{case}");
         assert!(self.wire.rollbacks() >= 1, "{case}");
+    }
+
+    /// The settler closes the connection at its limit, because the server is still busy with
+    /// the dropped statement.
+    async fn assert_closed_at_the_limit(&self, case: &str) {
+        tokio::time::pause();
+        let closed = tokio::time::timeout(SETTLE_TIMEOUT * 2, self.closed()).await;
+        tokio::time::resume();
+        assert!(closed.is_ok(), "{case}: the connection was never closed");
+    }
+
+    /// Wait until the reservoir has closed its connection.
+    async fn closed(&self) {
+        let live = self.director.reservoir_for_tests().live();
+        while live.count() > 0 {
+            let changed = live.held_changed();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            if live.count() > 0 {
+                changed.await;
+            }
+        }
     }
 
     /// Nobody gets the connection any more, and its place is free.
@@ -313,10 +356,65 @@ fn continued_run(store: &Store) -> ([uuid::Uuid; 2], Call<PairCommitResult>) {
 #[tokio::test]
 async fn a_pair_dropped_between_its_two_runs_leaves_neither() {
     let store = Store::start().await;
+    let ears = store.ears();
     let (_, commit) = continued_run(&store);
     store.drop_at("INSERT INTO workflow_hot", commit).await;
     store.assert_free_only_once_settled("mid-write").await;
     assert!(store.wire.committed_runs().is_empty());
+    assert_eq!(ears.kinds(), BTreeSet::new());
+}
+
+/// What a pair tells the loops of its server: that there are visibility records and a
+/// workflow task.
+fn told_of_a_pair() -> BTreeSet<String> {
+    ["images", "workflow"].map(String::from).into()
+}
+
+/// A loop hears of a commit unless it is certain that it wrote nothing.
+#[tokio::test]
+async fn a_commit_tells_the_loops_unless_the_server_refused_it() {
+    let commit = async |end: &dyn Fn(&Wire)| {
+        let store = Store::start().await;
+        let ears = store.ears();
+        let (runs, commit) = continued_run(&store);
+        let commit = store.run_to("COMMIT", commit).await;
+        assert_eq!(ears.kinds(), BTreeSet::new(), "before the server has it");
+        end(&store.wire);
+        let result = commit.await.unwrap();
+        let committed = store.wire.committed_runs();
+        assert!(committed.is_empty() || committed == runs);
+        (result, committed.len(), ears.kinds())
+    };
+
+    let (result, committed, told) = commit(&Wire::release).await;
+    assert!(matches!(result, Ok(PairCommitResult::Applied { .. })));
+    assert_eq!((committed, told), (2, told_of_a_pair()));
+
+    let (result, _, told) = commit(&Wire::close).await;
+    assert!(result.is_err());
+    assert_eq!(told, told_of_a_pair());
+
+    for (code, message, certain) in [
+        ("40001", "change conflicts with another transaction", true),
+        ("23505", "duplicate key value violates a constraint", true),
+        ("54000", "transaction row limit exceeded", true),
+        ("54000", "transaction age limit of 300s exceeded", false),
+        ("XX000", "internal error", false),
+    ] {
+        let refuse = |wire: &Wire| {
+            wire.refuse_commits(code, message);
+            wire.release();
+        };
+        let (result, committed, told) = commit(&refuse).await;
+        assert_eq!(committed, 0, "{message}");
+        assert!(!matches!(result, Ok(PairCommitResult::Applied { .. })));
+        let expected = if certain {
+            BTreeSet::new()
+        } else {
+            told_of_a_pair()
+        };
+        assert_eq!(told, expected, "{message}");
+    }
 }
 
 /// How a `COMMIT` ends whose caller is gone.
@@ -324,6 +422,8 @@ async fn a_pair_dropped_between_its_two_runs_leaves_neither() {
 enum Ending {
     /// The server runs it and answers.
     Answered,
+    /// The server answers that another transaction came first.
+    Refused,
     /// The server closes the connection without running it.
     NeverRun,
     /// The settler closes the connection at its limit; the server runs the
@@ -335,15 +435,32 @@ enum Ending {
 /// it, for both runs at once. Settling must not change it.
 #[tokio::test]
 async fn a_pair_dropped_in_its_commit_leaves_both_runs_or_neither() {
-    for ending in [Ending::Answered, Ending::NeverRun, Ending::RunTooLate] {
+    for ending in [
+        Ending::Answered,
+        Ending::Refused,
+        Ending::NeverRun,
+        Ending::RunTooLate,
+    ] {
         let store = Store::start().await;
+        let ears = store.ears();
         let (runs, commit) = continued_run(&store);
         store.drop_at("COMMIT", commit).await;
         let case = format!("{ending:?}");
+        assert_eq!(ears.kinds(), told_of_a_pair(), "{case}: the caller went");
         let expected = match ending {
             Ending::Answered => {
-                store.assert_free_only_once_settled(&case).await;
+                store.assert_not_handed_out(&case).await;
+                ears.kinds();
+                store.assert_settles(&case).await;
                 runs.to_vec()
+            }
+            Ending::Refused => {
+                store
+                    .wire
+                    .refuse_commits("40001", "change conflicts with another transaction");
+                store.wire.release();
+                store.closed().await;
+                Vec::new()
             }
             Ending::NeverRun => {
                 store.wire.close();
@@ -352,26 +469,152 @@ async fn a_pair_dropped_in_its_commit_leaves_both_runs_or_neither() {
                 Vec::new()
             }
             Ending::RunTooLate => {
-                tokio::time::pause();
-                let live = store.director.reservoir_for_tests().live();
-                let closed = async {
-                    while live.count() > 0 {
-                        let changed = live.held_changed();
-                        tokio::pin!(changed);
-                        changed.as_mut().enable();
-                        if live.count() > 0 {
-                            changed.await;
-                        }
-                    }
-                };
-                let closed = tokio::time::timeout(SETTLE_TIMEOUT * 2, closed).await;
-                tokio::time::resume();
-                assert!(closed.is_ok(), "{case}: the connection was never closed");
+                store.assert_closed_at_the_limit(&case).await;
                 store.wire.release();
                 store.wire.ended().await;
                 runs.to_vec()
             }
         };
         assert_eq!(store.wire.committed_runs(), expected, "{case}");
+        assert_eq!(ears.kinds(), told_of_a_pair(), "{case}: nobody knows it");
+    }
+}
+
+/// Tells, as it is dropped, whether its connection was marked by then.
+struct Noted(ConnectionFlags, std::sync::mpsc::Sender<bool>);
+
+impl Drop for Noted {
+    fn drop(&mut self) {
+        self.1.send(self.0.is_unsettled()).unwrap();
+    }
+}
+
+/// A caller that unwinds gives its connection back before its operation can mark it. So the
+/// commit marks it, or it could serve again and nobody would end the commit.
+#[tokio::test]
+async fn a_caller_that_unwinds_in_its_commit_gives_a_marked_connection_back() {
+    let store = Store::start().await;
+    let ears = store.ears();
+    let told = BTreeSet::from(["images".to_owned()]);
+    store.wire.hold_at_statement("COMMIT");
+    let (noted, marked) = std::sync::mpsc::channel();
+    let (director, wire) = (Arc::clone(&store.director), Arc::clone(&store.wire));
+    let caller = in_operation(tracing::Span::none(), async move {
+        let wakes = director.wakes();
+        let mut permit = ConnectionDirector::acquire(&*director, DbClass::Commit).await?;
+        // It is dropped just before the permit.
+        let _noted = Noted(checked_out().unwrap(), noted);
+        let mut written = Written::default();
+        written.image(0);
+        let commit = commit_and_tell(permit.begin().await?, &wakes, written);
+        let unwinds = async {
+            wire.reply_held().await;
+            panic!("the caller unwinds");
+        };
+        let (result, ()) = tokio::join!(commit, unwinds);
+        anyhow::Ok(result?)
+    });
+    assert!(tokio::spawn(caller).await.unwrap_err().is_panic());
+    assert_eq!(marked.recv(), Ok(true));
+    assert_eq!(ears.kinds(), told, "the caller went");
+    store.assert_free_only_once_settled("unwound").await;
+    assert_eq!(ears.kinds(), told, "it is over");
+}
+
+/// How far apart the looks of a loop are that never rests.
+const PACE: StdDuration = StdDuration::from_secs(1);
+
+/// Look for committed runs as a loop does that has found none for so long that its looks are a
+/// minute apart. Returns when it finds them.
+async fn found_by_a_resting_loop(store: &Store) -> tokio::time::Instant {
+    let wakes = store.director.wakes();
+    let now = tokio::time::Instant::now();
+    let mut looks = LookTimes::new(PACE, PACE, now);
+    for _ in 0..8 {
+        looks.begin(now);
+        looks.nothing(now, None);
+    }
+    assert_eq!(looks.next(), now + looks.longest_wait());
+    loop {
+        tokio::select! {
+            () = wakes.image(0) => looks.wake(tokio::time::Instant::now()),
+            () = tokio::time::sleep_until(looks.next()) => {
+                let now = tokio::time::Instant::now();
+                looks.begin(now);
+                if !store.wire.committed_runs().is_empty() {
+                    return now;
+                }
+                looks.nothing(now, None);
+            }
+        }
+    }
+}
+
+/// The answer never comes. The caller goes away at once, or it waits for five seconds first.
+/// While it waits and while the connection settles, the runs are found as early as by a loop
+/// that never rests. If they are committed after its closing, they are found later than that
+/// by at most as much as they were late.
+#[tokio::test]
+async fn a_resting_loop_finds_a_commit_whose_answer_is_lost() {
+    let gone_at_once = [100, 900, 2_100, 4_900, 5_100, 6_100, 12_100].map(|applied| (applied, 0));
+    let gone_later = [100, 2_100, 4_900, 5_100, 9_900, 11_100].map(|applied| (applied, 5_000));
+    for (applied, gone) in gone_at_once.into_iter().chain(gone_later) {
+        let case = format!("applied after {applied} ms, the caller gone after {gone} ms");
+        let [applied, gone] = [applied, gone].map(StdDuration::from_millis);
+        let store = Store::start().await;
+        // From now on the loop's wake-ups are kept for it.
+        store.ears();
+        let (runs, commit) = continued_run(&store);
+        let commit = store.run_to("COMMIT", commit).await;
+
+        // From here the server, the caller, the settler and the loop have one clock.
+        tokio::time::pause();
+        let sent = tokio::time::Instant::now();
+        let applies = async {
+            tokio::time::sleep(applied).await;
+            store.wire.release_without_answer();
+        };
+        let closes = async {
+            tokio::time::sleep(gone).await;
+            commit.abort();
+            store.closed().await;
+            sent.elapsed()
+        };
+        let looks = found_by_a_resting_loop(&store);
+        let (found, closed, ()) = tokio::join!(looks, closes, applies);
+        tokio::time::resume();
+
+        let limit = gone + SETTLE_TIMEOUT;
+        assert_eq!(store.wire.committed_runs(), runs, "{case}");
+        assert_eq!(closed.as_secs(), limit.as_secs(), "{case}");
+        let (found, late) = (found - sent, applied.saturating_sub(limit));
+        assert!(found <= applied + PACE + late, "{case}: found {found:?}");
+        // A silent server would wait for this until the runtime ends.
+        store.wire.close();
+        store.wire.ended().await;
+    }
+}
+
+/// A refusal within a second tells the loops nothing. Before a later one they were told once a
+/// second, and it adds nothing.
+#[tokio::test]
+async fn a_refusal_tells_the_loops_nothing_more() {
+    for (refused, told) in [(500, BTreeSet::new()), (1_500, told_of_a_pair())] {
+        let store = Store::start().await;
+        let ears = store.ears();
+        let (_, commit) = continued_run(&store);
+        let commit = store.run_to("COMMIT", commit).await;
+        tokio::time::pause();
+        tokio::time::sleep(StdDuration::from_millis(refused)).await;
+        // The answer needs a moment to arrive, and the clock may not pass over that.
+        tokio::time::resume();
+        assert_eq!(ears.kinds(), told, "{refused} ms, before the refusal");
+
+        let message = "change conflicts with another transaction";
+        store.wire.refuse_commits("40001", message);
+        store.wire.release();
+        let result = commit.await.unwrap();
+        assert!(!matches!(result, Ok(PairCommitResult::Applied { .. })));
+        assert_eq!(ears.kinds(), BTreeSet::new(), "{refused} ms");
     }
 }

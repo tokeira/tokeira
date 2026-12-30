@@ -10,7 +10,7 @@ use super::{
 use crate::{
     CommitResult, InMemoryStore, LeaseOutcome, LeaseRepository, PairCommitResult,
     PublicationResult, RunPreparation, RunRepository, WriteFence, atomic_successors_test_support,
-    memory::projection_accumulator_tests::applied,
+    memory::projection_accumulator_tests::applied, wakes::contract::Ears,
 };
 use async_trait::async_trait;
 use std::{
@@ -115,6 +115,7 @@ async fn commit_faults_preserve_backend_results_and_apply_at_most_once() {
         let transition = start();
         let run = transition.next_state.run_key;
         let before = store.snapshot().await.unwrap();
+        let ears = Ears::new(store.wakes(), 16, 1);
         hook.fault(fault);
         let result = in_task(
             TaskKey::root("commit"),
@@ -122,6 +123,10 @@ async fn commit_faults_preserve_backend_results_and_apply_at_most_once() {
         )
         .await;
         let completion = hook.last();
+        // The caller learns the same of the two that have no answer. The loops hear of the one
+        // that was applied.
+        let told = !ears.kinds().is_empty();
+        assert_eq!(told, fault == StoreFault::AmbiguousAfterApply, "{fault:?}");
         match fault {
             StoreFault::SerializationConflict => {
                 assert!(

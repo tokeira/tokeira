@@ -1162,7 +1162,7 @@ impl RunRepository for ExplorationRepo {
         now: OffsetDateTime,
         after: Option<&DueTimer>,
         limit: usize,
-    ) -> Result<Vec<DueTimer>> {
+    ) -> Result<tokeira_storage::DueTimers> {
         self.inner
             .list_due_timers_for_shard(shard_id, now, after, limit)
             .await

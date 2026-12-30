@@ -101,6 +101,7 @@ impl DsqlRunRepository {
         fence.ensure_home(home)?;
         let mut permit = self.director.acquire(DbClass::Maintenance).await?;
         let mut tx = permit.begin().await?;
+        let mut written = Written::default();
         if let Some(lost) = Self::check_fence(&mut tx, fence, run).await? {
             tx.rollback().await?;
             return Err(lost.into());
@@ -229,7 +230,7 @@ impl DsqlRunRepository {
                 }
                 bytes += cost.bytes;
                 if let Some(row) = desired {
-                    super::activity_dispatch::upsert(&mut tx, row).await?;
+                    super::activity_dispatch::upsert(&mut tx, &mut written, row).await?;
                     upserted = true;
                 } else if let Some(row) = physical {
                     delete_observed(&mut tx, row).await?;
@@ -254,7 +255,7 @@ impl DsqlRunRepository {
         }
         #[cfg(all(test, feature = "dsql-integration"))]
         pause_point::reached(pause_point::PauseKey::ActivityRepair(run)).await;
-        tx.commit().await?;
+        commit_and_tell(tx, &self.wakes, written).await?;
         Ok(ActivityRepairPage {
             continuation: activity_repair_continuation(cursor, exhausted),
             examined,

@@ -34,6 +34,7 @@ use uuid::Uuid;
 use crate::{
     codec::{decode_document, encode_document},
     record_lease::{LeaseClaim, LeaseHolder, RecordLease, RecordWrite},
+    wakes::Written,
 };
 
 mod record;
@@ -110,6 +111,20 @@ pub struct FoundSchedule {
     /// Since when any node may take it. Every claim moves this, so nobody has had the
     /// schedule since then. `None` if the node that looks holds it and a request waits.
     pub due_since: Option<OffsetDateTime>,
+}
+
+/// A look at the schedules.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DueSchedules {
+    /// Those that the node should turn to, in this order.
+    pub found: Vec<FoundSchedule>,
+    /// How long until the next one is due, by the store's clock. `None` if none comes due
+    /// within [`LOOK_AHEAD`](tokeira_clock::look_times::LOOK_AHEAD). A node that holds a
+    /// schedule renews its lease before that lapses, so one that is held can have a later
+    /// time by then.
+    ///
+    /// It is a distance and not a time, because the node's clock can differ from the store's.
+    pub next_in: Option<std::time::Duration>,
 }
 
 /// What a schedule's row holds beside its documents.
@@ -308,7 +323,9 @@ pub trait ScheduleRepository: std::fmt::Debug + Send + Sync + 'static {
     ///   rows. Among them is what is left of deleted schedules when its time has come. A claim
     ///   takes each out of the way of the ones behind it, whether it succeeds, removes such a
     ///   rest or finds that the schedule can't be read.
-    async fn due_schedules(&self, owner: &str) -> Result<Vec<FoundSchedule>>;
+    ///
+    /// Beside them it says how long it is until the next one is due.
+    async fn due_schedules(&self, owner: &str) -> Result<DueSchedules>;
 
     /// Take the lease if it is free, has lapsed or is `owner`'s, and read the schedule. One
     /// that can't be read is not claimed: this fails, and the schedule is due again after
@@ -539,6 +556,8 @@ pub(crate) struct RowWrite<'a> {
     pub(crate) inbox: Option<Vec<u8>>,
     pub(crate) listing: Option<Vec<u8>>,
     values: ValueWrite<'a>,
+    /// Whether it does no more than keep a lease.
+    renews: bool,
 }
 
 impl RowWrite<'_> {
@@ -549,6 +568,18 @@ impl RowWrite<'_> {
             inbox: None,
             listing: None,
             values: ValueWrite::Leave,
+            renews: false,
+        }
+    }
+
+    /// Name the schedules as written, for the loop that looks for due ones.
+    ///
+    /// A renewal isn't named, although it sets when the schedule is due. It only puts off
+    /// the time when the lease would lapse, and it comes every few seconds for as long as a
+    /// node holds the schedule, so the loop could never rest.
+    pub(crate) fn name_in(&self, written: &mut Written) {
+        if !self.renews {
+            written.schedule();
         }
     }
 
@@ -717,11 +748,11 @@ pub(crate) fn decide_create<'a>(
     record.create_time = store_time;
     record.last_processed = store_time;
     let write = RowWrite {
-        head: head.clone(),
         record: Some(encode_record(&record)?),
         inbox: Some(encode_inbox(&new.inbox)?),
         listing: Some(encode_document(LISTING_LAYOUT, &new.listing)?),
         values: ValueWrite::only(all_values(&new.record, &new.inbox, &new.listing)),
+        ..RowWrite::head(head.clone())
     };
     let answer = ScheduleCreate::Created { head, claim };
     Ok(Decision::write(write, answer))
@@ -788,8 +819,6 @@ pub(crate) fn decide_accept<'a>(
         head.asked_at = None;
     }
     let write = RowWrite {
-        head: head.clone(),
-        record: None,
         inbox: Some(encode_inbox(&schedule.inbox)?),
         listing: Some(encode_document(LISTING_LAYOUT, &schedule.listing)?),
         // An update that replaces another one leaves the values of that one unnamed. They
@@ -805,6 +834,7 @@ pub(crate) fn decide_accept<'a>(
                 .collect(),
             kept: row.record_values()?,
         },
+        ..RowWrite::head(head.clone())
     };
     let answer = RecordWrite::Applied(AcceptedChange { head, claim });
     Ok(Decision::write(write, answer))
@@ -864,7 +894,11 @@ pub(crate) fn decide_renew(
     }
     // `asked_at` stays. The renewal is no sign that the node has read the request.
     head.wake_at = lease_end(&head.lease);
-    Decision::write(RowWrite::head(head.clone()), RecordWrite::Applied(head))
+    let write = RowWrite {
+        renews: true,
+        ..RowWrite::head(head.clone())
+    };
+    Decision::write(write, RecordWrite::Applied(head))
 }
 
 /// Give a lease up without storing anything else.
@@ -915,7 +949,6 @@ pub(crate) fn decide_commit<'a>(
         }
     };
     let write = RowWrite {
-        head: head.clone(),
         record: Some(encode_record(&schedule.record)?),
         inbox: Some(encode_inbox(&schedule.inbox)?),
         listing: Some(encode_document(LISTING_LAYOUT, &schedule.listing)?),
@@ -924,6 +957,7 @@ pub(crate) fn decide_commit<'a>(
             &schedule.inbox,
             &schedule.listing,
         )),
+        ..RowWrite::head(head.clone())
     };
     Ok(Decision::write(write, RecordWrite::Applied(head)))
 }
@@ -958,11 +992,11 @@ pub(crate) fn decide_delete(
     });
     let inbox = ScheduleInbox::with_requests(requests);
     let write = RowWrite {
-        head,
         record: Some(Vec::new()),
         inbox: Some(encode_inbox(&inbox)?),
         listing: Some(Vec::new()),
         values: ValueWrite::only(Vec::new()),
+        ..RowWrite::head(head)
     };
     Ok(Decision::write(write, RecordWrite::Applied(())))
 }
@@ -999,4 +1033,4 @@ fn all_values<'a>(
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

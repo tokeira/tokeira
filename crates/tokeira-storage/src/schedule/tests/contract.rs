@@ -24,7 +24,12 @@ fn new_name(schedule_id: &str) -> ScheduleName {
     }
 }
 
-fn new(name: &ScheduleName, request_id: &str, input: usize, memo_bytes: usize) -> NewSchedule {
+pub(crate) fn new(
+    name: &ScheduleName,
+    request_id: &str,
+    input: usize,
+    memo_bytes: usize,
+) -> NewSchedule {
     let definition = definition(spec(), input, "");
     let memo = memo(memo_bytes);
     NewSchedule {
@@ -79,8 +84,13 @@ async fn commit(
     committed.await.unwrap()
 }
 
+async fn due(backend: &dyn Backend, owner: &str) -> Vec<FoundSchedule> {
+    let look = backend.repository().due_schedules(owner).await;
+    look.unwrap().found
+}
+
 async fn is_due(backend: &dyn Backend, name: &ScheduleName, owner: &str) -> bool {
-    let due = backend.repository().due_schedules(owner).await.unwrap();
+    let due = due(backend, owner).await;
     let found = due.iter().filter(|due| due.name == *name).count();
     assert!(found < 2, "{name:?} is due {found} times");
     found == 1
@@ -713,7 +723,7 @@ async fn value_contract(backend: &dyn Backend) {
 /// Take every schedule that is due and leave it with nothing to do.
 async fn settle(backend: &dyn Backend) {
     loop {
-        let due = backend.repository().due_schedules("a").await.unwrap();
+        let due = due(backend, "a").await;
         if due.is_empty() {
             return;
         }
@@ -745,6 +755,20 @@ async fn due_contract(backend: &dyn Backend) {
     assert!(released.applied().is_some());
     assert!(!is_due(backend, &name, "a").await);
 
+    // An hour is too far away to be told. On a cluster, a lease that an earlier part of the
+    // contract left can lapse before, and below before this one is due. The store's clock says
+    // how long that is, and not the clock of this process.
+    let look = backend.repository().due_schedules("a").await.unwrap();
+    assert!(look.next_in.is_none_or(|next| next <= Duration::minutes(2)));
+    let held = claim(backend, &name, "a").await;
+    let wake_at = Some(held.head.store_time + Duration::seconds(20));
+    let soon = ScheduleHandover::Release { wake_at };
+    let released = commit(backend, &held, &claim_of(&held), soon).await;
+    assert!(released.applied().is_some());
+    let look = backend.repository().due_schedules("a").await.unwrap();
+    let next_in = look.next_in.expect("one is due later");
+    assert!(!next_in.is_zero() && next_in <= Duration::seconds(20));
+
     // Of many in one bucket, a look finds the longest due, and never more than its share.
     let namespace_id = NamespaceId::new();
     let name = |number: usize| ScheduleName {
@@ -757,12 +781,11 @@ async fn due_contract(backend: &dyn Backend) {
     for name in &names {
         create(backend, name).await;
     }
-    let due = backend.repository().due_schedules("a").await.unwrap();
-    let due = due.into_iter().map(|due| due.name);
-    let due: Vec<_> = due.filter(|name| wake_bucket(name) == bucket).collect();
-    assert_eq!(due.len(), SCHEDULE_DUE_PER_BUCKET);
+    let found = due(backend, "a").await.into_iter().map(|due| due.name);
+    let found: Vec<_> = found.filter(|name| wake_bucket(name) == bucket).collect();
+    assert_eq!(found.len(), SCHEDULE_DUE_PER_BUCKET);
     // On a cluster, a lease that an earlier part of the contract left can lapse now.
-    let own = due
+    let own = found
         .into_iter()
         .filter(|name| name.namespace_id == namespace_id);
     assert!(names.starts_with(&own.collect::<Vec<_>>()));
@@ -782,8 +805,7 @@ async fn due_contract(backend: &dyn Backend) {
     let accepted = repository.accept_schedule_change(&last, None).await;
     assert!(accepted.unwrap().applied().is_some());
     for (owner, finds_own) in [("a", true), ("b", false)] {
-        let due = repository.due_schedules(owner).await.unwrap();
-        let due: BTreeMap<_, _> = (due.into_iter())
+        let due: BTreeMap<_, _> = (due(backend, owner).await.into_iter())
             .map(|due| (due.name, due.due_since))
             .collect();
         assert_eq!(due.get(behind), Some(&last.head.wake_at), "{owner}");
@@ -827,7 +849,7 @@ async fn asked_contract(backend: &dyn Backend) {
         assert!(accepted.unwrap().applied().is_some());
     }
     let asked = async || {
-        let due = repository.due_schedules(&owner).await.unwrap().into_iter();
+        let due = due(backend, &owner).await.into_iter();
         let own = due.filter(|due| due.name.namespace_id == namespace_id);
         own.map(|due| due.name).collect::<Vec<_>>()
     };
@@ -998,8 +1020,8 @@ async fn unreadable_contract(backend: &dyn Backend) {
         let claimed = repository.claim_schedule(name, "a").await;
         assert!(newer(claimed.unwrap_err()));
     }
-    let due = repository.due_schedules("a").await.unwrap();
-    let due: Vec<_> = due.into_iter().map(|due| due.name).collect();
+    let due = due(backend, "a").await.into_iter();
+    let due: Vec<_> = due.map(|due| due.name).collect();
     assert!(due.contains(&behind));
     assert!(!due.iter().any(|name| names.contains(name)));
     let removed = repository.delete_namespace_schedules(name.namespace_id, 100);
@@ -1223,7 +1245,7 @@ async fn a_look_among_many_due_schedules_is_bounded() {
     let most = SCHEDULE_DUE_PER_BUCKET * usize::from(SCHEDULE_WAKE_BUCKETS.unsigned_abs());
     let mut taken = BTreeSet::new();
     for _ in 0..3 {
-        let due = store.due_schedules("a").await.unwrap();
+        let due = due(&store, "a").await;
         assert_eq!(due.len(), most);
         for due in due {
             let claimed = store.claim_schedule(&due.name, "a").await.unwrap();
@@ -1231,6 +1253,56 @@ async fn a_look_among_many_due_schedules_is_bounded() {
             assert!(taken.insert(due.name));
         }
     }
+}
+
+// Of the times to come, the nearest counts, in whatever bucket it is and however many
+// schedules are due before it.
+#[tokio::test(start_paused = true)]
+async fn a_look_says_how_long_it_is_until_the_next_schedule_is_due() {
+    let clock = std::sync::Arc::new(PausedTokioClock::new());
+    let store = InMemoryStore::default().with_clock(clock);
+    let next_in = async || {
+        let look = store.due_schedules("a").await.unwrap();
+        look.next_in.map(|wait| Duration::try_from(wait).unwrap())
+    };
+    assert_eq!(next_in().await, None);
+
+    let namespace_id = NamespaceId::new();
+    let mut buckets = BTreeMap::<_, Vec<_>>::new();
+    for number in 0..600 {
+        let name = ScheduleName {
+            namespace_id,
+            schedule_id: number.to_string(),
+        };
+        create(&store, &name).await;
+        buckets.entry(wake_bucket(&name)).or_default().push(name);
+    }
+    let due_now = |names: &Vec<_>| names.len() > SCHEDULE_DUE_PER_BUCKET + 1;
+    assert!(buckets.len() == 16 && buckets.values().all(due_now));
+    assert_eq!(next_in().await, None);
+
+    // The time of a schedule that is held is the end of its lease.
+    let held = claim(&store, &buckets[&0][0], "a").await;
+    assert_eq!(next_in().await, Some(RECORD_LEASE));
+    tokio::time::advance(std::time::Duration::from_secs(10)).await;
+    assert_eq!(next_in().await, Some(RECORD_LEASE - Duration::seconds(10)));
+    let released = commit(&store, &held, &claim_of(&held), NEVER).await;
+    assert!(released.applied().is_some());
+    assert_eq!(next_in().await, None);
+
+    // It is told from two minutes before. A microsecond is the smallest step that a store keeps.
+    let ahead = Duration::minutes(2);
+    let mut wait = ahead + Duration::microseconds(8);
+    for names in buckets.values() {
+        let held = claim(&store, &names[1], "a").await;
+        let wake_at = Some(held.head.store_time + wait);
+        let later = ScheduleHandover::Release { wake_at };
+        let released = commit(&store, &held, &claim_of(&held), later).await;
+        assert!(released.applied().is_some());
+        assert_eq!(next_in().await, (wait <= ahead).then_some(wait));
+        wait -= Duration::MICROSECOND;
+    }
+    assert!(wait < ahead);
 }
 
 #[cfg(feature = "dsql")]
@@ -1243,7 +1315,7 @@ mod live {
     use super::*;
     use crate::dsql::{
         DsqlPoolConfig, DsqlScheduleRepository, DsqlStore, MigrationRunner, ReservoirConfig,
-        look_plan_tests::{Look, check_looks},
+        look_plan_tests::{Look, NextPart, NextTime, check_looks},
         schedule::{SELECT_ASKED, SELECT_DUE},
     };
 
@@ -1309,7 +1381,9 @@ mod live {
 
     /// How long after `now` a row of [`plan_contract`] is due. The first bucket has none that
     /// is due, the second five, the third over a thousand and the others over a hundred. The
-    /// rest come due later or never.
+    /// rest come due later or never. In the first two buckets that is in an hour at least. In
+    /// the others one comes due every 20 seconds, so that there is always one within two
+    /// minutes, however long the test takes.
     fn planned_wake(row: i64) -> Option<Duration> {
         let (bucket, turn) = planned_place(row);
         let due = match bucket {
@@ -1317,10 +1391,14 @@ mod live {
             1 => turn < 5,
             _ => turn % 4 == 0 || row >= 10_000,
         };
+        let later = match bucket {
+            0 | 1 => Duration::hours(1) + Duration::seconds(turn),
+            _ => Duration::seconds(10 * turn),
+        };
         if due {
             Some(-Duration::minutes(1) - Duration::seconds(turn))
         } else {
-            (turn % 2 == 1).then(|| Duration::hours(1) + Duration::seconds(turn))
+            (turn % 2 == 1).then_some(later)
         }
     }
 
@@ -1345,13 +1423,44 @@ mod live {
          ORDER BY found.wake_at",
     ];
 
-    // Among 11,000 schedules, a look reads one short range of the index for each bucket. It
-    // ends at the present, or a bucket whose schedules come due later would be read whole. It
-    // reads one more for the node's own schedules.
+    /// Fail if the cluster has a schedule that a look of [`plan_contract`] could find beside
+    /// those that it makes. It isn't this test's to change.
+    async fn assert_nothing_in_the_way(backend: &Dsql) -> Result<()> {
+        // The hour is much longer than the test takes.
+        let in_the_way: Option<(Uuid, String)> = sqlx::query_as(
+            "SELECT namespace_id, schedule_id FROM tokeira_schedule
+             WHERE wake_at <= now() + INTERVAL '1 hour' OR asked_node = $1
+             LIMIT 1",
+        )
+        .bind(node_number("a"))
+        .fetch_optional(&backend.pool)
+        .await?;
+        if let Some((namespace_id, schedule_id)) = in_the_way {
+            anyhow::bail!(
+                "schedule {schedule_id:?} of namespace {namespace_id} is in the way: it comes \
+                 due within the hour, or its node has a request, and this test didn't make it. \
+                 Use a new cluster, or run this test before those that leave schedules."
+            );
+        }
+        Ok(())
+    }
+
+    // Among 11,000 schedules, a look reads two short ranges of the index for each bucket. The
+    // first ends at the present, or a bucket whose schedules come due later would be read
+    // whole. The second begins there and ends after one, or after two minutes: the two buckets
+    // that have nothing until then read nothing. It reads one more for the node's own
+    // schedules.
+    //
+    // It comes before the rest of the contract, which leaves leases that end within two
+    // minutes, and deletes its own schedules at the end.
     async fn plan_contract(backend: &Dsql) -> Result<()> {
         assert_eq!(SCHEDULE_WAKE_BUCKETS, 16);
+        assert_nothing_in_the_way(backend).await?;
         let namespace_id = NamespaceId::new();
-        let now = OffsetDateTime::now_utc();
+        // The looks go by the store's clock, and this computer's can be minutes away from it.
+        let now: OffsetDateTime = sqlx::query_scalar("SELECT now()")
+            .fetch_one(&backend.pool)
+            .await?;
         let later = now + Duration::hours(1);
         for block in 0..22 {
             let mut insert = QueryBuilder::<Postgres>::new(
@@ -1386,9 +1495,20 @@ mod live {
             sql: SELECT_DUE.as_str(),
             arguments: &|| Ok(PgArguments::default()),
             index: "idx_schedule_wake",
-            ranges: 16,
+            ranges: 32,
             bounds: &["wake_bucket", "wake_at"],
             limit: SCHEDULE_DUE_PER_BUCKET,
+            next: Some(NextTime {
+                indexes: &["idx_schedule_wake"],
+                column: "wake_at",
+                // The first two buckets have nothing within two minutes.
+                parts: (0..SCHEDULE_WAKE_BUCKETS)
+                    .map(|bucket| NextPart {
+                        place: vec![format!("wake_bucket = '{bucket}'::smallint")],
+                        finds: bucket > 1,
+                    })
+                    .collect(),
+            }),
         };
         let node_a = || {
             let mut arguments = PgArguments::default();
@@ -1403,19 +1523,16 @@ mod live {
             ranges: 1,
             bounds: &["asked_node"],
             limit: SCHEDULE_ASKED_LIMIT,
+            next: None,
         };
         let looks = [due, asked];
         let analyze = "ANALYZE tokeira_schedule";
         check_looks(&backend.pool, analyze, &looks, &OTHER_FORMS).await?;
-        // A lease that an earlier part of the contract left can lapse now. Its schedule comes
-        // after all of these.
         let found = async |owner: &str| {
-            let found = backend.repository.due_schedules(owner).await?.into_iter();
-            anyhow::Ok(
-                found
-                    .filter(|due| due.name.namespace_id == namespace_id)
-                    .count(),
-            )
+            let look = backend.repository.due_schedules(owner).await?;
+            let next_in = look.next_in.expect("one comes due every 20 seconds");
+            assert!(next_in <= Duration::minutes(2));
+            anyhow::Ok(look.found.len())
         };
         let due = found("nobody").await?;
         assert_eq!(due, 5 + 14 * SCHEDULE_DUE_PER_BUCKET);
@@ -1458,11 +1575,10 @@ mod live {
             repository: DsqlScheduleRepository::new(store.connection_director_arc()),
             pool,
         };
+        plan_contract(&backend).await?;
         contract(&backend).await;
         settle(&backend).await;
         dead_node_contract(&backend).await;
-        settle(&backend).await;
-        plan_contract(&backend).await?;
         backend.pool.close().await;
         store.shutdown().await?;
         Ok(())

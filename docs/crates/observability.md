@@ -17,6 +17,7 @@ telemetry surface.
 | Configuration | `ProcessObservabilityConfig`, `ServiceName`, log and OTLP settings |
 | Metrics governance | `MetricManifest`, descriptors, units, bounded labels, manifest validation |
 | Metrics runtime | Prometheus recorder installation, process/build metadata, embedded lifecycle metrics |
+| Background loops | `LoopPart`, which counts a loop's looks for work and its parts at rest |
 | Tracing and logs | Subscriber installation, reload handle, channel trace context, error-biased sampling |
 | Readiness | `ReadinessRegistry`, checks, results, status, and handles |
 | Local HTTP | Metrics, readiness, and redacted configuration state |

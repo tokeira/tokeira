@@ -120,7 +120,8 @@ cost little, so that I can leave it running.
 3. WHILE a part rests, THE loop SHALL make its safety looks.
 4. WHEN a part is woken, THE loop SHALL look at that part only. The other parts SHALL go on resting.
 5. A commit that makes no work for a loop SHALL NOT wake it. Renewing a claim or a lease and a change on the [fast
-   path](../fast-path/requirements.md) are such commits.
+   path](../fast-path/requirements.md) are such commits. A change or a repair that writes a waiting workflow task again
+   as it was is an exception: it MAY wake the loop that looks for the tasks of that queue.
 6. WHILE a server that runs alone is idle, with 32 shards and a worker waiting on one task queue, THE server SHALL send
    fewer than 500 statements a minute to DSQL, those of its claim included and those of the CHASM loops excluded.
 7. WHILE the same server runs one workflow with one activity every ten seconds, ITS loops SHALL send fewer than 2,000
@@ -136,8 +137,10 @@ I don't notice this change.
 
 1. WHEN a commit makes work for a resting part, THE loop SHALL be woken after the commit and SHALL look at that part no
    later than it would have at today's pace. A part that has rested for longer than its pace SHALL be looked at at once.
-   This SHALL hold too when the commit's answer is lost. It doesn't apply to the three loops that look every ten
-   seconds.
+   This SHALL hold too when the commit's answer is lost. The exception is a commit whose caller has gone away and that
+   the store applies only after its connection was closed. THE loop MAY find its work later than at today's pace, by at
+   most the time that passed between the closing and the commit, and never by more than a minute. The criterion doesn't
+   apply to the three loops that look every ten seconds.
 2. WHEN a loop knows the due time of a part's next work, THE loop SHALL look at that time, or as soon after it as its
    pace allows, whether the part rests or not. The timer scanner SHALL look at that time exactly.
 3. WHEN a commit happens while a part begins to rest, THE loop SHALL NOT miss it.

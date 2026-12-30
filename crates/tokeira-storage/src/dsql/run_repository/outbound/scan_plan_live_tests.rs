@@ -155,7 +155,7 @@ async fn a_page_of_operations_reads_few_rows_wherever_it_begins() -> Result<()> 
     check_pages(&fixture.pool, "ANALYZE run_operation", limit, &|| {
         let page = |(name, after)| {
             let query = operation_page_query(HOME, KIND, after, end, rows);
-            (name, query)
+            (name, query, None)
         };
         places(&keys).map(page).into()
     })
@@ -202,7 +202,7 @@ async fn a_page_of_intents_reads_few_rows_wherever_it_begins() -> Result<()> {
     check_pages(&fixture.pool, "ANALYZE run_intent", limit, &|| {
         let page = |(name, after): (_, Option<IntentKey>)| {
             let after = after.map(|key| (key.source_run, key.storage_id()));
-            (name, intent_page_query(HOME, after, end, rows))
+            (name, intent_page_query(HOME, after, end, rows), None)
         };
         places(&keys).map(page).into()
     })
@@ -254,7 +254,7 @@ async fn a_page_of_published_runs_reads_few_rows_wherever_it_begins() -> Result<
     check_pages(&fixture.pool, "ANALYZE run_preparation", limit, &|| {
         let page = |(name, after)| {
             let query = DsqlRunRepository::published_page_query(HOME, after, end, rows);
-            (name, query)
+            (name, query, None)
         };
         places(&keys).map(page).into()
     })

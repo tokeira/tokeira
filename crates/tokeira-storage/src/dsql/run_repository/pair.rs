@@ -71,7 +71,7 @@ fn classify(result: Result<PairCommitResult>) -> Result<PairCommitResult> {
 // Only AWS's explicit data/row-size messages justify closing before a staged
 // successor. Unknown messages remain errors, even under the same SQLSTATE.
 // https://docs.aws.amazon.com/aurora-dsql/latest/userguide/CHAP_quotas.html
-fn is_size_refusal(code: Option<&str>, message: &str) -> bool {
+pub(in crate::dsql) fn is_size_refusal(code: Option<&str>, message: &str) -> bool {
     code == Some("54000")
         && matches!(
             message,
@@ -86,6 +86,8 @@ fn is_size_refusal(code: Option<&str>, message: &str) -> bool {
 
 struct SqlPair<'a> {
     tx: sqlx::Transaction<'a, sqlx::Postgres>,
+    wakes: Arc<StoreWakes>,
+    written: Written,
     closing: Transition,
     successor: Transition,
     closing_state: WorkflowState,
@@ -141,6 +143,8 @@ impl DsqlRunRepository {
             };
             Box::pin(execute_pair(SqlPair {
                 tx,
+                wakes: Arc::clone(&self.wakes),
+                written: Written::default(),
                 closing_state: closing.next_state.clone(),
                 successor_state: successor.next_state.clone(),
                 closing,
@@ -280,6 +284,7 @@ impl PairTransaction for SqlPair<'_> {
     async fn write_closing(&mut self) -> Result<()> {
         super::commit::write_transition(
             &mut self.tx,
+            &mut self.written,
             self.closing_state.run_key,
             self.home,
             self.partitions,
@@ -301,6 +306,7 @@ impl PairTransaction for SqlPair<'_> {
     async fn write_successor(&mut self) -> Result<()> {
         super::commit::write_transition(
             &mut self.tx,
+            &mut self.written,
             self.successor_state.run_key,
             self.home,
             self.partitions,
@@ -321,7 +327,7 @@ impl PairTransaction for SqlPair<'_> {
     }
 
     async fn commit(self) -> Result<PairCommitResult> {
-        self.tx.commit().await?;
+        commit_and_tell(self.tx, &self.wakes, self.written).await?;
         Ok(PairCommitResult::Applied {
             closing_state: self.closing_state,
             successor_state: self.successor_state,

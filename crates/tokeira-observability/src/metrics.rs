@@ -6,7 +6,8 @@
 //! [statement accounting](crate::statement_accounting) layer the process
 //! subscriber carries. That count lives here rather than in storage because it
 //! is taken from the subscriber, which this crate assembles; storage only names
-//! its spans.
+//! its spans. The process manifest also has the metrics of the
+//! [background loops](crate::background_loops), which several crates record.
 
 use metrics::{counter, gauge};
 use metrics_exporter_prometheus::{PrometheusBuilder, PrometheusHandle};
@@ -16,6 +17,7 @@ use crate::{
     ErrorClassLabel, LabelCardinality, LabelDescriptor, MetricDescriptor, MetricManifest,
     MetricType, MetricUnit, ObservabilityError, OwnershipOutcomeLabel, ProcessObservabilityConfig,
     SchemaOutcomeLabel,
+    background_loops::{BACKGROUND_LOOKS_TOTAL, BACKGROUND_LOOP_LABEL, BACKGROUND_PARTS_RESTING},
 };
 
 /// Build metadata gauge; value is always `1`.
@@ -263,6 +265,21 @@ pub static PROCESS_METRIC_MANIFEST: MetricManifest = MetricManifest {
             description: "Statements sent outside every DSQL operation span, so missing from \
                           the round-trip histogram.",
             labels: &[],
+        },
+        MetricDescriptor {
+            name: BACKGROUND_LOOKS_TOTAL,
+            metric_type: MetricType::Counter,
+            unit: MetricUnit::Count,
+            description: "Looks for work that a background loop has made.",
+            labels: &[BACKGROUND_LOOP_LABEL],
+        },
+        MetricDescriptor {
+            name: BACKGROUND_PARTS_RESTING,
+            metric_type: MetricType::Gauge,
+            unit: MetricUnit::Count,
+            description: "Parts of a background loop that rest now: shards, streams, partitions \
+                          or task queues whose last look found nothing.",
+            labels: &[BACKGROUND_LOOP_LABEL],
         },
     ],
 };

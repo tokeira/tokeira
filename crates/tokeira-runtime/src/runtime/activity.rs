@@ -4377,7 +4377,8 @@ pub(crate) mod tests {
             let due = repo
                 .list_due_timers_for_shard(ShardId(0), OffsetDateTime::now_utc(), None, 64)
                 .await
-                .unwrap();
+                .unwrap()
+                .found;
             assert_eq!(due.len(), 1);
             runtime.lanes[0]
                 .submit(

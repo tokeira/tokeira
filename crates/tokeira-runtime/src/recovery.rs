@@ -732,7 +732,8 @@ where
     loop {
         let page = repo
             .list_due_timers_for_shard(shard_id, now, after.as_ref(), page_size)
-            .await?;
+            .await?
+            .found;
         let more = page.len() == page_size;
         after = page.last().cloned();
         for due in page {
@@ -2832,7 +2833,8 @@ mod tests {
         let remaining = store
             .list_due_timers_for_shard(ShardId(0), fixed_now(), None, 10)
             .await
-            .unwrap();
+            .unwrap()
+            .found;
         assert_eq!(remaining.len(), 1);
         assert_eq!(remaining[0].run_key, unknown);
     }
@@ -2856,6 +2858,7 @@ mod tests {
                 .list_due_timers_for_shard(ShardId(0), fixed_now(), None, 10)
                 .await
                 .unwrap()
+                .found
                 .is_empty()
         );
     }

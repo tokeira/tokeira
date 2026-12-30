@@ -200,8 +200,23 @@ impl ActivityDiscoveryRange {
     /// Check raw coordinates after a digest lookup, independent of worker version.
     #[must_use]
     pub fn matches(&self, row: &ActivityDispatchRow) -> bool {
-        row.queue.namespace_id == self.namespace_id && row.queue.task_queue == self.queue_name
+        coordinates(&row.queue) == (self.namespace_id, &self.queue_name)
     }
+
+    /// The one range that finds the activities of `queue`.
+    #[must_use]
+    pub fn of(queue: &QueueKey) -> Self {
+        let (namespace_id, queue_name) = coordinates(queue);
+        Self {
+            namespace_id,
+            queue_name: queue_name.clone(),
+        }
+    }
+}
+
+/// What discovery finds an activity by, whatever its worker version.
+fn coordinates(queue: &QueueKey) -> (NamespaceId, &TaskQueueName) {
+    (queue.namespace_id, &queue.task_queue)
 }
 
 /// Exclusive continuation in a fixed-cutoff due pass.
@@ -240,6 +255,10 @@ pub struct ActivityDispatchPage {
     pub last_examined: Option<ActivityDispatchPosition>,
     /// True when fewer than the effective limit were observed.
     pub exhausted: bool,
+    /// When the first task after the cutoff is due, if that is within
+    /// [`LOOK_AHEAD`](tokeira_clock::look_times::LOOK_AHEAD) of it. Only the first page asks
+    /// for it.
+    pub next_due: Option<OffsetDateTime>,
 }
 
 /// Read-only home slice with no requirement that row payloads decode.

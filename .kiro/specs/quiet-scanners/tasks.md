@@ -33,28 +33,28 @@ The order follows the risk:
     - _Requirements: 2.1, 2.2_
 
 - [ ] 2. The shared parts
-  - [ ] 2.1 Add `LookTimes` to `crates/tokeira-clock/src/look_times.rs`.
+  - [x] 2.1 Add `LookTimes` to `crates/tokeira-clock/src/look_times.rs`.
     - _Requirements: 1.1, 1.2, 1.3, 2.2, 2.3_
-  - [ ] 2.2 Write the property test for Property 1, against a model that keeps the whole sequence
+  - [x] 2.2 Write the property test for Property 1, against a model that keeps the whole sequence
     - **Property 1: When the next look is**
     - **Validates: Requirements 1.1, 1.2, 1.3, 2.2, 2.3**
-  - [ ] 2.3 Add `StoreWakes` and `Written` to `crates/tokeira-storage/src/wakes.rs`. Every wait and every notice goes
+  - [x] 2.3 Add `StoreWakes` and `Written` to `crates/tokeira-storage/src/wakes.rs`. Every wait and every notice goes
     through the hint gate of the tests.
     - _Requirements: 1.4, 2.1, 2.3, 5.3_
-  - [ ] 2.4 Fill `Written` in the functions of the design's table and tell it once the transaction is over, on DSQL. The
+  - [x] 2.4 Fill `Written` in the functions of the design's table and tell it once the transaction is over, on DSQL. The
     functions that write the rows take it as a parameter, so that no transaction can leave it out.
     - _Requirements: 1.4, 1.5, 2.1_
-  - [ ] 2.5 Do the same in the store in memory. Several servers on one such store get a handle each, with its own
+  - [x] 2.5 Do the same in the store in memory. Several servers on one such store get a handle each, with its own
     `StoreWakes`.
     - _Requirements: 1.4, 1.5, 2.1_
-  - [ ] 2.6 Write the property test for Property 2, on the store in memory in every run and on DSQL as a live test with
+  - [x] 2.6 Write the property test for Property 2, on the store in memory in every run and on DSQL as a live test with
     a few dozen commits
     - **Property 2: What is written wakes its part, and nothing else**
     - **Validates: Requirements 1.4, 1.5, 2.1**
-  - [ ] 2.7 Return the next due time from the looks at timers, schedules and activities, on both stores, each in the
+  - [x] 2.7 Return the next due time from the looks at timers, schedules and activities, on both stores, each in the
     statement that it has today. Add the three to `crates/tokeira-storage/src/dsql/look_plan_tests.rs`.
     - _Requirements: 2.2, 2.5_
-  - [ ] 2.8 Add the two metrics to `tokeira-observability`, with the ten names of the loops.
+  - [x] 2.8 Add the two metrics to `tokeira-observability`, with the ten names of the loops.
     - _Requirements: 5.1_
 
 - [ ] 3. Checkpoint: the bar passes, and no loop behaves differently yet.

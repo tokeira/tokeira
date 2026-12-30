@@ -51,7 +51,6 @@ pub(super) async fn telling_until<F: Future>(over: F, tell: impl Fn()) -> F::Out
 /// What a transaction wrote for which `COMMIT` was sent. The loops are told when this is
 /// dropped, so whoever has it last can't forget them.
 #[derive(Debug)]
-#[cfg_attr(test, derive(Default))]
 pub(super) struct UnderWay {
     wakes: Arc<StoreWakes>,
     written: Written,

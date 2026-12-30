@@ -595,24 +595,6 @@ mod tests {
         assert_eq!(marked.iter().collect::<Vec<_>>(), [true, true]);
     }
 
-    #[tokio::test]
-    async fn a_caller_that_unwinds_in_its_commit_gives_a_marked_connection_back() {
-        fn unwind() -> anyhow::Result<()> {
-            panic!("the caller unwinds")
-        }
-
-        let (given_back, marked) = std::sync::mpsc::channel();
-        let operation = in_operation(debug_span!("dsql.test"), async move {
-            let flags = ConnectionFlags::default();
-            note_checkout(&flags);
-            let _permit = Permit(flags.clone(), given_back);
-            flags.leave_commit(UnderWay::default());
-            unwind()
-        });
-        assert!(tokio::spawn(operation).await.unwrap_err().is_panic());
-        assert_eq!(marked.iter().collect::<Vec<_>>(), [true]);
-    }
-
     #[test]
     fn a_checkout_outside_any_operation_is_untracked() {
         note_checkout(&ConnectionFlags::default());

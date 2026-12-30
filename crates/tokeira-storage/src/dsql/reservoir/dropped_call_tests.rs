@@ -24,8 +24,12 @@ use crate::{
     ConnectionDirector, ControlRepository, CurrentExecutionConflictPolicy, DbClass, LastTake,
     LeaseRepository, NodeSighting, PairCommitResult, RunRepository, WriteFence,
     atomic_successors_test_support::{pair, start},
-    dsql::{DsqlConnectionDirector, DsqlPermit, DsqlRunRepository, MigrationRunner},
-    wakes::contract::Ears,
+    dsql::{
+        DsqlConnectionDirector, DsqlPermit, DsqlRunRepository, MigrationRunner,
+        commit_wakes::commit_and_tell,
+        operation::{checked_out, in_operation},
+    },
+    wakes::{Written, contract::Ears},
 };
 
 /// A run repository on a pool of one connection.
@@ -476,6 +480,47 @@ async fn a_pair_dropped_in_its_commit_leaves_both_runs_or_neither() {
     }
 }
 
+/// Tells, as it is dropped, whether its connection was marked by then.
+struct Noted(ConnectionFlags, std::sync::mpsc::Sender<bool>);
+
+impl Drop for Noted {
+    fn drop(&mut self) {
+        self.1.send(self.0.is_unsettled()).unwrap();
+    }
+}
+
+/// A caller that unwinds gives its connection back before its operation can mark it. So the
+/// commit marks it, or it could serve again and nobody would end the commit.
+#[tokio::test]
+async fn a_caller_that_unwinds_in_its_commit_gives_a_marked_connection_back() {
+    let store = Store::start().await;
+    let ears = store.ears();
+    let told = BTreeSet::from(["images".to_owned()]);
+    store.wire.hold_at_statement("COMMIT");
+    let (noted, marked) = std::sync::mpsc::channel();
+    let (director, wire) = (Arc::clone(&store.director), Arc::clone(&store.wire));
+    let caller = in_operation(tracing::Span::none(), async move {
+        let wakes = director.wakes();
+        let mut permit = ConnectionDirector::acquire(&*director, DbClass::Commit).await?;
+        // It is dropped just before the permit.
+        let _noted = Noted(checked_out().unwrap(), noted);
+        let mut written = Written::default();
+        written.image(0);
+        let commit = commit_and_tell(permit.begin().await?, &wakes, written);
+        let unwinds = async {
+            wire.reply_held().await;
+            panic!("the caller unwinds");
+        };
+        let (result, ()) = tokio::join!(commit, unwinds);
+        anyhow::Ok(result?)
+    });
+    assert!(tokio::spawn(caller).await.unwrap_err().is_panic());
+    assert_eq!(marked.recv(), Ok(true));
+    assert_eq!(ears.kinds(), told, "the caller went");
+    store.assert_free_only_once_settled("unwound").await;
+    assert_eq!(ears.kinds(), told, "it is over");
+}
+
 /// How far apart the looks of a loop are that never rests.
 const PACE: StdDuration = StdDuration::from_secs(1);
 
@@ -544,6 +589,9 @@ async fn a_resting_loop_finds_a_commit_whose_answer_is_lost() {
         assert_eq!(closed.as_secs(), limit.as_secs(), "{case}");
         let (found, late) = (found - sent, applied.saturating_sub(limit));
         assert!(found <= applied + PACE + late, "{case}: found {found:?}");
+        // A silent server would wait for this until the runtime ends.
+        store.wire.close();
+        store.wire.ended().await;
     }
 }
 

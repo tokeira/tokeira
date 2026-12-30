@@ -145,7 +145,8 @@ impl<T: Copy + Ord + Add<Duration, Output = T>> LookTimes<T> {
     ///
     /// The part rests no longer than to the end of that range, because the look says nothing
     /// of what is due behind it. So neither a look that takes long nor a clock that is put
-    /// forward meanwhile hides a due time.
+    /// forward meanwhile hides a due time. But the shortest distance between two looks comes
+    /// first: if the range ends before that is over, the part rests until it is over.
     pub fn nothing(&mut self, now: T, due: Option<T>) {
         let rest = match self.rest {
             // Nobody asked for this look, and it found nothing either.
@@ -315,6 +316,18 @@ mod tests {
                     "due after {after:?}, looks of {takes:?}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn the_shortest_distance_comes_before_the_end_of_the_range() {
+        // The look takes two minutes but 200 ms, so its range ends before the next may begin.
+        let takes = Duration::from_millis(119_800);
+        for (distance, next) in [(SECOND, 120_800), (Duration::ZERO, 120_000)] {
+            let mut part = LookTimes::new(SECOND, distance, Duration::ZERO);
+            part.begin(Duration::ZERO);
+            part.nothing(takes, None);
+            assert_eq!(part.next(), Duration::from_millis(next));
         }
     }
 

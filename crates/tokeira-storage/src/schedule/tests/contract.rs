@@ -1457,7 +1457,10 @@ mod live {
         assert_eq!(SCHEDULE_WAKE_BUCKETS, 16);
         assert_nothing_in_the_way(backend).await?;
         let namespace_id = NamespaceId::new();
-        let now = OffsetDateTime::now_utc();
+        // The looks go by the store's clock, and this computer's can be minutes away from it.
+        let now: OffsetDateTime = sqlx::query_scalar("SELECT now()")
+            .fetch_one(&backend.pool)
+            .await?;
         let later = now + Duration::hours(1);
         for block in 0..22 {
             let mut insert = QueryBuilder::<Postgres>::new(

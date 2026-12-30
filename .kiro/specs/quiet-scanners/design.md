@@ -73,8 +73,9 @@ only due later is remembered by its time.
 | It found nothing again | Twice as long after as the time before, up to one minute |
 
 Two things bring the next look forward: a wake-up, and the next due time if the loop knows one. After such a look the
-waiting times start again at one second. A look asks for due times up to two minutes ahead, and the next look is never
-planned beyond that, however long the last one took.
+waiting times start again at one second. A look asks for due times up to two minutes ahead, and the next look isn't
+planned beyond that, however long the last one took. Only the shortest distance between two looks comes first, if both
+can't be kept.
 
 A wake-up doesn't always mean "this instant". A workflow of a few steps makes about seven commits within a moment, and a
 pass over the visibility records for each of them would cost more than today. So most loops keep their pace as the
@@ -207,8 +208,9 @@ any costs 0.001 DPU, and most ranges are empty then.
 
 The two minutes count from the beginning of the look, and the rest counts from its end. So `nothing` plans the next look
 no later than the end of the range that the last one asked for. Then neither a look that takes long nor a clock that
-jumps ahead during it can hide a due time. With a range of one minute alone, every look would cut the rest after it
-short.
+jumps ahead during it can hide a due time. If that range ends before the shortest distance to the next look is over, the
+distance comes first, and work that is due in between waits for its end. With a range of one minute alone, every look
+would cut the rest after it short.
 
 ### What the store tells (`crates/tokeira-storage/src/wakes.rs`)
 

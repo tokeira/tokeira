@@ -1045,12 +1045,15 @@ async fn asks_per_minute(what: &str, fleet: &Fleet, controller: &Controller) -> 
     // For ten seconds after its last work a controller still looks four times a
     // second.
     elapse(Duration::from_secs(15)).await;
-    let count = |store: &InMemoryStore| LeaseCall::ALL.map(|call| (call, store.lease_calls(call)));
+    let count = |store: &InMemoryStore| -> Vec<_> {
+        let calls = LeaseCall::ALL.iter();
+        calls.map(|&call| (call, store.lease_calls(call))).collect()
+    };
     let before = owners.map(|(_, store)| count(store));
     elapse(Duration::from_secs(240)).await;
     std::array::from_fn(|index| {
         let (owner, store) = owners[index];
-        let asks = count(store).into_iter().zip(before[index]);
+        let asks = count(store).into_iter().zip(&before[index]);
         let asks = asks
             .map(|((call, after), (_, before))| (call, (after - before) as f64 / 4.0))
             .filter(|(_, per_minute)| *per_minute > 0.0)

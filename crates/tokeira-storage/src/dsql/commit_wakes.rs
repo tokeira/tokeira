@@ -5,41 +5,75 @@
 //! may be there however little the caller learns. So everything is told that a transaction
 //! wrote for which `COMMIT` was sent, unless DSQL answers that another transaction came first.
 //!
-//! A caller can go away while its `COMMIT` is under way. Its connection then stays with the
-//! reservoir until the server has answered ([`super::operation`]), but nobody reads that
-//! answer. The loops are told when the caller goes, which can be a moment before the rows are
-//! there. A loop that looks in vain looks again after a second, so the work isn't late by more
-//! than that.
+//! A caller can go away while its `COMMIT` is under way, and nobody knows then how long the
+//! server still takes. A wake-up at that moment would be spent on looks that find nothing, and
+//! the look that finds the rows would come late. So what was written stays with the connection
+//! ([`super::operation`]), and the loops are told when the reservoir is done with that: once
+//! it has read what the server owed, or has closed the connection. DSQL may still apply a
+//! commit whose connection was closed. The looks that follow a wake-up after one, two and four
+//! seconds find those rows.
+
+use std::sync::Arc;
 
 use sqlx::{Postgres, Transaction};
 
-use super::DsqlRunRepository;
+use super::{
+    DsqlRunRepository,
+    operation::{ConnectionFlags, checked_out},
+};
 use crate::wakes::{StoreWakes, Written};
+
+/// What a transaction wrote for which `COMMIT` was sent. The loops are told when this is
+/// dropped, so whoever has it last can't forget them.
+#[derive(Debug)]
+pub(super) struct UnderWay {
+    wakes: Arc<StoreWakes>,
+    written: Written,
+}
+
+impl Drop for UnderWay {
+    fn drop(&mut self) {
+        self.wakes.tell(std::mem::take(&mut self.written));
+    }
+}
 
 /// Commit `tx` and tell the loops what it has written.
 pub(super) async fn commit_and_tell(
     tx: Transaction<'_, Postgres>,
-    wakes: &StoreWakes,
+    wakes: &Arc<StoreWakes>,
     written: Written,
 ) -> sqlx::Result<()> {
-    /// Tells when it goes, so that a caller that goes away has told too.
-    struct UnderWay<'a> {
-        wakes: &'a StoreWakes,
-        written: Written,
+    /// Leaves the commit with its connection if the caller goes away.
+    struct Attended {
+        commit: Option<UnderWay>,
+        /// None if the connection isn't the reservoir's. Nobody would settle it, so the loops
+        /// are told at once.
+        connection: Option<ConnectionFlags>,
     }
 
-    impl Drop for UnderWay<'_> {
+    impl Drop for Attended {
         fn drop(&mut self) {
-            self.wakes.tell(std::mem::take(&mut self.written));
+            if let Some(connection) = &self.connection
+                && let Some(commit) = self.commit.take()
+            {
+                connection.leave_commit(commit);
+            }
         }
     }
 
-    let mut under_way = UnderWay { wakes, written };
+    let mut attended = Attended {
+        commit: Some(UnderWay {
+            wakes: Arc::clone(wakes),
+            written,
+        }),
+        connection: checked_out(),
+    };
     let result = tx.commit().await;
-    if let Err(error) = &result
+    if let Some(mut commit) = attended.commit.take()
+        && let Err(error) = &result
         && DsqlRunRepository::is_serialization_failure(error)
     {
-        under_way.written = Written::default();
+        commit.written = Written::default();
     }
     result
 }

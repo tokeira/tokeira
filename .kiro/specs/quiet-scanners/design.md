@@ -242,6 +242,10 @@ impl StoreWakes {
   two places.
 - **When it tells.** After the commit has succeeded, and also when its outcome is unknown, because the rows may be
   there. A commit that lost against another one has written nothing and tells nothing.
+- **A caller that goes away during the commit.** Nobody reads the answer then, and it can take seconds. A wake-up at that
+  moment would be spent on two looks that find nothing, and the next one comes two seconds later. So the names stay with
+  the connection, and the loops are told when it has settled, or when it is closed because it didn't settle in time. A
+  commit that DSQL applies even after that is found by the looks one, two and four seconds after the wake-up.
 - **Nothing is lost between two looks.** Tokio's `Notify` keeps one permit if nobody waits, and the streams stay in the
   set until they are taken. A loop that is busy doesn't have to listen. It hears of it when it begins to rest, at the
   price of one more look.

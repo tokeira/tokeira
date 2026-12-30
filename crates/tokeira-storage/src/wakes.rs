@@ -14,9 +14,10 @@
 //!
 //! # What it promises
 //!
-//! - A row is told once its transaction is over, never before. A loop that is woken can read
-//!   it, except when the answer was lost and the commit is still under way. The rows can
-//!   then appear a moment after the wake-up.
+//! - A row is told once its transaction is over, never before, so a loop that is woken can
+//!   read it. That holds also if the caller of the write goes away: the wake-up then waits
+//!   until the store is done with the connection. Only a commit whose connection broke or
+//!   was closed can land after its wake-up. The looks that follow each wake-up find that.
 //! - Nothing is noted for a part before a loop has waited for it. In a fleet most loops never
 //!   rest and so never wait, and what was noted for them would only grow. A loop therefore
 //!   looks once more after it has begun to wait, before it rests for longer.

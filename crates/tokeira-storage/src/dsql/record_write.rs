@@ -5,6 +5,8 @@
 //! says nothing about whether the write still fits, so the caller reads the row again in a
 //! new transaction and judges it again.
 
+use std::sync::Arc;
+
 use anyhow::Result;
 use sqlx::{Postgres, Transaction};
 
@@ -28,7 +30,7 @@ pub(super) enum Attempt<T> {
 pub(super) async fn finish<T>(
     tx: Transaction<'_, Postgres>,
     attempt: Result<Attempt<T>>,
-    written: Option<(&StoreWakes, Written)>,
+    written: Option<(&Arc<StoreWakes>, Written)>,
 ) -> Result<Option<T>> {
     let error = match attempt {
         Ok(Attempt::Unchanged(answer)) => {

@@ -7,6 +7,7 @@
 
 use std::collections::BTreeSet;
 
+use tokeira_clock::look_times::LookTimes;
 use tokeira_types::{
     GenerationCounter, IncarnationId, Memo, Payloads, RunKey, ShardEpoch, ShardId,
     data_version::DATA_VERSION,
@@ -106,6 +107,26 @@ impl Store {
         assert!(next.is_ok(), "{case}: {:?}", next.err());
         assert!(!self.wire.in_transaction(), "{case}");
         assert!(self.wire.rollbacks() >= 1, "{case}");
+    }
+
+    /// The settler closes the connection at its limit, because the server is still busy with
+    /// the dropped statement.
+    async fn assert_closed_at_the_limit(&self, case: &str) {
+        tokio::time::pause();
+        let live = self.director.reservoir_for_tests().live();
+        let closed = async {
+            while live.count() > 0 {
+                let changed = live.held_changed();
+                tokio::pin!(changed);
+                changed.as_mut().enable();
+                if live.count() > 0 {
+                    changed.await;
+                }
+            }
+        };
+        let closed = tokio::time::timeout(SETTLE_TIMEOUT * 2, closed).await;
+        tokio::time::resume();
+        assert!(closed.is_ok(), "{case}: the connection was never closed");
     }
 
     /// Nobody gets the connection any more, and its place is free.
@@ -394,8 +415,7 @@ async fn a_pair_dropped_in_its_commit_leaves_both_runs_or_neither() {
         let (runs, commit) = continued_run(&store);
         store.drop_at("COMMIT", commit).await;
         let case = format!("{ending:?}");
-        // Nobody is left who could tell later how it ended.
-        assert_eq!(ears.kinds(), told_of_a_pair(), "{case}");
+        assert_eq!(ears.kinds(), BTreeSet::new(), "{case}: before it is over");
         let expected = match ending {
             Ending::Answered => {
                 store.assert_free_only_once_settled(&case).await;
@@ -408,26 +428,59 @@ async fn a_pair_dropped_in_its_commit_leaves_both_runs_or_neither() {
                 Vec::new()
             }
             Ending::RunTooLate => {
-                tokio::time::pause();
-                let live = store.director.reservoir_for_tests().live();
-                let closed = async {
-                    while live.count() > 0 {
-                        let changed = live.held_changed();
-                        tokio::pin!(changed);
-                        changed.as_mut().enable();
-                        if live.count() > 0 {
-                            changed.await;
-                        }
-                    }
-                };
-                let closed = tokio::time::timeout(SETTLE_TIMEOUT * 2, closed).await;
-                tokio::time::resume();
-                assert!(closed.is_ok(), "{case}: the connection was never closed");
+                store.assert_closed_at_the_limit(&case).await;
                 store.wire.release();
                 store.wire.ended().await;
                 runs.to_vec()
             }
         };
         assert_eq!(store.wire.committed_runs(), expected, "{case}");
+        assert_eq!(ears.kinds(), told_of_a_pair(), "{case}: nobody knows it");
+    }
+}
+
+/// A wake-up at the moment when the caller goes would be spent on looks that find nothing,
+/// and the look that finds the runs would come late.
+#[tokio::test]
+async fn a_loop_hears_of_a_commit_without_a_caller_once_its_connection_is_done() {
+    const SECOND: StdDuration = StdDuration::from_secs(1);
+    for (settles, over, in_vain) in [
+        (true, 2 * SECOND, vec![0, 1]),
+        (false, SETTLE_TIMEOUT, vec![0, 1, 3]),
+    ] {
+        let store = Store::start().await;
+        let ears = store.ears();
+        let (_, commit) = continued_run(&store);
+        store.drop_at("COMMIT", commit).await;
+
+        // The times of the loop count from here.
+        let mut looks = LookTimes::new(SECOND, SECOND, StdDuration::ZERO);
+        let look = |looks: &mut LookTimes<StdDuration>| {
+            let at = looks.next();
+            looks.begin(at);
+            let found = !store.wire.committed_runs().is_empty();
+            looks.nothing(at, None);
+            (at.as_secs(), found)
+        };
+        for at in in_vain {
+            assert_eq!(look(&mut looks), (at, false));
+            assert_eq!(ears.kinds(), BTreeSet::new(), "at {at} s");
+        }
+        assert!(looks.next() > over);
+
+        if settles {
+            store.assert_free_only_once_settled("at 2 s").await;
+        } else {
+            store.assert_closed_at_the_limit("at 5 s").await;
+        }
+        assert_eq!(ears.kinds(), told_of_a_pair(), "settles: {settles}");
+        looks.wake(over);
+        assert_eq!(look(&mut looks), (over.as_secs(), settles));
+        if !settles {
+            // The server runs it although the connection is closed.
+            store.wire.release();
+            store.wire.ended().await;
+            assert_eq!(look(&mut looks), (over.as_secs() + 1, true));
+        }
     }
 }

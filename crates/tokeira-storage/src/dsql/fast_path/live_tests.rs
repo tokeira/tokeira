@@ -14,7 +14,7 @@ use crate::{
     dsql::{
         DsqlPoolConfig, DsqlStore, MigrationRunner,
         convert::{i64_from_u64, i64_from_usize},
-        look_plan_tests::{ByKeys, check_by_keys, keep},
+        look_plan_tests::{ByKeys, Price, check_by_keys, keep},
     },
     fast_path::{DeleteRun, StoreLastRun, StoreRun, Trim},
 };
@@ -601,8 +601,8 @@ enum Pass {
 
 impl Pass {
     /// The most that a one-activity workflow may cost in all, in DPU. It's more for a run that
-    /// is deleted alone: no other shares the looks of the pass, nor what its statements read of
-    /// the tables' statistics, once on each connection.
+    /// is deleted alone: no other shares the looks of the pass, nor what a table can cost once
+    /// on each connection ([`Price`]).
     const fn limit(self) -> f64 {
         match self {
             Self::Many => 0.8,
@@ -613,53 +613,66 @@ impl Pass {
 
 /// What a one-activity workflow costs at a low rate, where each of its changes is an append of
 /// its own. A part is added to an append that is there anyway, except for the deletion.
-fn one_activity(costs: &BTreeMap<&'static str, f64>, pass: Pass) -> (f64, String) {
-    let more = |name: &str| costs[name] - costs["a change"];
-    let logs = f64::from(LOGS);
-    // The deletion is a change itself, whose segment is trimmed like the others.
-    let many = RUNS as f64;
-    let segments = CHANGES as f64 + 1.0 / many;
-    let (runs, due, rows, parts, deleted, trimmed) = match pass {
-        Pass::Many => (
-            many,
-            "runs due",
-            &COPIES_DUE[..],
-            "no parts",
-            "with runs deleted",
-            segments * more("with a trim") / SMALL as f64,
-        ),
+///
+/// If many workflows run, their changes and their looks for the workflow ID find connections that
+/// were just used, so these cost `again`. A pass comes once in 50 minutes, and that is how long a
+/// connection lives. So what it sends once is charged at `first`, and the workflows share it.
+///
+/// If there is one workflow, it and its pass are an hour apart at least. So they have two
+/// connections, and both can pay for the tables. What each of them sends is at `first` the first
+/// time, which is the most that it can be, and `again` after that: a pass asks one log after the
+/// other, and that is why it finds the connection that it has just used.
+fn one_activity(prices: &BTreeMap<&'static str, Price>, pass: Pass) -> (f64, String) {
+    let first = |name: &str| prices[name].first;
+    let again = |name: &str| prices[name].again;
+    // Both are prices of the same kind, or the difference would have the cost of a first
+    // statement in it, or lack it.
+    let more = |name: &str| first(name) - first("a change");
+    let change = |price: f64| price.max(LEAST_WRITE);
+    let (logs, changes, many) = (f64::from(LOGS), CHANGES as f64, RUNS as f64);
+    // The store asks all logs over one connection.
+    let all_logs = first("the next deletion") + (logs - 1.0) * again("the next deletion");
+    let (looked_up, changed, due, row, parts, deleted, next, trimmed) = match pass {
+        Pass::Many => {
+            // The batches are read in one transaction.
+            let [batch, later @ ..] = COPIES_DUE;
+            let later: f64 = later.into_iter().map(again).sum();
+            // The deletion is a change itself, whose segment is trimmed like the others.
+            let segments = changes + 1.0 / many;
+            (
+                again("no last run"),
+                changes * change(again("a change")),
+                (first("runs due") + (logs - 1.0) * first("no run due")) / many,
+                (first(batch) + later) / many,
+                first("no parts") / many,
+                change(first("with runs deleted")) / many,
+                all_logs / many,
+                segments * more("with a trim") / SMALL as f64,
+            )
+        }
         Pass::One => (
-            1.0,
-            "one run due",
-            &["one finished run"][..],
-            "no part of one run",
-            "with one run deleted",
-            more("with one workflow trimmed"),
+            first("no last run"),
+            change(first("a change")) + (changes - 1.0) * change(again("a change")),
+            first("one run due") + first("no run due") + (logs - 2.0) * again("no run due"),
+            first("one finished run"),
+            first("no part of one run"),
+            change(first("with one run deleted")),
+            all_logs,
+            // The trim may be the first that reads the table's statistics, though a change was
+            // sent before. So this is the most that it can add.
+            first("with one workflow trimmed") - again("a change"),
         ),
     };
-    let rows: f64 = rows.iter().map(|batch| costs[batch]).sum();
     let parts = [
-        ("its workflow ID, looked up", costs["no last run"]),
-        (
-            "7 changes",
-            CHANGES as f64 * costs["a change"].max(LEAST_WRITE),
-        ),
+        ("its workflow ID, looked up", looked_up),
+        ("7 changes", changed),
         ("its visibility record", VISIBILITY),
         ("its stored run", more("with new copies") / many),
-        (
-            "the looks for due runs in all logs",
-            (costs[due] + (logs - 1.0) * costs["no run due"]) / runs,
-        ),
-        ("its row, read once more", rows / runs),
-        ("the look for its parts", costs[parts] / runs),
-        (
-            "its deletion, and the append for it",
-            costs[deleted].max(LEAST_WRITE) / runs,
-        ),
-        (
-            "the looks for the next deletion",
-            logs * costs["the next deletion"] / runs,
-        ),
+        ("the looks for due runs in all logs", due),
+        ("its row, read once more", row),
+        ("the look for its parts", parts),
+        ("its deletion, and the append for it", deleted),
+        ("the looks for the next deletion", next),
         ("the trimming of its segments", trimmed),
     ];
     let lines = parts.map(|(name, cost)| format!("{cost:.4} DPU for {name}\n"));
@@ -689,13 +702,13 @@ async fn dsql_fast_path_costs() -> Result<()> {
     let both = check_by_keys(&pool, &ANALYZE, &|| fixture.statements()).await?;
     let mut report = String::new();
     let mut within = true;
-    for (costs, statistics) in both.iter().zip(["as they were", "renewed"]) {
+    for (prices, statistics) in both.iter().zip(["as they were", "renewed"]) {
         writeln!(report, "\nWith the statistics {statistics}:")?;
-        for (name, cost) in costs {
-            writeln!(report, "{cost:.4} DPU for {name}")?;
+        for (name, Price { first, again }) in prices {
+            writeln!(report, "{first:.4} DPU at first, {again:.4} again: {name}")?;
         }
         for pass in [Pass::Many, Pass::One] {
-            let (sum, parts) = one_activity(costs, pass);
+            let (sum, parts) = one_activity(prices, pass);
             let title = format!("One activity, with a deletion pass of {pass:?}");
             let limit = pass.limit();
             writeln!(
@@ -713,28 +726,31 @@ async fn dsql_fast_path_costs() -> Result<()> {
     Ok(())
 }
 
-/// About what the statements cost on a live cluster. The look for one run's parts and both
-/// trims are the first on their connection to read a table's new statistics.
-fn known_prices() -> BTreeMap<&'static str, f64> {
-    BTreeMap::from([
-        ("a change", 0.049),
-        ("no last run", 0.001),
-        ("with new copies", 0.049 + 0.12 * 55.0),
-        ("runs due", 0.013),
-        ("one run due", 0.001),
-        ("no run due", 0.001),
-        (COPIES_DUE[0], 0.004 * 8.0),
-        (COPIES_DUE[1], 0.004 * 32.0),
-        (COPIES_DUE[2], 0.004 * 15.0),
-        ("one finished run", 0.005),
-        ("no parts", 0.002),
-        ("no part of one run", 0.184),
-        ("with runs deleted", 0.049 + 0.034 * 55.0),
-        ("with one run deleted", 0.084),
-        ("the next deletion", 0.019),
-        ("with a trim", 0.049 + 0.0114 * 100.0),
-        ("with one workflow trimmed", 0.049 + 0.25),
-    ])
+/// What the statements cost on a live cluster after its statistics were renewed: the first time
+/// on a connection, and again. Some were lucky the first time and cost no more than again. Their
+/// first price is the one from before the statistics were renewed, if it's higher.
+fn known_prices() -> BTreeMap<&'static str, Price> {
+    let prices = [
+        ("a change", 0.063, 0.049),
+        ("no last run", 0.010, 0.001),
+        ("with new copies", 6.925, 6.891),
+        ("runs due", 0.013, 0.011),
+        ("one run due", 0.001, 0.001),
+        ("no run due", 0.003, 0.001),
+        (COPIES_DUE[0], 0.055, 0.032),
+        (COPIES_DUE[1], 0.126, 0.126),
+        (COPIES_DUE[2], 0.062, 0.059),
+        ("one finished run", 0.005, 0.005),
+        ("no parts", 0.010, 0.002),
+        ("no part of one run", 0.184, 0.001),
+        ("with runs deleted", 1.942, 1.885),
+        ("with one run deleted", 0.110, 0.082),
+        ("the next deletion", 0.035, 0.019),
+        ("with a trim", 1.196, 1.023),
+        ("with one workflow trimmed", 0.308, 0.133),
+    ];
+    let prices = prices.map(|(name, first, again)| (name, Price { first, again }));
+    prices.into()
 }
 
 #[test]
@@ -746,25 +762,47 @@ fn each_batch_of_copies_has_a_price_of_its_own() {
 
 #[test]
 fn a_workflow_costs_its_share_of_what_it_shares() {
-    let costs = known_prices();
+    let prices = known_prices();
+    // The visibility record, and the copy of the run.
+    let alike = 0.12 + (6.925 - 0.063) / 55.0;
     // A change that costs less than the least is charged as the least.
-    let alike = 0.001 + 7.0 * 0.05 + 0.12 + 0.12;
-    let looks = (0.013 + 3.0 * 0.001 + 0.002 + 4.0 * 0.019) / 55.0;
-    let deletion = 0.049 / 55.0 + 0.034 + 0.004;
-    let many = alike + looks + deletion + (7.0 + 1.0 / 55.0) * 0.0114;
-    let looks = 0.001 + 3.0 * 0.001 + 0.184 + 4.0 * 0.019;
-    let one = alike + looks + 0.084 + 0.005 + 0.25;
+    let sent = 0.001 + 7.0 * 0.05;
+    let next = 0.035 + 3.0 * 0.019;
+    let looks = (0.013 + 3.0 * 0.003 + 0.010 + next) / 55.0;
+    let deletion = (0.055 + 0.126 + 0.059 + 1.942) / 55.0;
+    let trimmed = (7.0 + 1.0 / 55.0) * (1.196 - 0.063) / 100.0;
+    let many = alike + sent + looks + deletion + trimmed;
+    let sent = 0.010 + 0.063 + 6.0 * 0.05;
+    let looks = 0.001 + 0.003 + 2.0 * 0.001 + 0.184 + next;
+    let one = alike + sent + looks + 0.005 + 0.110 + (0.308 - 0.049);
     for (pass, expected) in [(Pass::Many, many), (Pass::One, one)] {
-        let (sum, parts) = one_activity(&costs, pass);
+        let (sum, parts) = one_activity(&prices, pass);
         assert!((sum - expected).abs() < 1e-9, "{sum}, not {expected}");
         assert_eq!(parts.lines().count(), 10);
     }
 }
 
-// A look that reads what it doesn't need costs as much as one that stores.
+// Seven changes make what one costs more count seven times, but a connection pays for a table at
+// most once.
+#[test]
+fn a_workflow_costs_too_much_if_its_changes_do() {
+    let sum = |first, again| {
+        let mut prices = known_prices();
+        let change = prices.get_mut("a change").unwrap();
+        change.first += first;
+        change.again += again;
+        one_activity(&prices, Pass::Many).0
+    };
+    let limit = Pass::Many.limit();
+    assert!(sum(0.0, 0.0) <= limit);
+    assert!(sum(0.02, 0.0) <= limit);
+    assert!(sum(0.0, 0.02) > limit);
+}
+
+// A look that reads what it doesn't need costs as much as one that stores, and does so each time.
 #[test]
 fn a_workflow_costs_too_much_if_a_look_of_its_deletion_does() {
-    let sum = |costs: &_, pass| one_activity(costs, pass).0;
+    let sum = |prices: &_, pass| one_activity(prices, pass).0;
     let looks = [
         (Pass::Many, "runs due"),
         (Pass::Many, "no run due"),
@@ -780,9 +818,10 @@ fn a_workflow_costs_too_much_if_a_look_of_its_deletion_does() {
         (Pass::One, "the next deletion"),
     ];
     for (pass, look) in looks {
-        let mut costs = known_prices();
-        assert!(sum(&costs, pass) <= pass.limit(), "{pass:?}");
-        costs.insert(look, 10.0);
-        assert!(sum(&costs, pass) > pass.limit(), "{look}");
+        let mut prices = known_prices();
+        assert!(sum(&prices, pass) <= pass.limit(), "{pass:?}");
+        let (first, again) = (10.0, 10.0);
+        prices.insert(look, Price { first, again });
+        assert!(sum(&prices, pass) > pass.limit(), "{look}");
     }
 }

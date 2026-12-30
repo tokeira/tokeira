@@ -841,15 +841,21 @@ New here besides:
 
 | Metric | Labels |
 |---|---|
-| `tokeira_fastpath_tail_bytes`, `_tail_segments`, `_tail_bound_bytes`, `_tail_bound_segments` | `log` |
-| `tokeira_fastpath_append_seconds`, `_append_connection_wait_seconds`, `_append_changes`, `_append_bytes` | `log` |
-| `tokeira_fastpath_append_failures_total` | `log`, `kind` |
+| `tokeira_fastpath_log_tail_bytes`, `_log_tail_segments`, `_log_tail_bound_bytes`, `_log_tail_bound_segments` | `log` |
+| `tokeira_fastpath_log_append_seconds`, `_log_append_changes`, `_log_append_bytes` | `log` |
+| `tokeira_fastpath_log_append_pause_seconds`, from the end of an append to the next one, while something waits | `log` |
+| `tokeira_fastpath_log_append_failures_total` | `log`, `kind` |
 | `tokeira_fastpath_hand_over_seconds`, from a request's arrival to the writer | |
-| `tokeira_fastpath_running_workflows`, `_running_bytes`, `_running_bound_bytes`, `_unloaded_workflows` | |
-| `tokeira_fastpath_finished_bytes`, `_finished_bound_bytes` | |
+| `tokeira_fastpath_memory_running_workflows`, `_memory_running_bytes`, `_memory_running_bound_bytes` | |
+| `tokeira_fastpath_memory_unloaded_workflows`, `_memory_finished_bytes`, `_memory_finished_bound_bytes` | |
 | `tokeira_fastpath_stored_runs_total`, `_dropped_runs_total`, `_loaded_runs_total`, `_deleted_runs_total`, `_runs_set_aside` | |
-| `tokeira_fastpath_start_seconds` | `phase` |
+| `tokeira_fastpath_start_phase_seconds` | `phase` |
 | `tokeira_fastpath_visibility_*` | As in the prototype |
+
+A server lists the names of its metrics when it starts, and doesn't start if one of them has fewer than four words after
+`tokeira_`. A test checks those of the fast path. Each append is counted by itself, also when a change takes several.
+The change then counts with the last of them. How long an append waited for a database connection isn't among them,
+because the pool reports that wait itself, for all of its users.
 
 Workflows started and finished are counted with the counters of the normal engine and their labels. When the fast path
 stops, one line at level error gives the reason of `StopReason` and what to do about it.

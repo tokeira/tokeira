@@ -500,6 +500,9 @@ proptest! {
         for node in change.nodes {
             node.apply(&mut nodes).unwrap();
         }
+        // A node that has become small doesn't keep the memory of a large one.
+        let data = nodes[b"node".as_slice()].data.as_ref();
+        prop_assert!(data.is_none_or(|data| data.capacity() <= 2 * data.len()));
         prop_assert_eq!(nodes, Nodes::from([(b"node".to_vec(), write.node)]));
     }
 

@@ -15,7 +15,7 @@ const MIB: Step = Step {
 impl Appends {
     /// How many segments each of them had.
     fn segments(&self) -> Vec<usize> {
-        let appends = self.0.lock().unwrap();
+        let appends = self.0.borrow();
         let bytes = appends.iter().map(|(_, bytes)| *bytes);
         bytes.map(|bytes| bytes.div_ceil(VALUE_BYTES)).collect()
     }
@@ -76,7 +76,9 @@ impl Slow {
             sent.push(tokio::spawn(async move { queue.write(entry(frame)).await }));
         }
         turns().await;
-        appends.0.lock().unwrap().remove(0);
+        appends.0.send_modify(|appends| {
+            appends.remove(0);
+        });
         assert_eq!(appends.segments(), [4]);
         Self {
             bench,

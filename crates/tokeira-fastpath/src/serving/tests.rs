@@ -30,7 +30,7 @@ use crate::{
     residents::{Table, id_hash},
     testing::{
         ARCHETYPE, NAMESPACE, NoCopies, Script, State as RunState, Step, Turn, World, frames_of,
-        never, now, on_a_paused_clock, only, segments_of, states_of, taken, turns,
+        never, now, on_a_paused_clock, only, segments_of, states_of, taken, takes, turns,
     },
 };
 
@@ -253,8 +253,11 @@ async fn a_start_goes_on_for_as_long_as_the_store_is_gone_and_calls_wait_for_fiv
         logs.lock(0, &[]).await.map(drop),
         Err(WriteError::Opening)
     ));
-    tokio::time::sleep_until(back + PATIENCE).await;
-    logs.ready().await.unwrap();
+    // Whoever asks again and again is served once the store is back.
+    while let Err(error) = logs.ready().await {
+        assert_eq!(error, WriteError::Opening);
+    }
+    assert!(Instant::now() >= back);
     // After 6.35 seconds of growing pauses there is one attempt each five seconds.
     assert_eq!(tries.load(Ordering::Relaxed), 7 + 11);
 }
@@ -608,34 +611,43 @@ async fn a_claim_that_arrives_late_changes_nothing() {
     let before = served(store.clone());
     fill(&before, &world).await;
     before.shut_down().await;
-    let late = Arc::new(Mutex::new(Vec::new()));
-    let (clean, arrivals) = (store.clone(), late.clone());
+    // For each log its first claim, until that arrives.
+    let first = Mutex::new([None; LOGS as usize]);
+    let landed = Arc::new(Mutex::new(Vec::new()));
+    let (clean, results) = (store.clone(), landed.clone());
     let faulty = store.with_faults(Arc::new(Script(move |call: Call<'_>, at| {
-        let (Call::Claim { log, owner, number }, At::Sent) = (call, at) else {
+        let Call::Claim { log, owner, number } = call else {
             return now(None);
         };
-        let mut arrivals = arrivals.lock().unwrap();
-        if arrivals.len() == usize::from(LOGS) {
-            return now(None);
+        let mut first = first.lock().unwrap();
+        let late = &mut first[usize::from(log)];
+        if let (None, At::Sent) = (&late, at) {
+            *late = Some(Some((owner, number)));
+            return never();
         }
         // Log 0's arrives before the second attempt, and the others after it.
-        let after = Duration::from_millis(5_010 + 100 * u64::from(log));
-        let clean = clean.clone();
-        arrivals.push(tokio::spawn(async move {
-            sleep(after).await;
+        let arrives = if log == 0 { At::Sent } else { At::Written };
+        let Some((owner, number)) = late
+            .as_mut()
+            .filter(|_| at == arrives)
+            .and_then(Option::take)
+        else {
+            return now(None);
+        };
+        let (clean, results) = (clean.clone(), results.clone());
+        Box::pin(async move {
             let body = Claim::new(owner).body();
-            (log, clean.claim(log, owner, number, &body).await)
-        }));
-        never()
+            let landed = clean.claim(log, owner, number, &body).await.is_ok();
+            results.lock().unwrap().push((log, landed));
+            None
+        })
     })));
     let logs = served(faulty);
     let _ = logs.ready().await;
     logs.ready().await.unwrap();
-    let arrivals = mem::take(&mut *late.lock().unwrap());
-    for arrival in arrivals {
-        let (log, answer) = arrival.await.unwrap();
-        assert_eq!(answer.is_ok(), log == 0);
-    }
+    let mut landed = mem::take(&mut *landed.lock().unwrap());
+    landed.sort_unstable();
+    assert_eq!(landed, [(0, true), (1, false), (2, false), (3, false)]);
     agrees(&logs, &store, &world).await;
     for log in 0..LOGS {
         let segments = segments_of(&store, log).await;
@@ -988,10 +1000,7 @@ async fn a_start_says_how_long_it_took_and_how_much_the_logs_hold() {
             (Call::Segments { log, .. }, At::Sent) => 100 * u64::from(log),
             _ => return now(None),
         };
-        Box::pin(async move {
-            sleep(Duration::from_millis(millis)).await;
-            None
-        }) as Turn
+        takes(Duration::from_millis(millis))
     })));
     served(slow).ready().await.unwrap();
     let mut found = Vec::new();
@@ -1005,12 +1014,13 @@ async fn a_start_says_how_long_it_took_and_how_much_the_logs_hold() {
         (name, label.to_owned(), DebugValue::Gauge(value.into()))
     };
     let mut expected = vec![
-        gauge("start_seconds", "read_tails", 0.3),
-        gauge("start_seconds", "take_over", 0.03),
+        gauge("start_phase_seconds", "read_tails", 0.3),
+        gauge("start_phase_seconds", "take_over", 0.03),
     ];
     let logs = ["0", "1", "2", "3"];
-    expected.extend(logs.map(|log| gauge("tail_bytes", log, 20.0)));
-    expected.extend(logs.map(|log| gauge("tail_segments", log, 1.0)));
+    expected.extend(logs.map(|log| gauge("log_tail_bytes", log, 20.0)));
+    expected.extend(logs.map(|log| gauge("log_tail_segments", log, 1.0)));
+    expected.sort_by(|a, b| (&a.0, &a.1).cmp(&(&b.0, &b.1)));
     assert_eq!(found, expected);
 }
 
@@ -1101,7 +1111,7 @@ impl FastPathStore for Foreign {
             }
         }
         let bytes: usize = page.iter().map(|segment| segment.body.len()).sum();
-        sleep(Duration::from_secs_f64(bytes as f64 / self.speed as f64)).await;
+        takes(Duration::from_secs_f64(bytes as f64 / self.speed as f64)).await;
         Ok(page)
     }
 

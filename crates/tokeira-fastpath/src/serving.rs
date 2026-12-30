@@ -24,6 +24,7 @@ use tokio::{
 use uuid::Uuid;
 
 use crate::{
+    metrics::START_PHASE_SECONDS,
     residents::{IdGuard, Residents},
     writer::{CopySource, Entry, FIRST_PAUSE, PATIENCE, Queue, WriteError, Writer, report_tail},
 };
@@ -31,8 +32,6 @@ use crate::{
 mod start;
 #[cfg(test)]
 mod tests;
-
-const START_SECONDS: &str = "tokeira_fastpath_start_seconds";
 
 /// How far the fast path is in this process.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -283,7 +282,7 @@ impl Logs {
 
     fn serve(&self, opened: start::Opened) -> JoinSet<()> {
         for (phase, took) in opened.phases {
-            gauge!(START_SECONDS, "phase" => phase).set(took.as_secs_f64());
+            gauge!(START_PHASE_SECONDS, "phase" => phase).set(took.as_secs_f64());
         }
         let mut queues = Vec::with_capacity(opened.logs.len());
         let mut writers = JoinSet::new();

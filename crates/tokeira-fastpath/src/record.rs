@@ -317,6 +317,11 @@ impl<'a> NodeChange<'a> {
         // hours would keep what `Vec` adds for the next time.
         data.reserve_exact(rest.len());
         data.extend_from_slice(rest);
+        // Nor does it keep what it had before it shrank. A little is left alone, so that a node
+        // that goes up and down isn't copied each time.
+        if data.capacity() > 2 * data.len() {
+            data.shrink_to_fit();
+        }
         Ok(())
     }
 }

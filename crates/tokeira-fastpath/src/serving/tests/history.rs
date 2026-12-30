@@ -2,7 +2,7 @@
 //! another.
 
 use std::{
-    collections::VecDeque,
+    collections::{HashMap, VecDeque},
     sync::{
         Arc, Mutex, OnceLock, Weak,
         atomic::{AtomicUsize, Ordering},
@@ -15,17 +15,18 @@ use proptest::prelude::*;
 use tokeira_storage::fast_path::{
     APPEND_BYTES, Call, FastPathStore, Fault, InMemoryFastPathStore, LOGS, Step as At,
 };
-use tokio::{
-    task::JoinHandle,
-    time::{Instant, sleep},
-};
+use tokio::{task::JoinHandle, time::Instant};
 
 use super::{
     Act, IDS, LAST, Logs, SMALL, Serving, StopReason, WriteError, act, agrees, crash, logs_of,
     served, tables,
 };
-use crate::testing::{
-    Script, Step, Turn, World, frames_of, never, on_a_paused_clock, segments_of, states_of, turns,
+use crate::{
+    record::log_for,
+    testing::{
+        NAMESPACE, Script, Step, Turn, World, frames_of, never, on_a_paused_clock, pass,
+        segments_of, states_of, turns,
+    },
 };
 
 /// What happens next.
@@ -211,21 +212,20 @@ impl History {
     }
 
     /// Everybody was told the truth.
+    ///
+    /// Somebody who was refused can ask for the same again, and two deletions of a run have the
+    /// same bytes. So each attempt counts by itself: the log has the bytes once for each that
+    /// was told so, never for one that was refused, and perhaps for one who heard neither.
     async fn told_the_truth(&self) {
-        let mut durable = Vec::new();
-        for log in 0..LOGS {
-            durable.extend(frames_of(&segments_of(&self.store, log).await));
-        }
+        let mut attempts = HashMap::<&Bytes, (usize, usize)>::new();
         for (frame, answer) in &self.answers {
-            let times = durable.iter().filter(|durable| *durable == frame).count();
+            let (durable, unknown) = attempts.entry(frame).or_default();
             match answer {
-                Ok(()) => assert_eq!(times, 1),
-                Err(WriteError::AppendsFailing(_) | WriteError::ChangeRefused(_)) => {
-                    assert_eq!(times, 0, "{answer:?}");
-                }
+                Ok(()) => *durable += 1,
+                Err(WriteError::AppendsFailing(_) | WriteError::ChangeRefused(_)) => {}
                 // Nobody could say what became of it.
                 Err(WriteError::Stopped(reason)) => {
-                    assert!(times <= 1);
+                    *unknown += 1;
                     if let StopReason::Diverged { why, .. } = reason {
                         assert_eq!(why, "its writer has ended", "only a crash is that");
                     }
@@ -233,7 +233,62 @@ impl History {
                 Err(error) => panic!("nobody should hear that {error}"),
             }
         }
+        let mut frames = HashMap::<Bytes, usize>::new();
+        for log in 0..LOGS {
+            for frame in frames_of(&segments_of(&self.store, log).await) {
+                *frames.entry(frame).or_default() += 1;
+            }
+        }
+        for (frame, (durable, unknown)) in attempts {
+            let times = frames.get(frame).copied().unwrap_or_default();
+            assert!(times <= 1, "a change is in the log {times} times");
+            assert!(
+                (durable..=durable + unknown).contains(&times),
+                "a change is in the log {times} times. {durable} were told that it is, and \
+                 {unknown} that nobody knows"
+            );
+        }
         assert_eq!(*self.seen_early.lock().unwrap(), Vec::<String>::new());
+    }
+
+    /// Let all of `events` happen, one server after the other, and check what is left behind.
+    async fn runs(&mut self, events: Vec<Event>) {
+        let mut logs = self.server();
+        for event in events {
+            match event {
+                Event::Ask(id, what) => self.ask(&logs, id, what),
+                Event::Answers => self.answers().await,
+                Event::Pause(millis) => pass(Duration::from_millis(millis)).await,
+                Event::Outage(millis) => {
+                    let until = Instant::now() + Duration::from_millis(millis);
+                    *self.down_until.lock().unwrap() = until;
+                }
+                Event::Next(End::ShutDown) => {
+                    logs.shut_down().await;
+                    logs = self.server();
+                }
+                Event::Next(End::Crash) => {
+                    crash(&logs);
+                    // The next one begins once this one is really gone.
+                    turns().await;
+                    logs = self.server();
+                }
+                Event::Next(End::Overlap) => {
+                    let next = self.server();
+                    self.opened(&next).await;
+                    assert_replaced(&logs);
+                    logs = next;
+                }
+            }
+        }
+        self.answers().await;
+        self.told_the_truth().await;
+        self.opened(&logs).await;
+        logs.shut_down().await;
+
+        let last = served(self.store.clone());
+        self.opened(&last).await;
+        assert_eq!(tables(&last), tables(&logs));
     }
 }
 
@@ -262,46 +317,36 @@ proptest! {
         events in events(),
         troubles in troubles(),
     ) {
-        on_a_paused_clock(async {
-            let mut history = History::new(troubles);
-            let mut logs = history.server();
-            for event in events {
-                match event {
-                    Event::Ask(id, what) => history.ask(&logs, id, what),
-                    Event::Answers => history.answers().await,
-                    Event::Pause(millis) => sleep(Duration::from_millis(millis)).await,
-                    Event::Outage(millis) => {
-                        let until = Instant::now() + Duration::from_millis(millis);
-                        *history.down_until.lock().unwrap() = until;
-                    }
-                    Event::Next(End::ShutDown) => {
-                        logs.shut_down().await;
-                        logs = history.server();
-                    }
-                    Event::Next(End::Crash) => {
-                        crash(&logs);
-                        // The next one begins once this one is really gone.
-                        turns().await;
-                        logs = history.server();
-                    }
-                    Event::Next(End::Overlap) => {
-                        let next = history.server();
-                        history.opened(&next).await;
-                        assert_replaced(&logs);
-                        logs = next;
-                    }
-                }
-            }
-            history.answers().await;
-            history.told_the_truth().await;
-            history.opened(&logs).await;
-            logs.shut_down().await;
-
-            let last = served(history.store.clone());
-            history.opened(&last).await;
-            assert_eq!(tables(&last), tables(&logs));
-        });
+        on_a_paused_clock(async { History::new(troubles).runs(events).await });
     }
+}
+
+/// The deletion waits behind an append that the store doesn't answer, and is refused after five
+/// seconds. The second attempt has the same bytes and works.
+#[tokio::test(start_paused = true)]
+async fn a_deletion_that_was_refused_can_be_asked_for_again() {
+    let log = log_for(NAMESPACE, IDS[0]);
+    let mut others = 1..IDS.len();
+    let other = others.find(|id| log_for(NAMESPACE, IDS[*id]) == log);
+    let other = other.expect("the log has more than one of the workflow IDs");
+    let mut history = History::new(Vec::new());
+    let ask = |id, what| [Event::Ask(id, what), Event::Pause(50)];
+    let events = [
+        ask(0, Act::Start(SMALL)),
+        ask(0, Act::Change(LAST)),
+        [Event::Outage(6_000), Event::Pause(50)],
+        ask(other, Act::Start(SMALL)),
+        ask(0, Act::Delete),
+        [Event::Answers, Event::Pause(50)],
+        ask(0, Act::Delete),
+    ];
+    history.runs(events.concat()).await;
+    let [.., (first, refused), (second, works)] = history.answers.as_slice() else {
+        panic!("both have an answer");
+    };
+    assert_eq!(first, second);
+    assert!(matches!(refused, Err(WriteError::AppendsFailing(_))));
+    assert_eq!(*works, Ok(()));
 }
 
 /// A server that has been replaced may not have noticed, but has found nothing wrong with its

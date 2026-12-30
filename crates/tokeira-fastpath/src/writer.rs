@@ -68,6 +68,10 @@ use tokio::{
 use uuid::Uuid;
 
 use crate::{
+    metrics::{
+        LOG_APPEND_BYTES, LOG_APPEND_CHANGES, LOG_APPEND_FAILURES_TOTAL, LOG_APPEND_PAUSE_SECONDS,
+        LOG_APPEND_SECONDS, LOG_TAIL_BYTES, LOG_TAIL_SEGMENTS,
+    },
     record::{Claim, Frame, Layout},
     residents::{IdGuard, Residents, Tail},
     serving::{State, StopReason},
@@ -96,13 +100,6 @@ const ROWS: usize = APPEND_ROWS - SEGMENTS;
 /// After how many changes that are applied the others get the thread. Thousands can be in an
 /// append that an outage has held up.
 pub(crate) const AT_ONCE: usize = 64;
-
-const APPEND_SECONDS: &str = "tokeira_fastpath_append_seconds";
-const APPEND_CHANGES: &str = "tokeira_fastpath_append_changes";
-const APPENDED_BYTES: &str = "tokeira_fastpath_append_bytes";
-const APPEND_FAILURES: &str = "tokeira_fastpath_append_failures_total";
-const TAIL_BYTES: &str = "tokeira_fastpath_tail_bytes";
-const TAIL_SEGMENTS: &str = "tokeira_fastpath_tail_segments";
 
 /// A change on its way into a log: a `Change`, a `Create`, a `CloseAndStart` or a `Deleted`
 /// record. The writer makes the other ones itself, with the rows that they speak of.
@@ -273,6 +270,7 @@ impl Writer {
             waiting: VecDeque::new(),
             one_by_one: 0,
             at_a_time: SEGMENTS,
+            ended: None,
             deadline: Instant::now(),
             trouble,
             newest_error: None,
@@ -296,6 +294,8 @@ struct Task {
     one_by_one: usize,
     /// How many segments the store gets in one transaction. Fewer once that many took too long.
     at_a_time: usize,
+    /// When the last append became durable, if the writer hasn't waited for work since.
+    ended: Option<Instant>,
     /// When those who aren't in the append under way are refused.
     deadline: Instant,
     /// Says that they are, and why.
@@ -320,6 +320,8 @@ impl Task {
                 }
                 continue;
             }
+            // From here on it waits for work.
+            self.ended = None;
             tokio::select! {
                 biased;
                 reason = state.until_stopped() => break reason,
@@ -393,10 +395,8 @@ impl Task {
         loop {
             batch.decide(log, &residents).await;
             let (appends, begins) = lay_out(self.writer.next, &batch);
-            let begun = Instant::now();
             let why = match self.append(&appends, &batch).await {
                 Ok(()) => {
-                    self.count(&batch, begun);
                     self.apply(batch, &begins).await?;
                     if let Some((runs, why)) = left_out {
                         copies.refused(log, &runs, &why);
@@ -469,7 +469,12 @@ impl Task {
         segments: &[Segment],
         batch: Option<&Batch>,
     ) -> Result<usize, NotDurable> {
-        self.deadline = Instant::now() + PATIENCE;
+        let begun = Instant::now();
+        if let Some(ended) = self.ended.take() {
+            let pause = (begun - ended).as_secs_f64();
+            histogram!(LOG_APPEND_PAUSE_SECONDS, "log" => self.label.clone()).record(pause);
+        }
+        self.deadline = begun + PATIENCE;
         let (store, state) = (self.writer.store.clone(), self.writer.state.clone());
         let mut pause = FIRST_PAUSE;
         let mut attempt = 0;
@@ -492,12 +497,12 @@ impl Task {
                 deleted: batch.map_or(&[], |batch| &batch.deleted),
                 trim: None,
             };
-            let begun = Instant::now();
+            let sent_at = Instant::now();
             let sent = timeout(PATIENCE, store.append(append));
             let error = match self.meanwhile(sent).await {
                 Ok(Ok(())) => {
                     let bytes = bytes_of(piece) + batch.map_or(0, Batch::row_bytes);
-                    self.took(bytes, begun.elapsed());
+                    self.took(bytes, sent_at.elapsed());
                     break piece;
                 }
                 Ok(Err(error)) => error,
@@ -530,7 +535,8 @@ impl Task {
         };
         self.works();
         self.writer.next += durable.len() as u64;
-        self.count_tail(durable);
+        let batch = batch.filter(|_| durable.len() == segments.len());
+        self.count(durable, batch.map_or(0, |batch| batch.changes.len()), begun);
         Ok(durable.len())
     }
 
@@ -717,7 +723,7 @@ impl Task {
 
     fn failed(&mut self, kind: &'static str, attempt: u64, error: &str) {
         let label = self.label.clone();
-        counter!(APPEND_FAILURES, "log" => label, "kind" => kind).increment(1);
+        counter!(LOG_APPEND_FAILURES_TOTAL, "log" => label, "kind" => kind).increment(1);
         tracing::warn!(
             log = self.writer.log,
             first = self.writer.next,
@@ -729,18 +735,19 @@ impl Task {
         self.newest_error = Some(error.to_owned());
     }
 
-    fn count(&self, batch: &Batch, begun: Instant) {
+    /// Count an append of `segments` that is durable now, with which `changes` changes count, and
+    /// whose first attempt was sent at `begun`.
+    fn count(&mut self, segments: &[Segment], changes: usize, begun: Instant) {
+        let (bytes, now) = (bytes_of(segments), Instant::now());
+        self.ended = Some(now);
         let label = || self.label.clone();
-        let bytes: usize = batch.frames().map(Bytes::len).sum();
-        histogram!(APPEND_SECONDS, "log" => label()).record(begun.elapsed().as_secs_f64());
-        histogram!(APPEND_CHANGES, "log" => label()).record(batch.changes.len() as f64);
-        histogram!(APPENDED_BYTES, "log" => label()).record(bytes as f64);
-    }
-
-    fn count_tail(&self, segments: &[Segment]) {
+        let seconds = (now - begun).as_secs_f64();
+        histogram!(LOG_APPEND_SECONDS, "log" => label()).record(seconds);
+        histogram!(LOG_APPEND_CHANGES, "log" => label()).record(changes as f64);
+        histogram!(LOG_APPEND_BYTES, "log" => label()).record(bytes as f64);
         let mut table = self.writer.residents.table(self.writer.log);
         table.tail.segments += segments.len() as u64;
-        table.tail.bytes += bytes_of(segments) as u64;
+        table.tail.bytes += bytes as u64;
         report_tail(&self.label, table.tail);
     }
 }
@@ -751,8 +758,8 @@ fn bytes_of(segments: &[Segment]) -> usize {
 
 /// Say how much a log holds.
 pub(crate) fn report_tail(log: &str, tail: Tail) {
-    gauge!(TAIL_BYTES, "log" => log.to_owned()).set(tail.bytes as f64);
-    gauge!(TAIL_SEGMENTS, "log" => log.to_owned()).set(tail.segments as f64);
+    gauge!(LOG_TAIL_BYTES, "log" => log.to_owned()).set(tail.bytes as f64);
+    gauge!(LOG_TAIL_SEGMENTS, "log" => log.to_owned()).set(tail.segments as f64);
 }
 
 /// The segments of the appends that `batch` takes, from number `first` on, and for each record

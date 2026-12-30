@@ -1,6 +1,9 @@
-use std::sync::{
-    Mutex,
-    atomic::{AtomicU64, Ordering},
+use std::{
+    collections::BTreeMap,
+    sync::{
+        Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 use metrics_util::debugging::{DebugValue, DebuggingRecorder};
@@ -153,24 +156,30 @@ fn entry(frame: Frame) -> Entry {
 /// What a script notes about the appends: when each was sent, and with how many bytes in its
 /// segments.
 #[derive(Clone, Default)]
-struct Appends(Arc<Mutex<Vec<(Instant, usize)>>>);
+struct Appends(Arc<watch::Sender<Vec<(Instant, usize)>>>);
 
 impl Appends {
     /// Note an append that is being sent, and say how many there were before it.
     fn note(&self, append: Append<'_>) -> usize {
-        let mut appends = self.0.lock().unwrap();
-        let bytes = append.segments.iter().map(|segment| segment.body.len());
-        appends.push((Instant::now(), bytes.sum()));
-        appends.len() - 1
+        let sent = (Instant::now(), bytes_of(append.segments));
+        self.0.send_modify(|appends| appends.push(sent));
+        self.count() - 1
     }
 
     fn count(&self) -> usize {
-        self.0.lock().unwrap().len()
+        self.0.borrow().len()
+    }
+
+    /// Wait until so many have been sent.
+    async fn reach(&self, count: usize) {
+        let mut appends = self.0.subscribe();
+        let reached = appends.wait_for(|appends| appends.len() >= count).await;
+        assert!(reached.is_ok());
     }
 
     /// The pauses between them.
     fn pauses(&self) -> Vec<Duration> {
-        let appends = self.0.lock().unwrap();
+        let appends = self.0.borrow();
         let times = appends.iter().map(|(at, _)| *at);
         times
             .clone()
@@ -665,6 +674,9 @@ async fn a_server_that_seems_to_be_replaced_by_itself_says_so() {
 
 #[tokio::test(start_paused = true)]
 async fn a_change_of_twenty_mib_counts_from_its_last_byte_on() {
+    let recorder = DebuggingRecorder::new();
+    let snapshotter = recorder.snapshotter();
+    let _guard = metrics::set_default_local_recorder(&recorder);
     let (appends, gate, script) = gated();
     let mut bench = Bench::new(script).await;
     let (run, large) = bench.create("a", LARGE).await;
@@ -683,15 +695,26 @@ async fn a_change_of_twenty_mib_counts_from_its_last_byte_on() {
     assert_eq!(appends.count(), 4, "nothing else goes in between");
     gate.add_permits(1);
     assert_eq!(small.await.unwrap(), Ok(()));
-    let sizes: Vec<_> = appends
-        .0
-        .lock()
-        .unwrap()
-        .iter()
-        .map(|(_, size)| *size)
-        .collect();
-    assert_eq!(sizes[..2], [APPEND_BYTES, APPEND_BYTES]);
     bench.agrees().await;
+    // The writer waits for the next one, which is no pause between two appends.
+    let (_, later) = bench.create("c", SMALL).await;
+    gate.add_permits(1);
+    assert_eq!(later.await.unwrap(), Ok(()));
+
+    let sizes: Vec<_> = appends.0.borrow().iter().map(|(_, size)| *size).collect();
+    assert_eq!(sizes[..2], [APPEND_BYTES, APPEND_BYTES]);
+    let mut samples = BTreeMap::new();
+    for (key, _, _, value) in snapshotter.snapshot().into_vec() {
+        if let DebugValue::Histogram(values) = value {
+            let values: Vec<_> = values.into_iter().map(|value| value.into_inner()).collect();
+            samples.insert(key.key().name().to_owned(), values);
+        }
+    }
+    let sizes: Vec<_> = sizes.into_iter().map(|size| size as f64).collect();
+    assert_eq!(samples[LOG_APPEND_BYTES], sizes);
+    assert_eq!(samples[LOG_APPEND_CHANGES], [0.0, 0.0, 1.0, 1.0, 1.0]);
+    assert_eq!(samples[LOG_APPEND_SECONDS].len(), 5);
+    assert_eq!(samples[LOG_APPEND_PAUSE_SECONDS].len(), 3);
 }
 
 #[tokio::test(start_paused = true)]
@@ -791,7 +814,9 @@ async fn a_server_that_stops_does_not_wait_for_a_store_that_is_gone() {
     let (appends, script) = failing(usize::MAX, At::Sent, Fault::NoAnswer);
     let mut bench = Bench::new(script).await;
     let (_, in_doubt) = bench.create("a", SMALL).await;
-    sleep(ms(20_000)).await;
+    // By then the pauses are five seconds long.
+    appends.reach(10).await;
+    turns().await;
     let stopped_at = Instant::now();
     bench.state.stop(StopReason::ShuttingDown);
     let stopped = Err(WriteError::Stopped(StopReason::ShuttingDown));
@@ -924,7 +949,8 @@ async fn appends_and_failures_are_counted_for_each_log() {
         ("tail_segments", "log=2", DebugValue::Gauge(1.0.into())),
     ];
     let expected = expected.map(|(name, labels, value)| {
-        (format!("tokeira_fastpath_{name}"), labels.to_owned(), value)
+        let name = format!("tokeira_fastpath_log_{name}");
+        (name, labels.to_owned(), value)
     });
     assert_eq!(found, expected);
 }

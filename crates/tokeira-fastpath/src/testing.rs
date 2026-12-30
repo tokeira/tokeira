@@ -27,7 +27,10 @@ use tokeira_storage::{
     },
 };
 use tokeira_types::RunKey;
-use tokio::{task::yield_now, time::sleep};
+use tokio::{
+    task::yield_now,
+    time::{advance, sleep},
+};
 use tracing::{Subscriber, field::Field, span};
 use uuid::Uuid;
 
@@ -531,6 +534,16 @@ pub(crate) fn on_a_paused_clock<T>(test: impl Future<Output = T>) -> T {
     let mut runtime = tokio::runtime::Builder::new_current_thread();
     let runtime = runtime.enable_time().start_paused(true).build().unwrap();
     runtime.block_on(test)
+}
+
+/// Let `time` pass on the paused clock, in steps, so that what falls due in between has happened
+/// by about then.
+pub(crate) async fn pass(time: Duration) {
+    const STEPS: u32 = 50;
+    for _ in 0..STEPS {
+        advance(time / STEPS).await;
+        turns().await;
+    }
 }
 
 /// Let every task go on as far as it can without time passing.

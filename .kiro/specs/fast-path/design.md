@@ -509,14 +509,15 @@ before. It gains the following.
 - **Answers during a failure.** When a failure has lasted 5 seconds, new changes are answered `UNAVAILABLE` at once, and
   so are those that wait but aren't part of the append in doubt. Those in it wait for the outcome or for their caller's
   deadline. The first append that works ends this.
-- **Callers that are gone.** A change that is in no append yet is dropped when nobody waits for it any more, together
-  with the lock of its workflow ID. So the callers that are there bound what waits. A change that the server makes by
-  itself needs somebody who waits for it, or sends it again. Once an append has a change, a caller that goes away
-  changes nothing.
+- **Callers that are gone.** If nobody waits any more for a change that no append has had, it is dropped, together with
+  the lock of its workflow ID. That happens when the writer next looks at its queue, not at the moment when the caller
+  goes. So the callers that are there bound what waits. A change that the server makes by itself needs somebody who
+  waits for it, or sends it again. Once an append has had a change, it is carried out or refused, and a caller that goes
+  away changes nothing. That is so as well if the store refuses that append because of another change.
 - **Content that DSQL refuses.** After `Refused` the writer sends the append without its copies. If that is refused too,
-  it sends the changes one by one. The one that is refused again gets an error and nothing of it is applied. All columns
-  are numbers, times, UUIDs and bytes, so no text of a workflow can cause this. It is the safety net for a limit that
-  nobody has thought of.
+  it sends the changes one by one, also those whose callers have gone, and each keeps its lock until its turn is over.
+  The one that is refused again gets an error and nothing of it is applied. All columns are numbers, times, UUIDs and
+  bytes, so no text of a workflow can cause this. It is the safety net for a limit that nobody has thought of.
 - **A row that exists already.** After `RowExists` the writer sends the append again without its copies, so changes
   don't wait. The keeper hears of it once that has worked, as it does after `Refused`. It reports the error, looks the
   rows up by their keys, and puts what it finds into memory, so that the next copies of those runs are updates.

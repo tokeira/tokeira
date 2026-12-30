@@ -331,23 +331,80 @@ async fn a_change_that_nobody_waits_for_any_more_goes_with_its_lock() {
     bench.agrees().await;
 }
 
-/// After a refusal some changes go one by one. That those are given up makes no others go so.
+/// After a refusal the first of those that wait go one by one, whether or not somebody waits for
+/// them. An append has had them. Of the others, only those with a caller go, and together.
 #[test]
 fn only_changes_that_were_refused_together_go_one_by_one() {
-    let (mut task, mut callers) = waiting((0..6).map(|_| entry(sized(100))).collect());
-    task.one_by_one = 3;
-    for gone in [5, 3, 1] {
-        drop(callers.remove(gone));
+    for (gone, expected) in [
+        (&[5, 3, 1][..], &[1, 1, 1, 1][..]),
+        (&[4, 1], &[1, 1, 1, 2]),
+        (&[2, 1, 0], &[1, 1, 1, 3]),
+        (&[5, 4, 3], &[1, 1, 1]),
+    ] {
+        let (mut task, mut callers) = waiting((0..6).map(|_| entry(sized(100))).collect());
+        task.one_by_one = 3;
+        for gone in gone {
+            drop(callers.remove(*gone));
+        }
+        let sizes = std::iter::from_fn(|| {
+            let size = task.batch().changes.len();
+            (size > 0).then_some(size)
+        });
+        assert_eq!(sizes.collect::<Vec<_>>(), expected, "without {gone:?}");
     }
-    let sizes = std::iter::from_fn(|| Some(task.batch().changes.len()).filter(|size| *size > 0));
-    assert_eq!(sizes.collect::<Vec<_>>(), [1, 1, 1]);
-    assert_eq!(callers.len(), 3);
+}
 
-    let (mut task, mut callers) = waiting((0..6).map(|_| entry(sized(100))).collect());
-    task.one_by_one = 3;
-    drop(callers.remove(1));
-    let sizes = std::iter::from_fn(|| Some(task.batch().changes.len()).filter(|size| *size > 0));
-    assert_eq!(sizes.collect::<Vec<_>>(), [1, 1, 3]);
+/// Two changes are in one append when the caller of the good one goes. The store then refuses
+/// the append for the other one.
+#[tokio::test(start_paused = true)]
+async fn a_change_that_an_append_has_had_is_carried_out_although_nobody_waits() {
+    let bad = Arc::new(Mutex::new(Vec::new()));
+    let (appends, gate, waits_at_the_gate) = gated();
+    let refuses = refusing(bad.clone());
+    let mut bench = Bench::new(move |call: Call<'_>, at| match at {
+        At::Sent => waits_at_the_gate(call, at),
+        _ => refuses(call, at),
+    })
+    .await;
+    let (_, first) = bench.create("first", SMALL).await;
+    let id = IdHash(Uuid::from_u128(5));
+    let (good, frame) = bench.world.create("good", SMALL, None);
+    let good_frame = Bytes::clone(&frame);
+    let mut good_entry = entry(frame);
+    good_entry.guard = Some(bench.residents.lock(LOG, &[id]).await);
+    let given_up = bench.send(good_entry).await;
+    let (refused, frame) = bench.world.create("refused", SMALL, None);
+    bad.lock().unwrap().push(Bytes::clone(&frame));
+    let waits = bench.send(entry(frame)).await;
+    gate.add_permits(1);
+    assert_eq!(first.await.unwrap(), Ok(()));
+    turns().await;
+    assert_eq!(appends.count(), 2, "both of them are in this append");
+
+    given_up.abort();
+    turns().await;
+    gate.add_permits(1);
+    turns().await;
+    // The store has refused them together, and now the good one is on its way alone.
+    assert_eq!(appends.count(), 3);
+    let wait = timeout(ms(100), bench.residents.lock(LOG, &[id])).await;
+    assert!(wait.is_err(), "its lock is held until it is applied");
+    assert_eq!(bench.now(good), None);
+    gate.add_permits(1);
+    drop(bench.residents.lock(LOG, &[id]).await);
+    assert!(bench.now(good).is_some());
+    gate.add_permits(1);
+    let why = "the store was told to refuse this".into();
+    assert_eq!(waits.await.unwrap(), Err(WriteError::ChangeRefused(why)));
+    assert_eq!(bench.now(refused), None);
+    let frames = bench.frames().await;
+    assert_eq!(frames.len(), 2);
+    assert_eq!(
+        frames.iter().filter(|frame| **frame == good_frame).count(),
+        1
+    );
+    assert_eq!(appends.count(), 4);
+    bench.agrees().await;
 }
 
 #[tokio::test(start_paused = true)]

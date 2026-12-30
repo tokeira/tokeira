@@ -182,10 +182,13 @@ impl Queue {
 
     /// Make `entry` durable and bring it into memory.
     ///
-    /// Once an append has the entry, dropping this call changes nothing about what becomes of
-    /// it. Until then the entry is dropped with the call, together with its locks. The same goes
-    /// for an entry that is no longer in an append because the store has refused that one. So
-    /// the queue never holds more than those who are there to wait. It also means that a change
+    /// Once an append has had the entry, it is carried out or refused, and dropping this call
+    /// changes nothing about that. Before that, the writer drops an entry that nobody waits for,
+    /// together with its locks. It does so when it next looks at its queue to put an append
+    /// together, and not at the moment when the call is dropped. While an append is under way
+    /// the locks are therefore still held.
+    ///
+    /// So what waits is bounded by those who are there to wait. It also means that a change
     /// which somebody in this server sends, and doesn't wait for, may never happen: whoever has
     /// to get it done waits for the answer, or sends it again.
     ///
@@ -308,9 +311,10 @@ struct Task {
     arrivals: mpsc::UnboundedReceiver<Waiting>,
     /// Says that the source of the copies is to be asked, although no change waits.
     copies_wanted: Arc<Notify>,
-    /// What is no longer in the queue, and in no append yet.
+    /// What is no longer in the queue, and in no append at the moment.
     waiting: VecDeque<Waiting>,
-    /// How many of these go alone, from the first on.
+    /// How many of these go alone, from the first on. They were in an append that the store has
+    /// refused.
     one_by_one: usize,
     /// How many segments the store gets in one transaction. Fewer once that many took too long.
     at_a_time: usize,
@@ -375,16 +379,15 @@ impl Task {
     }
 
     /// Drop the changes that nobody waits for any more, and with them the locks that they hold.
+    ///
+    /// Those that go one by one stay. An append has had them, and from then on the caller counts
+    /// on it that the change is made or refused, whether or not it is still there.
     fn drop_abandoned(&mut self) {
-        let mut alone = self.one_by_one;
         let mut places = 0..;
         self.waiting.retain(|waiting| {
-            let goes_alone = places.next().is_some_and(|place| place < self.one_by_one);
-            let abandoned = waiting.answer.is_closed();
-            alone -= usize::from(goes_alone && abandoned);
-            !abandoned
+            let was_sent = places.next().is_some_and(|place| place < self.one_by_one);
+            was_sent || !waiting.answer.is_closed()
         });
-        self.one_by_one = alone;
     }
 
     /// What goes together: changes that wait, and copies of runs beside them.

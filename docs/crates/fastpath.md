@@ -33,8 +33,9 @@ namespace runs on it.
 - An append in doubt keeps its bytes, and nothing is sent again before the log
   has said that nothing is there. A store that is too slow for all of it gets
   it in pieces, which count together or not at all.
-- A change that nobody waits for any more, and that is in no append yet, is
-  dropped with the lock of its workflow ID.
+- A change that an append has had is carried out or refused. Before that, the
+  writer drops one that nobody waits for any more, with the lock of its
+  workflow ID, when it next looks at its queue.
 - Only the server that owns the logs writes. The first append that finds
   another owner stops all of them.
 - A start reads what the logs still hold, which has a bound, and nothing that

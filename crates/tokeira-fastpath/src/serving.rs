@@ -10,15 +10,15 @@
 //! reads everything again.
 
 use std::{
-    fmt, mem,
-    sync::{Arc, Mutex, OnceLock, PoisonError},
+    fmt,
+    sync::{Arc, OnceLock},
 };
 
 use metrics::gauge;
 use tokeira_storage::fast_path::{FORMAT, FastPathStore, IdHash, LOGS};
 use tokio::{
     sync::watch,
-    task::JoinHandle,
+    task::JoinSet,
     time::{sleep, timeout},
 };
 use uuid::Uuid;
@@ -59,7 +59,8 @@ pub enum StopReason {
     Replaced {
         /// The log that showed it.
         log: u8,
-        /// The new owner, if the store could still say it.
+        /// The new owner, if that was known at once. Nothing waits for it. If it wasn't, the
+        /// log output has it, as soon as the store has said it.
         by: Option<Uuid>,
     },
     /// The store is that of another release. Nothing in it was changed.
@@ -104,8 +105,12 @@ pub struct Logs {
     residents: Arc<Residents>,
     /// The ways into the logs, once they are open.
     queues: OnceLock<Vec<Queue>>,
-    /// The start, and then the writers.
-    tasks: Mutex<Vec<JoinHandle<()>>>,
+    /// Has a receiver for as long as the one task runs that has the start and then the writers.
+    /// Its value says nothing. That it closes says that the last writer has ended.
+    running: watch::Sender<()>,
+    /// That task, so that a test can have the server die.
+    #[cfg(test)]
+    task: OnceLock<tokio::task::AbortHandle>,
 }
 
 impl fmt::Debug for Logs {
@@ -133,17 +138,37 @@ impl Logs {
             state: Arc::new(State::new(Serving::Closed)),
             residents: Arc::default(),
             queues: OnceLock::new(),
-            tasks: Mutex::default(),
+            running: watch::Sender::new(()),
+            #[cfg(test)]
+            task: OnceLock::new(),
         })
     }
 
     /// Begin to open the logs, unless that was done before. It goes on in the background until
     /// the logs are open or the fast path has stopped, whatever the store does meanwhile.
     pub fn open(self: &Arc<Self>) {
-        if self.state.moves(&Serving::Closed, Serving::Opening) {
-            let start = tokio::spawn(self.clone().start());
-            self.tasks().push(start);
+        // First of all, so that a shutdown at any moment from here on waits for the task.
+        let running = self.running.subscribe();
+        if !self.state.moves(&Serving::Closed, Serving::Opening) {
+            return;
         }
+        let logs = self.clone();
+        let task = tokio::spawn(async move {
+            let mut writers = logs.start().await;
+            // The writers also end when nobody has the logs any more. This task isn't somebody.
+            drop(logs);
+            while let Some(ended) = writers.join_next().await {
+                if let Err(error) = ended {
+                    tracing::error!(%error, "a writer of the fast path has failed");
+                }
+            }
+            drop(running);
+        });
+        #[cfg(test)]
+        self.task
+            .set(task.abort_handle())
+            .expect("the logs are opened only once");
+        drop(task);
     }
 
     /// How far the fast path is.
@@ -212,20 +237,13 @@ impl Logs {
     /// Take no more calls, and come back once the appends under way have ended and everybody is
     /// answered. After that this server can give up its claim. If it was still taking the logs
     /// over, what it has sent for that may arrive later. The next server gets over that.
+    ///
+    /// Several can call this, also when the fast path has stopped by itself, and each comes back
+    /// only when the last writer has ended. If a call is dropped before that, the fast path ends
+    /// all the same.
     pub async fn shut_down(&self) {
         self.state.stop(StopReason::ShuttingDown);
-        // The start can still add the writers while this waits for it.
-        loop {
-            let tasks = mem::take(&mut *self.tasks());
-            if tasks.is_empty() {
-                return;
-            }
-            for task in tasks {
-                if let Err(error) = task.await {
-                    tracing::error!(%error, "a task of the fast path has failed");
-                }
-            }
-        }
+        self.running.closed().await;
     }
 
     async fn queue(&self, log: u8) -> Result<&Queue, WriteError> {
@@ -234,14 +252,11 @@ impl Logs {
         Ok(&queues[usize::from(log)])
     }
 
-    fn tasks(&self) -> std::sync::MutexGuard<'_, Vec<JoinHandle<()>>> {
-        self.tasks.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    async fn start(self: Arc<Self>) {
+    /// Open the logs, and give the writers. There are none if the fast path stops before that.
+    async fn start(&self) -> JoinSet<()> {
         tokio::select! {
             biased;
-            _ = self.state.until_stopped() => {}
+            _ = self.state.until_stopped() => JoinSet::new(),
             opened = self.opened() => self.serve(opened),
         }
     }
@@ -266,11 +281,12 @@ impl Logs {
         }
     }
 
-    fn serve(&self, opened: start::Opened) {
+    fn serve(&self, opened: start::Opened) -> JoinSet<()> {
         for (phase, took) in opened.phases {
             gauge!(START_SECONDS, "phase" => phase).set(took.as_secs_f64());
         }
         let mut queues = Vec::with_capacity(opened.logs.len());
+        let mut writers = JoinSet::new();
         for (log, read) in (0..).zip(opened.logs) {
             report_tail(&log.to_string(), read.table.tail);
             *self.residents.table(log) = read.table;
@@ -283,9 +299,9 @@ impl Logs {
                 owner: opened.owner,
                 next: read.next,
             };
-            let (queue, task) = writer.start();
+            let (queue, work) = writer.start();
             queues.push(queue);
-            self.tasks().push(task);
+            writers.spawn(work);
         }
         self.queues
             .set(queues)
@@ -293,6 +309,7 @@ impl Logs {
         if self.state.moves(&Serving::Opening, Serving::Serving) {
             tracing::info!(owner = %opened.owner, "the fast path serves");
         }
+        writers
     }
 }
 

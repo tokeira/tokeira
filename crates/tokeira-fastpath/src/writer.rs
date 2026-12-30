@@ -40,7 +40,8 @@
 //!   the changes again without the copies of runs that were to go with them, and tells the
 //!   source of the copies if that works. If the store still refuses, it sends the changes one by
 //!   one, so that only the one that is to blame gets an error.
-//! - **The log belongs to somebody else.** All writers stop.
+//! - **The log belongs to somebody else.** All writers stop at once. If the store hasn't said by
+//!   then who that is, the writer looks it up once everybody is answered, for the log output.
 //!
 //! An append that is in doubt keeps its bytes until it is known what became of it. An attempt
 //! that nobody waits for any more can still arrive, and if its bytes were others than those of
@@ -55,18 +56,19 @@ use std::{collections::VecDeque, mem, pin::pin, sync::Arc, time::Duration};
 use bytes::Bytes;
 use metrics::{counter, gauge, histogram};
 use tokeira_storage::fast_path::{
-    APPEND_BYTES, APPEND_ROWS, Append, AppendError, DeleteRun, FastPathStore, Segment, VALUE_BYTES,
+    APPEND_BYTES, APPEND_ROWS, Append, AppendError, Begins, DeleteRun, FastPathStore, Segment,
+    VALUE_BYTES,
 };
 use tokeira_types::RunKey;
 use tokio::{
     sync::{Notify, mpsc, oneshot, watch},
-    task::{JoinHandle, yield_now},
+    task::yield_now,
     time::{Instant, sleep, sleep_until, timeout},
 };
 use uuid::Uuid;
 
 use crate::{
-    record::{Frame, Layout},
+    record::{Claim, Frame, Layout},
     residents::{IdGuard, Residents, Tail},
     serving::{State, StopReason},
 };
@@ -227,7 +229,8 @@ enum NotDurable {
 enum Found {
     /// This server's bytes, of whichever attempt.
     Ours,
-    Others,
+    /// Those of another server, and which one that is if they are its claim.
+    Others(Option<Uuid>),
     Nothing,
 }
 
@@ -245,10 +248,11 @@ pub(crate) struct Writer {
 }
 
 impl Writer {
-    /// Start writing. The task ends once the fast path has stopped and everybody is answered.
-    pub(crate) fn start(self) -> (Queue, JoinHandle<()>) {
+    /// The way in, and the work of the writer. That ends once the fast path has stopped and
+    /// everybody is answered.
+    pub(crate) fn start(self) -> (Queue, impl Future<Output = ()>) {
         let (queue, task) = self.task();
-        (queue, tokio::spawn(task.run()))
+        (queue, task.run())
     }
 
     fn task(self) -> (Queue, Task) {
@@ -272,6 +276,7 @@ impl Writer {
             deadline: Instant::now(),
             trouble,
             newest_error: None,
+            owner_unknown: None,
         };
         (queue, task)
     }
@@ -296,6 +301,8 @@ struct Task {
     /// Says that they are, and why.
     trouble: watch::Sender<Option<Arc<str>>>,
     newest_error: Option<String>,
+    /// What showed that another server has the log, if that didn't show which one it is.
+    owner_unknown: Option<&'static str>,
 }
 
 impl Task {
@@ -331,6 +338,9 @@ impl Task {
         self.arrivals.close();
         while let Some(late) = self.arrivals.recv().await {
             late.answer(Err(reason.clone().into()));
+        }
+        if let Some(sign) = self.owner_unknown {
+            self.report_owner(sign).await;
         }
     }
 
@@ -504,16 +514,16 @@ impl Task {
                     return Err(NotDurable::Never(error));
                 }
                 AppendError::NotOwner => {
-                    let why = "the store took this server for another one";
-                    return Err(NotDurable::Stopped(self.replaced(why).await));
+                    let sign = "the store took this server for another one";
+                    return Err(NotDurable::Stopped(self.replaced(sign, None)));
                 }
                 AppendError::Taken | AppendError::Unknown(_) => {}
             }
             match self.read_back(&piece[0], attempt, &mut pause).await? {
                 Found::Ours => break piece,
-                Found::Others => {
-                    let why = "the log has other bytes where this server writes";
-                    return Err(NotDurable::Stopped(self.replaced(why).await));
+                Found::Others(by) => {
+                    let sign = "the log has other bytes where this server writes";
+                    return Err(NotDurable::Stopped(self.replaced(sign, by)));
                 }
                 Found::Nothing => self.rest(&mut pause).await,
             }
@@ -614,7 +624,11 @@ impl Task {
                     return Ok(match page.first() {
                         None => Found::Nothing,
                         Some(found) if found == first => Found::Ours,
-                        Some(_) => Found::Others,
+                        Some(found) => {
+                            let claim = (found.begins == Begins::Claim).then_some(&found.body);
+                            let claim = claim.and_then(|body| Claim::read(body).ok());
+                            Found::Others(claim.map(|claim| claim.owner))
+                        }
                     });
                 }
                 Ok(Err(error)) => format!("{error:#}"),
@@ -628,18 +642,47 @@ impl Task {
         }
     }
 
-    /// Why this server has to stop, after a sign that another one has the log. `why` is that
-    /// sign, in case that nobody else has it.
-    async fn replaced(&mut self, why: &str) -> StopReason {
-        let (log, store) = (self.writer.log, self.writer.store.clone());
-        let rows = self.meanwhile(timeout(PATIENCE, store.logs())).await;
-        let rows = rows.ok().and_then(Result::ok).unwrap_or_default();
-        let by = rows.iter().find(|row| row.log == log).map(|row| row.owner);
-        if by == Some(self.writer.owner) {
-            let why = why.to_owned();
-            return StopReason::Diverged { log, why };
+    /// Stop all writers at once, because `sign` shows that another server has the log. Which one
+    /// it is can take long to find out, and nothing may be served meanwhile.
+    fn replaced(&mut self, sign: &'static str, by: Option<Uuid>) -> StopReason {
+        if by.is_none() {
+            self.owner_unknown = Some(sign);
         }
-        StopReason::Replaced { log, by }
+        let log = self.writer.log;
+        self.writer.state.stop(StopReason::Replaced { log, by })
+    }
+
+    /// Say in the log output who has the log now, after `sign` has shown that it isn't this
+    /// server. Nobody waits for this but a shutdown.
+    async fn report_owner(&self, sign: &str) {
+        let log = self.writer.log;
+        let error = match timeout(PATIENCE, self.writer.store.logs()).await {
+            Ok(Ok(rows)) => match rows.iter().find(|row| row.log == log) {
+                Some(row) if row.owner == self.writer.owner => {
+                    tracing::error!(
+                        log,
+                        sign,
+                        "this server has stopped as if another one had taken over a log of the \
+                         fast path, but the log is still its own. Please report this, because \
+                         it is a defect"
+                    );
+                    return;
+                }
+                Some(row) => {
+                    let owner = row.owner;
+                    tracing::error!(log, %owner, "this one has taken over a log of the fast path");
+                    return;
+                }
+                None => "the store doesn't know the log".to_owned(),
+            },
+            Ok(Err(error)) => format!("{error:#}"),
+            Err(_) => no_answer(),
+        };
+        tracing::warn!(
+            log,
+            error,
+            "who has taken over a log of the fast path can't be read"
+        );
     }
 
     /// Bring a durable batch into memory in the order of the log, and answer each entry once it

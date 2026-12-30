@@ -9,6 +9,7 @@ use std::{
     collections::{BTreeMap, HashMap},
     fmt, future,
     pin::Pin,
+    sync::{Arc, Mutex},
     time::Duration,
 };
 
@@ -27,6 +28,7 @@ use tokeira_storage::{
 };
 use tokeira_types::RunKey;
 use tokio::{task::yield_now, time::sleep};
+use tracing::{Subscriber, field::Field, span};
 use uuid::Uuid;
 
 use crate::{
@@ -370,7 +372,7 @@ pub(crate) struct Attempt {
     log: u8,
     owner: Uuid,
     first: u64,
-    segments: Vec<Segment>,
+    pub(crate) segments: Vec<Segment>,
     stored: Vec<StoreRun>,
     parts: Vec<RunPart>,
     deleted: Vec<DeleteRun>,
@@ -476,6 +478,52 @@ pub(crate) fn states_of(table: &Table) -> BTreeMap<RunKey, State> {
         (run, State { version, nodes })
     });
     runs.collect()
+}
+
+/// The lines of the log output, for `tracing::subscriber::set_default`.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Lines(Arc<Mutex<Vec<String>>>);
+
+impl Lines {
+    /// Those that have `text` in them.
+    pub(crate) fn with(&self, text: &str) -> Vec<String> {
+        let lines = self
+            .0
+            .lock()
+            .expect("no test panics while it writes a line");
+        let with = lines.iter().filter(|line| line.contains(text));
+        with.cloned().collect()
+    }
+}
+
+impl Subscriber for Lines {
+    fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+        true
+    }
+
+    fn new_span(&self, _: &span::Attributes<'_>) -> span::Id {
+        span::Id::from_u64(1)
+    }
+
+    fn record(&self, _: &span::Id, _: &span::Record<'_>) {}
+
+    fn record_follows_from(&self, _: &span::Id, _: &span::Id) {}
+
+    fn event(&self, event: &tracing::Event<'_>) {
+        let mut line = event.metadata().level().to_string();
+        event.record(&mut |field: &Field, value: &dyn fmt::Debug| {
+            line += &format!(" {field}={value:?}");
+        });
+        let mut lines = self
+            .0
+            .lock()
+            .expect("no test panics while it writes a line");
+        lines.push(line);
+    }
+
+    fn enter(&self, _: &span::Id) {}
+
+    fn exit(&self, _: &span::Id) {}
 }
 
 /// Run `test` on a paused clock.

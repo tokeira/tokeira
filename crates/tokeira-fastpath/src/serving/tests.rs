@@ -1,6 +1,10 @@
 use std::{
     collections::HashSet,
-    sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+    mem,
+    sync::{
+        Mutex,
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+    },
     time::Duration,
 };
 
@@ -31,6 +35,7 @@ use crate::{
 };
 
 mod history;
+mod stopping;
 
 const SMALL: Step = Step {
     bytes: 40,
@@ -144,9 +149,8 @@ async fn change_all(logs: &Logs, world: &Mutex<World>) {
 
 /// The server does nothing more from here on.
 fn crash(logs: &Logs) {
-    for task in &*logs.tasks() {
-        task.abort();
-    }
+    // The writers go with the task that has them.
+    logs.task.get().unwrap().abort();
 }
 
 /// The tables of `logs`, without how much of the logs they come from.
@@ -542,8 +546,7 @@ async fn a_server_that_comes_in_between_two_steps_has_the_logs() {
         for id in IDS {
             // It may have been told before that it can't have the logs.
             if let Some((_, answer)) = act(&slow, &world, id, Act::Change(SMALL)).await {
-                let Err(WriteError::Stopped(StopReason::Replaced { by: Some(_), .. })) = answer
-                else {
+                let Err(WriteError::Stopped(StopReason::Replaced { .. })) = answer else {
                     panic!("step {number}: {answer:?}");
                 };
             }

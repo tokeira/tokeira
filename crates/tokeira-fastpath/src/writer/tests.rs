@@ -8,7 +8,7 @@ use tokeira_chasm::{ChasmNode, NodeMetadata, VersionedTransition};
 use tokeira_storage::fast_path::{
     Call, Fault, IdHash, InMemoryFastPathStore, PartKey, RunTable, Step as At,
 };
-use tokio::sync::Semaphore;
+use tokio::{sync::Semaphore, task::JoinHandle};
 
 use super::*;
 use crate::{
@@ -16,8 +16,8 @@ use crate::{
     residents::Table,
     serving::Serving,
     testing::{
-        Attempt, NoCopies, Script, State as RunState, Step, Turn, World, frames_of, never, now,
-        only, segments_of, states_of, taken, turns,
+        Attempt, Lines, NoCopies, Script, State as RunState, Step, Turn, World, frames_of, never,
+        now, only, segments_of, states_of, taken, turns,
     },
 };
 
@@ -80,14 +80,14 @@ impl Bench {
             owner: OWNER,
             next,
         };
-        let (queue, task) = writer.start();
+        let (queue, work) = writer.start();
         Self {
             world: World::default(),
             store,
             residents,
             state,
             queue,
-            task,
+            task: tokio::spawn(work),
         }
     }
 
@@ -594,14 +594,17 @@ fn taken_over(
 #[tokio::test(start_paused = true)]
 async fn a_server_that_was_replaced_stops_and_tells_everybody() {
     // Before the append has its snapshot, after it, and after it was durable. In the last case
-    // the change counts, and the next append finds out.
-    for (step, fault, counts) in [
-        (At::Sent, None, false),
-        (At::Read, None, false),
-        (At::Read, Some(Fault::NoAnswer), false),
-        (At::Written, None, true),
-        (At::Written, Some(Fault::NoAnswer), true),
+    // the change counts, and the next append finds out. Who has the log is known only if the
+    // writer finds the claim where its own append was to go.
+    for (step, fault, counts, by) in [
+        (At::Sent, None, false, None),
+        (At::Read, None, false, Some(OTHER)),
+        (At::Read, Some(Fault::NoAnswer), false, Some(OTHER)),
+        (At::Written, None, true, None),
+        (At::Written, Some(Fault::NoAnswer), true, None),
     ] {
+        let lines = Lines::default();
+        let _until_then = tracing::subscriber::set_default(lines.clone());
         let store = InMemoryFastPathStore::default();
         let script = taken_over(store.clone(), 0, step, fault);
         let faulty = store.with_faults(Arc::new(Script(script)));
@@ -613,10 +616,7 @@ async fn a_server_that_was_replaced_stops_and_tells_everybody() {
         yield_now().await;
         let second = bench.send(entry(other)).await;
 
-        let reason = StopReason::Replaced {
-            log: LOG,
-            by: Some(OTHER),
-        };
+        let reason = StopReason::Replaced { log: LOG, by };
         let stopped = Err(WriteError::Stopped(reason.clone()));
         let expected = if counts { Ok(()) } else { stopped.clone() };
         assert_eq!(first.await.unwrap(), expected, "{step:?} {fault:?}");
@@ -628,7 +628,39 @@ async fn a_server_that_was_replaced_stops_and_tells_everybody() {
         let (_, late) = bench.create("c", SMALL).await;
         assert_eq!(late.await.unwrap(), stopped);
         bench.task.await.unwrap();
+        // The log output has the new owner in each case, once.
+        assert_eq!(lines.with(&OTHER.to_string()).len(), 1);
     }
+}
+
+/// The bytes that the writer finds under its number aren't its own, and still the row of the log
+/// names this server. Nobody else can have written them.
+#[tokio::test(start_paused = true)]
+async fn a_server_that_seems_to_be_replaced_by_itself_says_so() {
+    let lines = Lines::default();
+    let _until_then = tracing::subscriber::set_default(lines.clone());
+    let store = InMemoryFastPathStore::default();
+    let clean = store.clone();
+    let faulty = store.with_faults(Arc::new(Script(move |call: Call<'_>, at| {
+        let (Call::Append(append), At::Sent) = (call, at) else {
+            return now(None);
+        };
+        let mut unknown = Attempt::of(append);
+        unknown.segments[0].body.push(0);
+        let clean = clean.clone();
+        Box::pin(async move {
+            unknown.arrive(&clean).await.unwrap();
+            None
+        })
+    })));
+    let mut bench = Bench::with(store, faulty).await;
+    let (_, sent) = bench.create("a", SMALL).await;
+    let reason = StopReason::Replaced { log: LOG, by: None };
+    assert_eq!(sent.await.unwrap(), Err(WriteError::Stopped(reason)));
+    bench.task.await.unwrap();
+    let line = lines.with("but the log is still its own");
+    assert_eq!(line.len(), 1);
+    assert!(line[0].contains("the log has other bytes where this server writes"));
 }
 
 #[tokio::test(start_paused = true)]
@@ -729,17 +761,25 @@ async fn a_server_that_stops_finishes_the_append_under_way() {
     let (appends, gate, script) = gated();
     let mut bench = Bench::new(script).await;
     let (run, under_way) = bench.create("a", SMALL).await;
-    let (waited, waits) = bench.create("b", SMALL).await;
+    let id = IdHash(Uuid::from_u128(5));
+    let (waited, frame) = bench.world.create("b", SMALL, None);
+    let mut entry = entry(frame);
+    entry.guard = Some(bench.residents.lock(LOG, &[id]).await);
+    let waits = bench.send(entry).await;
     bench.state.stop(StopReason::ShuttingDown);
-    turns().await;
+    // The queue is still open, because the writer is at its append.
+    let (_, late) = bench.create("c", SMALL).await;
     assert!(!under_way.is_finished());
     gate.add_permits(10);
     assert_eq!(under_way.await.unwrap(), Ok(()));
     assert!(bench.now(run).is_some());
     let stopped = Err(WriteError::Stopped(StopReason::ShuttingDown));
     assert_eq!(waits.await.unwrap(), stopped);
-    let (_, late) = bench.create("c", SMALL).await;
     assert_eq!(late.await.unwrap(), stopped);
+    let free = timeout(ms(100), bench.residents.lock(LOG, &[id])).await;
+    assert!(free.is_ok());
+    let (_, later) = bench.create("d", SMALL).await;
+    assert_eq!(later.await.unwrap(), stopped);
     (&mut bench.task).await.unwrap();
     assert_eq!(appends.count(), 1);
     assert!(bench.now(waited).is_none());

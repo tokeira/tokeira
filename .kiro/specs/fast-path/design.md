@@ -271,7 +271,7 @@ pub enum Serving {
     Stopped(StopReason),
 }
 
-pub enum StopReason { Replaced { log: u8, by: Uuid }, UnknownFormat { … }, Diverged { … }, ShuttingDown }
+pub enum StopReason { Replaced { log: u8, by: Option<Uuid> }, UnknownFormat { … }, Diverged { … }, ShuttingDown }
 ```
 
 `FastPath::open` is called at start and by the first registration. A failed attempt to open, such as DSQL not answering,
@@ -303,8 +303,9 @@ impl ConfirmedClaim {
 - With today's claim of 60 seconds, answers from memory end 54 seconds after the last renewal that worked. With a claim
   of 6 seconds they end after 5.4.
 
-On shutdown the fast path refuses new calls first, waits for the append in flight, and stops. Only then does the server
-give up its claim.
+On shutdown the fast path refuses new calls first, waits for the append in flight, answers everybody who waits, and
+stops. Only then does the server give up its claim. One task has the start and the writers. So a shutdown can be asked
+for more than once, or be given up halfway, and each call still ends only when the last writer has.
 
 ### The store (`tokeira-storage/src/fast_path.rs`)
 
@@ -491,7 +492,9 @@ before. It gains the following.
 - **A row that exists already.** After `RowExists` the writer sends the append again without its copies, so changes
   don't wait. The keeper hears of it once that has worked, as it does after `Refused`. It reports the error, looks the
   rows up by their keys, and puts what it finds into memory, so that the next copies of those runs are updates.
-- **Being replaced.** `NotOwner`, or other bytes under this server's number, stops all four writers.
+- **Being replaced.** `NotOwner`, or other bytes under this server's number, stops all four writers at once. If those
+  bytes are a claim, they name the new owner. Otherwise the writer looks it up afterwards, when everybody is answered,
+  and only the log output gets it. If the log row still names this server, the log output says that as a defect.
 
 ### Runs in memory (`tokeira-fastpath/src/residents.rs`)
 

@@ -244,12 +244,9 @@ impl ScheduleRepository for InMemoryStore {
         let store = self.inner.lock().await;
         let now = self.clock.now();
         let node = Some(node_number(owner));
-        let times = store
-            .schedules
-            .values()
-            .filter_map(|row| row.columns.wake_at);
-        let next = times.filter(|wake_at| *wake_at > now).min();
         let (mut asked, mut due) = (Vec::new(), Vec::new());
+        let mut next: Option<OffsetDateTime> = None;
+        // One pass for all three. It holds the lock that every other call waits for.
         for (name, row) in &store.schedules {
             let columns = &row.columns;
             let found = |due_since| FoundSchedule {
@@ -262,11 +259,13 @@ impl ScheduleRepository for InMemoryStore {
                 asked.push((columns.asked_at, own, found(None)));
             }
             // The wake time is the only condition, as it is on DSQL.
-            if columns.wake_at.is_some_and(|wake_at| wake_at <= now) {
-                due.push(DueSchedule {
+            match columns.wake_at {
+                Some(wake_at) if wake_at <= now => due.push(DueSchedule {
                     bucket: wake_bucket(name),
                     found: found(columns.wake_at),
-                });
+                }),
+                Some(wake_at) => next = Some(next.map_or(wake_at, |next| next.min(wake_at))),
+                None => {}
             }
         }
         asked.sort_by_key(|(asked_at, _, _)| *asked_at);

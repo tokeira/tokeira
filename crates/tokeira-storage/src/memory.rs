@@ -3740,8 +3740,11 @@ impl RunRepository for InMemoryStore {
                     key: entry.key,
                 };
                 if entry.dispatch_at > cutoff {
-                    let first = next_due.get_or_insert(entry.dispatch_at);
-                    *first = entry.dispatch_at.min(*first);
+                    // Only the first page says it.
+                    if after.is_none() {
+                        let first = next_due.get_or_insert(entry.dispatch_at);
+                        *first = entry.dispatch_at.min(*first);
+                    }
                     return None;
                 }
                 let behind = after.is_none_or(|after| position > after);
@@ -3755,7 +3758,7 @@ impl RunRepository for InMemoryStore {
         Ok(crate::ActivityDispatchPage {
             last_examined: entries.last().map(|(position, _)| *position),
             exhausted: entries.len() < limit,
-            next_due: next_due.filter(|_| after.is_none()),
+            next_due,
             candidates: entries
                 .into_iter()
                 .map(|(position, entry)| crate::ActivityDispatchCandidate {

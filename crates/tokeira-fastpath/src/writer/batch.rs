@@ -49,8 +49,9 @@ pub trait CopySource: Debug + Send + Sync {
     /// next append fails in the same way.
     ///
     /// The writer says the same of a row that it doesn't send, because it is older than the copy
-    /// that the store has, or names a part which the store doesn't have ([`RunCopy::Row`]). In
-    /// each case it asks again, so the source can give another copy at once.
+    /// that the store has, names a part which the store doesn't have, or brings one that it
+    /// doesn't name ([`RunCopy::Row`]). In each case it asks again, so the source can give another
+    /// copy at once.
     fn refused(&self, log: u8, runs: &[RunKey], why: &AppendError);
 }
 
@@ -101,7 +102,9 @@ pub enum RunCopy {
         place: Place,
         /// The run, or what of it isn't in the parts.
         body: Vec<u8>,
-        /// Parts that the store doesn't have yet, as in [`Self::Parts`].
+        /// Parts that the store doesn't have yet, as in [`Self::Parts`]. All of them are of this
+        /// version, and `all_parts` names each at its number. If it doesn't, the writer refuses
+        /// the copy ([`CopySource::refused`]): nobody would delete that part any more.
         parts: Vec<(u16, Vec<u8>)>,
         /// The version of each of the copy's parts, as in [`StoredCopy::parts`]: this one, or
         /// that of the same part of the last complete copy. The writer deletes all other parts
@@ -378,16 +381,18 @@ fn correct(frame: &mut Frame, named: impl FnOnce(IdHash) -> Option<Option<RunKey
     }
 }
 
-/// Why the store must not get `copy`, if its row is older than the one that the store has, or
-/// names a part that wouldn't be there.
+/// Why the store must not get `copy`, if its row is older than the one that the store has, names
+/// a part that wouldn't be there, or brings one that it doesn't name.
 ///
-/// The store would take either, and the run would be lost. The log needs no change any more that
-/// the newer copy covers. If the older one took its place, the changes between the two would be
-/// nowhere. And without one of its parts nobody could read the run once the log is trimmed.
+/// The store would take each of them. With one of the first two the run would be lost. The log
+/// needs no change any more that the newer copy covers. If the older one took its place, the
+/// changes between the two would be nowhere. And without one of its parts nobody could read the
+/// run once the log is trimmed. A part that the copy doesn't name would outlive the run, because
+/// the names are all that a deletion goes by.
 ///
-/// A source that has kept a copy for a while can be wrong in both ways: a later one can be
-/// complete by now, or its parts can have taken the place of those that the copy counts on. The
-/// same version may come once more, for example to say that no visibility record is owed.
+/// A source that has kept a copy for a while can be wrong in the first two ways: a later one can
+/// be complete by now, or its parts can have taken the place of those that the copy counts on.
+/// The same version may come once more, for example to say that no visibility record is owed.
 fn refusal(copy: &RunCopy, resident: &Resident) -> Option<AppendError> {
     let RunCopy::Row {
         version,
@@ -402,6 +407,13 @@ fn refusal(copy: &RunCopy, resident: &Resident) -> Option<AppendError> {
         return Some(AppendError::Refused(format!(
             "a copy of version {version} is older than the store's, which has version {}",
             last.version
+        )));
+    }
+    let is_named = |part: u16| all_parts.get(usize::from(part)) == Some(version);
+    if let Some((part, _)) = parts.iter().find(|(part, _)| !is_named(*part)) {
+        return Some(AppendError::Refused(format!(
+            "a copy of version {version} brings part {part} of that version, but doesn't name it, \
+             so it would never be deleted"
         )));
     }
     let last = resident.copy().map_or(&[][..], |copy| &copy.parts);

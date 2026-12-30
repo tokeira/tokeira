@@ -169,6 +169,20 @@ fn copy_of(table: &Table, run: RunKey, what: What) -> RunCopy {
     }
 }
 
+/// The same row, but it names the parts of `versions` and brings those with the numbers `new`.
+fn with_parts(row: &RunCopy, versions: &[u64], new: &[u16]) -> RunCopy {
+    let mut copy = row.clone();
+    let RunCopy::Row {
+        all_parts, parts, ..
+    } = &mut copy
+    else {
+        panic!("it is a row");
+    };
+    *all_parts = versions.to_vec();
+    *parts = new.iter().map(|part| (*part, vec![7])).collect();
+    copy
+}
+
 fn id(workflow_id: &str) -> IdHash {
     id_hash(NAMESPACE, ARCHETYPE, workflow_id)
 }
@@ -990,24 +1004,13 @@ async fn a_copy_that_names_a_part_that_nobody_brought_is_not_sent() {
     let change = it.change(run, SMALL).await;
     it.finish([change]).await;
     let good = copy_of(&it.table(), run, in_parts);
-    let with = |versions: &[u64], new: &[u16]| {
-        let mut copy = good.clone();
-        let RunCopy::Row {
-            all_parts, parts, ..
-        } = &mut copy
-        else {
-            panic!("it is a row");
-        };
-        *all_parts = versions.to_vec();
-        *parts = new.iter().map(|part| (*part, vec![7])).collect();
-        copy
-    };
+    let with = |versions, new| with_parts(&good, versions, new);
     assert_eq!(good, with(&[1, 2], &[1]));
     for (versions, new, part, version) in [
         (&[1, 2][..], &[][..], 1, 2),
-        (&[2, 1], &[1], 0, 2),
+        (&[2, 2], &[1], 0, 2),
         (&[1, 1, 1], &[], 2, 1),
-        (&[1, 3], &[1], 1, 3),
+        (&[1, 3], &[], 1, 3),
     ] {
         let (appends, before) = (it.appends.count(), it.table().clone());
         it.wants.given.lock().unwrap().push(with(versions, new));
@@ -1023,6 +1026,56 @@ async fn a_copy_that_names_a_part_that_nobody_brought_is_not_sent() {
     it.wants.given.lock().unwrap().push(good);
     it.finish([]).await;
     assert_eq!(it.refused(), []);
+    it.agrees().await;
+    it.restart().await;
+}
+
+/// A deletion goes by the parts that the copy names. If the store had others, they would outlive
+/// the run.
+#[tokio::test(start_paused = true)]
+async fn a_copy_that_brings_a_part_that_it_does_not_name_is_not_sent() {
+    let mut it = Copying::new().await;
+    let run = it.started("a", SMALL).await;
+    // Because of the visibility record, memory keeps the run once it is stored.
+    let in_parts = What::Row {
+        parts: 2,
+        finished: true,
+        visibility_owed: true,
+    };
+    it.copied(run, in_parts).await;
+    let end = it.change(run, LAST).await;
+    it.finish([end]).await;
+    let good = copy_of(&it.table(), run, in_parts);
+    assert_eq!(good, with_parts(&good, &[1, 2], &[1]));
+    for (versions, new, part) in [
+        (&[][..], &[0][..], 0),
+        (&[1, 2], &[1, 2], 2),
+        // It goes on using part 0 of the copy before, and brings another one.
+        (&[1, 2], &[0, 1], 0),
+    ] {
+        let (appends, before) = (it.appends.count(), it.table().clone());
+        let parts = it.bench.store.part_keys();
+        let bad = with_parts(&good, versions, new);
+        it.wants.given.lock().unwrap().push(bad);
+        it.finish([]).await;
+        let why = format!(
+            "a copy of version 2 brings part {part} of that version, but doesn't name it, so it \
+             would never be deleted"
+        );
+        assert_eq!(it.refused(), [(vec![run], AppendError::Refused(why))]);
+        assert_eq!(it.appends.count(), appends);
+        assert_eq!(*it.table(), before);
+        assert_eq!(it.bench.store.part_keys(), parts);
+    }
+    it.wants.given.lock().unwrap().push(good);
+    it.finish([]).await;
+    assert_eq!(it.refused(), []);
+    assert_eq!(it.bench.store.part_keys().len(), 2);
+    assert!(it.table().has_whole(run));
+    let gone = it.delete("a", run).await;
+    it.finish([gone]).await;
+    assert_eq!(it.bench.store.part_keys(), []);
+    assert_eq!(it.bench.store.run(run).await.unwrap(), None);
     it.agrees().await;
     it.restart().await;
 }

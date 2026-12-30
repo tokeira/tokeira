@@ -165,10 +165,10 @@ impl FastPath {
         }
         // The kernel forgets those of them that the worker neither accepts nor rejects, so the
         // next task doesn't have them again.
-        req.delivered_update_ids = self
+        let delivered = self
             .updates
             .delivered_on(token.run_key, token.logical_seq.0);
-        let sent_none = req.delivered_update_ids.is_empty();
+        req.delivered_update_ids.clone_from(&delivered);
         let completed = Completed {
             identity: req.identity.clone(),
             heartbeat: req.force_new_workflow_task,
@@ -199,7 +199,7 @@ impl FastPath {
         // A restart forgets the updates that were sent on a speculative task, and v1.32.0 the task
         // with them, so such a completion finds none there. A speculative task always has an
         // update. If this process has sent none on it, another one has.
-        if sent_none && refuses_the_commands(&error) {
+        if delivered.is_empty() && refuses_the_commands(&error) {
             let forget = Command::ForgetLostWorkflowTask {
                 token: token.clone(),
                 now: self.now(),
@@ -213,6 +213,11 @@ impl FastPath {
         let Some(failure) = CompletionFailure::of(&error) else {
             return Err(error);
         };
+        // The task is repeated, and the updates that it had aren't. An update whose answer the
+        // server can't take would otherwise fail one task after the other (`failWorkflowTask`
+        // drops the registry, `respondworkflowtaskcompleted/api.go:1114-1127 @ v1.32.0`). Those
+        // who wait for one are told when this is durable.
+        run.forget_updates(|update_id| delivered.iter().any(|it| it == update_id))?;
         match decided(
             run,
             failure.command(&token, identity, request, self.now()),

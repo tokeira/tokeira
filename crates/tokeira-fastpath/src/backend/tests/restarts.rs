@@ -1,10 +1,17 @@
 //! What becomes of the workflows if the server ends, and if the store can't be reached for a while.
 
-use tokeira_runtime::WorkflowClosing;
-use tokio::{task::JoinSet, time::sleep};
+use tokeira_runtime::{UpdateWaitPolicy, WorkflowClosing};
+use tokeira_types::Uuid;
+use tokio::{
+    task::{JoinSet, yield_now},
+    time::sleep,
+};
 
 use super::*;
 use crate::testing::workflows::{complete_workflow, schedule_activity, start_request};
+
+/// The queue of a workflow whose tasks don't stand behind those of others.
+const OWN_QUEUE: &str = "own-queue";
 
 impl Server {
     /// Start a workflow that has a second to do its work in.
@@ -14,6 +21,27 @@ impl Server {
             ..start_request(workflow_id, RUN, self.now())
         };
         self.send(start).await.unwrap();
+    }
+
+    /// Start `others` workflows that wait for a worker, and then [`WORKFLOW`], which waits for
+    /// nothing but its end in `timeout`.
+    async fn begin_after_others(&self, others: usize, timeout: time::Duration) {
+        for n in 0..others {
+            let start = start_request(&format!("workflow-{n}"), RUN, self.now());
+            self.send(start).await.unwrap();
+        }
+        let start = StartRequest {
+            workflow_run_timeout: Some(timeout),
+            task_queue: TaskQueueName(OWN_QUEUE.into()),
+            ..self.start_request()
+        };
+        self.send(start).await.unwrap();
+        self.own_task().await;
+        self.complete(Vec::new()).await;
+    }
+
+    async fn own_task(&self) -> StartedWorkflowTask {
+        task_of(self.poll_at(OWN_QUEUE, Duration::from_secs(2)).await)
     }
 }
 
@@ -68,6 +96,90 @@ async fn the_tasks_that_have_waited_the_longest_come_first_after_a_restart() {
     for id in &ids {
         assert_eq!(server.task().await.workflow_id.0, *id);
     }
+}
+
+// Nobody asks for it, and hundreds have waited longer.
+#[tokio::test(start_paused = true)]
+async fn a_deadline_that_passed_while_no_server_ran_is_done_at_once() {
+    let server = Server::new();
+    server
+        .begin_after_others(400, time::Duration::seconds(5))
+        .await;
+    let run = run_key(WORKFLOW, RUN);
+    server.logs().shut_down().await;
+    let Server { store, clock, .. } = server;
+    sleep(Duration::from_secs(3600)).await;
+
+    let server = Server::on(store, clock);
+    let mut history = server.waits.receiver(run, 4).await;
+    server.ready().await.unwrap();
+    let began = Instant::now();
+    assert_eq!(server.status().await, ExecutionStatus::Running);
+    history.changed().await.unwrap();
+    assert_eq!(server.status().await, ExecutionStatus::TimedOut);
+    assert_eq!(began.elapsed(), Duration::ZERO);
+}
+
+// A start doesn't wait until all runs have their deadlines and tasks back, so a call can come
+// before that. It is answered as after it, and what it changes counts.
+#[tokio::test(start_paused = true)]
+async fn a_run_answers_before_it_is_back_as_it_does_afterwards() {
+    let server = Server::new();
+    server
+        .begin_after_others(400, time::Duration::seconds(60))
+        .await;
+    let run = run_key(WORKFLOW, RUN);
+    let admits = async |update_id| {
+        let call = UpdateCall {
+            policy: UpdateWaitPolicy::Admitted,
+            ..server.update_call(update_id)
+        };
+        server.update(run, call).await.unwrap();
+    };
+    admits("accepted").await;
+    server.own_task().await;
+    let accept = server.accept("accepted").await;
+    server.complete(vec![accept]).await;
+    admits("admitted").await;
+    let server = server.restarted().await;
+    let run_id = RunId(Uuid::from_u128(RUN));
+    let key = execution_key(NAMESPACE_ID, &WorkflowId(WORKFLOW.into()), run_id);
+    let seen = async || {
+        let mut updates = Vec::new();
+        for update_id in ["accepted", "admitted"] {
+            let (policy, now) = (UpdateWaitPolicy::Admitted, Duration::ZERO);
+            let update = server.wait_for_update(run, update_id, policy, now).await;
+            updates.push(update.map_err(|error| error.to_string()));
+        }
+        let history = server.history(run, 0, usize::MAX).await.unwrap();
+        (server.load_run(run).await.unwrap(), history, updates)
+    };
+    let is_back = || server.engine.armed_timer(&key).is_some();
+
+    server.ready().await.unwrap();
+    let before = seen().await;
+    assert!(!is_back());
+    assert!(before.0.as_ref().unwrap().0.admitted_updates.is_empty());
+    assert!(
+        before.2[0].is_ok() && before.2[1].is_err(),
+        "{:?}",
+        before.2
+    );
+    while !is_back() {
+        yield_now().await;
+    }
+    assert_eq!(seen().await, before);
+
+    // The next server gets a signal before the run is back.
+    let server = server.restarted().await;
+    server.ready().await.unwrap();
+    server.nudge("nudge").await;
+    let answered = server.run().await;
+    assert!(answered.pending_workflow_task.is_some());
+    server.own_task().await;
+    // No time has passed until now.
+    sleep(Duration::from_millis(60_001)).await;
+    assert_eq!(server.status().await, ExecutionStatus::TimedOut);
 }
 
 // v1.32.0 knows only in memory that a run is about to close (`workflowCloseAttempted`,

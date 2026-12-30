@@ -73,7 +73,9 @@ impl FastPath {
         }
         let eager = req.reserved_poller_identity.clone();
         let data = WorkflowRun::initial(&req);
-        let state = self.begin(guard, key, data, Command::Start(req)).await?;
+        let (state, ()) = self
+            .begin(guard, key, data, Command::Start(req), |_, _| ())
+            .await?;
         let eager_workflow_task = match eager {
             Some(reserved) => eager_workflow_task(&state, reserved.identity)?,
             None => None,
@@ -208,7 +210,7 @@ impl FastPath {
 ///
 /// A start that names a version would need its tasks to go only to workers of that version, and
 /// the fast path has one queue for a name.
-fn refuse_start(req: &StartRequest) -> Result<(), NotOnFastPath> {
+pub(super) fn refuse_start(req: &StartRequest) -> Result<(), NotOnFastPath> {
     let feature = if req.versioning_override.is_some()
         || req.deployment.is_some()
         || req.build_id.is_some()
@@ -233,7 +235,7 @@ fn refuse_start(req: &StartRequest) -> Result<(), NotOnFastPath> {
 /// starts the task together with the workflow if somebody is named.
 ///
 /// `answers_eagerly` is false for a call whose answer has no place for the task.
-fn prepare_start(req: &mut StartRequest, answers_eagerly: bool) -> Result<()> {
+pub(super) fn prepare_start(req: &mut StartRequest, answers_eagerly: bool) -> Result<()> {
     prepare_start_request(req, answers_eagerly)?;
     req.reserved_poller_identity = req
         .eager_execution_accepted
@@ -246,7 +248,7 @@ fn prepare_start(req: &mut StartRequest, answers_eagerly: bool) -> Result<()> {
 ///
 /// A request ID that the run knows is a repetition, whether or not the run is open and whatever
 /// the policies say (`startworkflow/api.go:338-359 @ v1.32.0`).
-fn resolve_conflict(
+pub(super) fn resolve_conflict(
     state: &WorkflowState,
     start_request_id: &str,
     req: &StartRequest,

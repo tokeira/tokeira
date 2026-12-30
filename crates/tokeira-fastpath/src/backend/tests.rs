@@ -34,6 +34,8 @@ mod completion;
 mod polls;
 mod queries;
 mod restarts;
+mod update_with_start;
+mod updates;
 
 /// The workflow of most tests, and its run.
 const WORKFLOW: &str = "fastpath-workflow";
@@ -80,6 +82,15 @@ impl Server {
 
     /// One that has begun to open what `store` has.
     fn on(store: InMemoryFastPathStore, clock: Clock) -> Self {
+        Self::with(store, clock, |_| {})
+    }
+
+    /// [`Self::on`], with something else in its configuration.
+    fn with(
+        store: InMemoryFastPathStore,
+        clock: Clock,
+        change: impl FnOnce(&mut FastPathConfig),
+    ) -> Self {
         let (down, calls) = <(Arc<AtomicBool>, Arc<AtomicUsize>)>::default();
         let (is_down, count) = (down.clone(), calls.clone());
         let faults = Script(move |_: Call<'_>, step| {
@@ -95,11 +106,12 @@ impl Server {
         );
         let queries = BufferedQueryRegistry::default();
         let waits = HistoryWaitRegistry::default();
-        let config = FastPathConfig {
+        let mut config = FastPathConfig {
             buffered_queries: queries.clone(),
             clock: Some(clock.clone()),
             ..FastPathConfig::default()
         };
+        change(&mut config);
         let fast = FastPath::new(logs.clone(), config, waits.clone()).unwrap();
         logs.open();
         Self {

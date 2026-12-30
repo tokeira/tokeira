@@ -1,0 +1,604 @@
+use std::collections::HashMap;
+
+use metrics_util::debugging::{DebugValue, DebuggingRecorder};
+use tokeira_kernel::{
+    AdmittedUpdateRequest, UpdateProtocolBody, WorkflowTaskFailedCause, WorkflowTaskHeartbeat,
+    WorkflowTaskType,
+};
+use tokeira_runtime::{
+    InvalidWorkflowCommand, SPECULATIVE_START_TO_CLOSE_TIMEOUT_TOTAL,
+    SPECULATIVE_TIMER_TASK_REQUESTS_TOTAL, SPECULATIVE_WFT_COMMITS_TOTAL,
+    SPECULATIVE_WFT_ROLLBACKS_TOTAL, UPDATE_WORKFLOW_TASK_FAILED, UPDATE_WORKFLOW_TASK_FAILING,
+    UpdateAbortedByClosingWorkflow, UpdateAbortedByServer, UpdateLifecycleError,
+    UpdateLifecycleSnapshot, UpdateLifecycleStage, UpdateOutcome, UpdateWaitPolicy,
+    WorkflowClosing, WorkflowNotReady,
+};
+
+use super::*;
+use crate::testing::workflows::{complete_workflow, payload, token};
+
+type Waiting = JoinHandle<Result<UpdateLifecycleSnapshot>>;
+
+fn set(update_id: &str) -> AdmittedUpdateRequest {
+    AdmittedUpdateRequest::new(update_id, "set", payloads("update-input"))
+}
+
+fn message(update_id: &str, what: &str, body: UpdateProtocolBody) -> WorkflowCommand {
+    WorkflowCommand::ProtocolMessage {
+        message_id: format!("{update_id}/{what}"),
+        body,
+    }
+}
+
+/// The worker has done what the update `update_id` asks for.
+pub(super) fn respond(update_id: &str, result: &str) -> WorkflowCommand {
+    let body = UpdateProtocolBody::Completed {
+        update_id: update_id.into(),
+        result: payloads(result),
+        failure: None,
+        identity: "worker".into(),
+        meta_update_id: Some(update_id.into()),
+    };
+    message(update_id, "complete", body)
+}
+
+fn reject(update_id: &str) -> WorkflowCommand {
+    let body = UpdateProtocolBody::Rejected {
+        update_id: update_id.into(),
+        failure: payload("refused"),
+        has_request: true,
+    };
+    message(update_id, "reject", body)
+}
+
+/// A command that no server can carry out.
+fn cancel_a_timer_that_never_was() -> WorkflowCommand {
+    let timer_id = "never-started".into();
+    WorkflowCommand::CancelTimer { timer_id }
+}
+
+pub(super) fn is_done(snapshot: &UpdateLifecycleSnapshot, with: &str) -> bool {
+    snapshot.stage == UpdateLifecycleStage::Completed
+        && matches!(
+            &snapshot.outcome,
+            Some(UpdateOutcome::Completed { result, .. }) if *result == payloads(with)
+        )
+}
+
+impl Server {
+    /// An update that waits until it is done, or for a minute.
+    pub(super) fn update_call(&self, update_id: &str) -> UpdateCall {
+        UpdateCall {
+            update: set(update_id),
+            request: request(update_id, self.now()),
+            request_bytes: 64,
+            callbacks_without_request_id: false,
+            policy: UpdateWaitPolicy::Completed,
+            timeout: Duration::from_secs(60),
+        }
+    }
+
+    /// Send [`WORKFLOW`] an update, and let that go as far as it can without a worker.
+    async fn sends(&self, call: UpdateCall) -> Waiting {
+        let fast = self.fast.clone();
+        let sent = tokio::spawn(async move { fast.update(run_key(WORKFLOW, RUN), call).await });
+        turns().await;
+        sent
+    }
+
+    async fn updates(&self, update_id: &str) -> Waiting {
+        self.sends(self.update_call(update_id)).await
+    }
+
+    /// Ask how far an update of [`WORKFLOW`] is, and wait for more.
+    async fn asks_for(&self, update_id: &str, policy: UpdateWaitPolicy) -> Waiting {
+        let (fast, update_id) = (self.fast.clone(), update_id.to_owned());
+        let (run, wait) = (run_key(WORKFLOW, RUN), Duration::from_secs(60));
+        let asked =
+            tokio::spawn(async move { fast.wait_for_update(run, &update_id, policy, wait).await });
+        turns().await;
+        asked
+    }
+
+    /// The updates that the worker of the task that runs now gets with it.
+    pub(super) async fn updates_of_the_task(&self) -> Vec<String> {
+        let updates = self.updates_of_task(&token(&self.run().await)).await;
+        let updates = updates.unwrap().into_iter();
+        updates.map(|update| update.update_id).collect()
+    }
+
+    /// The updates that the next workflow task has.
+    pub(super) async fn next_updates(&self) -> Vec<String> {
+        self.task().await;
+        self.updates_of_the_task().await
+    }
+
+    /// The worker accepts the update `update_id`.
+    pub(super) async fn accept(&self, update_id: &str) -> WorkflowCommand {
+        let body = UpdateProtocolBody::Accepted {
+            update_id: update_id.into(),
+            accepted_request: Some(set(update_id)),
+            sequencing_event_id: self.run().await.last_event_id,
+        };
+        message(update_id, "accept", body)
+    }
+
+    /// The worker does what the updates `update_ids` ask for, and completes its task with that.
+    pub(super) async fn does(&self, update_ids: &[&str]) {
+        let mut commands = Vec::new();
+        for update_id in update_ids {
+            commands.push(self.accept(update_id).await);
+            commands.push(respond(update_id, "done"));
+        }
+        self.complete(commands).await;
+    }
+
+    /// The worker needs more time for its task.
+    async fn more_time(&self) -> WorkflowTaskCompletedRequest {
+        WorkflowTaskCompletedRequest {
+            force_new_workflow_task: true,
+            heartbeat: WorkflowTaskHeartbeat {
+                wire_empty: true,
+                ..Default::default()
+            },
+            ..self.completion(Vec::new()).await
+        }
+    }
+
+    async fn task_type(&self) -> Option<WorkflowTaskType> {
+        self.run()
+            .await
+            .pending_workflow_task
+            .map(|it| it.task_type)
+    }
+}
+
+// Who waits for the acceptance alone is told the outcome too, if one completion has both
+// (`WaitLifecycleStage`, `update/update.go:204-219 @ v1.32.0`).
+#[tokio::test(start_paused = true)]
+async fn an_update_is_accepted_and_done_on_a_speculative_task() {
+    let server = Server::new();
+    server.begin_and_wait().await;
+    let waits = [
+        UpdateWaitPolicy::Completed,
+        UpdateWaitPolicy::Accepted,
+        UpdateWaitPolicy::Admitted,
+    ];
+    let mut sent = Vec::new();
+    for (n, policy) in waits.into_iter().enumerate() {
+        let call = server.update_call(&format!("u{n}"));
+        sent.push(server.sends(UpdateCall { policy, ..call }).await);
+    }
+    let admitted = sent.pop().unwrap().await.unwrap().unwrap();
+    assert_eq!(admitted.stage, UpdateLifecycleStage::Admitted);
+    assert_eq!(admitted.update_name, "set");
+
+    assert_eq!(server.next_updates().await, ["u0", "u1", "u2"]);
+    let speculative = Some(WorkflowTaskType::Speculative);
+    assert_eq!(server.task_type().await, speculative);
+    server.does(&["u0", "u1", "u2"]).await;
+    for update in sent {
+        let update = update.await.unwrap().unwrap();
+        assert!(is_done(&update, "done"), "{update:?}");
+    }
+    let events = server.kinds().await;
+    assert_eq!(events.last().unwrap(), "WorkflowExecutionUpdateCompletedV3");
+}
+
+// v1.32.0 gives the next task what has come meanwhile, also in the answer to the completion.
+#[tokio::test(start_paused = true)]
+async fn an_update_that_comes_during_a_task_goes_with_the_next_one() {
+    let server = Server::new();
+    server.begin().await;
+    server.task().await;
+    let update = server.updates("u1").await;
+    let completion = wants_the_next(server.completion(Vec::new()).await);
+    let answer = server.answer(completion).await.unwrap();
+    let task = answer.workflow_task.expect("it has started");
+    let speculative = Some(WorkflowTaskType::Speculative);
+    assert_eq!(server.task_type().await, speculative);
+    let updates = server.updates_of_task(&task.token).await.unwrap();
+    assert_eq!(updates, [set("u1")]);
+    server.does(&["u1"]).await;
+    let update = update.await.unwrap().unwrap();
+    assert!(is_done(&update, "done"), "{update:?}");
+    // The answer to a task that has ended comes too late for any update.
+    let _another = server.updates("u2").await;
+    server.task().await;
+    assert!(
+        server
+            .updates_of_task(&task.token)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+// `TestSpeculativeWorkflowTask_Heartbeat`; `update.go:551-592`,
+// `recordworkflowtaskstarted/api.go:452-457 @ v1.32.0`.
+#[tokio::test(start_paused = true)]
+async fn a_heartbeat_leaves_an_update_with_its_worker_until_another_poll() {
+    let server = Server::new();
+    server.begin_and_wait().await;
+    let update = server.updates("u1").await;
+    assert_eq!(server.next_updates().await, ["u1"]);
+    let heartbeat = wants_the_next(server.more_time().await);
+    let answer = server.answer(heartbeat).await.unwrap();
+    assert!(answer.workflow_task.is_some());
+    assert!(server.updates_of_the_task().await.is_empty());
+    // This one doesn't ask for the next task, so somebody has to poll for it.
+    server.answer(server.more_time().await).await.unwrap();
+    assert_eq!(server.next_updates().await, ["u1"]);
+    server.complete(vec![reject("u1")]).await;
+    let update = update.await.unwrap().unwrap();
+    let refused = UpdateOutcome::Rejected {
+        accepted_event_id: 0,
+        failure: payload("refused"),
+    };
+    assert_eq!(update.outcome, Some(refused));
+}
+
+// `skipWorkflowTaskCompletedEvent`, `workflow_task_state_machine.go:687-760 @ v1.32.0`.
+#[tokio::test(start_paused = true)]
+async fn an_update_that_is_rejected_or_ignored_leaves_no_trace() {
+    let server = Server::new();
+    server.begin_and_wait().await;
+    let before = server.kinds().await;
+    for (update_id, answer) in [("u1", Some(reject("u1"))), ("u2", None)] {
+        let update = server.updates(update_id).await;
+        assert_eq!(server.next_updates().await, [update_id]);
+        let ignored = answer.is_none();
+        server.complete(answer.into_iter().collect()).await;
+        let update = update.await.unwrap().unwrap();
+        assert_eq!(update.stage, UpdateLifecycleStage::Completed);
+        assert_eq!(
+            update.outcome == Some(UpdateOutcome::RejectedUnprocessed),
+            ignored
+        );
+        assert_eq!(server.kinds().await, before);
+        let run = server.run().await;
+        assert!(run.pending_workflow_task.is_none());
+        assert!(run.admitted_updates.is_empty());
+        let again = server.asks_for(update_id, UpdateWaitPolicy::Completed);
+        let error = again.await.await.unwrap().unwrap_err();
+        assert!(error.is::<UpdateLifecycleError>(), "{error:?}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_update_sent_twice_is_made_once() {
+    let server = Server::new();
+    server.begin_and_wait().await;
+    let first = server.updates("u1").await;
+    let mut others = vec![server.updates("u1").await];
+    assert_eq!(server.next_updates().await, ["u1"]);
+    others.push(server.updates("u1").await);
+    others.push(server.asks_for("u1", UpdateWaitPolicy::Completed).await);
+    let accept = server.accept("u1").await;
+    server.complete(vec![accept]).await;
+    others.push(server.updates("u1").await);
+    let accepted = server.asks_for("u1", UpdateWaitPolicy::Accepted).await;
+    let accepted = accepted.await.unwrap().unwrap();
+    assert_eq!(accepted.stage, UpdateLifecycleStage::Accepted);
+
+    server.nudge("nudge").await;
+    assert!(server.next_updates().await.is_empty());
+    server.complete(vec![respond("u1", "once")]).await;
+    others.push(server.updates("u1").await);
+    others.push(first);
+    for update in others {
+        let update = update.await.unwrap().unwrap();
+        assert!(is_done(&update, "once"), "{update:?}");
+    }
+    let events = server.kinds().await;
+    let accepted = |it: &&String| it.starts_with("WorkflowExecutionUpdateAccepted");
+    assert_eq!(events.iter().filter(accepted).count(), 1);
+}
+
+// How far the update is by then is the answer, and not an error (`update/update.go:244-255 @
+// v1.32.0`).
+#[tokio::test(start_paused = true)]
+async fn a_call_is_answered_when_its_time_is_over() {
+    let server = Server::new();
+    server.begin_and_wait().await;
+    let began = Instant::now();
+    let update = server.updates("u1").await.await.unwrap().unwrap();
+    assert_eq!(update.stage, UpdateLifecycleStage::Admitted);
+    assert_eq!(began.elapsed(), Duration::from_secs(60));
+    assert_eq!(server.next_updates().await, ["u1"]);
+    let update = server.updates("u1").await;
+    let accept = server.accept("u1").await;
+    server.complete(vec![accept]).await;
+    let update = update.await.unwrap().unwrap();
+    assert_eq!(update.stage, UpdateLifecycleStage::Accepted);
+}
+
+// The task is repeated, and the update isn't, or its answer would fail one task after the other
+// (`respondworkflowtaskcompleted/api.go:487-515, 776-779, 1114-1127`,
+// `abort_reason.go:86-103 @ v1.32.0`).
+#[tokio::test(start_paused = true)]
+async fn a_task_that_the_server_fails_takes_its_updates_with_it() {
+    let server = Server::new();
+    server.begin_and_wait().await;
+    let sent = server.updates("sent").await;
+    assert_eq!(server.next_updates().await, ["sent"]);
+    let new = server.updates("new").await;
+    let error = server.try_complete(vec![cancel_a_timer_that_never_was()]);
+    let error = error.await.unwrap_err();
+    assert!(error.is::<InvalidWorkflowCommand>(), "{error:?}");
+    let error = sent.await.unwrap().unwrap_err();
+    let failed = error.downcast_ref::<WorkflowNotReady>().unwrap();
+    assert_eq!(failed.message, UPDATE_WORKFLOW_TASK_FAILED);
+    // The speculative task is written because it has failed.
+    let events = [
+        "WorkflowTaskScheduled",
+        "WorkflowTaskStarted",
+        "WorkflowTaskFailed",
+    ];
+    let kinds = server.kinds().await;
+    assert_eq!(kinds[kinds.len() - 3..], events);
+
+    // What the worker hasn't seen goes with the repeated task, and the client can send the
+    // other one again.
+    let again = server.updates("sent").await;
+    assert_eq!(server.next_updates().await, ["new", "sent"]);
+    server.does(&["new", "sent"]).await;
+    for update in [new, again] {
+        let update = update.await.unwrap().unwrap();
+        assert!(is_done(&update, "done"), "{update:?}");
+    }
+}
+
+// The worker says itself that its task has failed, and v1.32.0 sends the updates again then
+// (`abort_reason.go:86-88 @ v1.32.0`). After a few such failures a run takes no new update
+// (`updateworkflow/api.go:131-146 @ v1.32.0`).
+#[tokio::test(start_paused = true)]
+async fn a_task_that_its_worker_fails_leaves_its_updates_to_the_next_one() {
+    let server = Server::new();
+    server.begin_and_wait().await;
+    let update = server.updates("u1").await;
+    for _ in 0..3 {
+        let task = task_of(server.poll_at(QUEUE, Duration::from_secs(30)).await);
+        assert_eq!(server.updates_of_the_task().await, ["u1"]);
+        let failed = server.fail_workflow_task(
+            task.token,
+            WorkflowTaskFailedCause::NonDeterminismError,
+            None,
+            worker(),
+            request("fail", server.now()),
+        );
+        failed.await.unwrap();
+    }
+    let error = server.updates("u2").await.await.unwrap().unwrap_err();
+    let failing = error.downcast_ref::<WorkflowNotReady>().unwrap();
+    assert_eq!(failing.message, UPDATE_WORKFLOW_TASK_FAILING);
+    server
+        .poll_at(QUEUE, Duration::from_secs(30))
+        .await
+        .unwrap();
+    server.does(&["u1"]).await;
+    let update = update.await.unwrap().unwrap();
+    assert!(is_done(&update, "done"), "{update:?}");
+}
+
+// `updateworkflow/api.go:148-155 @ v1.32.0`.
+#[tokio::test(start_paused = true)]
+async fn a_run_that_is_about_to_close_takes_no_update() {
+    let server = Server::new();
+    server.begin().await;
+    server.task().await;
+    server.nudge("signal").await;
+    let closes = async || server.try_complete(vec![complete_workflow()]).await;
+    closes().await.unwrap_err();
+    server.task().await;
+    let error = server.updates("u1").await.await.unwrap().unwrap_err();
+    assert!(error.is::<WorkflowClosing>(), "{error:?}");
+    closes().await.unwrap();
+    let error = server.updates("u1").await.await.unwrap().unwrap_err();
+    assert!(is_closed(&error, ExecutionStatus::Completed), "{error:?}");
+}
+
+// However a run closes, those who wait hear of it at once. An update that a worker has accepted
+// has a failure for its outcome then, and any other isn't one (`abort_reason.go:49-68 @ v1.32.0`).
+#[tokio::test(start_paused = true)]
+async fn a_close_ends_every_update_of_the_run() {
+    for how in ["terminated", "timed out", "completed"] {
+        let server = Server::new();
+        let start = StartRequest {
+            workflow_run_timeout: Some(time::Duration::seconds(20)),
+            ..server.start_request()
+        };
+        server.send(start).await.unwrap();
+        server.task().await;
+        server.complete(Vec::new()).await;
+        let accepted = server.updates("accepted").await;
+        assert_eq!(server.next_updates().await, ["accepted"]);
+        let accept = server.accept("accepted").await;
+        server.complete(vec![accept]).await;
+        let sent = server.updates("sent").await;
+        assert_eq!(server.next_updates().await, ["sent"]);
+        let new = server.updates("new").await;
+        match how {
+            "terminated" => {
+                let terminate = server.terminate_request("terminate");
+                let run = run_key(WORKFLOW, RUN);
+                server.terminate(run, terminate).await.unwrap();
+            }
+            "completed" => {
+                // The worker has something to say to an update only after it has closed the run.
+                let late = server.accept("sent").await;
+                server.complete(vec![complete_workflow(), late]).await;
+            }
+            _ => {}
+        }
+        let update = accepted.await.unwrap().unwrap();
+        let closed = Some(UpdateOutcome::AcceptedRunClosed);
+        assert_eq!(update.outcome, closed, "{how}");
+        for update in [sent, new] {
+            let error = update.await.unwrap().unwrap_err();
+            assert!(error.is::<UpdateAbortedByClosingWorkflow>(), "{error:?}");
+        }
+        assert!(!server.status().await.is_open(), "{how}");
+        // Who asks later hears the same.
+        let update = server.updates("accepted").await.await.unwrap().unwrap();
+        assert_eq!(update.outcome, closed, "{how}");
+    }
+}
+
+// v1.32.0 has an update that no worker has accepted only in memory, and the speculative task for
+// it as well (`NewRegistry`, `update/registry.go:189-215 @ v1.32.0`).
+#[tokio::test(start_paused = true)]
+async fn a_restart_forgets_the_updates_that_no_worker_has_accepted() {
+    let server = Server::new();
+    server.begin_and_wait().await;
+    let events = server.kinds().await;
+    let lost = server.updates("u1").await;
+    assert_eq!(server.next_updates().await, ["u1"]);
+    let late = server.completion(vec![respond("u1", "late")]).await;
+    let server = server.restarted().await;
+    let error = lost.await.unwrap().unwrap_err();
+    assert!(error.is::<UpdateAbortedByServer>(), "{error:?}");
+    assert!(server.run().await.admitted_updates.is_empty());
+    // The worker still has the task, and answers something that nobody knows any more.
+    let error = server.answer(late).await.unwrap_err();
+    let gone = |by: &Reject| matches!(by, Reject::NoPendingWorkflowTask);
+    assert!(is_rejected(&error, gone), "{error:?}");
+    assert!(server.run().await.pending_workflow_task.is_none());
+    assert_eq!(server.kinds().await, events);
+
+    let again = server.updates("u1").await;
+    assert_eq!(server.next_updates().await, ["u1"]);
+    server.does(&["u1"]).await;
+    let update = again.await.unwrap().unwrap();
+    assert!(is_done(&update, "done"), "{update:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_accepted_update_is_waited_for_across_a_restart() {
+    let server = Server::new();
+    server.begin_and_wait().await;
+    let waits = server.updates("u1").await;
+    assert_eq!(server.next_updates().await, ["u1"]);
+    let accept = server.accept("u1").await;
+    server.complete(vec![accept]).await;
+    let server = server.restarted().await;
+    // The server that stops says how far the update is, so its client asks the next one.
+    let update = waits.await.unwrap().unwrap();
+    assert_eq!(update.stage, UpdateLifecycleStage::Accepted);
+    let waits = [
+        server.updates("u1").await,
+        server.asks_for("u1", UpdateWaitPolicy::Completed).await,
+    ];
+    server.nudge("nudge").await;
+    assert!(server.next_updates().await.is_empty());
+    let calls = server.calls.load(Ordering::Relaxed);
+    server.complete(vec![respond("u1", "after all")]).await;
+    for update in waits {
+        let update = update.await.unwrap().unwrap();
+        assert!(is_done(&update, "after all"), "{update:?}");
+    }
+    // They were told, and nobody had to look for it.
+    assert_eq!(server.calls.load(Ordering::Relaxed), calls + 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn what_is_known_of_an_update_is_answered_while_the_store_is_away() {
+    let server = Server::new();
+    server.begin_and_wait().await;
+    let update = server.updates("u1").await;
+    assert_eq!(server.next_updates().await, ["u1"]);
+    server.does(&["u1"]).await;
+    update.await.unwrap().unwrap();
+    server.down.store(true, Ordering::Relaxed);
+    let new = server.updates("u2").await;
+    let began = Instant::now();
+    let asked = server.asks_for("u1", UpdateWaitPolicy::Completed).await;
+    let update = asked.await.unwrap().unwrap();
+    assert!(is_done(&update, "done"), "{update:?}");
+    assert_eq!(began.elapsed(), Duration::ZERO);
+    // Nobody knows of the other one before it is durable.
+    let asked = server.asks_for("u2", UpdateWaitPolicy::Admitted).await;
+    asked.await.unwrap().unwrap_err();
+    assert!(server.poll().await.is_none());
+    server.down.store(false, Ordering::Relaxed);
+    let task = server.poll_at(QUEUE, Duration::from_secs(10)).await;
+    task_of(task);
+    assert_eq!(server.updates_of_the_task().await, ["u2"]);
+    server.does(&["u2"]).await;
+    let update = new.await.unwrap().unwrap();
+    assert!(is_done(&update, "done"), "{update:?}");
+}
+
+// The worker that hears the refusal drops the run from its cache
+// (`respondworkflowtaskcompleted/api.go:163-197 @ v1.32.0`).
+#[tokio::test(start_paused = true)]
+async fn a_refused_completion_of_a_speculative_task_ends_the_stickiness() {
+    let server = Server::new();
+    server.begin().await;
+    server.task().await;
+    let _update = server.updates("u1").await;
+    let completion = WorkflowTaskCompletedRequest {
+        sticky: Some(sticky(Duration::from_secs(10))),
+        ..wants_the_next(server.completion(Vec::new()).await)
+    };
+    server.answer(completion).await.unwrap();
+    let speculative = Some(WorkflowTaskType::Speculative);
+    assert_eq!(server.task_type().await, speculative);
+    assert!(server.is_sticky().await);
+    let mut late = server.completion(Vec::new()).await;
+    late.token.attempt += 1;
+    server.answer(late).await.unwrap_err();
+    assert!(!server.is_sticky().await);
+}
+
+// `tests/update_workflow_test.go`, `workflow_task_state_machine.go:687-760 @ v1.32.0`.
+#[tokio::test(start_paused = true)]
+async fn speculative_tasks_are_counted_once_they_are_durable() {
+    struct Names;
+
+    #[async_trait::async_trait]
+    impl NexusNamespaceResolver for Names {
+        async fn name_for_id(&self, namespace_id: NamespaceId) -> Result<Option<String>> {
+            Ok((namespace_id == NAMESPACE_ID).then(|| "namespace".to_owned()))
+        }
+    }
+
+    let recorder = DebuggingRecorder::new();
+    let snapshotter = recorder.snapshotter();
+    let _guard = metrics::set_default_local_recorder(&recorder);
+    let counts = async || {
+        turns().await;
+        let mut found = HashMap::new();
+        for (key, _, _, value) in snapshotter.snapshot().into_vec() {
+            if let DebugValue::Counter(count) = value {
+                found.insert(key.key().name().to_owned(), count);
+            }
+        }
+        [
+            SPECULATIVE_WFT_COMMITS_TOTAL,
+            SPECULATIVE_WFT_ROLLBACKS_TOTAL,
+            SPECULATIVE_TIMER_TASK_REQUESTS_TOTAL,
+            SPECULATIVE_START_TO_CLOSE_TIMEOUT_TOTAL,
+        ]
+        .map(|name| found.get(name).copied().unwrap_or(0))
+    };
+    let server = Server::with(InMemoryFastPathStore::default(), clock(), |config| {
+        config.namespace_names = Some(Arc::new(Names));
+    });
+    server.begin_and_wait().await;
+    // Once the events of an accepted update follow the last task, a rejection doesn't undo its
+    // task any more. So this one comes first.
+    let _rejected = server.updates("u1").await;
+    assert_eq!(server.next_updates().await, ["u1"]);
+    server.complete(vec![reject("u1")]).await;
+    assert_eq!(counts().await, [0, 1, 0, 0]);
+    let _done = server.updates("u2").await;
+    assert_eq!(server.next_updates().await, ["u2"]);
+    server.does(&["u2"]).await;
+    assert_eq!(counts().await, [1, 1, 0, 0]);
+    let _timed_out = server.updates("u3").await;
+    assert_eq!(server.next_updates().await, ["u3"]);
+    server.task_after_its_timeout().await;
+    assert_eq!(server.updates_of_the_task().await, ["u3"]);
+    assert_eq!(counts().await, [1, 1, 1, 1]);
+}

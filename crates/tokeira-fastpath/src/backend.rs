@@ -19,7 +19,8 @@
 //! itself owes its tasks and timers until they are done, so a start hands them out again
 //! ([`opening`]).
 //!
-//! Workers are asked for in [`polls`], and their answers are in [`completion`] and [`activities`].
+//! What clients ask for is in [`clients`], [`updates`] and [`queries`]. Workers are asked for in
+//! [`polls`], and their answers are in [`completion`] and [`activities`].
 
 use std::{fmt, sync::Arc};
 
@@ -65,9 +66,11 @@ mod queries;
 #[cfg(test)]
 mod tests;
 mod timers;
+mod updates;
 
 pub use activities::Attempt;
 pub use completion::CompletedWorkflowTask;
+pub use updates::UpdateCall;
 
 /// The epoch that each token has. One server has all logs, and a log that another one takes over
 /// stops this one, so there is no shard that could change hands.
@@ -340,13 +343,16 @@ impl FastPath {
     }
 
     /// Begin a run. `guard` has its workflow ID, and the ID is free for it. `command` starts it.
-    async fn begin(
+    ///
+    /// `then` is called once the run is durable, and before anybody can change it.
+    async fn begin<A: Send + 'static>(
         self: &Arc<Self>,
         guard: IdGuard,
         key: ExecutionKey,
         data: WorkflowData,
         command: Command,
-    ) -> Result<WorkflowState> {
+        then: impl FnOnce(&Self, &WorkflowState) -> A + Send + 'static,
+    ) -> Result<(WorkflowState, A)> {
         let fast = Arc::clone(self);
         carried_through(async move {
             let _until_told = guard.clone();
@@ -375,8 +381,9 @@ impl FastPath {
                     return Err(anyhow!("a run has begun although its ID was locked"));
                 }
             };
+            let done = then(&fast, &transition.next_state);
             fast.tell(&transition).await;
-            Ok(transition.next_state)
+            Ok((transition.next_state, done))
         })
         .await
     }
@@ -427,8 +434,7 @@ impl FastPath {
         events: &[HistoryEvent],
         answers: Option<&QueryAnswers>,
     ) {
-        self.updates
-            .observe(state.run_key, events, !state.is_open());
+        self.updates.observe(state, events);
         self.settle_queries(state, answers);
         self.waits.notify(state.run_key, state.last_event_id).await;
     }

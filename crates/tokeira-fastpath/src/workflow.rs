@@ -559,6 +559,17 @@ impl WorkflowRun {
     /// no event, and neither does v1.32.0. The dispatch and the timeouts of a task that is dropped
     /// are still staged, and their validators drop them.
     pub fn forget_volatile(&mut self) -> Result<(), ChasmError> {
+        if self.state()?.is_none() {
+            return Ok(());
+        }
+        self.forget_updates(|_| true)?;
+        self.data_mut()?.close_attempted = false;
+        Ok(())
+    }
+
+    /// Forget those admitted updates that `lost` names. A speculative workflow task that no
+    /// worker has started goes with them if no update is left for it. This writes no event.
+    pub fn forget_updates(&mut self, lost: impl Fn(&str) -> bool) -> Result<(), ChasmError> {
         let Some(mut state) = self.state()? else {
             return Ok(());
         };
@@ -566,13 +577,10 @@ impl WorkflowRun {
             state.admitted_updates.len(),
             state.pending_workflow_task.is_some(),
         );
-        forget_lost_updates(&mut state, |_| false);
-        let forgotten = state.admitted_updates.len() != updates
-            || state.pending_workflow_task.is_some() != task;
-        let data = self.data_mut()?;
-        data.close_attempted = false;
-        if forgotten {
-            data.state =
+        forget_lost_updates(&mut state, |update_id| !lost(update_id));
+        if state.admitted_updates.len() != updates || state.pending_workflow_task.is_some() != task
+        {
+            self.data_mut()?.state =
                 encode_workflow_state(&state).map_err(internal("encode workflow state"))?;
         }
         Ok(())
@@ -580,10 +588,10 @@ impl WorkflowRun {
 
     /// Apply a kernel command; on success store the result and stage its tasks.
     ///
-    /// The kernel can forget admitted updates whose request nobody has. Here there are none: an
-    /// update is admitted only after its request is registered, the request goes only when the
-    /// update isn't admitted any more, and those that a restart has lost are forgotten when the
-    /// run is read ([`Self::forget_volatile`]).
+    /// The kernel can forget admitted updates whose request nobody has. Here there are none. The
+    /// request of an update is held as soon as its admission is durable, and before anybody can
+    /// change the run again. It goes only when the update isn't admitted any more. Those that a
+    /// restart has lost are forgotten when the run is read ([`Self::forget_volatile`]).
     pub fn apply(
         &mut self,
         command: Command,

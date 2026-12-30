@@ -15,6 +15,7 @@
 //!   simulation steps, triggered by a simulated time or by something the
 //!   worker has seen. One can also hit a single call to the store, or all calls
 //!   of a kind for a while. A schedule is written out, or drawn from the seed.
+//!   [`wakes`] loses and delays what wakes the loops that rest.
 //! - [`oracle`]: what must hold. Some checks run on every tick against the
 //!   shared store, or on each message between a controller and a node; others run
 //!   on the histories after the run.
@@ -32,6 +33,7 @@ pub mod oracle;
 pub mod probe;
 mod releases;
 pub mod topology;
+pub mod wakes;
 pub mod workload;
 
 use std::{

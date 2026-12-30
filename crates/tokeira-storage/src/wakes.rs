@@ -235,6 +235,12 @@ impl StoreWakes {
         }
     }
 
+    /// The gate that a test has attached, if any. The process's other hints go through it too.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn hint_gate(&self) -> Option<Arc<dyn HintGate>> {
+        self.gate.get().cloned()
+    }
+
     /// Keep every loop of this process at the pace that it has while there is work, so that a
     /// test can compare it with one whose loops rest. It has to be said before they start.
     #[cfg(any(test, feature = "test-support"))]

@@ -15,8 +15,10 @@
 //!
 //! The workload of an upgrade is in `workload/upgrade.rs`. It checks the
 //! histories itself and returns an error, because a run of it has one right end
-//! only.
+//! only. So has one of [`errands`], which gives the loops that rest something to
+//! do now and then.
 
+pub mod errands;
 pub(crate) mod upgrade;
 
 use std::{

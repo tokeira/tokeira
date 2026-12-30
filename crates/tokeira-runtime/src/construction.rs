@@ -124,15 +124,17 @@ impl RuntimeConstruction {
     pub fn store_hook(&self) -> Option<&Arc<dyn tokeira_storage::test_hooks::StoreHook>> {
         self.store_hook.as_ref()
     }
-    /// Attach a nonblocking notification gate before any component is cloned.
+    /// Attach a nonblocking notification gate before any component is cloned. Without manual
+    /// construction no hint has a key, so only a gate that takes those without one can be
+    /// attached: any other would see every hint and decide about none.
     #[cfg(feature = "test-support")]
     pub fn with_hint_gate(
         mut self,
         gate: Option<Arc<dyn tokeira_storage::test_hooks::HintGate>>,
     ) -> Self {
         assert!(
-            self.tasks.is_manual(),
-            "hint gates require manual construction"
+            self.tasks.is_manual() || gate.as_ref().is_some_and(|gate| gate.takes_unkeyed()),
+            "a hint gate requires manual construction or has to take unkeyed hints"
         );
         self.hint_gate = gate;
         self

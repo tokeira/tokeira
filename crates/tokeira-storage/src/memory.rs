@@ -2989,6 +2989,13 @@ impl RunRepository for InMemoryStore {
         transition: Transition,
         fence: WriteFence,
     ) -> Result<CommitResult> {
+        faulty!(
+            self,
+            Commit,
+            None,
+            Some(&transition.next_state.workflow_id),
+            self.commit_transition(run_key, transition, fence)
+        );
         self.commit_guarded(run_key, transition, None, fence).await
     }
 

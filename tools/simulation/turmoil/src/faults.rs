@@ -27,6 +27,7 @@ use tokeira_types::ShardId;
 use tokio::sync::Notify;
 use turmoil::Sim;
 
+pub(crate) use self::random::Draw;
 pub use self::random::{Reach, random};
 use crate::fleet::Fleet;
 

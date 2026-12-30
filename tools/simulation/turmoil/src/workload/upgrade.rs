@@ -553,7 +553,7 @@ impl Worker {
     /// The newest run's history of a workflow, and nothing of one that hasn't
     /// started: a child may wait for its shard to move. An error when no node
     /// answers for as long as [`Worker::call`] asks.
-    async fn history(&self, workflow_id: &str) -> anyhow::Result<Vec<HistoryEvent>> {
+    pub(super) async fn history(&self, workflow_id: &str) -> anyhow::Result<Vec<HistoryEvent>> {
         let request = GetWorkflowExecutionHistoryRequest {
             namespace: NAMESPACE.to_owned(),
             execution: Some(WorkflowExecution {

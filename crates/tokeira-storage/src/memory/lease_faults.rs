@@ -1,4 +1,4 @@
-//! What can go wrong with one lease or control call of the in-memory store.
+//! What can go wrong with one lease or control call of the in-memory store, or with a commit.
 //!
 //! The engine talks to DSQL over a connection, so a call can lose a race for a
 //! row, never answer, or answer into a broken connection after it has
@@ -9,6 +9,9 @@
 //! it takes the store's lock. So does the one read of
 //! [`RunRepository`](crate::RunRepository) with which a node begins to recover a
 //! shard: the node has the lease by then, and nobody is served until it is done.
+//! And so does its [`commit_transition`](crate::RunRepository::commit_transition):
+//! a node that never hears of its commit can hand nothing on, and only its
+//! background loops find what the commit has written.
 //!
 //! Clones of a handle share its table. [`InMemoryStore::with_own_lease_faults`]
 //! gives a handle a table of its own, so a harness can fail the calls of one
@@ -30,14 +33,14 @@ use std::{
 };
 
 use anyhow::{Result, anyhow};
-use tokeira_types::ShardId;
+use tokeira_types::{ShardId, WorkflowId};
 use tokio::sync::watch;
 
 use super::InMemoryStore;
 
 /// A call that a fault can be planned for: every one that takes, keeps, gives
 /// back or reads a lease, every one that controllers share their state through,
-/// and the first read of a recovery.
+/// the first read of a recovery, and the commit of a transition.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum LeaseCall {
     /// `prepare_to_take`: the release records its migrations.
@@ -68,6 +71,9 @@ pub enum LeaseCall {
     /// `list_recovery_candidates_for_shard`: a node that took a shard reads what
     /// it has to recover before it serves it.
     ReadRecovery,
+    /// `commit_transition`: a run takes its next step. It names its workflow and
+    /// no shard.
+    Commit,
 }
 
 /// The call as what its caller was doing, for a sentence such as "node-a's take
@@ -88,13 +94,14 @@ impl fmt::Display for LeaseCall {
             Self::ReadGeneration => "reading of the generation",
             Self::AdvanceGeneration => "advance of the generation",
             Self::ReadRecovery => "recovery",
+            Self::Commit => "commit",
         })
     }
 }
 
 impl LeaseCall {
     /// Every call there is.
-    pub const ALL: [Self; 13] = [
+    pub const ALL: [Self; 14] = [
         Self::PrepareToTake,
         Self::Take,
         Self::Renew,
@@ -108,12 +115,15 @@ impl LeaseCall {
         Self::ReadGeneration,
         Self::AdvanceGeneration,
         Self::ReadRecovery,
+        Self::Commit,
     ];
 
     /// What the DSQL store says when this call has lost every try of its own
-    /// against another transaction (SQLSTATE 40001). `None` for the one whose
-    /// conflict that store keeps to itself, because a later pass does the work
-    /// again.
+    /// against another transaction (SQLSTATE 40001). `None` for the two that
+    /// have no such error: the store keeps a conflict in the removal of old
+    /// reports to itself, because a later pass does the work again, and the
+    /// conflict of a commit is an answer
+    /// ([`CommitResult::Conflict`](crate::CommitResult::Conflict)).
     fn conflict(self) -> Option<&'static str> {
         Some(match self {
             Self::PrepareToTake => "failed to record this release's migrations",
@@ -125,7 +135,7 @@ impl LeaseCall {
             Self::FinishUpgrade => "failed to record the end of the upgrade",
             Self::RecordSighting => "failed to record a node's report",
             Self::ClearFailures => "failed to clear the failed takes of a shard",
-            Self::ForgetSightings => return None,
+            Self::ForgetSightings | Self::Commit => return None,
             Self::ReadGeneration => "failed to read routing generation",
             Self::AdvanceGeneration => "failed to advance routing generation",
             Self::ReadRecovery => "failed to read the runs to recover",
@@ -178,6 +188,8 @@ pub struct PlannedFault {
     fault: CallFault,
     /// Only a call for this shard, if set.
     shard: Option<ShardId>,
+    /// Only a commit for a run of this workflow, if set.
+    workflow: Option<WorkflowId>,
     /// Whether it hits every matching call until it is lifted.
     lasts: bool,
     progress: Arc<Mutex<Progress>>,
@@ -197,17 +209,18 @@ impl PlannedFault {
     ///
     /// # Panics
     ///
-    /// For a conflict of `forget_old_sightings`: the DSQL store doesn't tell
-    /// its caller about one.
+    /// For a conflict of `forget_old_sightings` or of a commit: the DSQL store
+    /// returns no error for one.
     pub fn next(call: LeaseCall, fault: CallFault) -> Self {
         assert!(
             fault != CallFault::Conflict || call.conflict().is_some(),
-            "no caller learns of a conflict of {call:?}"
+            "no caller gets an error for a conflict of {call:?}"
         );
         Self {
             call,
             fault,
             shard: None,
+            workflow: None,
             lasts: false,
             progress: Arc::default(),
         }
@@ -216,6 +229,12 @@ impl PlannedFault {
     /// Only for a call that names `shard`.
     pub fn for_shard(mut self, shard: ShardId) -> Self {
         self.shard = Some(shard);
+        self
+    }
+
+    /// Only for a commit for a run of `workflow`. No other call names one.
+    pub fn for_workflow(mut self, workflow: WorkflowId) -> Self {
+        self.workflow = Some(workflow);
         self
     }
 
@@ -251,12 +270,23 @@ impl PlannedFault {
         self.has_hit()
             && !news.given_up
             && (self.call, self.fault) == (news.call, news.fault)
-            && (self.shard.is_none() || self.shard == news.shard)
+            && self.is_for(news.shard, news.workflow.as_ref())
+    }
+
+    /// Whether the fault is for a call about this shard and this workflow.
+    fn is_for(&self, shard: Option<ShardId>, workflow: Option<&WorkflowId>) -> bool {
+        (self.shard.is_none() || self.shard == shard)
+            && (self.workflow.is_none() || self.workflow.as_ref() == workflow)
     }
 
     /// Whether this call meets the fault. Counts the call if it doesn't.
-    fn meets(&self, call: LeaseCall, shard: Option<ShardId>) -> bool {
-        if self.call != call || (self.shard.is_some() && self.shard != shard) {
+    fn meets(
+        &self,
+        call: LeaseCall,
+        shard: Option<ShardId>,
+        workflow: Option<&WorkflowId>,
+    ) -> bool {
+        if self.call != call || !self.is_for(shard, workflow) {
             return false;
         }
         let mut progress = lock(&self.progress);
@@ -284,11 +314,24 @@ impl fmt::Display for PlannedFault {
                 write!(f, "a {} after {spared} others", self.call)?;
             }
         }
-        if let Some(shard) = self.shard {
-            write!(f, " of shard {}", shard.0)?;
-        }
+        about(f, self.shard, self.workflow.as_ref())?;
         write!(f, " {}", self.fault)
     }
+}
+
+/// What a call is about, as the end of its name in a sentence.
+fn about(
+    f: &mut fmt::Formatter<'_>,
+    shard: Option<ShardId>,
+    workflow: Option<&WorkflowId>,
+) -> fmt::Result {
+    if let Some(shard) = shard {
+        write!(f, " of shard {}", shard.0)?;
+    }
+    if let Some(workflow) = workflow {
+        write!(f, " of workflow {}", workflow.0)?;
+    }
+    Ok(())
 }
 
 /// What has come of a planned fault.
@@ -298,6 +341,8 @@ pub struct LeaseFaultNews {
     pub call: LeaseCall,
     /// The shard it named, if it named one.
     pub shard: Option<ShardId>,
+    /// The workflow whose run a commit was for.
+    pub workflow: Option<WorkflowId>,
     /// The fault that it met.
     pub fault: CallFault,
     /// `false` when the call meets the fault. `true` when the caller of a call
@@ -311,9 +356,7 @@ pub struct LeaseFaultNews {
 impl fmt::Display for LeaseFaultNews {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}", self.call)?;
-        if let Some(shard) = self.shard {
-            write!(f, " of shard {}", shard.0)?;
-        }
+        about(f, self.shard, self.workflow.as_ref())?;
         if self.given_up {
             f.write_str(" is given up by its caller")
         } else {
@@ -324,10 +367,16 @@ impl fmt::Display for LeaseFaultNews {
 
 /// First line of every method of the two traits: end the call here if a fault is
 /// planned for it. `$again` is the same call once more, for a fault that lets
-/// it take effect.
+/// it take effect. A commit says which workflow it is for.
 macro_rules! faulty {
     ($store:expr, $call:ident, $shard:expr, $again:expr) => {
-        if let Some(fault) = $store.lease_faults.meet(LeaseCall::$call, $shard) {
+        faulty!($store, $call, $shard, None, $again)
+    };
+    ($store:expr, $call:ident, $shard:expr, $workflow:expr, $again:expr) => {
+        let fault = $store
+            .lease_faults
+            .meet(LeaseCall::$call, $shard, $workflow);
+        if let Some(fault) = fault {
             return fault.befall($again).await;
         }
     };
@@ -368,6 +417,7 @@ impl LeaseFaults {
         self: &Arc<Self>,
         call: LeaseCall,
         shard: Option<ShardId>,
+        workflow: Option<&WorkflowId>,
     ) -> Option<MetFault> {
         if TAKING_EFFECT.try_with(|()| ()).is_ok() {
             return None;
@@ -381,7 +431,7 @@ impl LeaseFaults {
                 .iter()
                 .filter(|plan| !plan.lasts)
                 .chain(planned.iter().rev().filter(|plan| plan.lasts))
-                .find(|plan| plan.meets(call, shard))?
+                .find(|plan| plan.meets(call, shard, workflow))?
                 .fault;
             planned.retain(|plan| !lock(&plan.progress).over);
             fault
@@ -390,6 +440,7 @@ impl LeaseFaults {
             faults: Arc::clone(self),
             call,
             shard,
+            workflow: workflow.cloned(),
             fault,
         };
         met.tell(false);
@@ -403,6 +454,7 @@ pub(super) struct MetFault {
     faults: Arc<LeaseFaults>,
     call: LeaseCall,
     shard: Option<ShardId>,
+    workflow: Option<WorkflowId>,
     fault: CallFault,
 }
 
@@ -446,6 +498,7 @@ impl MetFault {
         lock(&self.faults.news).push(LeaseFaultNews {
             call: self.call,
             shard: self.shard,
+            workflow: self.workflow.clone(),
             fault: self.fault,
             given_up,
         });
@@ -490,16 +543,18 @@ impl InMemoryStore {
 
 #[cfg(test)]
 mod tests {
-    use tokeira_types::{GenerationCounter, IncarnationId, ShardEpoch};
+    use tokeira_types::{GenerationCounter, IncarnationId, RunKey, ShardEpoch};
     use uuid::Uuid;
 
-    use super::*;
+    use super::{super::tests::start_transition, *};
     use crate::{
-        ControlRepository, FailedTake, LeaseRepository, RunRepository,
+        ControlRepository, FailedTake, LeaseRepository, RunRepository, WriteFence,
         contract_tests::upgrade::report,
     };
 
     const SHARD: ShardId = ShardId(1);
+    /// The run that a commit starts.
+    const RUN: RunKey = RunKey(Uuid::from_u128(9));
 
     /// A node that holds shard 1 at epoch 1 and was once reported to have
     /// failed to take it, on a store that no migration is recorded on unless
@@ -558,6 +613,10 @@ mod tests {
                 .list_recovery_candidates_for_shard(SHARD, None, 10)
                 .await
                 .map(drop),
+            LeaseCall::Commit => store
+                .commit_transition(RUN, start_transition(RUN), WriteFence::Unfenced)
+                .await
+                .map(drop),
         }
     }
 
@@ -573,7 +632,7 @@ mod tests {
             })
             .collect();
         format!(
-            "{leases:?} {:?} {} {} {} {:?}",
+            "{leases:?} {:?} {} {} {} {:?} {}",
             rows.sightings
                 .iter()
                 .map(|row| (row.node_id, row.stream))
@@ -581,7 +640,8 @@ mod tests {
             rows.failures.len(),
             rows.recorded,
             rows.finished,
-            store.current_generation().await.unwrap()
+            store.current_generation().await.unwrap(),
+            store.load_run_identity(RUN).await.unwrap().is_some()
         )
     }
 
@@ -603,7 +663,7 @@ mod tests {
                 CallFault::LostAnswer,
                 CallFault::Late(Duration::from_secs(3)),
             ] {
-                if (call, fault) == (LeaseCall::ForgetSightings, CallFault::Conflict) {
+                if fault == CallFault::Conflict && call.conflict().is_none() {
                     continue;
                 }
                 let (shared, node) = store(call).await;
@@ -694,6 +754,32 @@ mod tests {
         let news: Vec<_> = news.iter().map(ToString::to_string).collect();
         assert_eq!(news, ["take of shard 1 is applied, its answer is lost"]);
         assert_eq!(nodes[1].lease_calls(LeaseCall::Take), 3);
+    }
+
+    // A plan for one workflow lets the commits of every other one through.
+    #[tokio::test(start_paused = true)]
+    async fn a_plan_for_a_workflow_hits_its_commit_alone() {
+        let store = InMemoryStore::with_shard_count(4);
+        let start = |name: &str| {
+            let run = RunKey::new();
+            let mut start = start_transition(run);
+            start.next_state.workflow_id = WorkflowId(name.into());
+            store.commit_transition(run, start, WriteFence::Unfenced)
+        };
+        let planned = PlannedFault::next(LeaseCall::Commit, CallFault::LostAnswer)
+            .for_workflow(WorkflowId("mine".into()));
+        store.plan_lease_fault(planned.clone());
+
+        start("another").await.unwrap();
+        assert!(!planned.has_hit());
+        start("mine").await.unwrap_err();
+        let news = store.take_lease_fault_news();
+        assert!(planned.was_hit_by(&news[0]));
+        let news: Vec<_> = news.iter().map(ToString::to_string).collect();
+        assert_eq!(
+            news,
+            ["commit of workflow mine is applied, its answer is lost"]
+        );
     }
 
     // A lasting plan hits each matching call on every handle that has it, behind

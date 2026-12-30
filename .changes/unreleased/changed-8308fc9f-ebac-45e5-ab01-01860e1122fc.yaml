@@ -1,0 +1,5 @@
+kind: changed
+body: An idle server now asks its store for due timers, outgoing work and sticky tasks less and less often, down to once a minute, and still finds new work as soon as before.
+time: 2026-12-30T16:58:20+00:00
+custom:
+    Slice: 8308fc9f-ebac-45e5-ab01-01860e1122fc

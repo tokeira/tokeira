@@ -28,7 +28,8 @@ A scenario has four parts, each in its own module:
   It brings its own worker and its own checks.
 - **Workload** ([`src/workload.rs`](src/workload.rs)): what the `worker` host does, through
   the public gRPC API. Each workload is a scripted worker for one kind of workflow: one
-  activity, a timer, an activity whose completion arrives late, a parent and a child. Like
+  activity, a timer, an activity whose completion arrives late, a parent and a child, or
+  several of them with long breaks between them. Like
   a client behind a load balancer, the worker offers each call to one node and, if that
   node refuses, to the other. On a cluster it begins once the store says that every bundle
   has the owner that the controller's routes name. The routes alone don't say that: they
@@ -40,7 +41,9 @@ A scenario has four parts, each in its own module:
     also with an address that leads to another controller; it is told to end; or an operator
     drains it;
   - calls that a host makes to the store: one call fails, all calls of one kind fail for a
-    while, or a node's lease renewals stall.
+    while, or a node's lease renewals stall;
+  - the hints that wake the loops of a node that rest: each is lost or comes late
+    ([`src/wakes.rs`](src/wakes.rs)). This one isn't part of a schedule.
 
   A fault is applied at a simulated time, or after a given line has been recorded. The
   second kind keeps landing at the right moment when the code's timing changes. A failed
@@ -177,6 +180,46 @@ down between `node-a` and `node-b` just before a node commits one step and stays
   partitioned from just before the child's home commits the child's completion, so the
   delivery of the result to the parent hits the partition. The child completes meanwhile.
   The parent records the result a few seconds after the repair.
+
+### `resting`: loops that look seldom while there is nothing to do
+
+Property: a loop that rests finds no piece of work later than one that never rests; a new
+owner of a bundle looks at everything before a loop rests; and a wake-up that is lost costs
+time only, because the loop's next look finds the work. The model of the outbound driver's
+order is [`42_outbound_discovery`](../../../spec/tla/42_outbound_discovery.tla).
+
+Three loops rest in every node: the timer scanner, the outbound driver and the sticky sweep.
+While they find nothing they look after 1, 3, 7, 15 and 31 seconds, and once a minute from
+then on. The seed draws seven errands ([`src/workload/errands.rs`](src/workload/errands.rs)):
+a timer, a child and its result, or a task in a sticky queue, with breaks of up to about a
+minute before them. The last three are one of each kind after a long break, whatever the
+seed. The answer to the commit that makes the work is lost for these three, for every sticky
+task and for about half of the others, so that only the loop can find it. The times that the
+nodes stamped say how long each piece of work waited. A loop that never rests finds a timer
+within 200 milliseconds, a child or its result within 200, and a sticky task within 2
+seconds. To each comes 1.5 seconds for the messages after that.
+
+- **Nothing is later than with loops that never rest.** The same errands are carried out
+  twice, first by loops that never rest and then by loops that do. Both runs have to keep to
+  the bounds above. On one node, and on two.
+- **A new owner looks at everything before it rests.** In every errand a node crashes, is told
+  to end or is drained within twenty seconds after the errand has asked for its work, and it
+  starts again before the next errand. In the last three every node ends within a tenth of a
+  second after the commit that makes the work. All wake-ups are lost, so nothing but the first
+  look of the next owner can find the work in time. The bounds count from when the work's
+  bundle and the one that it goes to both have an owner again, or from when the only node
+  started again, plus a second to recover a bundle. Work whose bundle keeps its owner may
+  wait for the longest rest besides. On two nodes, and on one.
+- **A lost wake-up costs time only.** Of the wake-ups of these loops one in three is lost, and
+  one in three comes up to half a minute late. All work is done, and no piece of it waits
+  longer than the longest rest, a minute, and the bound. On one node, and on two.
+- **There is no wake-up that the gate doesn't see.** Every wake-up is lost, and the errands
+  come just after a look. If a loop finds its work long before its next look, something else
+  has woken it. On one node, and on two.
+- **Loops that never rest need no wake-up.** The switch that the first scenario uses holds
+  them at their pace even with every wake-up lost.
+
+`RUST_LOG=turmoil_sim::waits=debug` prints how long each piece of work waited.
 
 ### `store_faults`: one failed store call never leaves a bundle without an owner
 
@@ -410,7 +453,7 @@ same apart from a 500 ms backoff after a refusal.
 
 ## Seams in production code
 
-The simulator reaches the engine through three sets of seams in production code, and two
+The simulator reaches the engine through three sets of seams in production code, and three
 that aren't in production builds. None of them changes production behaviour:
 
 - **The node's connections.** `TokeiradHandle::start_in_memory_with_transport` in
@@ -445,6 +488,9 @@ that aren't in production builds. None of them changes production behaviour:
   `own_data_version`, which is a constant in a production build. With the feature
   `test-support` of `tokeira-types` the simulator answers for each host
   ([`src/releases.rs`](src/releases.rs)).
+- **Loops that rest, and what wakes them.** With the feature `test-support` a store can say
+  that no loop of its nodes ever rests, and it can carry a `HintGate`, which every node on it
+  sends its hints through. A node without `test-support` has neither.
 
 ## Why the cluster forms as a rolling replacement
 
@@ -524,7 +570,8 @@ cargo run -- 42 timer
   network, so no partition reaches it. A fault can stall one node's lease renewals, or fail
   the calls listed under [`store_faults`](#store_faults-one-failed-store-call-never-leaves-a-bundle-without-an-owner).
   Of the calls that read and write runs, tasks and history, only the first read of a recovery
-  can fail. A store that is down isn't simulated.
+  and the commit of a transition can fail. Of a commit the scenarios lose only the answer, and
+  only of the one that makes an errand's work. A store that is down isn't simulated.
 - **The controller's loop is a copy.** `run_placement_loop` is private to the controller's
   binary, so `placement_loop` in [`src/topology.rs`](src/topology.rs) repeats it, and has to
   be changed with it.

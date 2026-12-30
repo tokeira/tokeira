@@ -46,7 +46,7 @@ pub struct Reach {
 ///
 /// One seed gives one schedule.
 pub fn random(seed: u64, reach: Reach) -> Vec<Fault> {
-    let mut draw = Draw(seed);
+    let mut draw = Draw::new(seed);
     let mut faults = Vec::new();
     for _ in 0..draw.within(5, 12) {
         let from = Moment::draw(&mut draw, reach.moved);
@@ -236,9 +236,13 @@ impl Moment {
 
 /// Numbers from a seed, by SplitMix64: a few lines, and the same on every
 /// machine and with every version of every dependency.
-struct Draw(u64);
+pub(crate) struct Draw(u64);
 
 impl Draw {
+    pub(crate) fn new(seed: u64) -> Self {
+        Self(seed)
+    }
+
     fn next(&mut self) -> u64 {
         self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
         let mut mixed = self.0;
@@ -248,32 +252,32 @@ impl Draw {
     }
 
     /// A number below `limit`.
-    fn below(&mut self, limit: u32) -> u32 {
+    pub(crate) fn below(&mut self, limit: u32) -> u32 {
         // The bias is far below one in a billion.
         u32::try_from(self.next() % u64::from(limit)).expect("the remainder is below a u32")
     }
 
     /// A number from `least` to `most`, both included.
-    fn within(&mut self, least: u32, most: u32) -> u32 {
+    pub(crate) fn within(&mut self, least: u32, most: u32) -> u32 {
         least + self.below(most - least + 1)
     }
 
-    fn coin(&mut self) -> bool {
+    pub(crate) fn coin(&mut self) -> bool {
         self.below(2) == 0
     }
 
-    fn one_of<T: Copy>(&mut self, choices: &[T]) -> T {
+    pub(crate) fn one_of<T: Copy>(&mut self, choices: &[T]) -> T {
         let count = u32::try_from(choices.len()).expect("a few choices fit in a u32");
         choices[self.below(count) as usize]
     }
 
-    fn seconds(&mut self, least: u32, most: u32) -> Duration {
+    pub(crate) fn seconds(&mut self, least: u32, most: u32) -> Duration {
         self.up_to(Duration::from_secs(u64::from(most - least)))
             + Duration::from_secs(u64::from(least))
     }
 
     /// A time from zero to `limit`, to the millisecond.
-    fn up_to(&mut self, limit: Duration) -> Duration {
+    pub(crate) fn up_to(&mut self, limit: Duration) -> Duration {
         let limit = u32::try_from(limit.as_millis()).expect("a few minutes fit in a u32");
         Duration::from_millis(u64::from(self.within(0, limit)))
     }

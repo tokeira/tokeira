@@ -442,7 +442,7 @@ A reader never has to guess from the bytes, which a workflow's payload could imi
 | `StoredPart` | The run, a version, and which parts of its copy this append carries | Yes |
 | `Stored` | The run, the version of the copy, the table it is in, the version of each of its parts, whether its last-run row was written, and whether its visibility record is still owed | Yes |
 | `Whole` | A run's whole state, in place of a row that DSQL refused, and what the store has of it: its copy, the parts that no copy names, and the run that the last-run row names if this is the last run of its ID | Yes |
-| `Deleted` | The run's key only, so that the log keeps nothing of the workflow | Changed |
+| `Deleted` | The run's key, so that the log keeps nothing of the workflow. If the run still ran, also how many bytes of data it had | Changed |
 
 `Stored` is what lets a start skip work. It tells from the log alone that a run has a copy and how new that is, without
 a look into the tables.
@@ -826,26 +826,30 @@ Both are checked in memory at each start. Nothing else is refused for load.
 trimmed segment. The tail holds what changed since. A `Create` adds a run. Each change names the root, which says
 whether the run runs, and says how long its nodes were and are. The change with which a run ends touches only some of
 its nodes, and what the others had may lie before the tail. So it also says how many bytes of data all of them had, and
-takes just that away. A change after the end, and the deletion, take nothing. When a change is applied to a run that is
-loaded, what it says is held against what memory has, and a difference stops the fast path. So each record says by
-itself what it adds, and the count is right before a single run has been loaded. Memory keeps the difference that each
-segment of the tail makes, so that a trim can write the count that belongs to the new start of the tail. The fixed
-amount of each run counts here too, and the number of runs says how often. The row keeps that number and the bytes of
-the data apart, so a release that measures another amount still counts what is there rightly.
+takes just that away. A change after the end takes nothing, and neither does the deletion of a run that has ended. But
+callback deliveries can still run when they go (see Deletion). Then their `Deleted` record says how many bytes they had,
+and takes them away. When a change or a deletion is applied to a run that is loaded, what it says is held against what
+memory has, and a difference stops the fast path. So each record says by itself what it adds, and the count is right
+before a single run has been loaded. Memory keeps the difference that each segment of the tail makes, so that a trim can
+write the count that belongs to the new start of the tail. The fixed amount of each run counts here too, and the number
+of runs says how often. The row keeps that number and the bytes of the data apart, so a release that measures another
+amount still counts what is there rightly.
 
 ### Deletion (`tokeira-fastpath/src/deletion.rs`)
 
 **On request.** A finished run is deleted with one `Deleted` record, and the same append deletes its rows: the copy and
-its parts, its callback deliveries, and the last-run row. That row goes with the last run of the workflow ID, whichever
-run it names. The ID is free then, even if an earlier run still exists, as it is in v1.32.0 once the current run is
-deleted (`DeleteCurrentWorkflowExecution`, `common/persistence/sql/execution.go @ v1.32.0`). An earlier run takes the
-row with it only if the row names that run. Whoever deletes a run has the lock of its workflow ID until the deletion is
-applied, so no start decides by a run that is on its way out. The call is answered when the record is durable. A running
-workflow is first terminated, with v1.32.0's reason and identity (`deleteworkflow/api.go @ v1.32.0`). The same change
-marks it for deletion, and the call is answered then. It is deleted once it has reported to its parent and applied its
-parent-close policy. A finished run that hasn't done so yet is marked in the same way. v1.32.0 waits for the same two
-things and not for callbacks (`transfer_queue_task_executor_base.go @ v1.32.0`). A crash in between loses nothing,
-because the mark is in the run.
+its parts, and the last-run row. That row goes with the last run of the workflow ID, whichever run it names. The ID is
+free then, even if an earlier run still exists, as it is in v1.32.0 once the current run is deleted
+(`DeleteCurrentWorkflowExecution`, `common/persistence/sql/execution.go @ v1.32.0`). An earlier run takes the row with
+it only if the row names that run. The run's callback deliveries go in the same append, with a `Deleted` record of their
+own. One of them can still wait for its next attempt, so they are the only execution that is ever deleted while it runs.
+Their record then says how many bytes of data they had. Whoever deletes a run has the lock of its workflow ID until the
+deletion is applied, so no start decides by a run that is on its way out. The call is answered when the record is
+durable. A running workflow is first terminated, with v1.32.0's reason and identity (`deleteworkflow/api.go @ v1.32.0`).
+The same change marks it for deletion, and the call is answered then. It is deleted once it has reported to its parent
+and applied its parent-close policy. A finished run that hasn't done so yet is marked in the same way. v1.32.0 waits for
+the same two things and not for callbacks (`transfer_queue_task_executor_base.go @ v1.32.0`). A crash in between loses
+nothing, because the mark is in the run.
 
 **At the end of retention.** The time to delete a run is computed when it closes, from the retention that its namespace
 has at that moment, as v1.32.0 does (`task_generator.go:339-355 @ v1.32.0`). The fast path keeps one time in memory:
@@ -877,10 +881,11 @@ keep a late image from bringing the record back:
 
 Until the record is removed, the `Deleted` record stays in the log, and a restart removes it again. If the visibility
 store fails for long, the keeper writes the `Deleted` record anew at the end of the log, so that it holds no segment
-back. Such records share the quarter of the tail's bound with the finished runs that wait for their visibility record
-(see The keeper). While that quarter is full, no further run is deleted: a pass stops, and a deletion on request or of a
-namespace only marks its runs. They are deleted once the visibility store works again. A marked run counts as one that
-owes something, so it is found again after a restart.
+back. The new record says nothing of bytes, because the first one has taken the run off the count already. Such records
+share the quarter of the tail's bound with the finished runs that wait for their visibility record (see The keeper).
+While that quarter is full, no further run is deleted: a pass stops, and a deletion on request or of a namespace only
+marks its runs. They are deleted once the visibility store works again. A marked run counts as one that owes something,
+so it is found again after a restart.
 
 **A namespace.** The fast path implements `NamespaceDeletionApi` for its namespaces. It deletes runs in memory and runs
 found by the index on the namespace, as many at a time as a pass does, and lets other work in between. Running workflows

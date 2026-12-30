@@ -148,7 +148,13 @@ fn with_each_record(mut each: impl FnMut(&str, &Record<'_>)) {
             ],
         }),
     );
-    each("deleted", &Record::Deleted { run: run(1) });
+    each(
+        "deleted",
+        &Record::Deleted {
+            run: run(1),
+            ran: Some(300),
+        },
+    );
 }
 
 fn recorded(name: &str) -> PathBuf {
@@ -169,7 +175,7 @@ fn claim() -> Claim {
 /// Two records in one frame, as an append has them that takes more than one segment.
 fn several() -> (Vec<u8>, Vec<Framed>) {
     let runs = [1, 2].map(|number| RunKey(Uuid::from_u128(number)));
-    let frames = runs.map(|run| Record::Deleted { run }.frame().unwrap());
+    let frames = runs.map(|run| Record::Deleted { run, ran: None }.frame().unwrap());
     let mut layout = Layout::several(5, frames.iter().map(|frame| frame.len()).sum());
     let framed = frames.map(|frame| (layout.frame(&frame), frame.into()));
     let mut segments = layout.segments();
@@ -312,6 +318,7 @@ fn a_change_for_another_state_of_the_node_is_refused() {
 fn a_frame_that_no_release_so_far_wrote_is_refused() {
     let deleted = Record::Deleted {
         run: RunKey(Uuid::from_u128(1)),
+        ran: None,
     };
     let frame = deleted.frame().unwrap().to_vec();
 
@@ -346,6 +353,7 @@ fn a_frame_that_no_release_so_far_wrote_is_refused() {
 fn a_frame_has_the_length_that_it_says() {
     let deleted = Record::Deleted {
         run: RunKey(Uuid::from_u128(1)),
+        ran: None,
     };
     let frame = deleted.frame().unwrap().to_vec();
     let has = frame.len();

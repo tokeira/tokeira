@@ -148,8 +148,10 @@ impl World {
         record.frame().unwrap()
     }
 
-    pub(crate) fn deleted(&mut self, run: RunKey) -> Frame {
-        let frame = Record::Deleted { run }.frame().unwrap();
+    /// The end of what there is of a run. `now` is the run if it can still run.
+    pub(crate) fn deleted(&mut self, run: RunKey, now: Option<&State>) -> Frame {
+        let ran = now.and_then(ran);
+        let frame = Record::Deleted { run, ran }.frame().unwrap();
         self.effects.insert(Bytes::clone(&frame), vec![(run, None)]);
         frame
     }
@@ -274,13 +276,18 @@ fn change<'a>(run: RunKey, before: &State, writes: &'a [NodeWrite]) -> Change<'a
         .iter()
         .map(|write| NodeChange::new(write, before.nodes.get(&write.encoded_path)).unwrap());
     let ends = writes.iter().any(|write| closed(&write.node));
-    let (runs, bytes) = running([before]);
     Change {
         run,
         version: before.version + 1,
-        closes: (ends && runs == 1).then_some(bytes),
+        closes: ran(before).filter(|_| ends),
         nodes: nodes.collect(),
     }
+}
+
+/// How many bytes of data a run has if it still runs.
+pub(crate) fn ran(state: &State) -> Option<u64> {
+    let (runs, bytes) = running([state]);
+    (runs == 1).then_some(bytes)
 }
 
 fn closed(node: &ChasmNode) -> bool {

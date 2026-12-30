@@ -101,7 +101,7 @@ async fn act(
             }
             (Act::Delete, Some((run, state))) if !runs(&state) => {
                 deletes = Some(only(run));
-                world.deleted(run)
+                world.deleted(run, None)
             }
             _ => return None,
         }

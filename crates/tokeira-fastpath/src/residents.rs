@@ -189,20 +189,21 @@ pub enum Mismatch {
     /// A run has no root, so nobody can say what it is.
     #[error("run {} has no root", .0.0)]
     NoRoot(RunKey),
-    /// A change is wrong about the end of its run ([`Change::closes`]). The count of what runs
-    /// would be wrong from then on.
-    #[error("a change says of run {} that it {}, but here it {}", .run.0, end(.says), end(.found))]
+    /// A change or a deletion is wrong about whether its run ends with it, or about what the run
+    /// had then ([`Change::closes`], [`Record::Deleted`]). The count of what runs would be wrong
+    /// from then on.
+    #[error("a record says of run {} that it {}, but here it {}", .run.0, end(.says), end(.found))]
     End {
         /// The run.
         run: RunKey,
-        /// What the change says.
+        /// What the record says.
         says: Option<u64>,
-        /// The bytes that the run had, if it does end with this change.
+        /// The bytes that the run had, if it does end with this record.
         found: Option<u64>,
     },
 }
 
-/// What a change does to a run that had so many bytes of data if it ends it.
+/// What a record does to a run that had so many bytes of data if it ends it.
 fn end(bytes: &Option<u64>) -> String {
     bytes.map_or_else(
         || "doesn't end".to_owned(),
@@ -590,7 +591,15 @@ impl Table {
                 visibility_owed,
             } => self.stored(from, run, copy, last_run, visibility_owed),
             Record::Whole(whole) => self.whole(from, bytes, whole),
-            Record::Deleted { run } => {
+            Record::Deleted { run, ran: says } => {
+                // Of a run that is cut, or not here at all, nobody can say it but the caller.
+                if let Some(resident) = self.get(run).filter(|run| run.key.is_some()) {
+                    let runs = resident.stage == Stage::Running;
+                    let found = runs.then_some(resident.bytes as u64);
+                    if says != found {
+                        return Err(Mismatch::End { run, says, found });
+                    }
+                }
                 // The row of its workflow ID went with it, if it named this run. That can be so
                 // although a later run has the ID.
                 if let Some(id) = self.named.get(&run).copied()

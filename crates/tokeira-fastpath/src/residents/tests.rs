@@ -8,7 +8,7 @@ use uuid::Uuid;
 use super::*;
 use crate::{
     record::Frame,
-    testing::{self, ARCHETYPE, NAMESPACE, State, Step, World},
+    testing::{self, ARCHETYPE, NAMESPACE, State, Step, World, counted, running},
 };
 
 const SMALL: Step = Step {
@@ -138,6 +138,7 @@ fn the_run_whose_change_is_oldest_holds_the_log() {
     let (second, other) = world.create("b", SMALL, None);
     let now = world.after([create.clone()]).remove(&first).unwrap();
     let change = world.change(first, &now, SMALL);
+    let now = world.after([create.clone(), change.clone()]).remove(&first);
     let mut table = table(1, &[create, other, change]);
     assert_eq!(table.oldest_needed(), Some((1, first)));
     table
@@ -148,7 +149,7 @@ fn the_run_whose_change_is_oldest_holds_the_log() {
         .apply(5, &stored(second, copy(1), false, false))
         .unwrap();
     assert_eq!(table.oldest_needed(), Some((3, first)));
-    table.apply(6, &world.deleted(first)).unwrap();
+    table.apply(6, &world.deleted(first, now.as_ref())).unwrap();
     assert_eq!(table.oldest_needed(), None);
 }
 
@@ -226,7 +227,10 @@ fn the_runs_are_counted_rightly_before_one_of_them_is_loaded() {
             change(2, Some(had), &ended),
             // It can change once more after its end, which takes nothing away again.
             change(3, None, &ended_again),
-            Record::Deleted { run: runs[0] },
+            Record::Deleted {
+                run: runs[0],
+                ran: None,
+            },
         ];
         assert_eq!(tail.iter().fold(row, sum), (1, left));
 
@@ -242,6 +246,59 @@ fn the_runs_are_counted_rightly_before_one_of_them_is_loaded() {
         suffixes.push([change(2, None, &ended), change(3, None, &ended_again)]);
     }
     assert_eq!(suffixes[0], suffixes[1]);
+}
+
+/// The callback deliveries of a run go with it although one of them still waits for its next
+/// attempt. Nothing of them is counted then, wherever the tail begins.
+#[test]
+fn deliveries_that_still_wait_are_not_counted_once_they_are_deleted() {
+    let mut world = World::default();
+    let (run, create) = world.create("a", SMALL, None);
+    let ran = world.after([create.clone()]).remove(&run).unwrap();
+    let end = world.change(run, &ran, LAST);
+    let (deliveries, begin) = world.create("the deliveries of a", SMALL, None);
+    let wait = world.after([begin.clone()]).remove(&deliveries).unwrap();
+    let attempt = world.change(deliveries, &wait, SMALL);
+    let mut log = vec![create, end, begin, attempt];
+    let wait = world.after(log.clone()).remove(&deliveries);
+    assert_eq!(counted(log.clone()), running(&wait));
+    log.push(world.deleted(deliveries, wait.as_ref()));
+    log.push(world.deleted(run, None));
+    assert_eq!(counted(log.clone()), (0, 0));
+    // A trim takes away the beginning of the run, its end, or all but the deletions.
+    for trimmed in 0..=log.len() {
+        assert_eq!(table(1, &log[trimmed..]), Table::default());
+    }
+}
+
+/// What a deletion says of its run is held against memory, if memory has all of the run.
+#[test]
+fn a_deletion_that_is_wrong_about_its_run_is_refused() {
+    let mut world = World::default();
+    let (run, frames, states) = story(&mut world);
+    let had = data_of(&states[4].nodes) as u64;
+    for (version, right, wrong) in [
+        (5, Some(had), [None, Some(had - 1)]),
+        (6, None, [Some(had), Some(0)]),
+    ] {
+        for says in [right, wrong[0], wrong[1]] {
+            let frame = Record::Deleted { run, ran: says }.frame().unwrap();
+            let found = right;
+            let expected = if says == right {
+                Ok(())
+            } else {
+                Err(Mismatch::End { run, says, found })
+            };
+            let there = table(1, &frames[..version]).apply(9, &frame);
+            assert_eq!(there, expected, "{says:?} at version {version}");
+            // Nobody can tell of a run that memory has in part or not at all.
+            for from in [version - 1, version] {
+                let mut cut = table(9, &frames[from..version]);
+                assert_eq!(cut.apply(9, &frame), Ok(()));
+                assert_eq!(cut, Table::default());
+            }
+        }
+    }
 }
 
 /// What a change says of the end of its run is held against what memory has, at once or when the
@@ -287,7 +344,7 @@ fn a_change_that_is_wrong_about_the_end_of_its_run_is_refused() {
         found: Some(3),
     };
     let expected = format!(
-        "a change says of run {} that it doesn't end, but here it ends and had 3 bytes of data",
+        "a record says of run {} that it doesn't end, but here it ends and had 3 bytes of data",
         run.0
     );
     assert_eq!(wrong.to_string(), expected);
@@ -410,7 +467,8 @@ fn a_run_that_is_in_its_copy_needs_no_memory() {
 fn a_run_can_begin_again_after_its_deletion() {
     let mut world = World::default();
     let (run, create) = world.create("a", SMALL, None);
-    let deleted = world.deleted(run);
+    let now = world.after([create.clone()]).remove(&run);
+    let deleted = world.deleted(run, now.as_ref());
     let mut table = table(1, &[create.clone(), deleted.clone(), create.clone()]);
     assert_eq!(table.get(run).unwrap().needed_from(), Some(3));
     assert_eq!(table.oldest_needed(), Some((3, run)));
@@ -445,6 +503,7 @@ fn the_last_run_of_an_id_is_the_one_that_was_started_last() {
     let (first, create) = world.create("a", LAST, None);
     let (second, again) = world.create("a", LAST, Some(first));
     let (third, once_more) = world.create("a", SMALL, Some(first));
+    let third_now = world.after([once_more.clone()]).remove(&third);
     let mut table = table(1, &[create]);
     let last = |table: &Table| table.last_run(id("a")).map(|last| (last.run, last.row));
     assert_eq!(last(&table), Some((first, None)));
@@ -458,12 +517,12 @@ fn the_last_run_of_an_id_is_the_one_that_was_started_last() {
     assert_eq!(takes(3, again), Some((second, Some(first))));
     assert_eq!(takes(4, once_more), Some((third, Some(first))));
     // The end of a run that isn't the last takes the row with it only if the row names it.
-    let end_of_second = world.deleted(second);
+    let end_of_second = world.deleted(second, None);
     assert_eq!(takes(5, end_of_second), Some((third, Some(first))));
-    let end_of_first = world.deleted(first);
+    let end_of_first = world.deleted(first, None);
     assert_eq!(takes(6, end_of_first), Some((third, None)));
     assert_eq!(takes(7, row_of(third)), Some((third, Some(third))));
-    let end_of_third = world.deleted(third);
+    let end_of_third = world.deleted(third, third_now.as_ref());
     assert_eq!(takes(8, end_of_third), None);
     assert_eq!(table, Table::default());
 }
@@ -486,7 +545,9 @@ fn a_run_that_ran_when_it_was_copied_is_known_as_the_last_one() {
     // It closes in the tail.
     assert_eq!(loaded(&frames[5..], 5), its_row);
     // A later one can have come and gone.
-    let with_next = [frames[5].clone(), begins, world.deleted(next)];
+    let next_now = world.after([begins.clone()]).remove(&next);
+    let gone = world.deleted(next, next_now.as_ref());
+    let with_next = [frames[5].clone(), begins, gone];
     assert_eq!(loaded(&with_next[..2], 5), Some((next, Some(run))));
     assert_eq!(loaded(&with_next, 5), None);
     // Of one that had finished only the store knows.
@@ -505,9 +566,10 @@ fn a_run_that_was_followed_is_not_the_last_one_whatever_its_copy_says() {
     let (second, begins) = world.create("a", LAST, None);
     let (third, chain) = world.close_and_start(first, &ran, None);
     let late = stored(first, copy(1), false, false);
+    let third_now = world.after([chain.clone()]).remove(&third);
     let tails = [
-        vec![chain, world.deleted(third)],
-        vec![end, begins, late, world.deleted(second)],
+        vec![chain, world.deleted(third, third_now.as_ref())],
+        vec![end, begins, late, world.deleted(second, None)],
     ];
     for tail in tails {
         let mut table = table(2, &tail);
@@ -612,7 +674,7 @@ fn a_deletion_takes_the_row_of_an_id_that_would_have_no_run() {
     assert_eq!(named(&table, first), None);
     assert_eq!(named(&table, second), Some(second));
     // Once the last one is gone, nobody knows what a deletion of the other finds.
-    table.apply(5, &world.deleted(second)).unwrap();
+    table.apply(5, &world.deleted(second, None)).unwrap();
     assert_eq!(named(&table, first), Some(first));
 }
 
@@ -699,7 +761,10 @@ fn a_pin_outlives_its_run() {
     let residents = Arc::new(Residents::default());
     *residents.table(0) = table(1, &frames);
     let pinned = residents.pin(0, run).unwrap();
-    residents.table(0).apply(7, &world.deleted(run)).unwrap();
+    residents
+        .table(0)
+        .apply(7, &world.deleted(run, None))
+        .unwrap();
     assert!(residents.pin(0, run).is_none());
     // The same key again. What was pinned before isn't this run.
     *residents.table(0) = table(8, &frames);

@@ -331,7 +331,7 @@ impl Copying {
         }
         let entry = Entry {
             deletes: Some(deletes),
-            ..entry(self.bench.world.deleted(run))
+            ..entry(self.bench.world.deleted(run, None))
         };
         self.bench.send(entry).await
     }
@@ -641,7 +641,7 @@ async fn a_run_that_is_cut_is_not_deleted_by_its_key_alone() {
     let gone = RunKey(Uuid::from_u128(77));
     for (run, is_known) in [(run, true), (gone, false)] {
         assert_eq!(it.table().get(run).is_some(), is_known);
-        let frame = Record::Deleted { run }.frame().unwrap();
+        let frame = Record::Deleted { run, ran: None }.frame().unwrap();
         let deletion = Entry {
             deletes: Some(only(run)),
             ..entry(frame)
@@ -661,7 +661,7 @@ async fn a_run_that_is_cut_is_not_deleted_by_its_key_alone() {
 
     // Others that wait with it aren't harmed.
     let held = it.hold(&[]).await;
-    let frame = Record::Deleted { run }.frame().unwrap();
+    let frame = Record::Deleted { run, ran: None }.frame().unwrap();
     let refused = Entry {
         deletes: Some(only(run)),
         ..entry(frame)

@@ -135,6 +135,18 @@ pub enum Record<'a> {
     Deleted {
         /// The run.
         run: RunKey,
+        /// If the run still ran, how many bytes of data all its nodes had. `None` if it had
+        /// ended before, as every workflow has by then.
+        ///
+        /// The callback deliveries of a workflow go with it, and one of them can still wait for
+        /// its next attempt. A deletion doesn't wait for it, as v1.32.0 doesn't
+        /// (`deleteExecution` in `service/history/transfer_queue_task_executor_base.go @
+        /// v1.32.0` waits only for the task that closes the workflow). Nobody else could say
+        /// what they take with them.
+        ///
+        /// If the record of a deletion is written once more at the end of the log, that one says
+        /// `None`. The first one has taken the run off the count.
+        ran: Option<u64>,
     },
 }
 
@@ -525,12 +537,9 @@ impl Record<'_> {
                 let (closed, started) = (close.adds(), start.adds());
                 (closed.0 + started.0, closed.1 + started.1)
             }
-            // The first three change nothing about the run itself, and a run that is deleted has
-            // ended before.
-            Self::StoredPart { .. }
-            | Self::Stored { .. }
-            | Self::Whole(_)
-            | Self::Deleted { .. } => (0, 0),
+            Self::Deleted { ran, .. } => ran.map_or((0, 0), |bytes| (-1, -signed(bytes))),
+            // These change nothing about the run itself.
+            Self::StoredPart { .. } | Self::Stored { .. } | Self::Whole(_) => (0, 0),
         }
     }
 

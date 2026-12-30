@@ -859,6 +859,101 @@ async fn a_part_that_exists_already_holds_up_no_change() {
     it.agrees().await;
 }
 
+/// The parts of version 2 have taken away those of version 1. If a row named one of these,
+/// nobody could read the run any more once the log is trimmed.
+#[tokio::test(start_paused = true)]
+async fn a_copy_with_a_part_that_a_later_one_took_away_is_not_sent() {
+    let mut it = Copying::new().await;
+    let run = it.started("a", SMALL).await;
+    let in_one_part = What::Row {
+        parts: 1,
+        finished: true,
+        visibility_owed: false,
+    };
+    it.copied(run, What::Parts(1)).await;
+    let late = copy_of(&it.table(), run, in_one_part);
+    let change = it.change(run, SMALL).await;
+    it.finish([change]).await;
+    it.copied(run, What::Parts(1)).await;
+
+    let why = "a copy of version 1 names part 0 of version 1, which the store doesn't have";
+    let told = [(vec![run], AppendError::Refused(why.into()))];
+    let (appends, before) = (it.appends.count(), it.table().clone());
+    let asked = it.wants.asked.load(Ordering::Relaxed);
+    it.wants.given.lock().unwrap().push(late.clone());
+    it.finish([]).await;
+    assert_eq!(it.refused(), told);
+    assert_eq!(it.appends.count(), appends);
+    assert_eq!(*it.table(), before);
+    // The source may have another copy, now that it knows.
+    assert_eq!(it.wants.asked.load(Ordering::Relaxed), asked + 2);
+
+    // A change beside it goes on.
+    let held = it.hold(&[]).await;
+    let (_, sent) = it.start("b", SMALL).await;
+    it.wants.given.lock().unwrap().push(late);
+    it.finish([held, sent]).await;
+    assert_eq!(it.refused(), told);
+    assert_eq!(it.appends.count(), appends + 2);
+
+    it.copied(run, in_one_part).await;
+    assert!(it.bench.store.run(run).await.unwrap().is_some());
+    it.agrees().await;
+    it.restart().await;
+}
+
+/// Each part of a copy comes with it, or came before for the same version, or is at the same
+/// place in the last complete copy.
+#[tokio::test(start_paused = true)]
+async fn a_copy_that_names_a_part_that_nobody_brought_is_not_sent() {
+    let mut it = Copying::new().await;
+    let run = it.started("a", SMALL).await;
+    let in_parts = What::Row {
+        parts: 2,
+        finished: true,
+        visibility_owed: false,
+    };
+    it.copied(run, in_parts).await;
+    let change = it.change(run, SMALL).await;
+    it.finish([change]).await;
+    let good = copy_of(&it.table(), run, in_parts);
+    let with = |versions: &[u64], new: &[u16]| {
+        let mut copy = good.clone();
+        let RunCopy::Row {
+            all_parts, parts, ..
+        } = &mut copy
+        else {
+            panic!("it is a row");
+        };
+        *all_parts = versions.to_vec();
+        *parts = new.iter().map(|part| (*part, vec![7])).collect();
+        copy
+    };
+    assert_eq!(good, with(&[1, 2], &[1]));
+    for (versions, new, part, version) in [
+        (&[1, 2][..], &[][..], 1, 2),
+        (&[2, 1], &[1], 0, 2),
+        (&[1, 1, 1], &[], 2, 1),
+        (&[1, 3], &[1], 1, 3),
+    ] {
+        let (appends, before) = (it.appends.count(), it.table().clone());
+        it.wants.given.lock().unwrap().push(with(versions, new));
+        it.finish([]).await;
+        let why = format!(
+            "a copy of version 2 names part {part} of version {version}, which the store doesn't \
+             have"
+        );
+        assert_eq!(it.refused(), [(vec![run], AppendError::Refused(why))]);
+        assert_eq!(it.appends.count(), appends);
+        assert_eq!(*it.table(), before);
+    }
+    it.wants.given.lock().unwrap().push(good);
+    it.finish([]).await;
+    assert_eq!(it.refused(), []);
+    it.agrees().await;
+    it.restart().await;
+}
+
 /// One change is to blame, and a copy was with it. The source hears nothing of that.
 #[tokio::test(start_paused = true)]
 async fn copies_are_not_blamed_for_a_change() {

@@ -388,6 +388,11 @@ impl Task {
                 }
                 continue;
             }
+            // The source has been told that one of its copies can't be. It may have another one.
+            if batch.has_refused {
+                yield_now().await;
+                continue;
+            }
             // From here on it waits for work.
             self.ended = None;
             tokio::select! {

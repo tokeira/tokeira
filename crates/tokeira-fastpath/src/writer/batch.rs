@@ -47,6 +47,10 @@ pub trait CopySource: Debug + Send + Sync {
     /// The store has refused an append for `why`, and took it without the copies of `runs`. At
     /// least one of these is to blame. If the source gives all of them again as they were, the
     /// next append fails in the same way.
+    ///
+    /// The writer says the same of a row that names a part which the store doesn't have, and
+    /// doesn't send that ([`RunCopy::Row::all_parts`]). In either case it asks again, so the
+    /// source can give another copy at once.
     fn refused(&self, log: u8, runs: &[RunKey], why: &AppendError);
 }
 
@@ -99,8 +103,12 @@ pub enum RunCopy {
         /// Parts that the store doesn't have yet, as in [`Self::Parts`].
         parts: Vec<(u16, Vec<u8>)>,
         /// The version of each of the copy's parts, as in [`StoredCopy::parts`]: this one, or
-        /// that of a part of the last complete copy. The writer deletes all other parts of the
-        /// run.
+        /// that of the same part of the last complete copy. The writer deletes all other parts
+        /// of the run.
+        ///
+        /// A part of this version is in `parts`, or an earlier [`Self::Parts`] has brought it. If
+        /// the store doesn't have a part that is named here, the writer refuses the copy
+        /// ([`CopySource::refused`]).
         all_parts: Vec<u64>,
         /// What a start decides by, for the row of the run's workflow ID. The writer leaves it
         /// out if a later run has the ID.
@@ -139,6 +147,8 @@ pub(super) struct Batch {
     pub(super) stored: Vec<StoreRun>,
     pub(super) parts: Vec<RunPart>,
     pub(super) deleted: Vec<DeleteRun>,
+    /// Whether the source gave a copy that can't be stored, and was told so.
+    pub(super) has_refused: bool,
     /// The workflow IDs whose rows are written, and the run that each names from then on.
     named: HashMap<IdHash, RunKey>,
     /// How much of an append is used.
@@ -267,6 +277,11 @@ impl Batch {
             if gone.contains(&run) || self.copied.contains(&run) {
                 continue;
             }
+            if let Some(why) = refusal(&copy, log, residents) {
+                source.refused(log, &[run], &why);
+                self.has_refused = true;
+                continue;
+            }
             let Some(added) = added(copy, log, residents) else {
                 continue;
             };
@@ -359,6 +374,40 @@ fn correct(frame: &mut Frame, named: impl FnOnce(IdHash) -> Option<Option<RunKey
             .frame()
             .expect("a record that had a length has one with a key more");
     }
+}
+
+/// Why the store must not get `copy`, if its row names a part that wouldn't be there.
+///
+/// The store would take it, and the log would be trimmed. Then nobody could read the run any
+/// more. A source that has kept a copy for a while can be wrong in this way, because parts of a
+/// later version can have taken the place of those that the copy counts on.
+fn refusal(copy: &RunCopy, log: u8, residents: &Residents) -> Option<AppendError> {
+    let RunCopy::Row {
+        run,
+        version,
+        parts,
+        all_parts,
+        ..
+    } = copy
+    else {
+        return None;
+    };
+    let table = residents.table(log);
+    let resident = table.get(*run).filter(|run| run.key().is_some())?;
+    let last = resident.copy().map_or(&[][..], |copy| &copy.parts);
+    let is_there = |part: usize, of: u64| {
+        let number = |other: u16| usize::from(other) == part;
+        let is_new = parts.iter().any(|(part, _)| number(*part));
+        let mut loose = resident.loose_parts().iter();
+        let was_brought = loose.any(|(version, part)| *version == of && number(*part));
+        last.get(part) == Some(&of) || (of == *version && (is_new || was_brought))
+    };
+    let mut named = all_parts.iter().enumerate();
+    let (part, of) = named.find(|(part, of)| !is_there(*part, **of))?;
+    Some(AppendError::Refused(format!(
+        "a copy of version {version} names part {part} of version {of}, which the store doesn't \
+         have"
+    )))
 }
 
 /// What `copy` adds to an append, as memory is now. `None` if memory doesn't have the run as a

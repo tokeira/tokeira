@@ -73,7 +73,8 @@ only due later is remembered by its time.
 | It found nothing again | Twice as long after as the time before, up to one minute |
 
 Two things bring the next look forward: a wake-up, and the next due time if the loop knows one. After such a look the
-waiting times start again at one second.
+waiting times start again at one second. A look asks for due times up to two minutes ahead, and the next look is never
+planned beyond that, however long the last one took.
 
 A wake-up doesn't always mean "this instant". A workflow of a few steps makes about seven commits within a moment, and a
 pass over the visibility records for each of them would cost more than today. So most loops keep their pace as the
@@ -200,10 +201,14 @@ passes over it because it isn't due yet, that look or a later one reports its du
 that can lie in the future also returns the next due time: timers, schedules and activities.
 
 **A look returns that time only if it is at most two minutes ahead**, on both stores alike (`LOOK_AHEAD`). A part never
-rests for longer than a minute, so a time further away wouldn't change the next look, and a later look finds it. One
-minute alone would be too short: a look takes time itself, and the rest counts from its end, so work that is due just
-behind the minute would be late by that much. The limit is there for the cost. Even for one row DSQL reads a page of
-about 100 index entries (0.019 DPU). A range without any costs 0.001 DPU, and most ranges are empty then.
+rests for longer than a minute, so a time further away wouldn't change the next look, and a later look finds it. The
+limit is there for the cost. Even for one row DSQL reads a page of about 100 index entries (0.019 DPU). A range without
+any costs 0.001 DPU, and most ranges are empty then.
+
+The two minutes count from the beginning of the look, and the rest counts from its end. So `nothing` plans the next look
+no later than the end of the range that the last one asked for. Then neither a look that takes long nor a clock that
+jumps ahead during it can hide a due time. With a range of one minute alone, every look would cut the rest after it
+short.
 
 ### What the store tells (`crates/tokeira-storage/src/wakes.rs`)
 
@@ -277,6 +282,8 @@ A renewed claim or lease and a change on the fast path write none of these rows,
 - A look reads the timers that are due within 200 ms, at most 100, as today. The same statement also returns the time of
   the first timer in the two minutes after those, from an index with `LIMIT 1`. The loop waits for exactly that time. A
   timer further away is found by a later look, because no shard rests for longer than a minute.
+- The loop waits by the wall clock, because timers are due by it. That clock can jump ahead while the loop waits. So
+  every 200 ms, today's pace, it compares its clock with the time of the next look. That asks the store nothing.
 - `TimerWake` stays. A committed timer that is due before the planned look moves it. One that is due later is only
   remembered and costs no look.
 - Today a timer is announced only if the commit's answer arrives. It must be announced also if the outcome is unknown,
@@ -514,7 +521,7 @@ No error of this feature reaches a client.
 | A wake-up is lost | The next safety look finds the work |
 | An outgoing call or a handover fails | Its row stays and keeps its part at today's pace |
 | The wall clock is put back | No wait gets longer than `longest_wait` |
-| The wall clock is put forward | Timers are due earlier, as today |
+| The wall clock is put forward | Timers are due earlier, as today. A shard at rest notices within 200 ms |
 | The process is stopped | The loops end at once, whether they rest or not |
 
 When a store that was down answers again, a resting part is not behind: it had no work when it went to rest, and every

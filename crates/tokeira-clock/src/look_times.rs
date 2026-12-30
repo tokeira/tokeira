@@ -19,9 +19,9 @@ const LONGEST_REST: Duration = Duration::from_secs(60);
 /// How far ahead a look asks for the time of the next work.
 ///
 /// A part never rests for longer than a minute, so a time further away wouldn't change when
-/// the next look is. A later look finds it. One minute alone would be too short: a look takes
-/// time itself, and the rest counts from its end, so work that is due just behind the minute
-/// would be late by that much.
+/// the next look is. A later look finds it. That one comes before the range ends. A look takes
+/// time itself, and the rest counts from its end, so with a range of one minute every look
+/// would cut the rest after it short.
 pub const LOOK_AHEAD: Duration = LONGEST_REST.saturating_mul(2);
 
 /// When a loop looks at one part of its work again. It knows no store and no clock.
@@ -141,7 +141,11 @@ impl<T: Copy + Ord + Add<Duration, Output = T>> LookTimes<T> {
     }
 
     /// The look found nothing. `due` is the next time at which there will be work, if known. It
-    /// need not be told if it is further away than [`LOOK_AHEAD`].
+    /// need not be told if it is more than [`LOOK_AHEAD`] after the beginning of the look.
+    ///
+    /// The part rests no longer than to the end of that range, because the look says nothing
+    /// of what is due behind it. So neither a look that takes long nor a clock that is put
+    /// forward meanwhile hides a due time.
     pub fn nothing(&mut self, now: T, due: Option<T>) {
         let rest = match self.rest {
             // Nobody asked for this look, and it found nothing either.
@@ -149,8 +153,10 @@ impl<T: Copy + Ord + Add<Duration, Output = T>> LookTimes<T> {
             _ => FIRST_REST.max(self.pace),
         };
         let rest = rest.min(LONGEST_REST);
+        // `last` is still when the look began, and its range counts from there.
+        let range_end = self.last + LOOK_AHEAD;
         self.last = now;
-        self.planned = now + rest;
+        self.planned = (now + rest).min(range_end).max(now + self.distance);
         self.due = due;
         self.rest = Some(rest);
     }
@@ -283,21 +289,24 @@ mod tests {
     #[test]
     fn work_that_a_look_does_not_tell_of_is_found_on_time_by_a_later_one() {
         let (rest, range) = (LONGEST_REST, LOOK_AHEAD);
-        for takes in [Duration::ZERO, SECOND, seconds(59)] {
+        // A clock that is put forward during a look makes it long as well.
+        for takes in [0, 1, 59, 90, 150].map(seconds) {
             for after in [rest + TICK, range, range + TICK, 10 * rest] {
                 let mut part = rested(2 * TICK, Duration::ZERO);
                 let first = part.next();
                 let due = first + after;
                 let (mut now, mut ended) = (first, first);
                 while now < due {
-                    part.begin(now);
-                    ended = now + takes;
-                    part.nothing(ended, (due <= now + range).then_some(due));
-                    if now == first {
-                        // The rest is the same whether the look has told the time or not.
-                        assert_eq!(part.next(), due.min(ended + rest));
-                    }
+                    let began = now;
+                    part.begin(began);
+                    ended = began + takes;
+                    part.nothing(ended, (due <= began + range).then_some(due));
                     now = part.next().max(ended);
+                    if began == first {
+                        // The rest is the same whether the look has told the time or not.
+                        let planned = (ended + rest).min(first + range);
+                        assert_eq!(now, due.min(planned).max(ended));
+                    }
                 }
                 // It is late only by what was left of a look that was under way.
                 assert_eq!(
@@ -355,6 +364,7 @@ mod tests {
 
     #[derive(Clone, Debug)]
     enum Step {
+        /// Time passes, or the clock is put forward: a part can't tell one from the other.
         Pass(u32),
         PutBack(u32),
         Write(u32),
@@ -365,6 +375,8 @@ mod tests {
             late: Option<u32>,
             /// The rows that are written while it goes on, each with the time that passes first.
             writes: Vec<(u32, u32)>,
+            /// How long it still takes then.
+            takes: u32,
             outcome: Outcome,
         },
     }
@@ -383,18 +395,30 @@ mod tests {
     fn step() -> impl Strategy<Value = Step> {
         // Mostly short times, and some beyond a minute.
         let time = || prop_oneof![4 => 0_u32..30, 1 => 0_u32..900];
+        // Mostly no time, and sometimes more than a look asks ahead.
+        let long = || prop_oneof![6 => Just(0), 1 => 0_u32..3_000];
         let outcome = prop_oneof![
             4 => (any::<bool>(), prop::option::weighted(0.2, time()))
                 .prop_map(|(finishes, other_due)| Outcome::Honest { finishes, other_due }),
             1 => time().prop_map(|next| Outcome::Fails { next }),
         ];
         prop_oneof![
-            4 => time().prop_map(Step::Pass),
+            4 => (time(), long()).prop_map(|(passes, more)| Step::Pass(passes + more)),
             1 => time().prop_map(Step::PutBack),
-            8 => time().prop_map(Step::Write),
+            8 => (time(), long()).prop_map(|(after, more)| Step::Write(after + more)),
             4 => any::<prop::sample::Index>().prop_map(Step::Gone),
-            16 => (prop::option::weighted(0.9, 0_u32..4), vec((0_u32..5, time()), 0..3), outcome)
-                .prop_map(|(late, writes, outcome)| Step::Look { late, writes, outcome }),
+            16 => (
+                prop::option::weighted(0.9, 0_u32..4),
+                vec((0_u32..5, time()), 0..3),
+                long(),
+                outcome,
+            )
+                .prop_map(|(late, writes, takes, outcome)| Step::Look {
+                    late,
+                    writes,
+                    takes,
+                    outcome,
+                }),
         ]
     }
 
@@ -448,6 +472,7 @@ mod tests {
             part: &mut LookTimes<Duration>,
             late: Option<u32>,
             writes: &[(u32, u32)],
+            takes: u32,
             outcome: Outcome,
         ) {
             if let Some(late) = late {
@@ -467,6 +492,7 @@ mod tests {
                 self.now += *passes * TICK;
                 self.write(part, *after);
             }
+            self.now += takes * TICK;
 
             let there = self.rows[..seen].iter_mut().filter(|row| row.there);
             let (found, later): (Vec<_>, Vec<_>) = there.partition(|row| row.at <= began);
@@ -492,7 +518,10 @@ mod tests {
                 Outcome::Honest { other_due, .. } => other_due.map(|due| self.now + due * TICK),
                 Outcome::Fails { .. } => None,
             };
-            self.due = later.iter().map(|row| row.at).chain(other).min();
+            // A look tells nothing of a row that is due behind its range.
+            let range_end = began + LOOK_AHEAD;
+            let told = later.iter().map(|row| row.at).filter(|at| *at <= range_end);
+            self.due = told.chain(other).min();
             part.nothing(self.now, self.due);
             let first = SECOND.max(self.pace);
             let mut rests = Vec::new();
@@ -504,7 +533,9 @@ mod tests {
             }
             self.rests = rests;
             self.last = self.now;
-            self.planned = self.rests.iter().map(|rest| self.now + *rest).collect();
+            let nearest = self.now + self.distance;
+            let planned = |rest: &Duration| (self.now + *rest).min(range_end).max(nearest);
+            self.planned = self.rests.iter().map(planned).collect();
         }
 
         fn check(&self, part: &LookTimes<Duration>) -> Result<(), TestCaseError> {
@@ -531,6 +562,9 @@ mod tests {
                     "{next:?} is too close to {:?}",
                     self.last
                 );
+                for row in self.rows.iter().filter(|row| row.there) {
+                    prop_assert!(next <= called(&row.at), "{next:?} is too late for {row:?}");
+                }
             }
             Ok(())
         }
@@ -559,8 +593,8 @@ mod tests {
                         let row = row.index(model.rows.len());
                         model.rows[row].there = false;
                     },
-                    Step::Look { late, writes, outcome } => {
-                        model.look(&mut part, late, &writes, outcome);
+                    Step::Look { late, writes, takes, outcome } => {
+                        model.look(&mut part, late, &writes, takes, outcome);
                     }
                 }
                 model.check(&part)?;

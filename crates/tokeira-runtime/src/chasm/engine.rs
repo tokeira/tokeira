@@ -280,7 +280,11 @@ impl Default for ChasmEngineConfig {
 /// after the closure returns (so the borrow of the tree and the borrow of the
 /// component do not collide). A read path uses the same type but only as
 /// `&dyn Context`, which exposes no mutation.
-pub(super) struct TransitionContext {
+///
+/// An embedder that decides more about a commit than [`TypedEngine`](super::TypedEngine)
+/// lets it decide makes one itself, and puts what it took in into the request.
+#[derive(Debug)]
+pub struct TransitionContext {
     key: ExecutionKey,
     info: ExecutionInfo,
     now: i64,
@@ -291,7 +295,7 @@ pub(super) struct TransitionContext {
 
 impl TransitionContext {
     /// Build a context for one execution at `execution_vt` and logical time `now`.
-    pub(crate) fn new(key: ExecutionKey, execution_vt: VersionedTransition, now: i64) -> Self {
+    pub fn new(key: ExecutionKey, execution_vt: VersionedTransition, now: i64) -> Self {
         Self {
             key,
             info: ExecutionInfo {
@@ -308,12 +312,12 @@ impl TransitionContext {
 
     /// The tasks the closure staged, consumed by the engine to build the
     /// [`UpdateRequest`].
-    pub(crate) fn take_staged_tasks(&mut self) -> Vec<StagedTask> {
+    pub fn take_staged_tasks(&mut self) -> Vec<StagedTask> {
         std::mem::take(&mut self.staged_tasks)
     }
 
     /// Consume task resolutions for the same fenced transition as the mutation.
-    pub(crate) fn take_resolved_tasks(&mut self) -> Vec<TaskId> {
+    pub fn take_resolved_tasks(&mut self) -> Vec<TaskId> {
         std::mem::take(&mut self.resolved)
     }
 }

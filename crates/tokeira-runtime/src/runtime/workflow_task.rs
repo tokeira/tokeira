@@ -1966,9 +1966,12 @@ where
             );
         }
         // An invalid command, one over a limit, or a wrong message for an update fails
-        // the task. If it was a transient attempt that has failed so before, nothing
-        // is recorded and the task times out instead
-        // (respondworkflowtaskcompleted/api.go:487-539,776-779 @ v1.32.0).
+        // the task. A repeated attempt stays started instead and times out, unless
+        // it is for UnhandledCommand. That ends it too, but history has no
+        // WorkflowTaskFailed for it, because the attempt is transient. So whether
+        // the task has failed is read from the committed state and not from an event
+        // (respondworkflowtaskcompleted/api.go:487-539,776-779,1131-1153,
+        // workflow_task_state_machine.go:930-943 @ v1.32.0).
         if let Some(failure) = result.as_ref().err().and_then(CompletionFailure::of) {
             let command = failure.command(
                 &completion_token,

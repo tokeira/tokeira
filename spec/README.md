@@ -361,7 +361,8 @@ Four rules choose the next stream:
 - `yes`: the driver's rule. An arrival wakes its stream, and the wake ends as the
   stream's next read begins. The order goes on by the same number of places in each
   round, and passes over a stream that rests and isn't woken. After the last place,
-  the round reads woken streams out of turn, up to the pages of a round in all.
+  the round reads woken streams out of turn, up to the pages of a round in all, and
+  none that it has read already.
 - `forgets`: like `yes`, but the wake ends only as the read ends. An arrival during a
   read that finds nothing is forgotten.
 - `first`: like `yes`, but woken streams get the places of the order.
@@ -372,9 +373,13 @@ here depends on it.
 `TypeOK` checks the state domains. `AdmissionBounded` checks both admission caps.
 `BoundedWait` checks the maximum number of the order's places between two visits of a
 stream: N + K − 2 places, or 2N − 2 when a round can visit every stream. With one home,
-the two bounds are equal. Rounds have as many places with rests as without, so the same
-bound means that a stream with work waits no longer than before. `RestingRowIsWoken`
-says that a row in a resting stream always has a wake under way, and `WokenIsRead` that
+the two bounds are equal. Rounds have as many places with rests as without, so resting
+streams don't put off the turn of another. This is about turns only. It says nothing
+about how long a round takes, nor whether a stream finds room for an attempt when its turn
+comes: a visit to a full home counts, too. So that a read out of turn doesn't take that
+room, the driver reads no stream out of turn whose home has work. The model leaves this
+out, and the Rust test `rows_that_wake_a_stream_take_no_place_from_a_stream_with_work`
+checks it. `RestingRowIsWoken` says that a row in a resting stream always has a wake under way, and `WokenIsRead` that
 every woken stream is read. `FirstPickRotates` requires every kind to lead its home
 infinitely often under weakly fair rounds and attempt completion. The Rust property
 also checks the stronger bound: every kind leads once in every K home visits.
@@ -403,7 +408,7 @@ Code anchors below are in `crates/tokeira-runtime/src/outbound/` unless stated o
 |---|---|
 | `Init` | `driver.rs::Discovery::default`; empty admission and attempt maps in `run` |
 | `Arrive` | `RunRepository::commit_transition`; `driver_tests.rs::many_homes_discover_new_row_within_one_cycle` commits after discovery has started |
-| `Tick`, `EndKeep` | `driver.rs::run` and `visit_streams`: a round for each tick, or after a commit if every stream rests; partial visits survive the round |
+| `Tick`, `EndKeep` | `driver.rs::run` and `visit_streams`: a round every 100 ms, or at once after a commit if every stream rests; partial visits survive the round |
 | `Read`, `EndRead` | `driver.rs::visit`; the wake ends in `LookTimes::begin`, before the page is read. `driver_rest_tests.rs::a_row_that_is_committed_during_a_look_leads_to_another` |
 | `PassOver`, `VisitWoken` | `driver.rs::Discovery::next_due` and `take_written`; `driver_rest_tests.rs::others_that_wake_up_take_no_turn_from_a_busy_stream`, `a_row_that_is_committed_during_a_round_belongs_to_it` |
 | `VisitHomeWithin`, `VisitHomeLast` | `driver.rs::Discovery::next`; `driver_tests.rs::discovery_rotates_each_homes_starting_kind` checks order, wrap and offset advancement |
@@ -423,8 +428,8 @@ Each liveness negative lists only its target in `PROPERTIES`, and TLC names it.
 |---|---|
 | `42_outbound_discovery.cfg` | Pass; 2,088 distinct states |
 | `42_outbound_discovery_one_home.cfg` | Pass; 640 distinct states |
-| `42_outbound_discovery_rests.cfg` | Pass; 209,576 distinct states |
-| `42_outbound_discovery_rests_one_home.cfg` | Pass; 46,885 distinct states |
+| `42_outbound_discovery_rests.cfg` | Pass; 211,896 distinct states |
+| `42_outbound_discovery_rests_one_home.cfg` | Pass; 39,778 distinct states |
 | `negative/42_outbound_discovery_continue.cfg` | `FirstPickRotates` fails |
 | `negative/42_outbound_discovery_forgotten_wake.cfg` | `RestingRowIsWoken` fails |
 | `negative/42_outbound_discovery_full_sweeps.cfg` | `FirstPickRotates` fails |

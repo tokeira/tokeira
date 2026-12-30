@@ -14,13 +14,20 @@ outside this scheduling model.
 Unless Rests is "never", a stream rests once a read has found no row in it. An
 arrival wakes its stream. The order goes on by the same number of places in each
 round, and passes over a stream that rests and isn't woken. After the last place,
-the round reads woken streams out of turn, up to Pages reads in all. Only a read
-that finds nothing takes two steps, because only then can an arrival in between
-matter: the stream rests at the second. The wake of a stream ends as its read
-begins. The read that a resting stream gets for safety after a while is left out,
-so that nothing here depends on it. Two broken rules are for comparison: forgets
-ends the wake only as the read ends, and first gives woken streams the places of
-the order.
+the round reads woken streams out of turn, up to Pages reads in all, and none that
+it has read already. Only a read that finds nothing takes two steps, because only
+then can an arrival in between matter: the stream rests at the second. The wake of
+a stream ends as its read begins. The read that a resting stream gets for safety
+after a while is left out, so that nothing here depends on it. Two broken rules are
+for comparison: forgets ends the wake only as the read ends, and first gives woken
+streams the places of the order.
+
+What a read out of turn takes from others is outside this model. The driver reads
+no stream out of turn whose home has a stream with work, and none while fewer
+admission places are free than two homes can use. Here every woken stream can be
+read out of turn, and its rows can fill a home before the turn of another stream
+comes. The Rust tests check that rule. A stream that it holds back is read in turn,
+which WokenIsRead covers.
 
 The reset, continue and full rules walk streams in home/kind key order. Reset
 hands over after the round's first stream, continue after its last, and full
@@ -31,9 +38,9 @@ The leader observer follows consecutive visits, including across rounds. A new
 home visit begins after another home or after all kinds of the same home were
 seen. Wait counters begin on a stream's first visit and saturate one beyond
 WaitBound so liveness-only checks still have a finite state space. They count
-places, and rounds have as many places as without rests, so the same bound means
-the same longest wait. Passing over a stream resets its counter only while it
-rests and isn't woken. Fair visits
+places of the order, also those where a full home or a resting stream isn't read,
+so the bound is about turns and not about time or about attempts. Passing over a
+stream resets its counter only while it rests and isn't woken. Fair visits
 and rotating leaders do not reserve admission for a pending row. The observers
 leader, seenKinds and wait keep value-level IF expressions; protocol outcomes
 are separate flat conjunctions. Tick captures the first stream before any visit;
@@ -98,8 +105,8 @@ Init ==
     /\ seenKinds = {}
     /\ leader = [h \in HomeSet |-> 0]
     /\ wait = [s \in Streams |-> Unseen]
-    /\ reads = 0
-    /\ rest = [h \in HomeSet |-> [k \in KindSet |-> FALSE]]
+    /\ reads = {}
+    /\ rest =[h \in HomeSet |-> [k \in KindSet |-> FALSE]]
     /\ woken = [h \in HomeSet |-> [k \in KindSet |-> FALSE]]
     /\ look = NoStream
 
@@ -132,9 +139,9 @@ Tick ==
 \* Read the stream. If it has no row, the read is still under way afterwards.
 Read(s) ==
     /\ look = NoStream
-    /\ reads < Pages
+    /\ Cardinality(reads) < Pages
     /\ rows' = [r \in Offered(s) |-> "flight"] @@ rows
-    /\ reads' = reads + 1
+    /\ reads' = reads \cup {<<s[1], s[2]>>}
     /\ woken' = [woken EXCEPT ![s[1]][s[2]] =
            @ /\ Rests = "forgets" /\ FindsNothing(s)]
     /\ rest' = [rest EXCEPT ![s[1]][s[2]] = @ /\ FindsNothing(s)]
@@ -174,12 +181,12 @@ ReadInTurn(s) == ~Rested(s) /\ UsePlace(s) /\ Read(s)
 PassInTurn(s) == UsePlace(s) /\ PassOver(s)
 VisitStream(s) == ReadInTurn(s) \/ PassInTurn(s)
 
-\* The driver takes the one that has waited longest, and reads none twice in a round. Here
-\* any choice is allowed.
+\* The driver takes the one that has waited longest. Here any choice is allowed.
 VisitWoken(s) ==
     /\ active
     /\ Rests # "never" /\ Rests # "first"
     /\ visits = RoundLimit
+    /\ <<s[1], s[2]>> \notin reads
     /\ Cardinality(InFlight) < MaxInFlight
     /\ rest[s[1]][s[2]] /\ woken[s[1]][s[2]]
     /\ Read(s)
@@ -230,7 +237,7 @@ EndRound ==
     /\ visits = RoundLimit \/ Cardinality(InFlight) = MaxInFlight
     /\ active' = FALSE
     /\ visits' = 0
-    /\ reads' = 0
+    /\ reads' = {}
     /\ first' = <<1, 1>>
     /\ UNCHANGED <<rows, home, offset, within, lastHome, seenKinds, leader, wait,
                     rest, woken, look>>
@@ -266,7 +273,7 @@ TypeOK ==
     /\ seenKinds \subseteq KindSet
     /\ leader \in [HomeSet -> 0..Kinds]
     /\ wait \in [Streams -> 0..Unseen]
-    /\ reads \in 0..Pages
+    /\ reads \subseteq Streams /\ Cardinality(reads) <= Pages
     /\ rest \in [HomeSet -> [KindSet -> BOOLEAN]]
     /\ woken \in [HomeSet -> [KindSet -> BOOLEAN]]
     /\ look[1] \in 0..Homes /\ look[2] \in 0..Kinds

@@ -1,0 +1,307 @@
+use std::sync::atomic::Ordering;
+
+use tokeira_runtime::{
+    DEFAULT_PRIORITY_KEY,
+    poller_scaling::{SCALING_BACKLOG_AGE, SCALING_WAIT_TIME},
+    scope_poll_match,
+};
+
+use super::*;
+
+/// How many tasks queue `id` holds, and the oldest one's age.
+fn backlog(matching: &Matching, id: &QueueId) -> (usize, Duration) {
+    matching
+        .stats(id, false)
+        .values()
+        .fold((0, Duration::ZERO), |(count, oldest), band| {
+            (count + band.count, oldest.max(band.oldest_age))
+        })
+}
+
+fn queue_id() -> QueueId {
+    (NamespaceId::new(), "scaling".to_owned(), TaskKind::Workflow)
+}
+
+fn entry(n: u64) -> Entry {
+    Entry::Workflow {
+        key: ExecutionKey::new("namespace", format!("workflow-{n}"), "run"),
+        logical_seq: n,
+        sticky: false,
+    }
+}
+
+fn far() -> tokio::time::Instant {
+    tokio::time::Instant::now() + Duration::from_secs(60)
+}
+
+async fn polls_waiting(matching: &Matching, id: &QueueId, polls: usize) {
+    while matching.queue(id).waiting.load(Ordering::Relaxed) < polls {
+        tokio::task::yield_now().await;
+    }
+}
+
+/// Take from queue `id` as a poll does, returning the match it recorded.
+async fn take(matching: &Matching, id: &QueueId) -> PollMatch {
+    let (popped, matched) = scope_poll_match(None, matching.pop(id, far())).await;
+    assert!(popped.is_some(), "expected a take");
+    matched.expect("a take records its match")
+}
+
+// A poll that waited a second or more is told to drop a poller.
+#[tokio::test(start_paused = true)]
+async fn a_poll_that_waited_a_second_drops_a_poller() {
+    let matching = Matching::default();
+    let id = queue_id();
+    let poll_started = tokio::time::Instant::now();
+    tokio::time::advance(SCALING_WAIT_TIME).await;
+    matching.push(&id, entry(1));
+    let matched = take(&matching, &id).await;
+    assert_eq!(
+        matching.scaling_decision(&id, &matched, poll_started, 1),
+        Some(-1)
+    );
+}
+
+// v1.32.0 hands a task to a poll already waiting, and such a task is never
+// backlog; with balanced rates, the poll gets no decision.
+#[tokio::test(start_paused = true)]
+async fn a_task_handed_to_a_waiting_poll_is_not_backlog() {
+    let matching = Arc::new(Matching::default());
+    let id = queue_id();
+    let poll_started = tokio::time::Instant::now();
+    let (m, i) = (Arc::clone(&matching), id.clone());
+    let poll = tokio::spawn(async move {
+        let (popped, matched) = scope_poll_match(None, m.pop(&i, far())).await;
+        let starting = match popped {
+            Some(Popped::Task(_, starting)) => starting.is_some(),
+            other => panic!("expected a task, got {other:?}"),
+        };
+        let matched = matched.expect("a take records its match");
+        (
+            starting,
+            matched,
+            m.scaling_decision(&i, &matched, poll_started, 1),
+        )
+    });
+    polls_waiting(&matching, &id, 1).await;
+    tokio::time::advance(Duration::from_millis(10)).await;
+    matching.push(&id, entry(1));
+    assert_eq!(backlog(&matching, &id).0, 0);
+    let (starting, matched, decision) = poll.await.expect("poll task failed");
+    assert!(!starting);
+    assert_eq!(matched.backlog, MatchBacklog::default());
+    assert_eq!(decision, None);
+}
+
+// A task no poll was waiting for is backlog until its start ends, and the
+// poll that took it still counts it when it is decided, as v1.32.0's match
+// does.
+#[tokio::test(start_paused = true)]
+async fn a_backlog_task_counts_until_its_start_ends() {
+    let matching = Matching::default();
+    let id = queue_id();
+    let poll_started = tokio::time::Instant::now();
+    matching.push(&id, entry(1));
+    tokio::time::advance(SCALING_BACKLOG_AGE + Duration::from_millis(50)).await;
+    let (popped, matched) = scope_poll_match(None, matching.pop(&id, far())).await;
+    let starting = match popped {
+        Some(Popped::Task(_, starting)) => starting,
+        other => panic!("expected a task, got {other:?}"),
+    };
+    assert!(starting.is_some());
+    let (count, oldest_age) = backlog(&matching, &id);
+    drop(starting);
+    assert_eq!(count, 1);
+    assert!(oldest_age > SCALING_BACKLOG_AGE);
+    assert_eq!(backlog(&matching, &id).0, 0);
+    let matched = matched.expect("a take records its match");
+    // One task added and one taken: the aged task alone adds the poller.
+    assert_eq!(
+        matching.scaling_decision(&id, &matched, poll_started, 1),
+        Some(1)
+    );
+}
+
+// Tasks added more than 1.2 times as fast as they are dispatched add a
+// poller, however young the backlog. That holds for a worker's sticky queue
+// too, which has one partition and so sees all of its work
+// (`physical_task_queue_manager.go:922-934` @ v1.32.0).
+#[tokio::test(start_paused = true)]
+async fn tasks_added_faster_than_dispatched_add_a_poller() {
+    let matching = Matching::default();
+    let id = queue_id();
+    for n in 0..3 {
+        matching.push(&id, entry(n));
+    }
+    tokio::time::advance(Duration::from_millis(10)).await;
+    let poll_started = tokio::time::Instant::now();
+    let matched = take(&matching, &id).await;
+    assert_eq!(
+        matching.scaling_decision(&id, &matched, poll_started, 1),
+        Some(1)
+    );
+}
+
+// The limiter grants ten decisions a second at one poller, a decision
+// costs less as pollers rise, and a long wait is never limited.
+#[tokio::test(start_paused = true)]
+async fn the_limiter_spaces_decisions_by_pollers() {
+    let matching = Matching::default();
+    let id = queue_id();
+    for n in 0..24 {
+        matching.push(&id, entry(n));
+    }
+    tokio::time::advance(SCALING_BACKLOG_AGE * 2).await;
+    let decide = async |pollers: usize, poll_started: tokio::time::Instant| {
+        let matched = take(&matching, &id).await;
+        matching.scaling_decision(&id, &matched, poll_started, pollers)
+    };
+    let now = tokio::time::Instant::now;
+    let mut decisions = Vec::new();
+    for _ in 0..11 {
+        decisions.push(decide(1, now()).await);
+    }
+    decisions.push(decide(1, now() - SCALING_WAIT_TIME).await);
+    // 155 ms refills 1.55 decisions at one poller: one, then none; the rest
+    // pays for five at ten pollers.
+    tokio::time::advance(Duration::from_millis(155)).await;
+    decisions.push(decide(1, now()).await);
+    decisions.push(decide(1, now()).await);
+    for _ in 0..6 {
+        decisions.push(decide(10, now()).await);
+    }
+    let mut expected = vec![Some(1); 10];
+    expected.extend([None, Some(-1), Some(1), None]);
+    expected.extend([Some(1); 5]);
+    expected.push(None);
+    assert_eq!(decisions, expected);
+}
+
+// v1.32.0 times each try afresh, so the wait a poll spent before taking a
+// stale task does not count.
+#[tokio::test(start_paused = true)]
+async fn a_stale_task_restarts_the_wait() {
+    let matching = Matching::default();
+    let id = queue_id();
+    let poll_started = tokio::time::Instant::now();
+    tokio::time::advance(Duration::from_millis(900)).await;
+    matching.push(&id, entry(1));
+    matching.push(&id, entry(2));
+    let ((), matched) = scope_poll_match(None, async {
+        matching.pop(&id, far()).await;
+        tokio::time::advance(Duration::from_millis(150)).await;
+        matching.pop(&id, far()).await;
+    })
+    .await;
+    let matched = matched.expect("a take records its match");
+    assert_eq!(
+        matching.scaling_decision(&id, &matched, poll_started, 1),
+        None
+    );
+}
+
+// A poll that takes nothing records no match, so it has nothing to decide.
+#[tokio::test(start_paused = true)]
+async fn a_poll_that_takes_nothing_records_no_match() {
+    let matching = Matching::default();
+    let id = queue_id();
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(10);
+    let (popped, matched) = scope_poll_match(None, matching.pop(&id, deadline)).await;
+    assert!(popped.is_none());
+    assert!(matched.is_none());
+}
+
+// A poll that leaves before taking the task it was woken for leaves it
+// unmatched, so it is backlog, as v1.32.0 would have written it.
+#[tokio::test(start_paused = true)]
+async fn a_poll_that_leaves_puts_its_task_in_the_backlog() {
+    let matching = Arc::new(Matching::default());
+    let id = queue_id();
+    let (m, i) = (Arc::clone(&matching), id.clone());
+    let poll = tokio::spawn(async move {
+        m.pop(&i, far()).await;
+    });
+    polls_waiting(&matching, &id, 1).await;
+    matching.push(&id, entry(1));
+    assert_eq!(backlog(&matching, &id).0, 0);
+    poll.abort();
+    assert!(poll.await.is_err_and(|error| error.is_cancelled()));
+    assert_eq!(backlog(&matching, &id).0, 1);
+}
+
+// A task put back after a failed start is backlog, even one that was
+// handed to a waiting poll, and keeps its age.
+#[tokio::test(start_paused = true)]
+async fn a_failed_start_puts_the_task_back_as_backlog() {
+    let matching = Arc::new(Matching::default());
+    let id = queue_id();
+    let (m, i) = (Arc::clone(&matching), id.clone());
+    let poll = tokio::spawn(async move {
+        let queued = match m.pop(&i, far()).await {
+            Some(Popped::Task(queued, None)) => queued,
+            other => panic!("expected a task handed over, got {other:?}"),
+        };
+        tokio::time::advance(Duration::from_millis(300)).await;
+        m.unpop(&i, queued);
+    });
+    polls_waiting(&matching, &id, 1).await;
+    matching.push(&id, entry(1));
+    poll.await.expect("poll task failed");
+    assert_eq!(backlog(&matching, &id), (1, Duration::from_millis(300)));
+}
+
+// A queue's rates count what was added and what polls took.
+#[tokio::test(start_paused = true)]
+async fn rates_count_adds_and_takes() {
+    let matching = Matching::default();
+    let id = queue_id();
+    assert!(matching.stats(&id, true).is_empty());
+    for n in 0..3 {
+        matching.push(&id, entry(n));
+    }
+    take(&matching, &id).await;
+    tokio::time::advance(Duration::from_millis(100)).await;
+    let band = &matching.stats(&id, true)[&DEFAULT_PRIORITY_KEY];
+    assert!(band.add_rate > band.dispatch_rate);
+    assert!(band.dispatch_rate > 0.0);
+}
+
+// Queues that nobody uses any more go when others are made, and no task that somebody still
+// needs goes with them.
+#[tokio::test(start_paused = true)]
+async fn idle_queues_go_once_there_are_many() {
+    let matching = Arc::new(Matching::default());
+    let namespace = NamespaceId::new();
+    let queue = |name: String| (namespace, name, TaskKind::Workflow);
+    let id = |n: usize| queue(format!("sticky-{n}"));
+    for n in 0..FEW_QUEUES - 2 {
+        let soon = tokio::time::Instant::now() + Duration::from_millis(1);
+        assert!(matching.pop(&id(n), soon).await.is_none());
+    }
+    let sticky = Entry::Workflow {
+        key: ExecutionKey::new("namespace", "sticky", "run"),
+        logical_seq: 1,
+        sticky: true,
+    };
+    matching.push(&id(0), sticky);
+    let (has_a_task, is_polled) = (queue("has-a-task".into()), queue("is-polled".into()));
+    matching.push(&has_a_task, entry(1));
+    let (m, i) = (Arc::clone(&matching), is_polled.clone());
+    let poll = tokio::spawn(async move { m.pop(&i, far() + 2 * IDLE).await.is_some() });
+    polls_waiting(&matching, &is_polled, 1).await;
+    let count = || matching.queues.lock().unwrap().by_id.len();
+    assert_eq!(count(), FEW_QUEUES);
+
+    tokio::time::advance(IDLE - Duration::from_secs(1)).await;
+    matching.push(&queue("too-early".into()), entry(2));
+    assert_eq!(count(), FEW_QUEUES + 1);
+    tokio::time::advance(Duration::from_secs(2)).await;
+    for n in 0..FEW_QUEUES {
+        matching.push(&queue(format!("new-{n}")), entry(3));
+    }
+    // Once there were twice as many as the look before had left, only those went that were idle.
+    assert_eq!(count(), FEW_QUEUES + 3);
+    take(&matching, &has_a_task).await;
+    matching.push(&is_polled, entry(4));
+    assert!(poll.await.unwrap());
+}

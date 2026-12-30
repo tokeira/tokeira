@@ -1,0 +1,250 @@
+use tokeira_runtime::scope_poll_match;
+use tokeira_types::{BuildId, DeploymentId};
+
+use super::*;
+use crate::testing::workflows::{schedule_activity, start_request};
+
+impl Server {
+    /// The run is sticky for a worker that polls its own queue, and nobody has a task of it.
+    async fn begin_sticky(&self, window: Duration) {
+        self.begin().await;
+        self.task().await;
+        self.sticky_worker_polls().await;
+        self.complete_sticky(window).await;
+    }
+
+    /// How many tasks wait in a queue.
+    fn waiting(&self, queue: &str, kind: TaskKind) -> usize {
+        let stats = self.task_queue_stats(&queue_of(queue, kind), false);
+        stats.values().map(|band| band.count).sum()
+    }
+}
+
+// `matching_engine.go:701-714 @ v1.32.0`.
+#[tokio::test(start_paused = true)]
+async fn a_sticky_poll_gets_nothing_from_the_normal_queue() {
+    let server = Server::new();
+    server.begin().await;
+    server.sticky_worker_polls().await;
+    assert!(!server.task().await.is_sticky_match);
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_next_task_of_a_sticky_run_goes_to_its_worker() {
+    let server = Server::new();
+    server.begin().await;
+    let first = server.task().await;
+    server.sticky_worker_polls().await;
+    server.complete_sticky(Duration::from_secs(10)).await;
+    server.nudge("nudge").await;
+    let task = task_of(server.poll_at(STICKY, Duration::from_secs(5)).await);
+    assert!(task.is_sticky_match);
+    assert_eq!(task.previous_started_event_id, first.token.started_event_id);
+    assert!(server.is_sticky().await);
+}
+
+// `StickyWorkerUnavailable`, `transfer_queue_active_task_executor.go:343-370`,
+// `recordworkflowtaskstarted/api.go:114-136 @ v1.32.0`.
+#[tokio::test(start_paused = true)]
+async fn without_a_sticky_worker_the_task_goes_to_the_normal_queue() {
+    let server = Server::new();
+    server.begin().await;
+    server.task().await;
+    server.complete_sticky(Duration::from_secs(10)).await;
+    server.nudge("nudge").await;
+    assert!(server.is_sticky().await, "until a worker starts the task");
+    assert!(!server.task().await.is_sticky_match);
+    assert!(!server.is_sticky().await);
+}
+
+// `ObsoleteMatchingTask`, `recordworkflowtaskstarted/api.go:138-149 @ v1.32.0`.
+#[tokio::test(start_paused = true)]
+async fn a_task_that_a_reset_leaves_in_the_sticky_queue_times_out_to_the_normal_one() {
+    let server = Server::new();
+    server.begin_sticky(Duration::from_secs(1)).await;
+    server.nudge("nudge").await;
+    let run = run_key(WORKFLOW, RUN);
+    server.reset_sticky_task_queue(run).await.unwrap();
+    assert!(!server.is_sticky().await);
+    let sticky = server.poll_at(STICKY, Duration::from_millis(300)).await;
+    assert!(sticky.is_none(), "{sticky:?}");
+    assert!(!server.task().await.is_sticky_match);
+    let events = server.kinds().await;
+    assert!(events.iter().any(|it| it == "WorkflowTaskTimedOut"));
+}
+
+// `resetstickytaskqueue/api.go:34-45 @ v1.32.0`.
+#[tokio::test(start_paused = true)]
+async fn the_end_of_a_stickiness_changes_only_a_run_that_has_one() {
+    let server = Server::new();
+    server.begin_and_wait().await;
+    let run = run_key(WORKFLOW, RUN);
+    let before = server.run().await;
+    server.reset_sticky_task_queue(run).await.unwrap();
+    assert_eq!(server.run().await, before);
+    let terminate = server.terminate_request("terminate");
+    server.terminate(run, terminate).await.unwrap();
+    let error = server.reset_sticky_task_queue(run).await.unwrap_err();
+    assert!(is_closed(&error, ExecutionStatus::Terminated), "{error:?}");
+}
+
+// `workflow_handler.go:3051-3061 @ v1.32.0`.
+#[tokio::test(start_paused = true)]
+async fn the_tasks_of_a_worker_that_shuts_down_go_to_the_normal_queue() {
+    let server = Server::new();
+    server.begin_sticky(Duration::from_secs(30)).await;
+    server.unload_sticky_task_queue(NAMESPACE_ID, STICKY);
+    server.nudge("nudge").await;
+    assert_eq!(server.waiting(QUEUE, TaskKind::Workflow), 1);
+    assert!(!server.task().await.is_sticky_match);
+    assert!(!server.is_sticky().await);
+}
+
+// A queue without versions can't answer a worker that has one.
+#[tokio::test(start_paused = true)]
+async fn a_poll_with_a_version_is_refused() {
+    let server = Server::new();
+    server.begin().await;
+    let versioned = |task_kind| QueueKey {
+        deployment: Some(DeploymentId("deployment".into())),
+        build_id: Some(BuildId("v1".into())),
+        ..queue_of(QUEUE, task_kind)
+    };
+    let (wait, never) = (Duration::from_secs(2), std::future::pending);
+    let workflows = versioned(TaskKind::Workflow);
+    let polled = server.poll_workflow_task(&workflows, false, worker(), wait, never());
+    let error = polled.await.unwrap_err();
+    assert!(lacks(&error, "worker versioning"), "{error:?}");
+    let activities = versioned(TaskKind::Activity);
+    let polled = server.poll_activity_task(&activities, worker(), wait, never());
+    let error = polled.await.unwrap_err();
+    assert!(lacks(&error, "worker versioning"), "{error:?}");
+}
+
+// `completeTask`, `pri_task_reader.go:111 @ v1.32.0`.
+#[tokio::test(start_paused = true)]
+async fn a_task_that_no_poll_waited_for_counts_as_waiting_until_it_has_started() {
+    let server = Server::new();
+    assert_eq!(server.waiting(QUEUE, TaskKind::Workflow), 0);
+    server.begin().await;
+    assert_eq!(server.waiting(QUEUE, TaskKind::Workflow), 1);
+    let poll_started = Instant::now();
+    tokio::time::advance(Duration::from_secs(1)).await;
+    let (_, matched) = scope_poll_match(None, server.task()).await;
+    let queue = queue_of(QUEUE, TaskKind::Workflow);
+    let matched = matched.expect("the poll has got a task");
+    let decision = server.poller_scaling_decision(&queue, &matched, poll_started, 1);
+    assert_eq!(decision, Some(-1));
+    assert_eq!(server.waiting(QUEUE, TaskKind::Workflow), 0);
+}
+
+// Only the root partition can ask for one more poller because of a queue's rates, and a sticky
+// queue has just one partition (`physical_task_queue_manager.go:922-934 @ v1.32.0`).
+#[tokio::test(start_paused = true)]
+async fn a_sticky_queue_asks_for_pollers_by_its_rates() {
+    let server = Server::new();
+    let ids = [WORKFLOW, "another-workflow"];
+    for id in ids {
+        let start = start_request(id, RUN, server.now());
+        server.send(start).await.unwrap();
+        server.task().await;
+    }
+    server.sticky_worker_polls().await;
+    for id in ids {
+        let run = run_key(id, RUN);
+        let req = WorkflowTaskCompletedRequest {
+            sticky: Some(sticky(Duration::from_secs(30))),
+            ..completion(&server.state_of(run).await, Vec::new(), server.now())
+        };
+        server.answer(req).await.unwrap();
+        let nudge = signal_request("nudge", server.now());
+        server.signal(run, nudge).await.unwrap();
+    }
+    // A rate needs some time to be one.
+    tokio::time::advance(Duration::from_millis(100)).await;
+    let poll_started = Instant::now();
+    let polled = server.poll_at(STICKY, Duration::from_secs(2));
+    let (task, matched) = scope_poll_match(None, polled).await;
+    assert!(task_of(task).is_sticky_match);
+    let queue = queue_of(STICKY, TaskKind::Workflow);
+    let matched = matched.expect("the poll has got a task");
+    let decision = server.poller_scaling_decision(&queue, &matched, poll_started, 1);
+    assert_eq!(decision, Some(1));
+}
+
+// Another part of the server can end a poll's wait, and then no task is lost.
+#[tokio::test(start_paused = true)]
+async fn a_poll_that_leaves_early_takes_no_task_with_it() {
+    let server = Server::new();
+    let poll = async || {
+        let queue = queue_of(QUEUE, TaskKind::Activity);
+        let (wait, leaves) = (Duration::from_secs(60), std::future::ready(()));
+        let polled = server.poll_activity_task(&queue, worker(), wait, leaves);
+        polled.await.unwrap()
+    };
+    assert!(poll().await.is_none());
+    server.begin().await;
+    server.task().await;
+    server.complete(vec![schedule_activity()]).await;
+    assert!(poll().await.is_some(), "a task that is there goes first");
+}
+
+// The worker goes away while its task starts. The start is carried out, and its timeout brings the
+// task back.
+#[tokio::test(start_paused = true)]
+async fn a_task_comes_back_if_its_worker_goes_away_while_it_starts() {
+    let server = Server::new();
+    server.begin().await;
+    let fast = server.fast.clone();
+    server.down.store(true, Ordering::Relaxed);
+    let poll = tokio::spawn(async move {
+        let queue = queue_of(QUEUE, TaskKind::Workflow);
+        let (wait, never) = (Duration::from_secs(60), std::future::pending());
+        fast.poll_workflow_task(&queue, false, worker(), wait, never)
+            .await
+    });
+    turns().await;
+    poll.abort();
+    assert!(poll.await.unwrap_err().is_cancelled());
+    assert_eq!(server.waiting(QUEUE, TaskKind::Workflow), 1);
+    server.down.store(false, Ordering::Relaxed);
+    assert_eq!(server.task_after_its_timeout().await.token.attempt, 2);
+    let events = server.kinds().await;
+    let (started, timed_out) = ("WorkflowTaskStarted", "WorkflowTaskTimedOut");
+    assert_eq!(events[2..4], [started, timed_out]);
+}
+
+// The store takes nothing for a while. The worker hears that, and its next poll gets the task.
+#[tokio::test(start_paused = true)]
+async fn a_task_that_cant_start_during_an_outage_goes_back_into_its_queue() {
+    let server = Server::new();
+    server.begin().await;
+    server.down.store(true, Ordering::Relaxed);
+    let queue = queue_of(QUEUE, TaskKind::Workflow);
+    let poll = async || {
+        let (wait, never) = (Duration::from_secs(20), std::future::pending());
+        server
+            .poll_workflow_task(&queue, false, worker(), wait, never)
+            .await
+    };
+    // The first change is in an append whose fate nobody knows, so its caller waits. Another one
+    // is refused.
+    let other = start_request("another-workflow", RUN, server.now());
+    let fast = server.fast.clone();
+    let other = tokio::spawn(async move { fast.start(other, None, None).await });
+    turns().await;
+    let error = poll().await.unwrap_err();
+    let status = error.downcast_ref::<tonic::Status>().unwrap();
+    assert_eq!(status.code(), tonic::Code::Unavailable, "{status:?}");
+    assert_eq!(server.waiting(QUEUE, TaskKind::Workflow), 1);
+    server.down.store(false, Ordering::Relaxed);
+    other.await.unwrap().unwrap();
+    let mut found = [
+        task_of(poll().await.unwrap()).run_key,
+        task_of(poll().await.unwrap()).run_key,
+    ];
+    let mut expected = [run_key(WORKFLOW, RUN), run_key("another-workflow", RUN)];
+    found.sort();
+    expected.sort();
+    assert_eq!(found, expected);
+}

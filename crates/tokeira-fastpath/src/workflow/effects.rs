@@ -135,8 +135,6 @@ impl WorkflowRun {
                             task_queue: queue.task_queue.0.clone(),
                             normal_task_queue: (queue.task_queue != state.task_queue)
                                 .then(|| state.task_queue.0.clone()),
-                            run_key: state.run_key,
-                            last_event_id: state.last_event_id,
                             speculative_timeout: speculative_timeout(transition),
                         },
                     )?;

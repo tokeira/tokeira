@@ -10,7 +10,7 @@ use tokeira_kernel::{
     ActivityResolution, ActivityState, DispatchOp, RetryState, Transition, deadline_after,
 };
 use tokeira_runtime::{TimeoutViolation, final_timeout_failure};
-use tokeira_types::{NamespaceId, RunId, RunKey, WorkflowId};
+use tokeira_types::{NamespaceId, RunId, WorkflowId};
 
 /// Implement [`Task`] for a type that is stored with postcard.
 macro_rules! postcard_task {
@@ -46,13 +46,6 @@ pub struct WorkflowTaskDispatch {
     /// The run's normal task queue, set only when `task_queue` is its sticky
     /// queue: where the task goes instead when no worker polls the sticky one.
     pub normal_task_queue: Option<String>,
-    /// The run, so the dispatcher can wake history long-polls without a read.
-    pub run_key: RunKey,
-    /// The run's last event when the task was scheduled. A transition a pure
-    /// task drives (a timer firing, a timeout) appends events outside any
-    /// request, and this dispatch is the one effect every such transition that
-    /// changes what a worker sees produces.
-    pub last_event_id: i64,
     /// Set when the transition that scheduled this task applied a speculative
     /// task's timeout: `Some(true)` for start-to-close, `Some(false)` for
     /// schedule-to-start. The dispatch's executor counts the timeout's metrics

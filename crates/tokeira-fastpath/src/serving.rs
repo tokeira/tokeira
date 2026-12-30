@@ -197,15 +197,25 @@ impl Logs {
     ///
     /// If it doesn't serve by then, or not any more.
     pub async fn ready(&self) -> Result<(), WriteError> {
-        let mut serving = self.state.0.subscribe();
-        let settled =
-            serving.wait_for(|serving| matches!(serving, Serving::Serving | Serving::Stopped(_)));
-        if timeout(PATIENCE, settled).await.is_err() {
-            return Err(WriteError::Opening);
+        match timeout(PATIENCE, self.until_serving()).await {
+            Ok(serves) => Ok(serves?),
+            Err(_) => Err(WriteError::Opening),
         }
-        self.state
-            .stopped()
-            .map_or(Ok(()), |reason| Err(reason.into()))
+    }
+
+    /// Wait until the fast path serves, however long that takes.
+    pub(crate) async fn until_serving(&self) -> Result<(), StopReason> {
+        let mut serving = self.state.0.subscribe();
+        // This has the sender, so the wait ends only with one of the two.
+        let _ = serving
+            .wait_for(|serving| matches!(serving, Serving::Serving | Serving::Stopped(_)))
+            .await;
+        self.state.stopped().map_or(Ok(()), Err)
+    }
+
+    /// Wait until the fast path has stopped, and say why.
+    pub(crate) async fn until_stopped(&self) -> StopReason {
+        self.state.until_stopped().await
     }
 
     /// Wait until nobody else has any of `ids`, and take them. `log` is the log that their runs
@@ -295,8 +305,9 @@ impl Logs {
         }
         let mut queues = Vec::with_capacity(opened.logs.len());
         let mut writers = JoinSet::new();
-        for (log, read) in (0..).zip(opened.logs) {
+        for (log, mut read) in (0..).zip(opened.logs) {
             report_tail(&log.to_string(), read.table.tail);
+            read.table.inherit();
             *self.residents.table(log) = read.table;
             let writer = Writer {
                 store: self.store.clone(),

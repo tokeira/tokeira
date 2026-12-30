@@ -98,10 +98,12 @@ impl Default for Residents {
     }
 }
 
-/// Some workflow IDs that nobody else can do anything with. Dropping it lets them go.
-#[derive(Debug)]
+/// Some workflow IDs that nobody else can do anything with. They are let go when this and all its
+/// clones are dropped. The writer has one of them with a change, until that is applied. If the
+/// caller keeps another, the next change also waits until those who wait for this one are told.
+#[derive(Clone, Debug)]
 pub struct IdGuard {
-    _locks: Vec<OwnedMutexGuard<()>>,
+    _locks: Arc<[OwnedMutexGuard<()>]>,
 }
 
 impl Residents {
@@ -128,7 +130,8 @@ impl Residents {
             let lock = self.locks[usize::from(log)][place].clone();
             locks.push(lock.lock_owned().await);
         }
-        IdGuard { _locks: locks }
+        let _locks = locks.into();
+        IdGuard { _locks }
     }
 
     /// Keep a run in memory for as long as the answer lives. `None` if memory doesn't know it.
@@ -269,6 +272,7 @@ pub struct Resident {
     /// when it was still the last one.
     followed: bool,
     stage: Stage,
+    inherited: bool,
     /// The bytes of its data.
     bytes: usize,
     /// Shared with everybody who has pinned the run. New shares are only made under the lock of
@@ -288,6 +292,7 @@ impl Resident {
             loose_parts: Vec::new(),
             followed: false,
             stage,
+            inherited: false,
             bytes: 0,
             pins: Arc::default(),
         }
@@ -321,6 +326,13 @@ impl Resident {
     #[must_use]
     pub fn stage(&self) -> &Stage {
         &self.stage
+    }
+
+    /// Whether nothing has changed it since this server has it, so that it is what an earlier one
+    /// has left. Then its data can have what only that server's memory had the rest of.
+    #[must_use]
+    pub fn inherited(&self) -> bool {
+        self.inherited
     }
 
     /// Its newest copy in the store. Nobody knows of one that lies before the tail until it is
@@ -358,6 +370,11 @@ impl Resident {
     #[must_use]
     pub fn uncovered_bytes(&self) -> usize {
         self.uncovered.iter().map(|change| change.bytes).sum()
+    }
+
+    /// The bytes of its data. The change that ends the run says how many there were before it.
+    pub(crate) fn data_bytes(&self) -> usize {
+        self.bytes
     }
 
     /// What it takes in memory: the bytes of its data, and [`RUN_BYTES`] for everything else.
@@ -487,6 +504,13 @@ pub struct Table {
 }
 
 impl Table {
+    /// Say that everything in here is from earlier servers ([`Resident::inherited`]).
+    pub(crate) fn inherit(&mut self) {
+        for resident in self.runs.values_mut() {
+            resident.inherited = true;
+        }
+    }
+
     /// What is known of `run`. `None` doesn't say that there is no such run.
     #[must_use]
     pub fn get(&self, run: RunKey) -> Option<&Resident> {
@@ -663,6 +687,7 @@ impl Table {
             };
             resident.change(change)?;
         }
+        resident.inherited = true;
         if was_last
             && let Some(id) = id_of(&resident)
             && !self.ids.contains_key(&id)
@@ -728,6 +753,7 @@ impl Table {
             resident.change(change)?;
         }
         resident.version = version;
+        resident.inherited = false;
         resident.uncovered.push_back(Uncovered { from, bytes });
         // A run that needed the log already does so from where it did.
         if resident.uncovered.len() == 1 && resident.visibility_owed.is_none() {
@@ -760,6 +786,7 @@ impl Table {
             }
             resident.pins = known.pins.clone();
             resident.followed = known.followed;
+            resident.inherited = known.inherited;
         }
         resident.put(run, whole.nodes)?;
         resident.uncovered.push_back(Uncovered { from, bytes });

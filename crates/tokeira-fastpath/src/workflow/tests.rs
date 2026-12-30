@@ -17,9 +17,8 @@ use tokeira_chasm::{
 use tokeira_kernel::{
     ActivityResolution, ActivityResolvedRequest, ActivityStartMode, ActivityStartRequest,
     ActivityState, Command, CompletionWorkflowTaskStart, ContinueAsNewAdvicePolicy,
-    HistoryEventKind, RetryState, SignalRequest, StartRequest, StartWorkflowTaskRequest,
-    UpdateRequest, WorkflowCommand, WorkflowTaskCompletedRequest, WorkflowTaskCompletionLimits,
-    WorkflowTaskType,
+    HistoryEventKind, RetryState, StartRequest, StartWorkflowTaskRequest, UpdateRequest,
+    WorkflowCommand, WorkflowTaskType,
 };
 use tokeira_runtime::{
     ActivityHeartbeatOutcome,
@@ -32,9 +31,8 @@ use tokeira_runtime::{
 };
 use tokeira_storage::InMemoryChasmNodeStore;
 use tokeira_types::{
-    EventPrincipal, ExecutionStatus, Memo, NamespaceId, Payload, Payloads, RequestContext,
-    RequestId, RetryPolicy, RunId, RunKey, SearchAttributes, ShardEpoch, TaskQueueName,
-    WorkerIdentity, WorkflowId, WorkflowTaskToken, WorkflowType,
+    EventPrincipal, ExecutionStatus, Memo, Payload, Payloads, RunId, SearchAttributes,
+    TaskQueueName, Uuid, WorkerIdentity, WorkflowId, WorkflowType,
 };
 
 use super::{
@@ -42,11 +40,19 @@ use super::{
     WorkflowTaskDispatch, activity_dispatch_type, at, task_disagreements,
     workflow_task_dispatch_type,
 };
-use crate::successor::successor_start;
+use crate::{
+    successor::successor_start,
+    testing::workflows::{
+        self, NAMESPACE_ID, QUEUE, completion, kinds_of, payloads, request, run_key,
+        schedule_activity, signal_request,
+    },
+};
 
 const SECOND: i64 = 1_000_000_000;
 const T0: i64 = 1_700_000_000 * SECOND;
-const QUEUE: &str = "fastpath-queue";
+/// The one workflow of these tests, and its run.
+const WORKFLOW: &str = "fastpath-workflow";
+const RUN: u128 = 2;
 
 /// Records every side-effect task the engine dispatches, in order.
 #[derive(Default)]
@@ -171,20 +177,11 @@ impl Stack {
     }
 }
 
-fn ids() -> (NamespaceId, WorkflowId, RunId, RunKey) {
-    let namespace_id = NamespaceId(tokeira_types::Uuid::from_u128(1));
-    let workflow_id = WorkflowId("fastpath-workflow".into());
-    let run_id = RunId(tokeira_types::Uuid::from_u128(2));
-    let run_key = RunKey::derive(namespace_id, &workflow_id, run_id).on_fast_path();
-    (namespace_id, workflow_id, run_id, run_key)
-}
-
 fn key() -> ExecutionKey {
-    let (namespace_id, workflow_id, run_id, _) = ids();
     ExecutionKey::new(
-        namespace_id.0.to_string(),
-        workflow_id.0,
-        run_id.0.to_string(),
+        NAMESPACE_ID.0.to_string(),
+        WORKFLOW,
+        Uuid::from_u128(RUN).to_string(),
     )
 }
 
@@ -198,72 +195,8 @@ fn reference() -> ComponentRef {
     )
 }
 
-fn payloads(data: &str) -> Payloads {
-    Payloads(vec![Payload::new(data.as_bytes().to_vec())])
-}
-
-fn request(id: &str, now: OffsetDateTime) -> RequestContext {
-    RequestContext {
-        request_id: RequestId(id.into()),
-        caller_identity: Some("tester".into()),
-        principal: None,
-        received_at: now,
-    }
-}
-
 fn start_request(now: OffsetDateTime) -> StartRequest {
-    let (namespace_id, workflow_id, run_id, run_key) = ids();
-    StartRequest {
-        advice_policy: ContinueAsNewAdvicePolicy::V1_31_0,
-        initiator: None,
-        run_key,
-        namespace_id,
-        workflow_id,
-        run_id,
-        workflow_type: WorkflowType("one-activity".into()),
-        task_queue: TaskQueueName(QUEUE.into()),
-        deployment: None,
-        build_id: None,
-        versioning_override: None,
-        workflow_start_delay: None,
-        completion_callbacks: Vec::new(),
-        user_metadata: None,
-        links: Vec::new(),
-        on_conflict_options: None,
-        priority: None,
-        input: payloads("input"),
-        header: None,
-        memo: Memo::default(),
-        search_attributes: SearchAttributes::default(),
-        workflow_execution_timeout: None,
-        workflow_run_timeout: None,
-        workflow_task_timeout: Duration::seconds(10),
-        retry_policy: None,
-        conflict_policy: tokeira_kernel::WorkflowIdConflictPolicy::Fail,
-        reuse_policy: tokeira_kernel::WorkflowIdReusePolicy::AllowDuplicate,
-        attempt: 1,
-        continued_execution_run_id: None,
-        first_execution_run_id: Some(run_id),
-        parent_run_key: None,
-        parent_workflow_id: None,
-        parent_run_id: None,
-        parent_namespace_id: None,
-        parent_namespace_name: None,
-        parent_initiated_event_id: 0,
-        root_workflow_id: None,
-        root_run_id: None,
-        original_execution_run_id: Some(run_id),
-        continued_failure: None,
-        last_completion_result: None,
-        first_run_started_at: None,
-        request: request("start", now),
-        now,
-        client_cron_schedule: None,
-        cron_schedule: None,
-        eager_execution_accepted: false,
-        reserved_poller_identity: None,
-        inherited_versioning_info: None,
-    }
+    workflows::start_request(WORKFLOW, RUN, now)
 }
 
 async fn start(stack: &Stack) {
@@ -323,68 +256,13 @@ fn complete_request(
     commands: Vec<WorkflowCommand>,
 ) -> Command {
     let state = run.state().unwrap().unwrap();
-    let pending = state.pending_workflow_task.unwrap();
-    Command::WorkflowTaskCompleted(WorkflowTaskCompletedRequest {
-        token: WorkflowTaskToken {
-            run_key: state.run_key,
-            logical_seq: pending.logical_seq,
-            started_event_id: pending.started_event_id.unwrap(),
-            attempt: pending.attempt,
-            shard_epoch: ShardEpoch::ZERO,
-        },
-        client_discards_speculative_with_events: false,
-        identity: WorkerIdentity("worker".into()),
-        sdk_metadata: None,
-        metering_metadata: None,
-        worker_version: None,
-        versioning_behavior: Default::default(),
-        deployment_version: None,
-        worker_deployment_name: None,
-        sticky: None,
-        commands,
-        command_annotations: Default::default(),
-        command_sizes: Vec::new(),
-        eager_activities: Default::default(),
-        inline_workflow_task: None,
-        heartbeat: Default::default(),
-        force_new_workflow_task: false,
-        limits: WorkflowTaskCompletionLimits::default(),
-        delivered_update_ids: Default::default(),
-        request: request("complete", stack_now),
-        now: stack_now,
-    })
+    Command::WorkflowTaskCompleted(completion(&state, commands, stack_now))
 }
 
 async fn complete_workflow_task(stack: &Stack, commands: Vec<WorkflowCommand>) {
     let now = stack.now();
     let command = stack.read(|c| complete_request(now, c, commands)).await;
     stack.apply(command).await;
-}
-
-fn schedule_activity() -> WorkflowCommand {
-    WorkflowCommand::ScheduleActivity {
-        activity_id: "a1".into(),
-        activity_type: "greet".into(),
-        task_queue: TaskQueueName(QUEUE.into()),
-        input: payloads("activity-input"),
-        header: None,
-        request_eager_execution: false,
-        use_workflow_build_id: false,
-        retry_policy: Some(RetryPolicy {
-            initial_interval: Duration::seconds(1),
-            backoff_coefficient: 2.0,
-            maximum_interval: None,
-            maximum_attempts: 3,
-            non_retryable_error_types: Vec::new(),
-        }),
-        deployment: None,
-        build_id: None,
-        schedule_to_close_timeout: None,
-        schedule_to_start_timeout: None,
-        start_to_close_timeout: Some(Duration::seconds(30)),
-        heartbeat_timeout: None,
-        priority: None,
-    }
 }
 
 async fn start_activity(stack: &Stack) {
@@ -410,23 +288,8 @@ async fn start_activity(stack: &Stack) {
         .unwrap();
 }
 
-/// Event kind names, in history order, with event ids checked dense from 1.
 async fn kinds(stack: &Stack) -> Vec<String> {
-    let history = stack.read(|c| c.history().unwrap()).await;
-    for (index, (event, _)) in history.iter().enumerate() {
-        assert_eq!(event.event_id, i64::try_from(index).unwrap() + 1);
-    }
-    history
-        .iter()
-        .map(|(event, _)| {
-            let debug = format!("{:?}", event.kind);
-            debug
-                .split(|c: char| !c.is_alphanumeric())
-                .next()
-                .unwrap()
-                .to_owned()
-        })
-        .collect()
+    stack.read(|c| kinds_of(&c.history().unwrap())).await
 }
 
 // A one-activity workflow whose first attempt fails and is retried after its
@@ -618,16 +481,7 @@ async fn an_inline_task_is_not_dispatched_and_times_out() {
     start(&stack).await;
     start_workflow_task(&stack).await;
     let now = stack.now();
-    stack
-        .apply(Command::Signal(SignalRequest {
-            signal_name: "nudge".into(),
-            input: payloads("signal"),
-            header: None,
-            links: Vec::new(),
-            request: request("signal", now),
-            now,
-        }))
-        .await;
+    stack.apply(signal(&stack, "signal")).await;
     let mut command = stack.read(|c| complete_request(now, c, Vec::new())).await;
     if let Command::WorkflowTaskCompleted(request) = &mut command {
         request.inline_workflow_task = Some(CompletionWorkflowTaskStart {
@@ -698,7 +552,7 @@ async fn an_effect_on_another_run_commits_with_its_pending_entry() {
                 now,
                 c,
                 vec![WorkflowCommand::SignalExternalWorkflowExecution {
-                    target_namespace_id: ids().0,
+                    target_namespace_id: NAMESPACE_ID,
                     target_namespace: None,
                     target_workflow_id: WorkflowId("other".into()),
                     target_run_id: None,
@@ -1235,14 +1089,7 @@ async fn a_failure_saves_its_heartbeat_details_for_the_retry() {
 }
 
 fn signal(stack: &Stack, id: &str) -> Command {
-    Command::Signal(SignalRequest {
-        signal_name: "nudge".into(),
-        input: payloads("signal"),
-        header: None,
-        links: Vec::new(),
-        request: request(id, stack.now()),
-        now: stack.now(),
-    })
+    Command::Signal(signal_request(id, stack.now()))
 }
 
 // One completion cancels an activity that no worker has started and schedules another under
@@ -1341,11 +1188,7 @@ async fn the_next_run_starts_just_after_the_close() {
     assert_eq!(state.status, ExecutionStatus::ContinuedAsNew);
     let started = started_event_inputs(&started).unwrap();
     let start = successor_start(&state, started, &close).unwrap().unwrap();
-    let (namespace_id, workflow_id, _, _) = ids();
-    assert_eq!(
-        start.request.run_key,
-        RunKey::derive(namespace_id, &workflow_id, next).on_fast_path()
-    );
+    assert_eq!(start.request.run_key, run_key(WORKFLOW, next.0.as_u128()));
     assert_eq!(close.event_id, 5);
     assert_eq!(start.request.now, now + Duration::nanoseconds(5));
 }

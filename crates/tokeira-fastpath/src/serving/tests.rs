@@ -157,11 +157,12 @@ fn crash(logs: &Logs) {
     logs.task.get().unwrap().abort();
 }
 
-/// The tables of `logs`, without how much of the logs they come from.
+/// The tables of `logs`, without how much of the logs they come from and who made it.
 fn tables(logs: &Logs) -> Vec<Table> {
     let table = |log| {
         let mut table = logs.residents().table(log).clone();
         table.tail = Default::default();
+        table.inherit();
         table
     };
     (0..LOGS).map(table).collect()

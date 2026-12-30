@@ -44,8 +44,9 @@
 //! **What v1.32.0 keeps only in memory.** Two things v1.32.0 holds outside
 //! durable state, and so loses when it reloads a run, live in this component's
 //! data: admitted updates (with an idle speculative task to deliver them) and
-//! the close-attempt record. [`WorkflowRun::reset_volatile`] drops both when the
-//! fast path opens, so a restart here forgets what a reload forgets there.
+//! the close-attempt record. [`WorkflowRun::forget_volatile`] drops both from a
+//! run that an earlier server has left, so a restart here forgets what a reload
+//! forgets there.
 //!
 //! **Two opinions on whether a task still holds.** Every pure task carries the
 //! identity of what it is for (a timer's id and start event, a workflow task's
@@ -161,7 +162,7 @@ pub struct WorkflowData {
     /// updates are refused as `ErrWorkflowClosing`. It is kept here, not in a
     /// process-local set, because a timer-driven workflow-task timeout clears it
     /// and timers run inside the engine. Like v1.32.0's, it does not survive a
-    /// restart: [`WorkflowRun::reset_volatile`] clears it when the fast path opens.
+    /// restart ([`WorkflowRun::forget_volatile`]).
     #[prost(bool, tag = "6")]
     pub close_attempted: bool,
     /// The [`CrossRunEffect`]s the run's close left owed to other runs (its
@@ -548,73 +549,47 @@ impl WorkflowRun {
         }))
     }
 
-    /// Whether the run holds state that v1.32.0 keeps only in memory and so loses
-    /// on a reload: admitted updates whose requests a restart lost, an idle
-    /// speculative workflow task left to deliver them, and a close attempt.
-    pub fn has_volatile_state(&self) -> Result<bool, ChasmError> {
-        let Some(state) = self.state()? else {
-            return Ok(false);
-        };
-        let mut reset = state.clone();
-        forget_lost_updates(&mut reset, |_| false);
-        Ok(self.data()?.close_attempted
-            || reset.admitted_updates != state.admitted_updates
-            || reset.pending_workflow_task != state.pending_workflow_task)
-    }
-
-    /// Drop what [`Self::has_volatile_state`] finds, as a v1.32.0 reload does
-    /// (`update/registry.go:189-215` @ v1.32.0 for updates: only those that
-    /// history or mutable state names come back). The fast path runs
-    /// this on every run when it opens, after replay and before any timer can
-    /// fire, and only then. That is what lets every later command assume the
-    /// registry holds each admitted update (see [`Self::apply`]). It writes no
-    /// history: v1.32.0's reload writes none either. A workflow task it drops
-    /// leaves its staged dispatch and timeouts behind, and their validators drop
-    /// them.
-    pub fn reset_volatile(&mut self, ctx: &mut dyn MutableContext) -> Result<(), ChasmError> {
+    /// Drop what v1.32.0 keeps only in memory, and so loses when it loads the run again: admitted
+    /// updates, whose requests are gone, the speculative workflow task that no worker has started
+    /// and that was to deliver them, and a close attempt (`update/registry.go:189-215 @ v1.32.0`:
+    /// only updates that are in history or in the mutable state come back).
+    ///
+    /// Whoever reads a run that this server hasn't changed yet does this first. So nothing has to
+    /// go through all runs at a start, and the first change writes the run without them. It writes
+    /// no event, and neither does v1.32.0. The dispatch and the timeouts of a task that is dropped
+    /// are still staged, and their validators drop them.
+    pub fn forget_volatile(&mut self) -> Result<(), ChasmError> {
         let Some(mut state) = self.state()? else {
             return Ok(());
         };
+        let (updates, task) = (
+            state.admitted_updates.len(),
+            state.pending_workflow_task.is_some(),
+        );
         forget_lost_updates(&mut state, |_| false);
+        let forgotten = state.admitted_updates.len() != updates
+            || state.pending_workflow_task.is_some() != task;
         let data = self.data_mut()?;
-        data.state = encode_workflow_state(&state).map_err(internal("encode workflow state"))?;
         data.close_attempted = false;
-        ctx.mark_dirty()
+        if forgotten {
+            data.state =
+                encode_workflow_state(&state).map_err(internal("encode workflow state"))?;
+        }
+        Ok(())
     }
 
     /// Apply a kernel command; on success store the result and stage its tasks.
     ///
-    /// Every admitted update counts as held. Within one process that is true:
-    /// the fast path admits an update only after registering its request, and
-    /// drops a registered request only once the kernel no longer holds the update
-    /// admitted. A restart loses requests, and [`Self::reset_volatile`] forgets
-    /// them before anything applies a command. Timer handlers run inside the
-    /// engine, which cannot reach the fast path's registry, so they rely on this;
-    /// requests from the edge go through [`Self::apply_holding`] with the
-    /// registry's own answer.
+    /// The kernel can forget admitted updates whose request nobody has. Here there are none: an
+    /// update is admitted only after its request is registered, the request goes only when the
+    /// update isn't admitted any more, and those that a restart has lost are forgotten when the
+    /// run is read ([`Self::forget_volatile`]).
     pub fn apply(
         &mut self,
         command: Command,
         ctx: &mut dyn MutableContext,
     ) -> Result<Transition, WorkflowError> {
-        self.apply_holding(command, &|_| true, ctx)
-    }
-
-    /// [`Self::apply`], first forgetting the admitted updates whose request
-    /// `held` says this process no longer holds: a restart lost them, as a
-    /// reload loses them in v1.32.0 (`update/registry.go` @ v1.32.0), and an id
-    /// left admitted with no request would schedule empty workflow tasks to
-    /// deliver it. The kernel's own [`forget_lost_updates`] does the forgetting.
-    pub fn apply_holding(
-        &mut self,
-        command: Command,
-        held: &dyn Fn(&str) -> bool,
-        ctx: &mut dyn MutableContext,
-    ) -> Result<Transition, WorkflowError> {
-        let mut loaded = self.loaded()?;
-        if let LoadedRun::Existing(state) = &mut loaded {
-            forget_lost_updates(state, held);
-        }
+        let loaded = self.loaded()?;
         let before = match &loaded {
             LoadedRun::Existing(state) => Before::Open(started_task(state)),
             _ => Before::Absent,

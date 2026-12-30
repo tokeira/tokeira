@@ -1,4 +1,4 @@
-//! A small state for tests, in place of the workflows.
+//! A small state for tests, in place of the workflows. The tests of those have [`workflows`].
 //!
 //! [`World`] makes changes of runs and remembers for each frame what the runs are once the log
 //! has it. So a test can say from the log's bytes alone what memory should have, without the
@@ -39,6 +39,8 @@ use crate::{
     residents::{Residents, Table},
     writer::{CopySource, Room, RunCopy},
 };
+
+pub(crate) mod workflows;
 
 /// The namespace of all runs here.
 pub(crate) const NAMESPACE: &str = "0b5a3f0e-6a0c-4f43-9a57-6d0f3d0c1a11";
@@ -255,7 +257,7 @@ pub(crate) fn nodes_of(all: Vec<NodeChange<'_>>) -> Nodes {
     nodes.collect()
 }
 
-fn metadata(made: u32, state: Option<LifecycleState>) -> NodeMetadata {
+pub(crate) fn metadata(made: u32, state: Option<LifecycleState>) -> NodeMetadata {
     let at = VersionedTransition {
         namespace_failover_version: 0,
         transition_count: made.into(),

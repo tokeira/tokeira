@@ -1,0 +1,198 @@
+//! What clients and workers send, for the tests of the workflows.
+
+use time::{Duration, OffsetDateTime};
+use tokeira_kernel::{
+    ContinueAsNewAdvicePolicy, HistoryEvent, SignalRequest, StartRequest, WorkflowCommand,
+    WorkflowIdConflictPolicy, WorkflowIdReusePolicy, WorkflowState, WorkflowTaskCompletedRequest,
+    WorkflowTaskCompletionLimits,
+};
+use tokeira_types::{
+    EventPrincipal, Memo, NamespaceId, Payload, Payloads, RequestContext, RequestId, RetryPolicy,
+    RunId, RunKey, SearchAttributes, ShardEpoch, TaskQueueName, Uuid, WorkerIdentity, WorkflowId,
+    WorkflowTaskToken, WorkflowType,
+};
+
+/// The namespace of all workflows here.
+pub(crate) const NAMESPACE_ID: NamespaceId = NamespaceId(Uuid::from_u128(1));
+/// Their task queue.
+pub(crate) const QUEUE: &str = "fastpath-queue";
+
+pub(crate) fn payload(data: &str) -> Payload {
+    Payload::new(data.as_bytes().to_vec())
+}
+
+pub(crate) fn payloads(data: &str) -> Payloads {
+    Payloads(vec![payload(data)])
+}
+
+pub(crate) fn worker() -> WorkerIdentity {
+    WorkerIdentity("worker".into())
+}
+
+pub(crate) fn request(id: &str, now: OffsetDateTime) -> RequestContext {
+    RequestContext {
+        request_id: RequestId(id.into()),
+        caller_identity: Some("tester".into()),
+        principal: None,
+        received_at: now,
+    }
+}
+
+/// The key of the run that [`start_request`] starts.
+pub(crate) fn run_key(workflow_id: &str, run: u128) -> RunKey {
+    let run_id = RunId(Uuid::from_u128(run));
+    RunKey::derive(NAMESPACE_ID, &WorkflowId(workflow_id.into()), run_id).on_fast_path()
+}
+
+pub(crate) fn start_request(workflow_id: &str, run: u128, now: OffsetDateTime) -> StartRequest {
+    let run_id = RunId(Uuid::from_u128(run));
+    StartRequest {
+        advice_policy: ContinueAsNewAdvicePolicy::V1_31_0,
+        initiator: None,
+        run_key: run_key(workflow_id, run),
+        namespace_id: NAMESPACE_ID,
+        workflow_id: WorkflowId(workflow_id.into()),
+        run_id,
+        workflow_type: WorkflowType("one-activity".into()),
+        task_queue: TaskQueueName(QUEUE.into()),
+        deployment: None,
+        build_id: None,
+        versioning_override: None,
+        workflow_start_delay: None,
+        completion_callbacks: Vec::new(),
+        user_metadata: None,
+        links: Vec::new(),
+        on_conflict_options: None,
+        priority: None,
+        input: payloads("input"),
+        header: None,
+        memo: Memo::default(),
+        search_attributes: SearchAttributes::default(),
+        workflow_execution_timeout: None,
+        workflow_run_timeout: None,
+        workflow_task_timeout: Duration::seconds(10),
+        retry_policy: None,
+        conflict_policy: WorkflowIdConflictPolicy::Fail,
+        reuse_policy: WorkflowIdReusePolicy::AllowDuplicate,
+        attempt: 1,
+        continued_execution_run_id: None,
+        first_execution_run_id: Some(run_id),
+        parent_run_key: None,
+        parent_workflow_id: None,
+        parent_run_id: None,
+        parent_namespace_id: None,
+        parent_namespace_name: None,
+        parent_initiated_event_id: 0,
+        root_workflow_id: None,
+        root_run_id: None,
+        original_execution_run_id: Some(run_id),
+        continued_failure: None,
+        last_completion_result: None,
+        first_run_started_at: None,
+        request: request("start", now),
+        now,
+        client_cron_schedule: None,
+        cron_schedule: None,
+        eager_execution_accepted: false,
+        reserved_poller_identity: None,
+        inherited_versioning_info: None,
+    }
+}
+
+pub(crate) fn signal_request(request_id: &str, now: OffsetDateTime) -> SignalRequest {
+    SignalRequest {
+        signal_name: "nudge".into(),
+        input: payloads("signal"),
+        header: None,
+        links: Vec::new(),
+        request: request(request_id, now),
+        now,
+    }
+}
+
+/// The token of the workflow task that runs in `state`.
+pub(crate) fn token(state: &WorkflowState) -> WorkflowTaskToken {
+    let pending = state.pending_workflow_task.as_ref().unwrap();
+    WorkflowTaskToken {
+        run_key: state.run_key,
+        logical_seq: pending.logical_seq,
+        started_event_id: pending.started_event_id.unwrap(),
+        attempt: pending.attempt,
+        shard_epoch: ShardEpoch::ZERO,
+    }
+}
+
+/// The completion of that task with `commands`.
+pub(crate) fn completion(
+    state: &WorkflowState,
+    commands: Vec<WorkflowCommand>,
+    now: OffsetDateTime,
+) -> WorkflowTaskCompletedRequest {
+    WorkflowTaskCompletedRequest {
+        token: token(state),
+        client_discards_speculative_with_events: false,
+        identity: worker(),
+        sdk_metadata: None,
+        metering_metadata: None,
+        worker_version: None,
+        versioning_behavior: Default::default(),
+        deployment_version: None,
+        worker_deployment_name: None,
+        sticky: None,
+        commands,
+        command_annotations: Default::default(),
+        command_sizes: Vec::new(),
+        eager_activities: Default::default(),
+        inline_workflow_task: None,
+        heartbeat: Default::default(),
+        force_new_workflow_task: false,
+        limits: WorkflowTaskCompletionLimits::default(),
+        delivered_update_ids: Default::default(),
+        request: request("complete", now),
+        now,
+    }
+}
+
+/// An activity `a1` that is tried three times.
+pub(crate) fn schedule_activity() -> WorkflowCommand {
+    WorkflowCommand::ScheduleActivity {
+        activity_id: "a1".into(),
+        activity_type: "greet".into(),
+        task_queue: TaskQueueName(QUEUE.into()),
+        input: payloads("activity-input"),
+        header: None,
+        request_eager_execution: false,
+        use_workflow_build_id: false,
+        retry_policy: Some(RetryPolicy {
+            initial_interval: Duration::seconds(1),
+            backoff_coefficient: 2.0,
+            maximum_interval: None,
+            maximum_attempts: 3,
+            non_retryable_error_types: Vec::new(),
+        }),
+        deployment: None,
+        build_id: None,
+        schedule_to_close_timeout: None,
+        schedule_to_start_timeout: None,
+        start_to_close_timeout: Some(Duration::seconds(30)),
+        heartbeat_timeout: None,
+        priority: None,
+    }
+}
+
+pub(crate) fn complete_workflow() -> WorkflowCommand {
+    WorkflowCommand::CompleteWorkflow {
+        result: payloads("result"),
+    }
+}
+
+/// The kinds of the events in `history`, which has no gap.
+pub(crate) fn kinds_of(history: &[(HistoryEvent, Option<EventPrincipal>)]) -> Vec<String> {
+    let kinds = (1..).zip(history).map(|(event_id, (event, _))| {
+        assert_eq!(event.event_id, event_id);
+        let kind = format!("{:?}", event.kind);
+        let ends = kind.find(|c: char| !c.is_alphanumeric());
+        kind[..ends.unwrap_or(kind.len())].to_owned()
+    });
+    kinds.collect()
+}

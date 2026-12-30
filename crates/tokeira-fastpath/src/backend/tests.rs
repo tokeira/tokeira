@@ -1,0 +1,336 @@
+//! The fast path as the edge meets it, on a store in memory and on Tokio's paused clock.
+
+use std::{
+    ops::Deref,
+    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+    time::Duration,
+};
+
+use tokeira_kernel::{
+    CompletionWorkflowTaskStart, ContinueAsNewAdvicePolicy, StartRequest, StickySpec,
+    TerminateRequest, WorkflowCommand, WorkflowTaskCompletedRequest,
+};
+use tokeira_proto::enums::QueryRejectCondition;
+use tokeira_runtime::{
+    CompletionDeployment, QueryResult, StartWorkflowResult, StartedActivityTask,
+    StartedWorkflowTask, WorkflowActivation,
+};
+use tokeira_storage::fast_path::{Call, Fault, InMemoryFastPathStore, Step as At};
+use tokeira_types::{ExecutionStatus, QueueKey, TaskKind, TaskQueueName};
+use tokio::{task::JoinHandle, time::Instant};
+
+use super::*;
+use crate::testing::{
+    NoCopies, Script, now as at_once, turns,
+    workflows::{
+        self, NAMESPACE_ID, QUEUE, completion, kinds_of, payloads, request, run_key,
+        signal_request, worker,
+    },
+};
+
+mod activities;
+mod clients;
+mod completion;
+mod polls;
+mod queries;
+mod restarts;
+
+/// The workflow of most tests, and its run.
+const WORKFLOW: &str = "fastpath-workflow";
+const RUN: u128 = 2;
+/// The queue that the one worker has for itself.
+const STICKY: &str = "worker-sticky-queue";
+
+type Clock = Arc<dyn Fn() -> i64 + Send + Sync>;
+
+/// A clock that begins now and goes on with Tokio's. It goes on through a restart.
+fn clock() -> Clock {
+    let (began, instant) = (OffsetDateTime::now_utc(), Instant::now());
+    Arc::new(move || {
+        let now = began + instant.elapsed();
+        i64::try_from(now.unix_timestamp_nanos()).unwrap()
+    })
+}
+
+/// A server with the fast path, and what the edge shares with it.
+struct Server {
+    fast: Arc<FastPath>,
+    store: InMemoryFastPathStore,
+    /// Whether the store can't be reached at the moment.
+    down: Arc<AtomicBool>,
+    /// How often this server has called it.
+    calls: Arc<AtomicUsize>,
+    clock: Clock,
+    queries: BufferedQueryRegistry,
+    waits: HistoryWaitRegistry,
+}
+
+impl Deref for Server {
+    type Target = Arc<FastPath>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.fast
+    }
+}
+
+impl Server {
+    fn new() -> Self {
+        Self::on(InMemoryFastPathStore::default(), clock())
+    }
+
+    /// One that has begun to open what `store` has.
+    fn on(store: InMemoryFastPathStore, clock: Clock) -> Self {
+        let (down, calls) = <(Arc<AtomicBool>, Arc<AtomicUsize>)>::default();
+        let (is_down, count) = (down.clone(), calls.clone());
+        let faults = Script(move |_: Call<'_>, step| {
+            if step == At::Sent {
+                count.fetch_add(1, Ordering::Relaxed);
+            }
+            at_once(is_down.load(Ordering::Relaxed).then_some(Fault::NoAnswer))
+        });
+        let logs = Logs::new(
+            Arc::new(store.with_faults(Arc::new(faults))),
+            Arc::new(NoCopies),
+            || true,
+        );
+        let queries = BufferedQueryRegistry::default();
+        let waits = HistoryWaitRegistry::default();
+        let config = FastPathConfig {
+            buffered_queries: queries.clone(),
+            clock: Some(clock.clone()),
+            ..FastPathConfig::default()
+        };
+        let fast = FastPath::new(logs.clone(), config, waits.clone()).unwrap();
+        logs.open();
+        Self {
+            fast,
+            store,
+            down,
+            calls,
+            clock,
+            queries,
+            waits,
+        }
+    }
+
+    /// This server stops, and the next one takes its store.
+    async fn restarted(self) -> Self {
+        self.logs().shut_down().await;
+        let Self {
+            fast, store, clock, ..
+        } = self;
+        drop(fast);
+        Self::on(store, clock)
+    }
+
+    fn start_request(&self) -> StartRequest {
+        workflows::start_request(WORKFLOW, RUN, self.now())
+    }
+
+    /// Send a start as a client does.
+    async fn send(&self, start: StartRequest) -> Result<StartWorkflowResult> {
+        self.fast.start(start, None, None).await
+    }
+
+    /// Start [`WORKFLOW`].
+    async fn begin(&self) {
+        let started = self.send(self.start_request()).await.unwrap();
+        assert!(
+            matches!(started, StartWorkflowResult::Started { .. }),
+            "{started:?}"
+        );
+    }
+
+    /// Poll a queue as a worker does.
+    async fn poll_at(&self, queue: &str, wait: Duration) -> Option<WorkflowActivation> {
+        self.poll_workflow_task(
+            &queue_of(queue, TaskKind::Workflow),
+            queue == STICKY,
+            worker(),
+            wait,
+            std::future::pending(),
+        )
+        .await
+        .unwrap()
+    }
+
+    async fn poll(&self) -> Option<WorkflowActivation> {
+        self.poll_at(QUEUE, Duration::from_secs(2)).await
+    }
+
+    /// The workflow task that a worker gets from the normal queue.
+    async fn task(&self) -> StartedWorkflowTask {
+        task_of(self.poll().await)
+    }
+
+    /// The workflow task that a worker gets once the one that nobody works at has timed out.
+    async fn task_after_its_timeout(&self) -> StartedWorkflowTask {
+        assert!(self.poll().await.is_none(), "somebody has the task");
+        task_of(self.poll_at(QUEUE, Duration::from_secs(10)).await)
+    }
+
+    /// The sticky worker polls once and finds nothing, so its queue has a worker for a while.
+    async fn sticky_worker_polls(&self) {
+        let found = self.poll_at(STICKY, Duration::from_millis(50)).await;
+        assert!(found.is_none(), "{found:?}");
+    }
+
+    async fn activity_task(&self) -> Option<StartedActivityTask> {
+        self.poll_activity_task(
+            &queue_of(QUEUE, TaskKind::Activity),
+            worker(),
+            Duration::from_secs(4),
+            std::future::pending(),
+        )
+        .await
+        .unwrap()
+    }
+
+    async fn state_of(&self, run: RunKey) -> WorkflowState {
+        self.load_run(run).await.unwrap().unwrap().0
+    }
+
+    /// What [`WORKFLOW`] is now.
+    async fn run(&self) -> WorkflowState {
+        self.state_of(run_key(WORKFLOW, RUN)).await
+    }
+
+    async fn status(&self) -> ExecutionStatus {
+        self.run().await.status
+    }
+
+    async fn is_sticky(&self) -> bool {
+        super::polls::sticky_of(&self.run().await).is_some()
+    }
+
+    /// The kinds of events in the history of [`WORKFLOW`].
+    async fn kinds(&self) -> Vec<String> {
+        let run = run_key(WORKFLOW, RUN);
+        kinds_of(&self.history(run, 0, usize::MAX).await.unwrap())
+    }
+
+    async fn completion(&self, commands: Vec<WorkflowCommand>) -> WorkflowTaskCompletedRequest {
+        completion(&self.run().await, commands, self.now())
+    }
+
+    async fn answer(&self, req: WorkflowTaskCompletedRequest) -> Result<CompletedWorkflowTask> {
+        let deployment = CompletionDeployment::default();
+        self.complete_workflow_task(req, deployment, QueryAnswers::new())
+            .await
+    }
+
+    /// The worker of [`WORKFLOW`] completes its task with `commands`.
+    async fn try_complete(&self, commands: Vec<WorkflowCommand>) -> Result<CompletedWorkflowTask> {
+        self.answer(self.completion(commands).await).await
+    }
+
+    async fn complete(&self, commands: Vec<WorkflowCommand>) -> CompletedWorkflowTask {
+        self.try_complete(commands).await.unwrap()
+    }
+
+    /// The worker completes its task, and wants the next one on its own queue within `window`.
+    async fn complete_sticky(&self, window: Duration) {
+        let req = WorkflowTaskCompletedRequest {
+            sticky: Some(sticky(window)),
+            ..self.completion(Vec::new()).await
+        };
+        self.answer(req).await.unwrap();
+    }
+
+    /// [`WORKFLOW`] runs, and nobody has a task of it.
+    async fn begin_and_wait(&self) {
+        self.begin().await;
+        self.task().await;
+        self.complete(Vec::new()).await;
+    }
+
+    async fn nudge(&self, request_id: &str) {
+        let signal = signal_request(request_id, self.now());
+        self.signal(run_key(WORKFLOW, RUN), signal).await.unwrap();
+    }
+
+    fn terminate_request(&self, request_id: &str) -> TerminateRequest {
+        TerminateRequest {
+            reason: "operator".into(),
+            details: Some(payloads("why")),
+            identity: "tester".into(),
+            links: Vec::new(),
+            first_execution_run_id: None,
+            request: request(request_id, self.now()),
+            now: self.now(),
+        }
+    }
+
+    /// Ask [`WORKFLOW`] something, and let the query go as far as it can without a worker.
+    async fn ask(&self) -> JoinHandle<Result<QueryResult>> {
+        let fast = self.fast.clone();
+        let asked = tokio::spawn(async move {
+            fast.query(
+                run_key(WORKFLOW, RUN),
+                "state".into(),
+                payloads("args"),
+                QueryRejectCondition::None,
+                Duration::from_secs(10),
+            )
+            .await
+        });
+        turns().await;
+        asked
+    }
+
+    fn waits_in_the_buffer(&self) -> bool {
+        self.queries.has_buffered(run_key(WORKFLOW, RUN))
+    }
+}
+
+fn queue_of(name: &str, task_kind: TaskKind) -> QueueKey {
+    QueueKey {
+        namespace_id: NAMESPACE_ID,
+        task_queue: TaskQueueName(name.into()),
+        task_kind,
+        build_id: None,
+        deployment: None,
+    }
+}
+
+fn sticky(window: Duration) -> StickySpec {
+    StickySpec {
+        legacy_deployment: false,
+        queue: TaskQueueName(STICKY.into()),
+        schedule_to_start_timeout: window.try_into().unwrap(),
+    }
+}
+
+fn task_of(activation: Option<WorkflowActivation>) -> StartedWorkflowTask {
+    match activation {
+        Some(WorkflowActivation::WorkflowTask(task)) => task,
+        other => panic!("expected a workflow task and got {other:?}"),
+    }
+}
+
+/// `req`, with the next workflow task asked for in its answer.
+fn wants_the_next(req: WorkflowTaskCompletedRequest) -> WorkflowTaskCompletedRequest {
+    WorkflowTaskCompletedRequest {
+        inline_workflow_task: Some(CompletionWorkflowTaskStart {
+            scope: None,
+            history_size_bytes: 0,
+            advice_policy: ContinueAsNewAdvicePolicy::V1_31_0,
+        }),
+        ..req
+    }
+}
+
+fn is_rejected(error: &anyhow::Error, by: impl FnOnce(&Reject) -> bool) -> bool {
+    matches!(error.downcast_ref(), Some(KernelRejected(reject)) if by(reject))
+}
+
+fn is_closed(error: &anyhow::Error, status: ExecutionStatus) -> bool {
+    is_rejected(
+        error,
+        |by| matches!(by, Reject::RunClosed(it) if *it == status),
+    )
+}
+
+fn lacks(error: &anyhow::Error, feature: &str) -> bool {
+    matches!(error.downcast_ref(), Some(NotOnFastPath { feature: it }) if *it == feature)
+}

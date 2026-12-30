@@ -395,6 +395,8 @@ fn a_run_that_was_cut_is_the_same_once_its_copy_is_loaded() {
             whole
                 .apply(7, &stored(run, copy(version), true, false))
                 .unwrap();
+            assert!(cut.get(run).unwrap().inherited());
+            whole.inherit();
             assert_eq!(cut.runs, whole.runs);
             assert_eq!(cut.needed, whole.needed);
         }

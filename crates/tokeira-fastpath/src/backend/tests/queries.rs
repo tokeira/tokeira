@@ -1,0 +1,160 @@
+use tokeira_runtime::{NoRecentQueryPoller, QueryTask, WorkflowNotReady};
+
+use super::*;
+use crate::testing::workflows::complete_workflow;
+
+fn query_of(activation: Option<WorkflowActivation>) -> QueryTask {
+    match activation {
+        Some(WorkflowActivation::QueryTask(query)) => query,
+        other => panic!("expected a query and got {other:?}"),
+    }
+}
+
+/// A worker answers `query`, and the client gets that.
+async fn answered(query: QueryTask, asked: JoinHandle<Result<QueryResult>>) {
+    assert_eq!(query.query_type, "state");
+    let result = payloads("answer");
+    let answer = QueryResult::Completed { result };
+    query.response_tx.send(answer.clone()).unwrap();
+    assert_eq!(asked.await.unwrap().unwrap(), answer);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_query_goes_to_a_worker_at_once_if_none_has_a_task() {
+    let server = Server::new();
+    server.begin_and_wait().await;
+    let asked = server.ask().await;
+    assert!(!server.waits_in_the_buffer());
+    answered(query_of(server.poll().await), asked).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_query_waits_while_a_worker_has_a_task() {
+    let server = Server::new();
+    server.begin().await;
+    server.task().await;
+    let asked = server.ask().await;
+    assert!(server.waits_in_the_buffer());
+    server.complete(Vec::new()).await;
+    assert!(!server.waits_in_the_buffer());
+    answered(query_of(server.poll().await), asked).await;
+}
+
+// A worker can answer the query with its task. The answer counts also if the task fails.
+#[tokio::test(start_paused = true)]
+async fn a_worker_answers_a_query_together_with_its_task() {
+    for fails in [false, true] {
+        let server = Server::new();
+        server.begin().await;
+        server.task().await;
+        let asked = server.ask().await;
+        let run = run_key(WORKFLOW, RUN);
+        let waiting = server.queries.snapshot(run);
+        let query_id = waiting[0].query_id.clone();
+        let result = payloads("with the task");
+        let answer = QueryResult::Completed { result };
+        let answers = QueryAnswers::from([(query_id, answer.clone())]);
+        let timer_id = "never-started".into();
+        let commands = match fails {
+            true => vec![WorkflowCommand::CancelTimer { timer_id }],
+            false => Vec::new(),
+        };
+        let completion = server.completion(commands).await;
+        let completed = server
+            .complete_workflow_task(completion, CompletionDeployment::None, answers)
+            .await;
+        assert_eq!(completed.is_err(), fails);
+        assert_eq!(asked.await.unwrap().unwrap(), answer);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_query_of_a_sticky_run_goes_to_its_worker() {
+    let server = Server::new();
+    server.begin().await;
+    server.task().await;
+    server.sticky_worker_polls().await;
+    server.complete_sticky(Duration::from_secs(10)).await;
+    let asked = server.ask().await;
+    let query = query_of(server.poll_at(STICKY, Duration::from_secs(5)).await);
+    // So the edge sends no history with it.
+    assert_eq!(query.sticky_preferred, Some(worker()));
+    answered(query, asked).await;
+    assert!(server.is_sticky().await);
+}
+
+// `queryworkflow/api.go:349-394 @ v1.32.0`.
+#[tokio::test(start_paused = true)]
+async fn a_query_that_the_sticky_worker_leaves_goes_to_the_normal_queue() {
+    for polls in [true, false] {
+        let server = Server::new();
+        server.begin().await;
+        server.task().await;
+        if polls {
+            server.sticky_worker_polls().await;
+        }
+        server.complete_sticky(Duration::from_secs(1)).await;
+        let began = Instant::now();
+        let asked = server.ask().await;
+        let query = query_of(server.poll().await);
+        assert_eq!(began.elapsed() >= Duration::from_secs(1), polls);
+        assert_eq!(query.sticky_preferred, None);
+        answered(query, asked).await;
+        assert!(!server.is_sticky().await);
+    }
+}
+
+// `context.Clear`, `workflow/context.go:145-157 @ v1.32.0`.
+#[tokio::test(start_paused = true)]
+async fn a_run_that_times_out_lets_its_query_go() {
+    let server = Server::new();
+    let start = StartRequest {
+        workflow_run_timeout: Some(time::Duration::seconds(1)),
+        ..server.start_request()
+    };
+    server.send(start).await.unwrap();
+    server.task().await;
+    let began = Instant::now();
+    let asked = server.ask().await;
+    assert!(server.waits_in_the_buffer());
+    asked.await.unwrap().unwrap_err();
+    assert!(began.elapsed() < Duration::from_secs(2));
+    assert_eq!(server.status().await, ExecutionStatus::TimedOut);
+}
+
+// `queryworkflow/api.go:88-183`, `pri_matcher.go:452-479 @ v1.32.0`.
+#[tokio::test(start_paused = true)]
+async fn a_query_that_no_worker_can_answer_says_why() {
+    let server = Server::new();
+    server.begin_and_wait().await;
+    // The worker's last poll is long ago.
+    tokio::time::advance(Duration::from_secs(600)).await;
+    let error = server.ask().await.await.unwrap().unwrap_err();
+    assert!(error.is::<NoRecentQueryPoller>(), "{error:?}");
+
+    let server = Server::new();
+    server.begin().await;
+    let run = run_key(WORKFLOW, RUN);
+    let terminate = server.terminate_request("terminate");
+    server.terminate(run, terminate).await.unwrap();
+    let error = server.ask().await.await.unwrap().unwrap_err();
+    assert!(error.is::<WorkflowNotReady>(), "{error:?}");
+}
+
+// A query only reads, and what it reads is in memory.
+#[tokio::test(start_paused = true)]
+async fn a_query_is_answered_while_the_store_takes_nothing() {
+    let server = Server::new();
+    server.begin_and_wait().await;
+    server.down.store(true, Ordering::Relaxed);
+    let signal = signal_request("nudge", server.now());
+    let fast = server.fast.clone();
+    let signal = tokio::spawn(async move { fast.signal(run_key(WORKFLOW, RUN), signal).await });
+    let asked = server.ask().await;
+    answered(query_of(server.poll().await), asked).await;
+    assert!(!signal.is_finished());
+    server.down.store(false, Ordering::Relaxed);
+    signal.await.unwrap().unwrap();
+    server.task().await;
+    server.complete(vec![complete_workflow()]).await;
+}

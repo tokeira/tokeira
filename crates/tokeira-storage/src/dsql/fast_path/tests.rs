@@ -264,9 +264,21 @@ struct Changing<'a> {
     later: &'a [Segment],
     before: usize,
     reads: usize,
+    /// How many segments the reads have brought.
+    fetched: usize,
 }
 
-impl Changing<'_> {
+impl<'a> Changing<'a> {
+    fn new(there: &'a [Segment], later: &'a [Segment], before: usize) -> Self {
+        Self {
+            there,
+            later,
+            before,
+            reads: 0,
+            fetched: 0,
+        }
+    }
+
     fn read(&mut self) -> &[Segment] {
         self.reads += 1;
         assert!(self.reads < 100, "the page never ends");
@@ -283,7 +295,9 @@ impl SegmentReads for Changing<'_> {
         let range = from.cast_unsigned()..=to.cast_unsigned();
         let there = self.read().iter();
         let there = there.filter(|segment| range.contains(&segment.number));
-        Ok(there.cloned().collect())
+        let there: Vec<_> = there.cloned().collect();
+        self.fetched += there.len();
+        Ok(there)
     }
 
     async fn next(&mut self, _: i16, from: i64) -> Result<Option<i64>> {
@@ -311,13 +325,28 @@ async fn read_changing(
     from: i64,
     bytes: usize,
 ) -> Vec<Segment> {
-    let mut log = Changing {
-        there,
-        later,
-        before,
-        reads: 0,
-    };
+    let mut log = Changing::new(there, later, before);
     read_segments(&mut log, 0, from, bytes).await.unwrap()
+}
+
+/// A reader with a slow connection comes down to this page. If the store brought more than the
+/// page has, it would never get through, because a small segment says nothing of those behind it.
+#[tokio::test]
+async fn the_least_page_fetches_one_segment() {
+    let small = numbered(1..=5);
+    let large = numbered(6..=23).into_iter().map(|segment| Segment {
+        body: vec![1; VALUE_BYTES],
+        ..segment
+    });
+    let there: Vec<_> = small.into_iter().chain(large).collect();
+    for bytes in [0, 7, VALUE_BYTES / 2, VALUE_BYTES] {
+        for (from, first) in [(1, 0), (3, 2), (6, 5)] {
+            let mut log = Changing::new(&there, &there, 0);
+            let page = read_segments(&mut log, 0, from, bytes).await.unwrap();
+            assert_eq!(log.fetched, 1, "{bytes} bytes from {from} on");
+            assert!(page == there[first..=first]);
+        }
+    }
 }
 
 // To the owner, a log that goes on with another number than the next is one that somebody else
@@ -372,7 +401,8 @@ async fn a_page_ends_at_the_largest_number() {
         let from = async |from| read_changing(&there, &there, 0, from, bytes).await;
         assert_eq!(from(i64::MAX).await, there[1..], "{bytes}");
         let all = from(i64::MAX - 1).await;
-        let expected = if bytes == 1 { &there[..1] } else { &there[..] };
+        let is_least = bytes <= VALUE_BYTES;
+        let expected = if is_least { &there[..1] } else { &there[..] };
         assert_eq!(all, expected, "{bytes}");
         let nothing = read_changing(&there[..1], &there[..1], 0, i64::MAX, bytes).await;
         assert_eq!(nothing, [], "{bytes}");
@@ -594,7 +624,7 @@ fn a_number_that_no_release_writes_is_told_from_a_failure() {
 }
 
 // Feature: fast-path. A page has the rows up to the first that doesn't fit, at least one, and
-// few rows are read for it and not used.
+// few rows are read for it and not used. The least page has one, and none is read beside it.
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(500))]
 
@@ -626,6 +656,10 @@ proptest! {
         let fits = |rows: &[usize]| rows.iter().sum::<usize>() <= bytes;
         prop_assert!(page <= 1 || fits(&rows[..page]));
         prop_assert!(page >= 1 || rows.is_empty());
+        if bytes <= VALUE_BYTES {
+            prop_assert!(read <= 1, "{read} for the least page");
+            return Ok(());
+        }
         // It ends early only where the next row could be too large for it.
         if let Some(next) = rows.get(page) {
             let largest = rows[..=page].iter().max().unwrap();

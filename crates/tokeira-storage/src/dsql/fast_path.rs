@@ -205,11 +205,15 @@ fn begins_of(code: i16) -> Result<Begins> {
 ///
 /// It goes by the largest row that it has seen. Later ones can be larger, so it asks for at most
 /// four times as many rows as it has, and never for more than [`ROWS_READ`].
+///
+/// A page that could be filled by one row has only one. Whoever asks for so little has a
+/// connection that is too slow for more, and small rows say nothing of how large the next are.
 #[derive(Debug)]
 struct Room {
     bytes: usize,
     rows: usize,
     largest: usize,
+    is_least: bool,
 }
 
 impl Room {
@@ -218,6 +222,7 @@ impl Room {
             bytes,
             rows: 0,
             largest: 1,
+            is_least: bytes <= VALUE_BYTES,
         }
     }
 
@@ -225,6 +230,7 @@ impl Room {
     fn ask(&self) -> usize {
         match self.rows {
             0 => (self.bytes / VALUE_BYTES).clamp(1, ROWS_READ),
+            _ if self.is_least => 0,
             rows => (self.bytes / self.largest).min(4 * rows).min(ROWS_READ),
         }
     }

@@ -300,7 +300,7 @@ impl OneLog {
         };
         let smaller = || {
             let bytes = self.page.load(Ordering::Relaxed);
-            // This was one segment, unless there are small ones.
+            // For this DSQL reads a single segment, however small, so nobody can ask for less.
             let is_least = bytes <= VALUE_BYTES;
             if !is_least {
                 self.page.store(bytes / 2, Ordering::Relaxed);

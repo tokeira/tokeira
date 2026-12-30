@@ -1414,9 +1414,18 @@ where
     }
 }
 
-/// What `events` of `state`'s run say of the update `update_id`, or `None` if they
-/// don't name it. The whole history has everything of an update that a worker has
+/// What `events` of `state`'s run, in their order, say of how the update `update_id` was
+/// accepted and has ended. The whole history has everything of an update that a worker has
 /// accepted, and the events of one change have what that change has brought.
+///
+/// `None` doesn't mean that the run doesn't know the update. One that is only admitted has no
+/// such event, and a `WorkflowExecutionUpdateAdmitted`, which a reset writes, isn't looked at.
+/// The caller asks for those next: the requests that are held, and
+/// `history_admitted_updates` in the state
+/// (`service/history/workflow/update/registry.go:189-218 @ v1.32.0`).
+///
+/// If the run has closed, an acceptance without a completion reads as an update that was never
+/// done. So `events` that have the acceptance have to go on to the end of the history.
 pub fn recorded_update<'a>(
     state: &WorkflowState,
     events: impl IntoIterator<Item = &'a HistoryEvent>,

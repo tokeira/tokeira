@@ -179,7 +179,16 @@ impl ChasmEngine {
     /// or can't be done is added to `stats`.
     ///
     /// This is a scanner's work on each execution. An embedder that has its executions in
-    /// memory calls it itself, in an order of its own.
+    /// memory calls it itself, in an order of its own, and counts them itself
+    /// ([`RebuildStats::scanned`]).
+    ///
+    /// `sink` can get a task that it has already, or that is done. A commit that has come since
+    /// `root` was read hands out its tasks as well, and an execution can be resumed twice. So
+    /// whoever carries a task out looks first whether the execution still holds it. A timer isn't
+    /// set back: one of a newer version stays.
+    ///
+    /// If `sink` doesn't take the tasks, that is only logged, and `stats` counts them all the
+    /// same. The execution holds them until the next call.
     pub async fn rebuild_execution(
         &self,
         key: &ExecutionKey,

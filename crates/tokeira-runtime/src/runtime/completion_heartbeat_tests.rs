@@ -5,6 +5,8 @@ use super::{
     discovery_tests::stop,
     *,
 };
+use crate::decisions::{CompletionFailure, server_failure_payload};
+use tokeira_kernel::Kernel as _;
 use tokeira_storage::InMemoryStore;
 
 #[tokio::test]
@@ -109,6 +111,47 @@ async fn heartbeat_origin_survives_owner_reload_and_legacy_stays_absent() {
         }
         stop(&runtime).await;
     }
+}
+
+// The failure is written down before the next attempt is scheduled, and the time that one
+// has for heartbeats begins with its schedule
+// (service/history/api/respondworkflowtaskcompleted/api.go:311-329,515,604-615 @ v1.32.0).
+#[tokio::test]
+async fn a_failure_that_takes_long_to_write_down_is_dated_after_that() {
+    let (store, runtime, task, _) = fixture().await;
+    let LoadedRun::Existing(state) = store.load_run(task.run_key).await.unwrap() else {
+        panic!("run");
+    };
+    let clock = std::cell::Cell::new(task.started_time + Duration::seconds(1));
+    let written = clock.get() + Duration::milliseconds(20);
+    let refused = crate::KernelRejected(tokeira_kernel::Reject::BadUpdateMessage {
+        message: "no such message".into(),
+        not_found: false,
+    });
+    let failure = CompletionFailure::of_with(&refused.into(), |recorded| {
+        clock.set(written);
+        server_failure_payload(recorded)
+    });
+    let worker = task.worker_identity.clone();
+    let request = RequestContext::unattributed(clock.get());
+    let command = failure
+        .unwrap()
+        .command(&task.token, worker, request, clock.get());
+    let failed = tokeira_kernel::BasicKernel
+        .apply(LoadedRun::Existing(state), command)
+        .unwrap();
+    let event = failed.history_events.last().unwrap();
+    assert!(
+        matches!(
+            event.kind,
+            tokeira_kernel::HistoryEventKind::WorkflowTaskFailed { .. }
+        ),
+        "{event:?}"
+    );
+    assert_eq!(event.happened_at, written);
+    let next = failed.next_state.pending_workflow_task.unwrap();
+    assert_eq!(next.original_scheduled_at, Some(written));
+    stop(&runtime).await;
 }
 
 #[tokio::test]

@@ -2975,7 +2975,7 @@ pub fn workflow_retry(
 /// non-retryable false (`failure.NewServerFailure(wtFailedCause.Message(),
 /// false)` in `failWorkflowTask`, respondworkflowtaskcompleted/api.go:1131-1141
 /// @ v1.32.0).
-pub(crate) fn server_failure_payload(message: &str) -> Payload {
+pub fn server_failure_payload(message: &str) -> Payload {
     tokeira_proto::conversions::common::failure_to_payload(&Failure {
         message: message.to_string(),
         failure_info: Some(FailureInfo::ServerFailureInfo(

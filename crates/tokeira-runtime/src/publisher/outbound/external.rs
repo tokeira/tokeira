@@ -46,6 +46,9 @@ impl TerminalCause {
     }
 
     /// The cause that `error` stands for, or `None` if the call has to be tried again.
+    ///
+    /// That `None` is no success. [`ExternalInitiation::resolved`] takes a `None` for one, so a
+    /// caller returns the error here and never hands the `None` on.
     pub fn from_error(error: &anyhow::Error, signal: bool) -> Option<Self> {
         // Only typed terminal refusals resolve the initiation. Unknown errors
         // retain it for retry even when their text resembles a terminal cause
@@ -147,7 +150,9 @@ impl ExternalInitiation {
         })
     }
 
-    /// The command that tells the sender how its request has ended.
+    /// The command that tells the sender how its request has ended. `refused` is why the target
+    /// never gets it, and `None` if the target has taken it. If neither is known, there is
+    /// nothing to tell yet.
     pub fn resolved(
         self,
         refused: Option<TerminalCause>,

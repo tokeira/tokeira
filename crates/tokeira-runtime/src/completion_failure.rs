@@ -3,13 +3,20 @@
 //!
 //! v1.32.0 discards such a completion and fails its workflow task: history gets the cause and a
 //! server failure, and the worker's call an error
-//! (`service/history/api/respondworkflowtaskcompleted/api.go:487-539,776-779 @ v1.32.0`). This
-//! is decided from the kernel's refusal alone, so every engine that completes workflow tasks
-//! asks here.
+//! (`service/history/api/respondworkflowtaskcompleted/api.go:487-539,776-779 @ v1.32.0`). Every
+//! engine that completes workflow tasks asks here what that failure is.
+//!
+//! **A [`CompletionFailure`] is a proposal.** A repeated attempt that fails so again isn't failed:
+//! history gets nothing, the task stays started until its timeout, and the run stays open, also if
+//! a command was over a limit. Only a failure for `UnhandledCommand` is recorded at every attempt
+//! (`api.go:510-513 @ v1.32.0`). The kernel decides that when it applies
+//! [`CompletionFailure::command`]. So whether the task has failed and whether the run has ended is
+//! read from the state that was committed, before anybody hears of either and before the worker's
+//! answers to queries are given to those who asked.
 
 use time::OffsetDateTime;
 use tokeira_kernel::{Command, Reject, WorkflowTaskFailedCause, WorkflowTaskFailedRequest};
-use tokeira_types::{RequestContext, WorkerIdentity, WorkflowTaskToken};
+use tokeira_types::{Payload, RequestContext, WorkerIdentity, WorkflowTaskToken};
 
 use crate::{
     KernelRejected, continue_as_new_advice_policy,
@@ -17,14 +24,20 @@ use crate::{
     runtime::workflow_task::server_failure_payload,
 };
 
-/// A completion for which its workflow task fails.
+/// A completion for which its workflow task fails, unless the attempt is a repeated one. See the
+/// module's documentation.
 #[derive(Debug)]
 pub struct CompletionFailure {
     cause: WorkflowTaskFailedCause,
     /// `workflowTaskFailedCause.Message()`: the cause and what it says of itself, or the bare
     /// cause (`workflow_task_completed_handler.go:1614-1622 @ v1.32.0`).
     recorded: String,
-    /// A command over a size limit also terminates the workflow
+    /// The server failure with that text. It is made together with this value, and so before a
+    /// caller reads the clock for [`Self::command`]. To make it takes the longer the more a worker
+    /// has sent, and the next attempt's time for heartbeats begins with the failure
+    /// (`api.go:515,604-615`, `workflow_task_state_machine.go:407-412 @ v1.32.0`).
+    details: Payload,
+    /// A command over a size limit also terminates the workflow if the task fails for it
     /// (`workflow_task_completed_handler.go:1589-1603 @ v1.32.0`).
     terminates: bool,
     /// The error of a wrong message, and whether it is NotFound.
@@ -33,8 +46,17 @@ pub struct CompletionFailure {
 
 impl CompletionFailure {
     /// The failure that `error` means, which has come from the completion. `None` if the task
-    /// doesn't fail for it.
+    /// doesn't fail for it, whichever attempt it is.
     pub fn of(error: &anyhow::Error) -> Option<Self> {
+        Self::of_with(error, server_failure_payload)
+    }
+
+    /// [`Self::of`], with something else in the place of what makes the payload. A test can let
+    /// time pass there.
+    pub(crate) fn of_with(
+        error: &anyhow::Error,
+        payload_of: impl FnOnce(&str) -> Payload,
+    ) -> Option<Self> {
         let KernelRejected(reject) = error.downcast_ref()?;
         let (cause, reason, terminates, of_message) = match reject {
             Reject::InvalidCommandAttributes { cause, message } => {
@@ -57,15 +79,19 @@ impl CompletionFailure {
         };
         Some(Self {
             cause,
+            details: payload_of(&recorded),
             recorded,
             terminates,
             of_message,
         })
     }
 
-    /// Fail the task `token` for it. The failure is the server's, but it has the worker and the
-    /// request of the completion, and not the worker's version (`failWorkflowTask`,
-    /// `respondworkflowtaskcompleted/api.go:1131-1141 @ v1.32.0`).
+    /// The command that fails the task `token` for it, at `now`. The failure is the server's, but
+    /// it has the worker and the request of the completion, and not the worker's version
+    /// (`failWorkflowTask`, `respondworkflowtaskcompleted/api.go:1131-1141 @ v1.32.0`).
+    ///
+    /// The kernel can take it and record nothing. Then the task is still started in the state that
+    /// it gives, with the start that `token` names.
     pub fn command(
         &self,
         token: &WorkflowTaskToken,
@@ -78,7 +104,7 @@ impl CompletionFailure {
             logical_seq: token.logical_seq,
             started_event_id: token.started_event_id,
             failure_cause: self.cause.clone(),
-            failure_details: Some(server_failure_payload(&self.recorded)),
+            failure_details: Some(self.details.clone()),
             worker_identity,
             request,
             now,
@@ -93,8 +119,9 @@ impl CompletionFailure {
     /// The error for the worker. Of a wrong message it hears only what that says, and otherwise
     /// what history does.
     ///
-    /// `task_failed` is false if the task goes on until its timeout. The worker's answers to
-    /// queries aren't given to anybody then.
+    /// `task_failed` says what the committed state does: false if the task is still started there,
+    /// and so goes on until its timeout. The worker's answers to queries aren't given to anybody
+    /// then.
     pub fn answer(self, task_failed: bool) -> anyhow::Error {
         match self.of_message {
             Some((message, true)) => UpdateMessageNotFound {

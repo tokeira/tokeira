@@ -206,8 +206,8 @@ pub mod decisions {
             },
             workflow_task::{
                 refuse_continue_as_new, refuses_the_commands, resolve_continue_as_new_timeouts,
-                validate_completion_task, validate_completion_version, workflow_retry,
-                workflow_run_timeout_failure, workflow_task_completion_limits,
+                server_failure_payload, validate_completion_task, validate_completion_version,
+                workflow_retry, workflow_run_timeout_failure, workflow_task_completion_limits,
             },
         },
         successor::{

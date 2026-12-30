@@ -16,6 +16,7 @@ use tokeira_kernel::deadline_after;
 use super::*;
 use crate::{
     buffered_queries::QueryAnswers,
+    completion_failure::CompletionFailure,
     deployment_registry::RoutingSnapshot,
     retry::compute_retry_backoff,
     runtime::routing_change::settle_workflow_tasks,
@@ -1964,133 +1965,27 @@ where
                 crate::KernelRejected(tokeira_kernel::Reject::NoPendingWorkflowTask).into(),
             );
         }
-        // v1.32.0's invalid-command contract: the completion is discarded, the
-        // WORKFLOW TASK is failed with the command's cause (persisted — unless
-        // a transient attempt keeps failing on a non-UnhandledCommand cause,
-        // which is dropped to time out instead), and the completion call
-        // errors with INVALID_ARGUMENT carrying the cause message
-        // (respondworkflowtaskcompleted/api.go:487-515,776-779).
-        // A command over a size limit takes the same path and also terminates
-        // the workflow (`terminateWorkflow`, workflow_task_completed_handler.go:
-        // 1589-1603; api.go:519-539 @ v1.32.0; `workflow-task-command-limits`
-        // criterion 2.8).
-        let rejected_command = match result.as_ref().err().and_then(|error| error.downcast_ref()) {
-            Some(crate::lane::KernelRejected(
-                tokeira_kernel::Reject::InvalidCommandAttributes { cause, message },
-            )) => Some((cause.clone(), message.clone(), false)),
-            Some(crate::lane::KernelRejected(tokeira_kernel::Reject::CommandExceedsLimit {
-                cause,
-                message,
-            })) => Some((cause.clone(), Some(message.clone()), true)),
-            _ => None,
-        };
-        if let Some((cause, message, terminates)) = rejected_command {
-            // The wire message mirrors `workflowTaskFailedCause.Message()`:
-            // `"{cause}: {causeErr}"` when a cause error exists, the bare
-            // cause name otherwise (workflow_task_completed_handler.go:
-            // 1614-1622 @ v1.32.0). The same rendering is persisted as the
-            // WFT-failed event's server failure
-            // (`failure.NewServerFailure(wtFailedCause.Message(), false)`,
-            // respondworkflowtaskcompleted/api.go:1131-1141 @ v1.32.0), and as
-            // the termination's reason.
-            let wire_message = match message {
-                Some(cause_err) => format!("{}: {}", cause.as_str(), cause_err),
-                None => cause.as_str().to_string(),
-            };
+        // An invalid command, one over a limit, or a wrong message for an update fails
+        // the task. If it was a transient attempt that has failed so before, nothing
+        // is recorded and the task times out instead
+        // (respondworkflowtaskcompleted/api.go:487-539,776-779 @ v1.32.0).
+        if let Some(failure) = result.as_ref().err().and_then(CompletionFailure::of) {
+            let command = failure.command(
+                &completion_token,
+                completion_identity,
+                failure_request,
+                self.clock.now(),
+            );
             let task_failed = self
                 .submit_for_owned_shard_with_successor(
                     run_key,
-                    Command::WorkflowTaskCompletionFailed(
-                        tokeira_kernel::WorkflowTaskFailedRequest {
-                            worker_version: None,
-                            logical_seq: completion_token.logical_seq,
-                            started_event_id: completion_token.started_event_id,
-                            failure_cause: cause,
-                            failure_details: Some(server_failure_payload(&wire_message)),
-                            worker_identity: completion_identity,
-                            request: failure_request.clone(),
-                            now: self.clock.now(),
-                            reset_reapply: Vec::new(),
-                            // Consulted only when a reset synthesizes a started
-                            // event; a worker-reported failure never does.
-                            history_size_bytes: 0,
-                            advice_policy: continue_as_new_advice_policy(),
-                            terminate_reason: terminates.then(|| wire_message.clone()),
-                        },
-                    ),
+                    command,
                     None,
                     Some(crate::lane::WorkflowCheck::RefusedCompletion(answers)),
                 )
                 .await;
-            let task_failed = committed_task_failure(task_failed, run_key, "invalid command")?;
-            return Err(crate::errors::InvalidWorkflowCommand {
-                task_failed,
-                message: wire_message,
-            }
-            .into());
-        }
-        // Sibling of the invalid-command seam for bad update protocol
-        // messages (spec speculative-wft K5, Req 6.1/6.2): v1.32.0 routes
-        // every such message through `failWorkflowTask(
-        // BAD_UPDATE_WORKFLOW_EXECUTION_MESSAGE, causeErr)` — the WFT-failed
-        // event persists (dropped on a still-failing transient attempt,
-        // respondworkflowtaskcompleted/api.go:510-513) with the composed
-        // `wtFailedCause.Message()` server failure
-        // (`failure.NewServerFailure(wtFailedCause.Message(), false)`,
-        // api.go:1131-1141 @ v1.32.0), and the completion call errors with
-        // the causeErr: NotFound for the unknown-update case, InvalidArgument
-        // for the wrong-state / bad-sequencing cases (Req 6.2).
-        if let Err(error) = &result
-            && let Some(crate::lane::KernelRejected(tokeira_kernel::Reject::BadUpdateMessage {
-                message,
-                not_found,
-            })) = error.downcast_ref()
-        {
-            let message = message.clone();
-            let not_found = *not_found;
-            let cause = tokeira_kernel::WorkflowTaskFailedCause::BadUpdateWorkflowExecutionMessage;
-            // Persisted rendering mirrors `workflowTaskFailedCause.Message()`
-            // ("{cause}: {causeErr}",
-            // workflow_task_completed_handler.go:1614-1622 @ v1.32.0).
-            let persisted_message = format!("{}: {}", cause.as_str(), message);
-            let task_failed = self
-                .submit_for_owned_shard_with_successor(
-                    run_key,
-                    Command::WorkflowTaskCompletionFailed(
-                        tokeira_kernel::WorkflowTaskFailedRequest {
-                            worker_version: None,
-                            logical_seq: completion_token.logical_seq,
-                            started_event_id: completion_token.started_event_id,
-                            failure_cause: cause,
-                            failure_details: Some(server_failure_payload(&persisted_message)),
-                            worker_identity: completion_identity,
-                            request: failure_request,
-                            now: self.clock.now(),
-                            reset_reapply: Vec::new(),
-                            // Consulted only when a reset synthesizes a started
-                            // event; a worker-reported failure never does.
-                            history_size_bytes: 0,
-                            advice_policy: continue_as_new_advice_policy(),
-                            terminate_reason: None,
-                        },
-                    ),
-                    None,
-                    Some(crate::lane::WorkflowCheck::RefusedCompletion(answers)),
-                )
-                .await;
-            let task_failed = committed_task_failure(task_failed, run_key, "bad update message")?;
-            if not_found {
-                return Err(crate::errors::UpdateMessageNotFound {
-                    message,
-                    task_failed,
-                }
-                .into());
-            }
-            return Err(crate::errors::InvalidWorkflowCommand {
-                message,
-                task_failed,
-            }
-            .into());
+            let task_failed = committed_task_failure(task_failed, run_key, failure.refused())?;
+            return Err(failure.answer(task_failed));
         }
         Ok((result?, eager_commands))
     }
@@ -3080,7 +2975,7 @@ pub fn workflow_retry(
 /// non-retryable false (`failure.NewServerFailure(wtFailedCause.Message(),
 /// false)` in `failWorkflowTask`, respondworkflowtaskcompleted/api.go:1131-1141
 /// @ v1.32.0).
-pub fn server_failure_payload(message: &str) -> Payload {
+pub(crate) fn server_failure_payload(message: &str) -> Payload {
     tokeira_proto::conversions::common::failure_to_payload(&Failure {
         message: message.to_string(),
         failure_info: Some(FailureInfo::ServerFailureInfo(

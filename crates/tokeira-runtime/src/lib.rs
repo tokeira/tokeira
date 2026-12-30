@@ -34,6 +34,7 @@ pub mod chasm;
 mod child_start;
 pub mod circuit_breaker;
 mod close_attempts;
+mod completion_failure;
 #[cfg(feature = "conformance")]
 pub mod conformance;
 mod deadline_wake;
@@ -192,6 +193,7 @@ pub mod decisions {
     };
 
     pub use crate::{
+        completion_failure::CompletionFailure,
         run_growth::{
             completes_workflow_task, run_growth_limits, terminate_command, terminating_breach,
         },
@@ -201,8 +203,8 @@ pub mod decisions {
             query::rejects_query,
             workflow_task::{
                 refuse_continue_as_new, refuses_the_commands, resolve_continue_as_new_timeouts,
-                server_failure_payload, validate_completion_task, validate_completion_version,
-                workflow_retry, workflow_run_timeout_failure, workflow_task_completion_limits,
+                validate_completion_task, validate_completion_version, workflow_retry,
+                workflow_run_timeout_failure, workflow_task_completion_limits,
             },
         },
         successor::{

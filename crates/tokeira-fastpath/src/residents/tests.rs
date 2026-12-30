@@ -1,4 +1,4 @@
-use std::{borrow::Cow, collections::BTreeMap, time::Duration};
+use std::{borrow::Cow, collections::BTreeMap, slice, time::Duration};
 
 use tokeira_chasm::{ChasmNode, LifecycleState, NodeMetadata, VersionedTransition};
 use tokeira_storage::{ExpectedVersion, NodeWrite, fast_path::RunTable};
@@ -19,6 +19,14 @@ const LAST: Step = Step {
     bytes: 40,
     closes: true,
 };
+
+impl Residents {
+    /// Whether nobody has the table of `log`. It is here because only this module can ask
+    /// without waiting.
+    pub(crate) fn is_free(&self, log: u8) -> bool {
+        self.tables[usize::from(log)].try_lock().is_ok()
+    }
+}
 
 fn copy(version: u64) -> StoredCopy {
     StoredCopy {
@@ -477,23 +485,51 @@ fn a_run_that_is_in_its_copy_needs_no_memory() {
     }
 }
 
+/// `deleted` as it is written once more, because the log is to be trimmed past it: the same,
+/// but the first one has taken the run off the count.
+fn anew(deleted: &Frame) -> Frame {
+    let mut record = Record::read(deleted).unwrap();
+    let Record::Deleted { ran, .. } = &mut record else {
+        panic!("it is a deletion");
+    };
+    *ran = None;
+    record.frame().unwrap()
+}
+
 #[test]
 fn a_run_can_begin_again_after_its_deletion() {
-    let mut world = World::default();
-    let (run, create) = world.create("a", SMALL, None);
-    let now = world.after([create.clone()]).remove(&run);
-    let deleted = world.deleted(run, now.as_ref());
-    let mut table = table(1, &[create.clone(), deleted.clone(), create.clone()]);
-    assert_eq!(table.get(run).unwrap().needed_from(), Some(3));
-    assert_eq!(table.oldest_needed(), Some((3, run)));
-    table.apply(4, &deleted).unwrap();
-    assert_eq!(table, Table::default());
-    // The deletion is written once more, because the log is to be trimmed past the first one.
-    let anew = world.deleted(run, None);
-    table.apply(5, &anew).unwrap();
-    assert_eq!(table, Table::default());
-    let log = [create.clone(), deleted.clone(), create, deleted, anew];
-    assert_eq!(counted(log), (0, 0));
+    // Callback deliveries of which one still waits, and a workflow, which has ended by then.
+    for is_workflow in [false, true] {
+        let mut world = World::default();
+        let (run, create) = world.create("a", SMALL, None);
+        let mut now = world.after([create.clone()]).remove(&run).unwrap();
+        let mut life = vec![create];
+        if is_workflow {
+            life.push(world.change(run, &now, LAST));
+            now = world.after(life.clone()).remove(&run).unwrap();
+        }
+        let deleted = world.deleted(run, Some(&now));
+        let mut log = [&life[..], slice::from_ref(&deleted), &life[..]].concat();
+        let mut table = table(1, &log);
+        let again = life.len() as u64 + 2;
+        assert_eq!(table.get(run).unwrap().needed_from(), Some(again));
+        assert_eq!(table.oldest_needed(), Some((again, run)));
+        // The last one belongs to a run that the tail doesn't have any more.
+        let anew = anew(&deleted);
+        for deletion in [deleted, anew] {
+            log.push(deletion.clone());
+            table.apply(log.len() as u64, &deletion).unwrap();
+            assert_eq!(table, Table::default());
+        }
+        assert_eq!(counted(log.clone()), (0, 0));
+        // Whoever removes the visibility record finds it by the last one, too.
+        let last = Record::Deleted {
+            run,
+            ran: None,
+            visibility_in: is_workflow.then(testing::namespace),
+        };
+        assert_eq!(Record::read(log.last().unwrap()), Ok(last));
+    }
 }
 
 #[test]

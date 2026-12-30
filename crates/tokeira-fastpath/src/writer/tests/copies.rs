@@ -4,7 +4,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     mem,
-    sync::atomic::AtomicBool,
+    sync::{OnceLock, atomic::AtomicBool},
 };
 
 use proptest::prelude::*;
@@ -55,6 +55,8 @@ pub(super) struct Wants {
     /// taken in.
     loaded: Mutex<Option<StoredRunRow>>,
     pub(super) refused: Mutex<Vec<(Vec<RunKey>, AppendError)>>,
+    /// Memory, if the source is to look into it when it is told of a refusal.
+    residents: OnceLock<Arc<Residents>>,
     /// How often the writer has asked.
     asked: AtomicU64,
     /// What it had room for each time.
@@ -84,7 +86,11 @@ impl CopySource for Wants {
         copies
     }
 
-    fn refused(&self, _: u8, runs: &[RunKey], why: &AppendError) {
+    fn refused(&self, log: u8, runs: &[RunKey], why: &AppendError) {
+        // A source that looks for another copy at once would wait for ever.
+        if let Some(residents) = self.residents.get() {
+            assert!(residents.is_free(log), "the writer still has the table");
+        }
         let refused = (runs.to_vec(), why.clone());
         self.refused.lock().unwrap().push(refused);
     }
@@ -251,6 +257,7 @@ impl Copying {
         });
         let faulty = store.with_faults(Arc::new(script));
         let bench = Bench::copying(store, faulty, wants.clone(), table).await;
+        wants.residents.set(bench.residents.clone()).unwrap();
         Self {
             bench,
             wants,

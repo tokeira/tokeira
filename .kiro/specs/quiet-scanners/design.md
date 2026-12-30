@@ -363,8 +363,8 @@ look, and the three small loops keep their pace.
 
 | Name | Labels | Meaning |
 |---|---|---|
-| `tokeira_background_looks_total` | `loop` | Looks that a loop has made |
-| `tokeira_background_parts_resting` | `loop` | Parts of a loop that rest now |
+| `tokeira_background_loop_looks_total` | `loop` | Looks that a loop has made |
+| `tokeira_background_loop_parts_resting` | `loop` | Parts of a loop that rest now |
 
 `loop` is one of `timers`, `outgoing`, `sticky`, `visibility`, `schedules`, `workflow_tasks`, `activity_tasks`,
 `task_queue_settings`, `batches` and `namespaces`. The names are in `tokeira-observability`. A part that goes away, with

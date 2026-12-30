@@ -54,7 +54,7 @@ The order follows the risk:
   - [x] 2.7 Return the next due time from the looks at timers, schedules and activities, on both stores, each in the
     statement that it has today. Add the three to `crates/tokeira-storage/src/dsql/look_plan_tests.rs`.
     - _Requirements: 2.2, 2.5_
-  - [ ] 2.8 Add the two metrics to `tokeira-observability`, with the ten names of the loops.
+  - [x] 2.8 Add the two metrics to `tokeira-observability`, with the ten names of the loops.
     - _Requirements: 5.1_
 
 - [ ] 3. Checkpoint: the bar passes, and no loop behaves differently yet.

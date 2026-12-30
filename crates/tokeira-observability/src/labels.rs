@@ -176,6 +176,22 @@ label_enum! {
 }
 
 label_enum! {
+    /// The loops that look for work in the background and let a part without any rest.
+    pub enum BackgroundLoopLabel {
+        Timers => "timers",
+        Outgoing => "outgoing",
+        Sticky => "sticky",
+        Visibility => "visibility",
+        Schedules => "schedules",
+        WorkflowTasks => "workflow_tasks",
+        ActivityTasks => "activity_tasks",
+        TaskQueueSettings => "task_queue_settings",
+        Batches => "batches",
+        Namespaces => "namespaces",
+    }
+}
+
+label_enum! {
     /// Autoscaler control-loop labels.
     pub enum AutoscalerLoopLabel {
         Replica => "replica",

@@ -1,0 +1,520 @@
+//! When the streams of outgoing work are read again: at rest, in trouble, and after a commit.
+
+use tokeira_types::RequestContext;
+use tokio::{sync::mpsc, task::JoinHandle};
+
+use super::*;
+use crate::{
+    loop_counts::loop_counts,
+    runtime::repair_tests::{OutgoingPage, Point},
+};
+
+/// The home that has the trouble.
+const BUSY: ShardId = ShardId(0);
+const SIGNAL: OutgoingStream = OutgoingStream::Operation(OperationKind::ExternalSignal);
+const CANCEL: OutgoingStream = OutgoingStream::Operation(OperationKind::ExternalCancel);
+const CALL: OutgoingStream = OutgoingStream::Operation(OperationKind::NexusStart);
+
+type Named = (ShardId, OutgoingStream);
+
+/// Takes note of every attempt, and lets it fail.
+struct Refuses(mpsc::UnboundedSender<Instant>);
+
+#[async_trait]
+impl Executor for Refuses {
+    fn operation_kinds(&self) -> &'static [OperationKind] {
+        &[
+            OperationKind::ChildStart,
+            OperationKind::ChildRelease,
+            OperationKind::ExternalSignal,
+            OperationKind::ExternalCancel,
+            OperationKind::NexusStart,
+            OperationKind::NexusCancel,
+        ]
+    }
+    fn accepts_intent(&self, _: IntentKind) -> bool {
+        true
+    }
+    async fn deliver(&self, _: Work, _: Attempt) -> Result<()> {
+        self.0.send(Instant::now()).unwrap();
+        anyhow::bail!("refused by the test")
+    }
+}
+
+/// A node with a number of homes, whose driver runs.
+struct Driving {
+    repo: Arc<Repo>,
+    clock: Arc<dyn Clock>,
+    owner: Arc<RwLock<ShardOwner>>,
+    homes: u32,
+    pages: mpsc::UnboundedReceiver<OutgoingPage>,
+    attempts: mpsc::UnboundedReceiver<Instant>,
+    cancel: CancellationToken,
+    driver: JoinHandle<()>,
+    start: Instant,
+    looks: Vec<OutgoingPage>,
+}
+
+impl Driving {
+    fn new(homes: u32) -> Self {
+        Self::with_store(homes, |_| {})
+    }
+
+    fn with_store(homes: u32, prepare: impl FnOnce(&InMemoryStore)) -> Self {
+        let clock: Arc<dyn Clock> = Arc::new(TestClock::new());
+        let store = InMemoryStore::with_shard_count(homes).with_clock(clock.clone());
+        prepare(&store);
+        let repo = Arc::new(Repo::with_inner(store));
+        let (sender, pages) = mpsc::unbounded_channel();
+        *repo.outgoing_pages.lock().unwrap() = Some(sender);
+        let (sender, attempts) = mpsc::unbounded_channel();
+        let mut owner = ShardOwner::new(homes);
+        for home in (0..homes).map(ShardId) {
+            owner.record_acquired(home, ShardEpoch(1));
+            owner.mark_active(home);
+        }
+        let owner = Arc::new(RwLock::new(owner));
+        let cancel = CancellationToken::new();
+        let driver = tokio::spawn(run(
+            repo.clone(),
+            Arc::new(Refuses(sender)),
+            owner.clone(),
+            cancel.clone(),
+            clock.clone(),
+        ));
+        Self {
+            repo,
+            clock,
+            owner,
+            homes,
+            pages,
+            attempts,
+            cancel,
+            driver,
+            start: Instant::now(),
+            looks: Vec::new(),
+        }
+    }
+
+    /// Go on for `time`, and answer with the looks that began meanwhile.
+    async fn go_on(&mut self, time: Duration) -> Vec<OutgoingPage> {
+        tokio::time::sleep(time).await;
+        let mut looks = Vec::new();
+        while let Ok(look) = self.pages.try_recv() {
+            looks.push(look);
+        }
+        self.looks.extend(&looks);
+        looks
+    }
+
+    /// Commit a row for `stream`. A call to a worker waits for `later` until it is due.
+    async fn write(&self, (home, stream): Named, later: Duration) -> RunKey {
+        let mut start = start_on_home(home, self.homes, self.clock.now());
+        let state = &mut start.next_state;
+        if stream == CALL {
+            let call = deadline_operation(self.clock.now() + later);
+            let calls = &mut state.pending_nexus_operations;
+            calls.insert(call.operation_id.clone(), call);
+        } else {
+            insert(state, 100);
+            match stream {
+                SIGNAL => state.pending_external_cancels.clear(),
+                CANCEL => state.pending_external_signals.clear(),
+                other => panic!("no test writes into {other:?}"),
+            }
+        }
+        let run = state.run_key;
+        let written = self
+            .repo
+            .commit_transition(run, start, WriteFence::Unfenced);
+        assert!(matches!(
+            written.await.unwrap(),
+            CommitResult::Applied { .. }
+        ));
+        run
+    }
+
+    /// Commit that the run has nothing to send any more.
+    async fn clear(&self, run: RunKey) {
+        let loaded = self.repo.inner.load_run(run).await.unwrap();
+        let now = self.clock.now();
+        let signal = tokeira_kernel::SignalRequest {
+            signal_name: "cleared".into(),
+            input: Default::default(),
+            header: None,
+            links: Vec::new(),
+            request: RequestContext::unattributed(now),
+            now,
+        };
+        let mut transition = BasicKernel.apply(loaded, Command::Signal(signal)).unwrap();
+        let state = &mut transition.next_state;
+        state.pending_external_signals.clear();
+        state.pending_external_cancels.clear();
+        state.pending_nexus_operations.clear();
+        let cleared = self
+            .repo
+            .commit_transition(run, transition, WriteFence::Unfenced);
+        assert!(matches!(
+            cleared.await.unwrap(),
+            CommitResult::Applied { .. }
+        ));
+    }
+
+    /// Commit a row for `stream` and take it back at once, so that only the wake remains.
+    async fn touch(&self, stream: Named) {
+        let run = self.write(stream, Duration::ZERO).await;
+        self.clear(run).await;
+    }
+
+    fn lose(&self, home: ShardId) {
+        self.owner.write().unwrap().remove(home);
+    }
+
+    fn take(&self, home: ShardId, epoch: u64) {
+        let mut owner = self.owner.write().unwrap();
+        owner.record_acquired(home, ShardEpoch(epoch));
+        owner.mark_active(home);
+    }
+
+    /// The pages of the stream's scans, without those for a single row that is due.
+    fn scans_of(&self, stream: Named) -> Vec<OutgoingPage> {
+        let looks = self.looks.iter().copied();
+        looks
+            .filter(|look| look.stream == stream && look.of_scan())
+            .collect()
+    }
+
+    fn streams(&self) -> BTreeSet<Named> {
+        self.looks.iter().map(|look| look.stream).collect()
+    }
+
+    async fn stop(self) {
+        self.cancel.cancel();
+        self.driver.await.unwrap();
+    }
+}
+
+/// What keeps a stream from resting.
+#[derive(Clone, Copy, Debug)]
+enum Trouble {
+    /// The home's streams can't be read for so long.
+    Unread(Duration),
+    /// A signal that fails so many times.
+    Failing(usize),
+    /// A call that is due only after so long.
+    Later(Duration),
+}
+
+fn trouble() -> impl Strategy<Value = Trouble> {
+    prop_oneof![
+        millis(100..5_000).prop_map(Trouble::Unread),
+        (1..5_usize).prop_map(Trouble::Failing),
+        millis(0..5_000).prop_map(Trouble::Later),
+    ]
+}
+
+fn millis(range: std::ops::Range<u64>) -> impl Strategy<Value = Duration> {
+    range.prop_map(Duration::from_millis)
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(200))]
+
+    // Feature: quiet-scanners, Property 4: a stream in trouble is read once in a circle, and its
+    // rows are tried by today's back-off, until a read finds it empty, and the others go on resting
+    #[test]
+    fn trouble_keeps_the_pace_of_a_stream(
+        phases in prop::collection::vec((millis(0..70_000), trouble()), 1..4),
+        rest in millis(1_000..70_000),
+    ) {
+        runtime().block_on(async {
+            // Three rounds go once over the forty streams.
+            const CIRCLE: Duration = Duration::from_millis(300);
+            let mut driving = Driving::new(5);
+            let mut written = Vec::new();
+            for (quiet, trouble) in phases {
+                driving.go_on(quiet).await;
+                match trouble {
+                    Trouble::Unread(time) => {
+                        driving.repo.unlisted.lock().unwrap().insert(BUSY);
+                        driving.go_on(time).await;
+                        driving.repo.unlisted.lock().unwrap().clear();
+                    }
+                    Trouble::Failing(times) => {
+                        let at = Instant::now();
+                        written.push((SIGNAL, at));
+                        let run = driving.write((BUSY, SIGNAL), Duration::ZERO).await;
+                        let mut last = driving.attempts.recv().await.unwrap();
+                        prop_assert!(last <= at + CIRCLE);
+                        for failures in 1..times {
+                            let next = driving.attempts.recv().await.unwrap();
+                            prop_assert_eq!(next - last, Duration::from_secs(1 << failures));
+                            last = next;
+                        }
+                        driving.clear(run).await;
+                    }
+                    Trouble::Later(time) => {
+                        let at = Instant::now();
+                        written.push((CALL, at));
+                        let run = driving.write((BUSY, CALL), time).await;
+                        let tried = driving.attempts.recv().await.unwrap();
+                        prop_assert!(tried >= at + time && tried <= at + time.max(CIRCLE));
+                        driving.clear(run).await;
+                        // If a scan has seen it before, a read of its own has found it now.
+                        driving.go_on(Duration::ZERO).await;
+                        let looks = &mut driving.looks;
+                        let own = |look: &OutgoingPage| look.stream == (BUSY, CALL);
+                        if looks.iter().any(|it| own(it) && at <= it.at && it.at < tried) {
+                            let last = looks.iter().rposition(|it| own(it) && it.at == tried);
+                            looks.remove(last.unwrap());
+                        }
+                    }
+                }
+            }
+            driving.go_on(rest).await;
+
+            let end = Instant::now();
+            let streams = driving.streams();
+            prop_assert_eq!(streams.len(), 40);
+            for stream in streams {
+                let looks = driving.scans_of(stream);
+                prop_assert!(looks[0].at <= driving.start + CIRCLE);
+                let mut rest = Duration::from_secs(1);
+                for (index, look) in looks.iter().enumerate() {
+                    let next = looks.get(index + 1).map(|next| next.at);
+                    if !look.empty_stream() {
+                        prop_assert_eq!(stream.0, BUSY);
+                        prop_assert!(next.is_none_or(|next| next >= look.at + TICK));
+                        prop_assert!(next.unwrap_or(end) <= look.at + CIRCLE);
+                        rest = Duration::from_secs(1);
+                        continue;
+                    }
+                    let asked = written.iter().any(|&(kind, at)| {
+                        stream == (BUSY, kind) && look.at <= at && next.is_some_and(|it| at <= it)
+                    });
+                    if asked {
+                        rest = Duration::from_secs(1);
+                        continue;
+                    }
+                    // It rests for twice as long each time, and it isn't overdue either.
+                    prop_assert!(next.is_none_or(|next| next >= look.at + rest), "{:?}", look);
+                    prop_assert!(next.unwrap_or(end) <= look.at + rest + CIRCLE);
+                    rest = (rest * 2).min(Duration::from_secs(60));
+                }
+            }
+            for (kind, at) in written {
+                let looks = driving.scans_of((BUSY, kind));
+                let first = looks.iter().find(|look| look.at >= at).unwrap();
+                prop_assert!(first.at <= at + CIRCLE);
+            }
+            driving.stop().await;
+            Ok(())
+        })?;
+    }
+
+    // Feature: quiet-scanners, Property 4: a stream with work is read at the very times at which
+    // it is when no stream rests, however many others wake up, and nothing exceeds a round
+    #[test]
+    fn others_that_wake_up_take_no_turn_from_a_busy_stream(
+        busy in prop::collection::btree_set((0..12_u32, 0..3_usize), 1..6),
+        commits in prop::collection::vec(
+            (millis(0..1_500), prop::collection::btree_set((0..12_u32, 0..3_usize), 1..30)),
+            1..8,
+        ),
+    ) {
+        runtime().block_on(async {
+            // Six or seven rounds go once over the ninety-six streams.
+            const CIRCLE: Duration = Duration::from_millis(700);
+            let named = |&(home, kind)| (ShardId(home), [SIGNAL, CANCEL, CALL][kind]);
+            let mut runs = Vec::new();
+            for rests in [true, false] {
+                let mut driving = Driving::with_store(12, |store| {
+                    if !rests {
+                        store.wakes().never_rest();
+                    }
+                });
+                for stream in &busy {
+                    driving.write(named(stream), Duration::ZERO).await;
+                }
+                let mut touched = Vec::new();
+                for (quiet, streams) in &commits {
+                    driving.go_on(*quiet).await;
+                    for stream in streams.difference(&busy) {
+                        driving.touch(named(stream)).await;
+                        touched.push((named(stream), Instant::now()));
+                    }
+                }
+                driving.go_on(CIRCLE * 2).await;
+                for (stream, at) in touched {
+                    let looks = driving.scans_of(stream);
+                    let next = looks.iter().find(|look| look.at >= at).unwrap();
+                    prop_assert!(next.at <= at + CIRCLE);
+                }
+                let mut rounds = BTreeMap::<_, usize>::new();
+                for look in driving.looks.iter().filter(|look| look.of_scan()) {
+                    *rounds.entry(look.at).or_default() += 1;
+                }
+                prop_assert!(rounds.values().all(|looks| *looks <= VISITS_PER_PASS));
+                let begins: Vec<_> = rounds.into_keys().collect();
+                prop_assert!(begins.windows(2).all(|two| two[1] - two[0] >= TICK));
+                let of_busy = busy.iter().map(|stream| {
+                    let looks = driving.scans_of(named(stream));
+                    looks.iter().map(|look| look.at - driving.start).collect::<Vec<_>>()
+                });
+                runs.push(of_busy.collect::<Vec<_>>());
+                driving.stop().await;
+            }
+            prop_assert_eq!(&runs[0], &runs[1]);
+            Ok(())
+        })?;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_idle_minute_costs_one_look_for_each_stream() {
+    let recorder = DebuggingRecorder::new();
+    let _guard = metrics::set_default_local_recorder(&recorder);
+    let mut driving = Driving::new(32);
+    // The rests have grown to a minute.
+    driving.go_on(Duration::from_secs(70)).await;
+    let before = loop_counts(&recorder, BackgroundLoopLabel::Outgoing);
+    assert_eq!(before.looks, driving.looks.len());
+    driving.go_on(Duration::from_secs(60)).await;
+    let after = loop_counts(&recorder, BackgroundLoopLabel::Outgoing);
+    assert_eq!(after.looks, driving.looks.len());
+    assert_eq!(after.looks - before.looks, 256);
+    assert_eq!(after.resting, 256);
+    // It ends at once, although nothing is due for long.
+    let stopped = Instant::now();
+    driving.stop().await;
+    assert_eq!(stopped.elapsed(), Duration::ZERO);
+    assert_eq!(
+        loop_counts(&recorder, BackgroundLoopLabel::Outgoing).resting,
+        0
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_commit_has_only_its_own_stream_read_and_at_once() {
+    let mut driving = Driving::new(32);
+    driving.go_on(Duration::from_millis(200_030)).await;
+    let committed = Instant::now();
+    let stream = (ShardId(3), SIGNAL);
+    driving.write(stream, Duration::ZERO).await;
+    let looks = driving.go_on(Duration::from_secs(1)).await;
+    let [look] = looks[..] else {
+        panic!("{looks:?}");
+    };
+    assert_eq!(
+        (look.at, look.stream, look.rows),
+        (committed, stream, Some(1))
+    );
+    assert_eq!(driving.attempts.try_recv().unwrap(), committed);
+    driving.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_round_after_a_commit_keeps_its_distance_from_the_last() {
+    let mut driving = Driving::new(32);
+    driving.go_on(Duration::from_millis(200_030)).await;
+    let committed = Instant::now();
+    let [first, second, third] = [1, 2, 3].map(|home| (ShardId(home), SIGNAL));
+    driving.touch(first).await;
+    driving.go_on(Duration::from_millis(30)).await;
+    driving.touch(second).await;
+    driving.go_on(Duration::from_millis(470)).await;
+    driving.touch(third).await;
+    driving.go_on(Duration::from_millis(10)).await;
+    let after = driving.looks.iter().filter(|look| look.at >= committed);
+    let after: Vec<_> = after
+        .map(|look| (look.stream, look.at - committed))
+        .collect();
+    let at = [0, 100, 500].map(Duration::from_millis);
+    assert_eq!(after, [(first, at[0]), (second, at[1]), (third, at[2])]);
+    driving.stop().await;
+}
+
+// The page was read before the commit, so it can't answer for it.
+#[tokio::test(start_paused = true)]
+async fn a_row_that_is_committed_during_a_look_leads_to_another() {
+    let mut driving = Driving::new(1);
+    driving.go_on(Duration::from_secs(200)).await;
+    let (read, answer) = driving.repo.pause(Point::OutgoingPageRead);
+    let began = Instant::now();
+    driving.touch((BUSY, SIGNAL)).await;
+    read.await.unwrap();
+    driving.write((BUSY, SIGNAL), Duration::ZERO).await;
+    answer.send(()).unwrap();
+    let looks = driving.go_on(Duration::from_millis(150)).await;
+    let looks: Vec<_> = looks
+        .iter()
+        .map(|look| (look.at - began, look.rows))
+        .collect();
+    assert_eq!(looks, [(Duration::ZERO, Some(0)), (TICK, Some(1))]);
+    driving.stop().await;
+}
+
+// A round of reads that each take their time would otherwise pass over what was written since
+// it began, although a driver that never rests would find it.
+#[tokio::test(start_paused = true)]
+async fn a_row_that_is_committed_during_a_round_belongs_to_it() {
+    for (first, second) in [(SIGNAL, CANCEL), (CANCEL, SIGNAL)] {
+        let mut driving = Driving::new(1);
+        driving.go_on(Duration::from_secs(200)).await;
+        let (read, answer) = driving.repo.pause(Point::OutgoingPageRead);
+        driving.touch((BUSY, first)).await;
+        read.await.unwrap();
+        driving.write((BUSY, second), Duration::ZERO).await;
+        let began = Instant::now();
+        answer.send(()).unwrap();
+        let looks = driving.go_on(Duration::from_millis(50)).await;
+        let looks: Vec<_> = looks
+            .iter()
+            .map(|look| (look.stream.1, look.at - began, look.rows))
+            .collect();
+        let expected = [(first, Some(0)), (second, Some(1))];
+        assert_eq!(
+            looks,
+            expected.map(|(stream, rows)| (stream, Duration::ZERO, rows))
+        );
+        driving.stop().await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_home_that_goes_away_leaves_the_gauge_and_comes_back_due() {
+    let recorder = DebuggingRecorder::new();
+    let _guard = metrics::set_default_local_recorder(&recorder);
+    let resting = || loop_counts(&recorder, BackgroundLoopLabel::Outgoing).resting;
+    let mut driving = Driving::new(2);
+    driving.go_on(Duration::from_secs(10)).await;
+    assert_eq!(resting(), 16);
+    driving.lose(BUSY);
+    driving.go_on(TICK * 2).await;
+    assert_eq!(resting(), 8);
+
+    // It comes back, and goes away again while its first page is read.
+    let (read, answer) = driving.repo.pause(Point::OutgoingPageRead);
+    driving.take(BUSY, 2);
+    read.await.unwrap();
+    driving.lose(BUSY);
+    answer.send(()).unwrap();
+    driving.go_on(TICK * 2).await;
+    assert_eq!(resting(), 8, "the look doesn't bring the home back");
+
+    // A new owner looks at everything first.
+    driving.take(BUSY, 3);
+    let looks = driving.go_on(TICK * 2).await;
+    let home = looks.iter().filter(|look| look.stream.0 == BUSY);
+    assert_eq!(home.count(), 8);
+    assert_eq!(resting(), 16);
+    driving.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn streams_that_never_rest_are_read_in_every_circle() {
+    let mut driving = Driving::with_store(2, |store| store.wakes().never_rest());
+    let looks = driving.go_on(Duration::from_millis(9_950)).await;
+    assert_eq!(looks.len(), 100 * VISITS_PER_PASS);
+    driving.stop().await;
+}

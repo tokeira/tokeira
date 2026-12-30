@@ -6,8 +6,10 @@
 
 use std::{
     collections::BTreeSet,
+    future::poll_fn,
     pin::Pin,
     sync::{Arc, atomic::Ordering},
+    task::Poll,
     time::Duration,
 };
 
@@ -18,18 +20,15 @@ use tokeira_kernel::{
     WorkflowIdReusePolicy, WorkflowState, WorkflowTaskCompletedRequest,
 };
 use tokeira_storage::{
-    CommitResult, InMemoryStore, IntentKey, IntentKind, OUTBOUND_PAGE_LIMIT, RunRepository,
-    ScanBound, tokio_store_clock,
+    CommitResult, InMemoryStore, IntentKey, IntentKind, OUTBOUND_PAGE_LIMIT, OutgoingStream,
+    RunRepository, ScanBound, StoreWakes, tokio_store_clock,
 };
 use tokeira_types::{
     ExecutionRef, Memo, NamespaceId, Payload, Payloads, RequestContext, RequestId, RunId, RunKey,
     SearchAttributes, ShardEpoch, ShardId, WorkerIdentity, WorkflowId, WorkflowTaskToken,
     execution_home_bundle,
 };
-use tokio::{
-    sync::{Notify, futures::Notified},
-    time::{Instant, sleep},
-};
+use tokio::time::{Instant, sleep};
 
 use super::{driver::Work, test_repository::TestRepository};
 use crate::{
@@ -271,7 +270,7 @@ macro_rules! took {
                 break;
             }
             assert!(
-                began.elapsed() < Duration::from_secs(60),
+                began.elapsed() < Duration::from_secs(180),
                 "{} never happens",
                 $what
             );
@@ -365,24 +364,33 @@ impl Server {
 
 /// Takes the wakes that commits send to the driver. A notification goes to whoever has
 /// waited longest, so these places have to stand in front of the driver's own.
-struct TakenWakes<'a>(Vec<Pin<Box<Notified<'a>>>>);
+struct TakenWakes<'a>(Vec<Pin<Box<dyn Future<Output = Streams> + 'a>>>);
+
+type Streams = BTreeSet<(ShardId, OutgoingStream)>;
 
 impl<'a> TakenWakes<'a> {
-    async fn new(wake: &'a Notify) -> Self {
-        let mut places: Vec<_> = (0..100).map(|_| Box::pin(wake.notified())).collect();
-        for place in &mut places {
-            place.as_mut().enable();
+    async fn new(wakes: &'a StoreWakes) -> Self {
+        let mut taken = Self(Vec::new());
+        for _ in 0..100 {
+            taken.0.push(Box::pin(wakes.outgoing()));
+        }
+        for place in 0..taken.0.len() {
+            assert!(!taken.has_one(place).await);
         }
         // With its next tick the driver begins to wait anew, behind them.
         sleep(Duration::from_millis(200)).await;
-        Self(places)
+        taken
+    }
+
+    async fn has_one(&mut self, place: usize) -> bool {
+        let place = &mut self.0[place];
+        poll_fn(|context| Poll::Ready(place.as_mut().poll(context).is_ready())).await
     }
 
     /// There were wakes, and places are left, so none has reached the driver.
-    fn has_every_wake(&mut self) {
-        let used = |place: &mut Pin<Box<Notified<'a>>>| place.as_mut().enable();
-        assert!(self.0.first_mut().is_some_and(used));
-        assert!(!self.0.last_mut().is_some_and(used));
+    async fn has_every_wake(&mut self) {
+        assert!(self.has_one(0).await);
+        assert!(!self.has_one(self.0.len() - 1).await);
     }
 }
 
@@ -661,6 +669,50 @@ fn a_reset_of_an_older_run_ends_the_children_of_the_current_one_without_a_tick()
 /// The place where a home begins moves, which can cost one tick more.
 const TURN: Duration = Duration::from_millis(1_700);
 
+/// How long an empty stream goes unread at most.
+const REST: Duration = Duration::from_secs(60);
+
+impl Server {
+    /// How long it takes until the child of a parent can run, and until the parent has the
+    /// child's result. The start and the release are two steps, the result is one.
+    async fn child_and_result(&self) -> (Duration, Duration) {
+        let parent = self.opens("parent", 3).await;
+        let child = self.request("child", 20);
+        let command = child_of(&child, ParentClosePolicy::Abandon);
+        self.does(parent.run_key, vec![command]).await;
+        let started = took!(
+            "a child can run after its parent asks",
+            runs(self.state(&child).await.as_ref())
+        );
+        let run = self.state(&child).await.unwrap().run_key;
+        self.does(run, vec![completes()]).await;
+        let returned = took!(
+            "the parent has the result after the child's end",
+            self.has(parent.run_key, |event| matches!(
+                event,
+                HistoryEventKind::ChildWorkflowExecutionCompleted { .. }
+            ))
+            .await
+        );
+        (started, returned)
+    }
+}
+
+/// The streams have been empty for long, so nobody reads them. The commit says which one to
+/// read, also if the row itself isn't handed over.
+#[test]
+fn a_child_and_its_result_come_with_the_next_round_when_they_are_not_announced() {
+    paused().block_on(async {
+        let server = Server::start().await;
+        server.runtime.lose_announced_work();
+        sleep(REST * 5).await;
+        let (started, returned) = server.child_and_result().await;
+        let round = Duration::from_millis(100);
+        assert!(started <= round * 2 + LOOK, "{started:?}");
+        assert!(returned <= round + LOOK, "{returned:?}");
+    });
+}
+
 /// What commits name, and what wakes the round, are hints. Without a single one the ticks
 /// do the same work, later.
 #[test]
@@ -668,31 +720,16 @@ fn a_child_and_its_result_also_come_when_every_hint_is_lost() {
     paused().block_on(async {
         let server = Server::start().await;
         server.runtime.lose_announced_work();
-        let wake = server.runtime.outbound_wake();
-        let mut taken = TakenWakes::new(&wake).await;
-        let parent = server.opens("parent", 3).await;
-        let child = server.request("child", 20);
-        let command = child_of(&child, ParentClosePolicy::Abandon);
-        server.does(parent.run_key, vec![command]).await;
-        let started = took!(
-            "a child can run after its parent asks",
-            runs(server.state(&child).await.as_ref())
+        let wakes = server.store.wakes();
+        let mut taken = TakenWakes::new(&wakes).await;
+        sleep(REST * 5).await;
+        let (started, returned) = server.child_and_result().await;
+        // Many streams can be due at once, and then the order comes to each within a turn.
+        assert!(
+            TURN < started && started <= (REST + TURN) * 2,
+            "{started:?}"
         );
-        let run = server.state(&child).await.unwrap().run_key;
-        server.does(run, vec![completes()]).await;
-        let returned = took!(
-            "the parent has the result after the child's end",
-            server
-                .has(parent.run_key, |event| matches!(
-                    event,
-                    HistoryEventKind::ChildWorkflowExecutionCompleted { .. }
-                ))
-                .await
-        );
-        // The start and the release are two steps, the result is one. The streams were
-        // empty before, so each step takes one turn.
-        assert!(LOOK < started && started <= TURN * 2, "{started:?}");
-        assert!(LOOK < returned && returned <= TURN, "{returned:?}");
+        assert!(LOOK < returned && returned <= REST + TURN, "{returned:?}");
 
         // A visit that found a row leaves the sweep on that row. The next visit only finds
         // the sweep's end, so the same row needs a second turn.
@@ -705,7 +742,7 @@ fn a_child_and_its_result_also_come_when_every_hint_is_lost() {
             runs(server.state(&child).await.as_ref())
         );
         assert!(TURN < released && released <= TURN * 2, "{released:?}");
-        taken.has_every_wake();
+        taken.has_every_wake().await;
     });
 }
 

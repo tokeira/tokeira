@@ -273,9 +273,10 @@ impl<R: RunRepository + 'static> TokeiraRuntime<R> {
                     self.wft_timeout_tracking.clone(),
                     self.runtime_shutdown.clone(),
                 )),
+                // How far apart the rounds are. One without a due stream reads nothing.
                 std::time::Duration::from_millis(100),
                 &[
-                    "outbound notification",
+                    "outgoing work that was written",
                     "attempt completion",
                     "row deadline",
                     "retry deadline",

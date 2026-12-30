@@ -1,9 +1,6 @@
 //! Peer delivery enters the same hydrated destination handler as local delivery.
 //! The destination cannot settle source work and never recursively forwards it.
 
-#[cfg(any(test, feature = "test-support"))]
-use tokeira_storage::test_hooks::{Rediscovery, ResourceKey};
-
 use std::sync::Arc;
 
 use tokeira_storage::{CommitResult, RecoveryError, RunRepository, WriteFence};
@@ -31,21 +28,6 @@ impl<R: RunRepository + 'static> TokeiraRuntime<R> {
             .outbound_transport
             .write()
             .expect("outbound transport lock poisoned") = Some(transport);
-        tokeira_storage::notify_hint!(
-            self.outbound_publisher.hint_gate.as_ref(),
-            self.outbound_publisher.outbound_wake,
-            notify_one,
-            "outbound_transport",
-            ResourceKey::Named {
-                domain: "component".into(),
-                key: "outbound".into()
-            },
-            vec![ResourceKey::Named {
-                domain: "repository".into(),
-                key: "runs".into()
-            }],
-            Rediscovery::Pass("OutboundPass::run_once".into())
-        );
     }
 
     /// Where whoever follows an upgrade says which shards have yet to move. The

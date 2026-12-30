@@ -1127,7 +1127,6 @@ where
         );
         #[cfg(test)]
         let publication_failure = Arc::new(Mutex::new(None));
-        let outbound_wake = Arc::new(tokio::sync::Notify::new());
         let announced = Arc::<crate::outbound::announced::Announced>::default();
         // One set of activation slots for every lane on the node, so a busy
         // lane can use slots idle lanes leave free; see
@@ -1158,7 +1157,6 @@ where
                 .with_workflow_delivery(workflow_delivery.clone())
                 .with_activity_delivery(activity_delivery.clone())
                 .with_identity_source(identities.clone())
-                .with_outbound_wake(outbound_wake.clone())
                 .with_announced(announced.clone())
                 .with_namespace_resolver(namespace_resolver.clone())
                 .with_worker_deployment_registry(worker_deployment_registry.clone())
@@ -1341,7 +1339,6 @@ where
         .with_workflow_delivery(workflow_delivery.clone())
         .with_activity_delivery(activity_delivery.clone())
         .with_identity_source(identities.clone())
-        .with_outbound_wake(outbound_wake.clone())
         .with_announced(announced)
         .with_namespace_resolver(namespace_resolver.clone())
         .with_worker_deployment_registry(worker_deployment_registry.clone())
@@ -2101,12 +2098,6 @@ where
     #[cfg(test)]
     pub(crate) fn take_lost_work(&self) -> Vec<crate::outbound::driver::Work> {
         self.outbound_publisher.announced.take_lost()
-    }
-
-    /// The other hint of a commit: it brings the outbound driver's next pass forward.
-    #[cfg(test)]
-    pub(crate) fn outbound_wake(&self) -> Arc<tokio::sync::Notify> {
-        self.outbound_publisher.outbound_wake.clone()
     }
 
     /// Cancel the background timer scanner and wait for

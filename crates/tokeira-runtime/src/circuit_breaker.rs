@@ -327,12 +327,13 @@ impl Pool {
 pub struct Breakers {
     pool: Arc<Mutex<Pool>>,
     /// Notified once when the probe of a Nexus destination has ended. Whoever waits for
-    /// one that [`Blocked`] gave no time for asks again then.
+    /// one that [`Blocked`] gave no time for asks again then. It is notified too when a
+    /// commit has asked for calls that can be tried now.
     ///
     /// Meant for one listener, the driver of the calls. A notification reaches one waiter
     /// only, so a second one would take it from the first.
     pub wake: Arc<Notify>,
-    /// [`Self::wake`] for the probe of a callback's destination. Its one listener is the
+    /// Like [`Self::wake`], for the probe of a callback's destination. Its one listener is the
     /// driver of the callbacks.
     pub callback_wake: Arc<Notify>,
     // Expiry takes only the overflow lock. Writers that need both take
@@ -529,16 +530,19 @@ impl Breakers {
             .map(|(until, _)| (*until - now + Duration::NANOSECOND).unsigned_abs())
     }
 
+    /// Take note of the calls to Nexus endpoints that a commit of the run asks for, and say
+    /// whether there are any. The caller then notifies [`Self::wake`].
     pub(crate) fn publish_committed(
         &self,
         state: &WorkflowState,
         execution_home: ShardId,
         ops: &[DispatchOp],
         now: OffsetDateTime,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<bool> {
         // Publish only descriptors that survive the whole transition. A
         // later command in the same completion can already have closed the
         // run. A missed hint is recovered by the ordinary bounded scan.
+        let mut published = false;
         if state.is_open() {
             let destinations = ops
                 .iter()
@@ -566,11 +570,12 @@ impl Breakers {
                             key.kind == OperationKind::NexusCancel,
                         );
                         self.publish(row, dest, now);
+                        published = true;
                     }
                 }
             }
         }
-        Ok(())
+        Ok(published)
     }
 
     fn publish(&self, row: OperationRow, key: Destination, now: OffsetDateTime) {

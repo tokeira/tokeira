@@ -253,6 +253,7 @@ pub struct RuntimeDispatchPublisher<R> {
     lane_count: usize,
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) hint_gate: Option<Arc<dyn HintGate>>,
+    /// Tells the outbound driver that one of its attempts has set a timer.
     pub(crate) outbound_wake: Arc<tokio::sync::Notify>,
     /// What the lanes have committed for the outbound driver to try at once.
     pub(crate) announced: Arc<Announced>,
@@ -571,11 +572,6 @@ where
     #[cfg(feature = "test-support")]
     pub(crate) fn with_hint_gate(mut self, gate: Option<Arc<dyn HintGate>>) -> Self {
         self.hint_gate = gate;
-        self
-    }
-
-    pub(crate) fn with_outbound_wake(mut self, wake: Arc<tokio::sync::Notify>) -> Self {
-        self.outbound_wake = wake;
         self
     }
 
@@ -1646,36 +1642,34 @@ where
         committed: Option<&WorkflowState>,
         ops: &[DispatchOp],
     ) -> Result<()> {
-        if let Some(state) = committed
-            && self
-                .nexus_broker
-                .breakers
-                .publish_committed(state, execution_home, ops, self.clock.now())
-                .is_err()
-        {
-            // Derivation errors include the run identity. A missed hint
-            // must leave the wake and every independent dispatch intact.
-            tracing::debug!(
-                "outbound state unavailable for immediate delivery, relying on discovery"
-            );
+        if let Some(state) = committed {
+            let breakers = &self.nexus_broker.breakers;
+            match breakers.publish_committed(state, execution_home, ops, self.clock.now()) {
+                // The outbound driver tries the calls now, without a read. If this is
+                // lost, it finds their rows.
+                Ok(true) => tokeira_storage::notify_hint!(
+                    self.hint_gate.as_ref(),
+                    breakers.wake,
+                    notify_one,
+                    "outbound_publication",
+                    ResourceKey::Named {
+                        domain: "component".into(),
+                        key: "outbound".into()
+                    },
+                    vec![
+                        ResourceKey::Run(run_key),
+                        ResourceKey::Shard(execution_home)
+                    ],
+                    Rediscovery::Pass("OutboundPass::run_once".into())
+                ),
+                Ok(false) => {}
+                // Derivation errors include the run identity. A missed hint
+                // must leave every independent dispatch intact.
+                Err(_) => tracing::debug!(
+                    "outbound state unavailable for immediate delivery, relying on discovery"
+                ),
+            }
         }
-        // This hint shortens the normal path. Discovery remains sufficient when
-        // the whole publication is lost, including operation-free source closes.
-        tokeira_storage::notify_hint!(
-            self.hint_gate.as_ref(),
-            self.outbound_wake,
-            notify_one,
-            "outbound_publication",
-            ResourceKey::Named {
-                domain: "component".into(),
-                key: "outbound".into()
-            },
-            vec![
-                ResourceKey::Run(run_key),
-                ResourceKey::Shard(execution_home)
-            ],
-            Rediscovery::Pass("OutboundPass::run_once".into())
-        );
         for op in ops {
             match op {
                 DispatchOp::EnqueueWorkflowTask {

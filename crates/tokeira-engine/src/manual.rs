@@ -228,8 +228,9 @@ pub struct ManualPasses {
     pub activity_timeouts: ManualPass,
     /// Workflow/activity discovery: 1 s fallback plus demand/capacity/completions.
     pub discovery: ManualPass,
-    /// Outbound: 100 ms fallback plus hints, completions, row and retry deadlines.
-    /// Attempts have a 60 s deadline; retry gates back off through 64 s.
+    /// Outbound: rounds 100 ms apart plus commits, completions, row and retry deadlines. A
+    /// round reads the streams that are due: one with a row in its turn, else 1 s to 60 s
+    /// apart. Attempts have a 60 s deadline; retry gates back off through 64 s.
     pub outbound: ManualPass,
     /// Sticky recovery: 1 s completion pacing at a shard with a sticky task, else 1 s to 60 s,
     /// cut short 1 s after such a task is written. Failure backoff goes through 32 s. Each

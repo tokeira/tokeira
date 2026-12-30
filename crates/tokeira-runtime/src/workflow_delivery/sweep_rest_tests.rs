@@ -15,6 +15,7 @@ use super::{
 use crate::{
     loop_counts::{at_rest, loop_counts},
     runtime::repair_tests::{Point, Repo, StickyPageGate},
+    wake_gate::OneWay,
     workflow_delivery::tests::{clock, home, node, queue, runtime},
 };
 
@@ -297,6 +298,31 @@ async fn a_committed_task_is_read_one_second_later() {
     );
     assert_eq!(sweeping.looks.len(), known + 1);
     stop(&sweeping.delivery).await;
+}
+
+// The sweep has no other wake-up than the one that goes through the gate.
+#[tokio::test(start_paused = true)]
+async fn the_wake_up_for_a_task_goes_through_the_gate() {
+    let kind = "stored_sticky_task";
+    for way in [Some(kind), None] {
+        let gate = Arc::new(OneWay::new(way));
+        let mut sweeping = Sweeping::new([BUSY]);
+        let wakes = sweeping.repo.inner.wakes();
+        wakes.set_hint_gate(Some(gate.clone()));
+        // It rests for a minute at a time, and has looked at 63 seconds.
+        sweeping.go_on(Duration::from_millis(70_250)).await;
+        let committed = sweeping.start.elapsed();
+        assert!(gate.asked().is_empty());
+        sweeping.write(Duration::ZERO).await;
+        let look = sweeping.next_look().await;
+        let expected = match way {
+            Some(_) => committed + PERIOD,
+            None => Duration::from_secs(123),
+        };
+        assert_eq!((look.at, look.met), (expected, Met::Task), "{way:?}");
+        assert_eq!(gate.asked(), [kind.to_owned()].into());
+        stop(&sweeping.delivery).await;
+    }
 }
 
 // Its node never hears of the commit and can't hand the task on, so only the sweep can. The

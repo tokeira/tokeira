@@ -34,17 +34,24 @@ use tokio::{
     time::{Instant, advance, sleep, timeout},
 };
 
-use super::{driver::Work, test_repository::TestRepository};
+use super::{
+    bug_condition_exploration_tests::{CallerNamespace, NexusClient, callbacks, endpoint},
+    driver::Work,
+    test_repository::TestRepository,
+};
 use crate::{
-    LaneConfig, NoopNexusHttpClient, TokeiraRuntime,
+    LaneConfig, TokeiraRuntime,
     construction::RuntimeConstruction,
     loop_counts::at_rest,
-    nexus::{NexusCompletionDeps, NexusEndpointRegistry},
+    nexus::NexusEndpointSpecTarget,
     runtime::{RuntimeConfig, tests::sample_start_request},
     successor::SuccessorPlan,
 };
 
 const SHARDS: u32 = 32;
+
+/// A Nexus endpoint that answers each call at once with the operation's result.
+const ENDPOINT: &str = "elsewhere";
 
 /// How often a test looks. What is there after the first look took no time.
 const LOOK: Duration = Duration::from_millis(1);
@@ -66,8 +73,18 @@ struct Server {
 
 impl Server {
     async fn start() -> Self {
+        Self::start_with(RuntimeConstruction::default()).await
+    }
+
+    async fn start_with(construction: RuntimeConstruction) -> Self {
         let clock = tokio_store_clock();
         let store = InMemoryStore::with_shard_count(SHARDS).with_clock(clock.clone());
+        #[cfg(feature = "test-support")]
+        store
+            .wakes()
+            .set_hint_gate(construction.hint_gate().cloned());
+        let url = "https://nexus.example.test".into();
+        let target = NexusEndpointSpecTarget::External { url };
         let repo = Arc::new(TestRepository::held(store.clone()));
         repo.hold_discovery.store(false, Ordering::SeqCst);
         let config = RuntimeConfig::default();
@@ -82,16 +99,16 @@ impl Server {
             config.workflow_timeout_scanner,
             config.activity_timeout_scanner,
             config.nexus_timeout_scanner,
-            NexusEndpointRegistry::default(),
-            Arc::new(NoopNexusHttpClient),
-            NexusCompletionDeps::default(),
+            endpoint(ENDPOINT, target).await,
+            Arc::new(NexusClient::default()),
+            callbacks(),
             SHARDS,
             "alone".into(),
             "node:1".into(),
             false,
-            None,
+            Some(Arc::new(CallerNamespace)),
             clock.clone(),
-            RuntimeConstruction::default(),
+            construction,
         );
         for shard in (0..SHARDS).map(ShardId) {
             let shards = runtime.shard_ownership();
@@ -283,6 +300,11 @@ macro_rules! took {
         began.elapsed()
     }};
 }
+
+// Below the macro, because it uses it.
+#[cfg(feature = "test-support")]
+#[path = "gate_tests.rs"]
+mod gate;
 
 impl Server {
     /// Let `parent` ask for `child` while its next workflow task runs already, and wait

@@ -1423,17 +1423,39 @@ mod live {
          ORDER BY found.wake_at",
     ];
 
+    /// Fail if the cluster has a schedule that a look of [`plan_contract`] could find beside
+    /// those that it makes. It isn't this test's to change.
+    async fn assert_nothing_in_the_way(backend: &Dsql) -> Result<()> {
+        // The hour is much longer than the test takes.
+        let in_the_way: Option<(Uuid, String)> = sqlx::query_as(
+            "SELECT namespace_id, schedule_id FROM tokeira_schedule
+             WHERE wake_at <= now() + INTERVAL '1 hour' OR asked_node = $1
+             LIMIT 1",
+        )
+        .bind(node_number("a"))
+        .fetch_optional(&backend.pool)
+        .await?;
+        if let Some((namespace_id, schedule_id)) = in_the_way {
+            anyhow::bail!(
+                "schedule {schedule_id:?} of namespace {namespace_id} is in the way: it comes \
+                 due within the hour, or its node has a request, and this test didn't make it. \
+                 Use a new cluster, or run this test before those that leave schedules."
+            );
+        }
+        Ok(())
+    }
+
     // Among 11,000 schedules, a look reads two short ranges of the index for each bucket. The
     // first ends at the present, or a bucket whose schedules come due later would be read
     // whole. The second begins there and ends after one, or after two minutes: the two buckets
     // that have nothing until then read nothing. It reads one more for the node's own
     // schedules.
+    //
+    // It comes before the rest of the contract, which leaves leases that end within two
+    // minutes, and deletes its own schedules at the end.
     async fn plan_contract(backend: &Dsql) -> Result<()> {
         assert_eq!(SCHEDULE_WAKE_BUCKETS, 16);
-        // Earlier parts of the contract leave leases, and those end within two minutes.
-        sqlx::query("UPDATE tokeira_schedule SET wake_at = NULL WHERE wake_at IS NOT NULL")
-            .execute(&backend.pool)
-            .await?;
+        assert_nothing_in_the_way(backend).await?;
         let namespace_id = NamespaceId::new();
         let now = OffsetDateTime::now_utc();
         let later = now + Duration::hours(1);
@@ -1545,11 +1567,10 @@ mod live {
             repository: DsqlScheduleRepository::new(store.connection_director_arc()),
             pool,
         };
+        plan_contract(&backend).await?;
         contract(&backend).await;
         settle(&backend).await;
         dead_node_contract(&backend).await;
-        settle(&backend).await;
-        plan_contract(&backend).await?;
         backend.pool.close().await;
         store.shutdown().await?;
         Ok(())

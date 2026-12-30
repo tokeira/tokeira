@@ -1500,7 +1500,17 @@ Missing configuration fails an explicitly selected run.
 
 ## Schedules
 
-The schedule contract creates, loads, claims, renews, commits and deletes schedules, and
+The schedule contract first writes 11,000 schedules and reads the plans of two looks. The
+look for due ones must read two ranges of `idx_schedule_wake` for each of the 16 buckets,
+one for those that are due and one for the next time within two minutes, and the look for a
+node's own requests one range of `idx_schedule_asked`. No step of either plan may filter,
+or return more rows than its limit: 16 for the due ones of a bucket, one for its next time
+and 64 for the node. Two buckets have nothing within the two minutes, and there that range
+may not read a single entry. DSQL's lowest step, the B-tree scan, reads an index in pages
+of 100 entries. It may read one page of each range, although one bucket has more than 1,000
+schedules that are due. The test deletes the 11,000 schedules again.
+
+Then the contract creates, loads, claims, renews, commits and deletes schedules, and
 checks that a write naming an earlier life, version or claim is refused each time. It
 accepts requests while another node holds the lease, loses a commit's answer before and
 after the write, and repeats requests after a deletion. It stores a definition of 2 MiB
@@ -1508,15 +1518,7 @@ and counts the parts that each write leaves. A schedule ID of 977 bytes, the lon
 is, must fit the table's key and both indexes. Pairs of callers then create and claim one
 schedule at the same moment, and a request meets a commit. Exactly one of each pair must
 succeed, without an error to the other. A lease is left to end by itself, which takes 30
-seconds, and the schedule must then come due without another write. Last, among 11,000
-schedules, the look for due ones must read two ranges of `idx_schedule_wake` for each of
-the 16 buckets, one for those that are due and one for the next time within two minutes,
-and the look for a node's own requests one range of `idx_schedule_asked`. No step of either
-plan may filter, or return more rows than its limit: 16 for the due ones of a bucket, one
-for its next time and 64 for the node. Two buckets have nothing within the two minutes, and
-there that range may not read a single entry. DSQL's lowest step, the B-tree scan, reads an index in pages of 100
-entries. It may read one page of each range, although one bucket has more than 1,000
-schedules that are due.
+seconds, and the schedule must then come due without another write.
 
 Both contracts check these plans twice, with the planner's statistics as they are after
 the rows were written, and again after `ANALYZE`. Set `TOKEIRA_LOOK_PLAN_OUTPUT` to a file
@@ -1530,7 +1532,9 @@ cargo nextest run -p tokeira-storage --features dsql --locked --profile dsql-liv
 ```
 
 Select an ephemeral cluster with `TOKEIRA_DSQL_TEST_DATABASE_URL`, and one that no server
-uses: the contract takes every due schedule it finds. The entry applies the embedded
+uses. Schedules of others that come due within the hour would change the plans, and the
+contract would take them. So the test fails before it writes a schedule if it finds one. Run
+it before other tests that leave schedules on the cluster. The entry applies the embedded
 migrations before testing, including V140 (schedules), V141 (their wake times), V142
 (their large values) and V143 (the requests that wait for a node). Missing configuration
 fails an explicitly selected run.

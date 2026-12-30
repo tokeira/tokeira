@@ -422,7 +422,7 @@ A reader never has to guess from the bytes, which a workflow's payload could imi
 | Record | Holds | New |
 |---|---|---|
 | `Claim` | Owner, format version, number of logs | Extended |
-| `Change` | The run, its new version, and what each of its nodes became, as the part it shares with the node before and the new bytes | |
+| `Change` | The run, its new version, and what each of its nodes became, as the part it shares with the node before and the new bytes. If the run ends with it, also how many bytes of data the whole run had before | |
 | `Create` | The same for a run's first change, and which run the last-run row of its workflow ID names, if there is one | Extended |
 | `CloseAndStart` | A `Change` that closes a run and the `Create` of the next one | Yes |
 | `StoredPart` | The run, a version, and which parts of its copy this append carries | Yes |
@@ -786,11 +786,15 @@ In addition the fast path refuses a client's start, with the same error, while o
 Both are checked in memory at each start. Nothing else is refused for load.
 
 **Counting runs that aren't loaded.** The log row holds the number and the bytes of the running workflows as of the last
-trimmed segment. The tail holds what changed since. A `Create` adds a run, a close takes it away, and each change says
-how long its nodes were and are. So the count is right before a single run has been loaded. Memory keeps the difference
-that each segment of the tail makes, so that a trim can write the count that belongs to the new start of the tail. The
-fixed amount of each run counts here too, and the number of runs says how often. The row keeps that number and the bytes
-of the data apart, so a release that measures another amount still counts what is there rightly.
+trimmed segment. The tail holds what changed since. A `Create` adds a run. Each change names the root, which says
+whether the run runs, and says how long its nodes were and are. The change with which a run ends touches only some of
+its nodes, and what the others had may lie before the tail. So it also says how many bytes of data all of them had, and
+takes just that away. A change after the end, and the deletion, take nothing. When a change is applied to a run that is
+loaded, what it says is held against what memory has, and a difference stops the fast path. So each record says by
+itself what it adds, and the count is right before a single run has been loaded. Memory keeps the difference that each
+segment of the tail makes, so that a trim can write the count that belongs to the new start of the tail. The fixed
+amount of each run counts here too, and the number of runs says how often. The row keeps that number and the bytes of
+the data apart, so a release that measures another amount still counts what is there rightly.
 
 ### Deletion (`tokeira-fastpath/src/deletion.rs`)
 

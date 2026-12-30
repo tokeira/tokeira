@@ -273,11 +273,39 @@ fn change<'a>(run: RunKey, before: &State, writes: &'a [NodeWrite]) -> Change<'a
     let nodes = writes
         .iter()
         .map(|write| NodeChange::new(write, before.nodes.get(&write.encoded_path)).unwrap());
+    let ends = writes.iter().any(|write| closed(&write.node));
+    let (runs, bytes) = running([before]);
     Change {
         run,
         version: before.version + 1,
+        closes: (ends && runs == 1).then_some(bytes),
         nodes: nodes.collect(),
     }
+}
+
+fn closed(node: &ChasmNode) -> bool {
+    node.metadata.lifecycle_state == Some(LifecycleState::Completed)
+}
+
+/// How many of these runs still run, and how many bytes of data those have.
+pub(crate) fn running<'a>(states: impl IntoIterator<Item = &'a State>) -> (u64, u64) {
+    let states = states.into_iter();
+    let running = states.filter(|state| !state.nodes.values().any(closed));
+    running.fold((0, 0), |(runs, bytes), state| {
+        let data = state.nodes.values().filter_map(|node| node.data.as_ref());
+        (runs + 1, bytes + data.map(Vec::len).sum::<usize>() as u64)
+    })
+}
+
+/// How many runs still run once a log holds these frames, and how many bytes of data they have,
+/// as the frames alone say it.
+pub(crate) fn counted(frames: impl IntoIterator<Item = impl Into<Bytes>>) -> (u64, u64) {
+    let adds = frames.into_iter().map(|frame| {
+        let frame = frame.into();
+        Record::read(&frame).unwrap().adds()
+    });
+    let (runs, bytes) = adds.fold((0, 0), |sum, adds| (sum.0 + adds.0, sum.1 + adds.1));
+    (runs.try_into().unwrap(), bytes.try_into().unwrap())
 }
 
 fn first<'a>(

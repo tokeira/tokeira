@@ -50,7 +50,7 @@ use std::{borrow::Cow, collections::BTreeMap, ops::Deref};
 
 use bytes::{Bytes, BytesMut};
 use serde::{Deserialize, Serialize, Serializer};
-use tokeira_chasm::{ChasmNode, ExecutionKey, NodeMetadata};
+use tokeira_chasm::{ChasmNode, ExecutionKey, LifecycleState, NodeMetadata};
 use tokeira_runtime::fingerprint32;
 use tokeira_storage::{
     NodeWrite,
@@ -79,6 +79,14 @@ const SEVERAL: u8 = 0;
 
 /// The nodes of one run, by their encoded paths. The root's is empty.
 pub type Nodes = BTreeMap<Vec<u8>, ChasmNode>;
+
+/// The path of the root node.
+pub(crate) const ROOT: &[u8] = b"";
+
+/// Whether a run with this root has ended.
+pub(crate) fn has_ended(root: &NodeMetadata) -> bool {
+    root.lifecycle_state.is_some_and(LifecycleState::is_closed)
+}
 
 /// One entry of a log. It is about a workflow run, or about the callback deliveries of one,
 /// which are an execution of their own with a run key of their own.
@@ -134,7 +142,14 @@ pub struct Change<'a> {
     pub run: RunKey,
     /// One more than before the change. A run begins with version 1.
     pub version: u64,
-    /// The nodes that changed.
+    /// If the run ends with this change, how many bytes of data all its nodes had before.
+    /// `None` for every other change, also for one of a run that has ended already.
+    ///
+    /// The change names only the nodes that it touches, and what it began from can lie before
+    /// the tail. So nobody else could say what a run takes with it that isn't loaded.
+    pub closes: Option<u64>,
+    /// The nodes that changed. The root is always one of them, because each commit of an
+    /// execution writes its state anew. So each change says whether the run runs.
     #[serde(borrow)]
     pub nodes: Vec<NodeChange<'a>>,
 }
@@ -282,6 +297,17 @@ impl<'a> NodeChange<'a> {
         }
     }
 
+    /// How many bytes of data the node had.
+    pub(crate) fn bytes_before(&self) -> usize {
+        self.was.unwrap_or(0) as usize
+    }
+
+    /// How many it has now.
+    pub(crate) fn bytes_after(&self) -> usize {
+        let has = |rest: &[u8]| self.keep as usize + rest.len();
+        self.rest.map_or(0, has)
+    }
+
     /// Make the node in `nodes` what this change says.
     ///
     /// # Errors
@@ -324,6 +350,44 @@ impl<'a> NodeChange<'a> {
         }
         Ok(())
     }
+}
+
+/// What a record says of a run's root.
+fn root_of<'a>(nodes: &'a [NodeChange<'_>]) -> Option<&'a NodeMetadata> {
+    let root = nodes.iter().find(|node| node.path == ROOT)?;
+    Some(&root.metadata)
+}
+
+impl Change<'_> {
+    /// As [`Record::adds`].
+    fn adds(&self) -> (i64, i64) {
+        if let Some(bytes) = self.closes {
+            return (-1, -signed(bytes));
+        }
+        // It has ended with an earlier change, which has taken all of it away.
+        if root_of(&self.nodes).is_some_and(has_ended) {
+            return (0, 0);
+        }
+        let more = |node: &NodeChange<'_>| signed(node.bytes_after()) - signed(node.bytes_before());
+        (0, self.nodes.iter().map(more).sum())
+    }
+}
+
+impl Create<'_> {
+    /// As [`Record::adds`].
+    fn adds(&self) -> (i64, i64) {
+        if root_of(&self.nodes).is_some_and(has_ended) {
+            return (0, 0);
+        }
+        let bytes = self.nodes.iter().map(|node| signed(node.bytes_after()));
+        (1, bytes.sum())
+    }
+}
+
+/// Bytes of data as a difference has them.
+fn signed(bytes: impl TryInto<i64>) -> i64 {
+    // No run comes near this. The growth limits are far below it.
+    bytes.try_into().unwrap_or(i64::MAX)
 }
 
 /// How many bytes `a` and `b` have in common at their beginnings. It goes in steps first,
@@ -384,6 +448,9 @@ pub enum RecordError {
         /// What it has.
         has: usize,
     },
+    /// A record says what a run became, and doesn't name its root.
+    #[error("a record of run {} doesn't have the run's root", .0.0)]
+    NoRoot(RunKey),
     /// A frame is too short to say its own form.
     #[error("a record has no form")]
     NoForm,
@@ -441,12 +508,50 @@ impl Deref for Frame {
 }
 
 impl Record<'_> {
+    /// How many more runs run once this record is durable than before it, and how many more
+    /// bytes of data they have.
+    ///
+    /// The record says so by itself. So whoever adds this up over a tail, onto what the log's
+    /// row says of the time before it, is right although not one run is loaded.
+    #[must_use]
+    pub fn adds(&self) -> (i64, i64) {
+        match self {
+            Self::Change(change) => change.adds(),
+            Self::Create(create) => create.adds(),
+            Self::CloseAndStart { close, start } => {
+                let (closed, started) = (close.adds(), start.adds());
+                (closed.0 + started.0, closed.1 + started.1)
+            }
+            // The first three change nothing about the run itself, and a run that is deleted has
+            // ended before.
+            Self::StoredPart { .. }
+            | Self::Stored { .. }
+            | Self::Whole(_)
+            | Self::Deleted { .. } => (0, 0),
+        }
+    }
+
     /// The frame of this record.
     ///
     /// # Errors
     ///
-    /// If it has 4 GiB or more.
+    /// If it has 4 GiB or more, or if a change or a beginning of a run doesn't name the root.
+    /// Nobody could say then whether the run runs.
     pub fn frame(&self) -> Result<Frame, RecordError> {
+        let has_root = |run, nodes: &[NodeChange<'_>]| match root_of(nodes) {
+            Some(_) => Ok(()),
+            None => Err(RecordError::NoRoot(run)),
+        };
+        match self {
+            Self::Change(change) => has_root(change.run, &change.nodes)?,
+            Self::Create(create) => has_root(create.run, &create.nodes)?,
+            Self::CloseAndStart { close, start } => {
+                has_root(close.run, &close.nodes)?;
+                has_root(start.run, &start.nodes)?;
+            }
+            Self::Whole(whole) => has_root(whole.run, &whole.nodes)?,
+            Self::StoredPart { .. } | Self::Stored { .. } | Self::Deleted { .. } => {}
+        }
         let mut frame = vec![0; LENGTH_BYTES];
         frame.push(FORM);
         let mut frame = postcard::to_extend(self, frame).map_err(RecordError::Unwritable)?;

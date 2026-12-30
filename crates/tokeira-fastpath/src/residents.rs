@@ -56,12 +56,14 @@ use std::{
 
 use bytes::Bytes;
 use time::OffsetDateTime;
-use tokeira_chasm::{ExecutionKey, LifecycleState};
+use tokeira_chasm::ExecutionKey;
 use tokeira_storage::fast_path::{DeleteRun, IdHash, LOGS, PartKey};
 use tokeira_types::{RunKey, spread::dsql_spread_uuid};
 use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
 
-use crate::record::{Change, Create, NodeChange, Nodes, Record, RecordError, StoredCopy, Whole};
+use crate::record::{
+    Change, Create, NodeChange, Nodes, ROOT, Record, RecordError, StoredCopy, Whole, has_ended,
+};
 
 mod last_runs;
 #[cfg(test)]
@@ -187,6 +189,25 @@ pub enum Mismatch {
     /// A run has no root, so nobody can say what it is.
     #[error("run {} has no root", .0.0)]
     NoRoot(RunKey),
+    /// A change is wrong about the end of its run ([`Change::closes`]). The count of what runs
+    /// would be wrong from then on.
+    #[error("a change says of run {} that it {}, but here it {}", .run.0, end(.says), end(.found))]
+    End {
+        /// The run.
+        run: RunKey,
+        /// What the change says.
+        says: Option<u64>,
+        /// The bytes that the run had, if it does end with this change.
+        found: Option<u64>,
+    },
+}
+
+/// What a change does to a run that had so many bytes of data if it ends it.
+fn end(bytes: &Option<u64>) -> String {
+    bytes.map_or_else(
+        || "doesn't end".to_owned(),
+        |bytes| format!("ends and had {bytes} bytes of data"),
+    )
 }
 
 /// How far a run is.
@@ -358,20 +379,29 @@ impl Resident {
     /// Make the nodes what `changes` say, and the stage what the root says then.
     fn put(&mut self, run: RunKey, changes: Vec<NodeChange<'_>>) -> Result<(), Mismatch> {
         for change in changes {
-            let had = change.was.unwrap_or(0) as usize;
-            let has = change
-                .rest
-                .map_or(0, |rest| change.keep as usize + rest.len());
+            let (before, after) = (change.bytes_before(), change.bytes_after());
             change.apply(&mut self.nodes)?;
-            self.bytes = self.bytes - had + has;
+            self.bytes = self.bytes - before + after;
         }
         let root = self.nodes.get(ROOT).ok_or(Mismatch::NoRoot(run))?;
-        let closed = root.metadata.lifecycle_state;
-        self.stage = if closed.is_some_and(LifecycleState::is_closed) {
+        self.stage = if has_ended(&root.metadata) {
             Stage::Owing
         } else {
             Stage::Running
         };
+        Ok(())
+    }
+
+    /// Take in a change. The run isn't cut.
+    fn change(&mut self, change: Change<'_>) -> Result<(), Mismatch> {
+        let (run, says) = (change.run, change.closes);
+        let (ran, had) = (self.stage == Stage::Running, self.bytes);
+        self.put(run, change.nodes)?;
+        let ends = ran && self.stage != Stage::Running;
+        let found = ends.then_some(had as u64);
+        if says != found {
+            return Err(Mismatch::End { run, says, found });
+        }
         Ok(())
     }
 
@@ -418,9 +448,6 @@ impl Resident {
         }
     }
 }
-
-/// The path of the root node.
-const ROOT: &[u8] = b"";
 
 /// The last run of a workflow ID.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -609,7 +636,7 @@ impl Table {
             else {
                 unreachable!("a run that is cut keeps only its changes");
             };
-            resident.put(run, change.nodes)?;
+            resident.change(change)?;
         }
         if was_last
             && let Some(id) = id_of(&resident)
@@ -659,11 +686,7 @@ impl Table {
         frame: &Bytes,
         change: Change<'_>,
     ) -> Result<(), Mismatch> {
-        let Change {
-            run,
-            version,
-            nodes,
-        } = change;
+        let (run, version) = (change.run, change.version);
         let before = version.saturating_sub(1);
         // A tail that begins after the start of a run says no more than its changes.
         let resident = self
@@ -677,7 +700,7 @@ impl Table {
             changes.push(frame.clone());
             resident.bytes += frame.len();
         } else {
-            resident.put(run, nodes)?;
+            resident.change(change)?;
         }
         resident.version = version;
         resident.uncovered.push_back(Uncovered { from, bytes });

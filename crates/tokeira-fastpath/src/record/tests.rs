@@ -95,6 +95,7 @@ fn with_each_record(mut each: impl FnMut(&str, &Record<'_>)) {
     let change = Change {
         run: run(1),
         version: 2,
+        closes: Some(32),
         nodes: vec![NodeChange::new(&closed, Some(&began.node)).unwrap()],
     };
     let copy = StoredCopy {
@@ -221,11 +222,60 @@ fn a_change_of_a_known_run_is_small() {
     let frame = Record::Change(Change {
         run: RunKey(Uuid::from_u128(1)),
         version: 2,
+        closes: None,
         nodes: vec![node],
     })
     .frame()
     .unwrap();
     assert!(frame.len() < 130, "{} bytes", frame.len());
+}
+
+/// Only the root says whether a run runs, so nobody could count the runs without it.
+#[test]
+fn a_record_of_a_run_without_its_root_is_never_written() {
+    let run = RunKey(Uuid::from_u128(1));
+    let (root, child) = (write(b"", 1, None), write(b"child", 1, None));
+    let key = ExecutionKey::new("n", "w", "r");
+    for has_root in [true, false] {
+        let mut nodes = vec![NodeChange::new(&child, None).unwrap()];
+        if has_root {
+            nodes.push(NodeChange::new(&root, None).unwrap());
+        }
+        let change = Change {
+            run,
+            version: 2,
+            closes: None,
+            nodes: nodes.clone(),
+        };
+        let create = Create {
+            run,
+            key: Cow::Borrowed(&key),
+            last_run_row: None,
+            nodes: nodes.clone(),
+        };
+        let whole = Whole {
+            run,
+            key: Cow::Borrowed(&key),
+            version: 1,
+            last_run_row: None,
+            copy: None,
+            loose_parts: Vec::new(),
+            nodes,
+        };
+        let records = [
+            Record::Change(change.clone()),
+            Record::Create(create.clone()),
+            Record::CloseAndStart {
+                close: change,
+                start: create,
+            },
+            Record::Whole(whole),
+        ];
+        for record in records {
+            let refused = record.frame().err();
+            assert_eq!(refused, (!has_root).then_some(RecordError::NoRoot(run)));
+        }
+    }
 }
 
 #[test]
@@ -483,11 +533,12 @@ proptest! {
     /// A node change, written and read again, makes each node exactly what the write said.
     #[test]
     fn a_node_change_makes_the_node_what_it_became((before, after) in change()) {
-        let before = before.map(|data| write(b"node", 1, data).node);
-        let write = write(b"node", 2, after);
+        let before = before.map(|data| write(ROOT, 1, data).node);
+        let write = write(ROOT, 2, after);
         let record = Record::Change(Change {
             run: RunKey(Uuid::from_u128(1)),
             version: 2,
+            closes: None,
             nodes: vec![NodeChange::new(&write, before.as_ref()).unwrap()],
         });
         let frame = record.frame().unwrap();
@@ -496,14 +547,14 @@ proptest! {
 
         let Record::Change(change) = read else { unreachable!() };
         let mut nodes = Nodes::new();
-        nodes.extend(before.map(|node| (b"node".to_vec(), node)));
+        nodes.extend(before.map(|node| (ROOT.to_vec(), node)));
         for node in change.nodes {
             node.apply(&mut nodes).unwrap();
         }
         // A node that has become small doesn't keep the memory of a large one.
-        let data = nodes[b"node".as_slice()].data.as_ref();
+        let data = nodes[ROOT].data.as_ref();
         prop_assert!(data.is_none_or(|data| data.capacity() <= 2 * data.len()));
-        prop_assert_eq!(nodes, Nodes::from([(b"node".to_vec(), write.node)]));
+        prop_assert_eq!(nodes, Nodes::from([(ROOT.to_vec(), write.node)]));
     }
 
     /// Whatever the bytes are, reading them ends with a record or an error.

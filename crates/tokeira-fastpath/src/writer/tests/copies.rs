@@ -378,7 +378,9 @@ impl Copying {
     async fn agrees(&self) {
         let table = self.table().clone();
         let rebuilt = self.rebuilt().await;
-        let expected = self.bench.world.after(self.bench.frames().await);
+        let frames = self.bench.frames().await;
+        let expected = self.bench.world.after(frames.clone());
+        assert_eq!(counted(frames), running(expected.values()));
         let rows = self.bench.store.runs_of(namespace(), usize::MAX);
         let rows = rows.await.unwrap();
         let mut stored = Table::default();

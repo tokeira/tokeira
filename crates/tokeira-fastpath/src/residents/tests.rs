@@ -1,7 +1,7 @@
-use std::{collections::BTreeMap, time::Duration};
+use std::{borrow::Cow, collections::BTreeMap, time::Duration};
 
-use tokeira_chasm::ChasmNode;
-use tokeira_storage::fast_path::RunTable;
+use tokeira_chasm::{ChasmNode, LifecycleState, NodeMetadata, VersionedTransition};
+use tokeira_storage::{ExpectedVersion, NodeWrite, fast_path::RunTable};
 use tokio::{sync::oneshot, time::timeout};
 use uuid::Uuid;
 
@@ -165,6 +165,132 @@ fn the_log_keeps_what_says_that_visibility_is_owed() {
         table.visibility_written(run);
         assert_eq!(table.oldest_needed(), None);
     }
+}
+
+/// Two tails that differ in nothing but the bytes that a run had when it ended, behind the same
+/// count of what ran before them. Nobody loads the run, and what it had is gone in the end.
+#[test]
+fn the_runs_are_counted_rightly_before_one_of_them_is_loaded() {
+    let root = |state, fill| ChasmNode {
+        metadata: NodeMetadata::new(ARCHETYPE, Some(state), VersionedTransition::default()),
+        data: Some(vec![fill; 100]),
+    };
+    let write = |path: &[u8], node| NodeWrite {
+        encoded_path: path.to_vec(),
+        node,
+        expected: ExpectedVersion::Absent,
+    };
+    let (began, ended) = (
+        root(LifecycleState::Running, 1),
+        write(ROOT, root(LifecycleState::Completed, 2)),
+    );
+    let ended_again = write(ROOT, root(LifecycleState::Completed, 3));
+    let runs = [1, 2].map(|number| RunKey(Uuid::from_u128(number)));
+    let key = ExecutionKey::new(NAMESPACE, "a", "r");
+    let change = |version, closes, node| {
+        Record::Change(Change {
+            run: runs[0],
+            version,
+            closes,
+            nodes: vec![NodeChange::new(node, Some(&began)).unwrap()],
+        })
+    };
+
+    let sum = |(runs, bytes), record: &Record<'_>| {
+        let adds = record.adds();
+        (runs + adds.0, bytes + adds.1)
+    };
+    let mut suffixes = Vec::new();
+    for (children, left) in [([900, 100], 200), ([100, 900], 1_000)] {
+        let nodes = children.map(|bytes| {
+            let mut child = root(LifecycleState::Running, 1);
+            child.metadata.lifecycle_state = None;
+            child.data = Some(vec![1; bytes]);
+            [write(ROOT, began.clone()), write(b"child", child)]
+        });
+        let trimmed = [0, 1].map(|of: usize| {
+            Record::Create(Create {
+                run: runs[of],
+                key: Cow::Borrowed(&key),
+                last_run_row: None,
+                nodes: nodes[of]
+                    .iter()
+                    .map(|write| NodeChange::new(write, None).unwrap())
+                    .collect(),
+            })
+        });
+        let row = trimmed.iter().fold((0, 0), sum);
+        assert_eq!(row, (2, 1_200));
+        let had = 100 + children[0] as u64;
+        let tail = [
+            change(2, Some(had), &ended),
+            // It can change once more after its end, which takes nothing away again.
+            change(3, None, &ended_again),
+            Record::Deleted { run: runs[0] },
+        ];
+        assert_eq!(tail.iter().fold(row, sum), (1, left));
+
+        // Memory finds the same, however little of the run it has.
+        for from in [0, 2] {
+            let all = trimmed.iter().chain(&tail);
+            let frames: Vec<_> = all
+                .skip(from)
+                .map(|record| record.frame().unwrap())
+                .collect();
+            table(1, &frames);
+        }
+        suffixes.push([change(2, None, &ended), change(3, None, &ended_again)]);
+    }
+    assert_eq!(suffixes[0], suffixes[1]);
+}
+
+/// What a change says of the end of its run is held against what memory has, at once or when the
+/// run is loaded.
+#[test]
+fn a_change_that_is_wrong_about_the_end_of_its_run_is_refused() {
+    let mut world = World::default();
+    let (run, mut frames, mut states) = story(&mut world);
+    frames.push(world.change(run, &states[5], LAST));
+    states.push(world.after(frames.clone()).remove(&run).unwrap());
+    let had = |version: usize| data_of(&states[version - 1].nodes) as u64;
+    for (version, right, wrong) in [
+        (5, None, [Some(had(4)), Some(0)]),
+        (6, Some(had(5)), [None, Some(had(5) + 1)]),
+        // It has ended already.
+        (7, None, [Some(had(6)), Some(had(5))]),
+    ] {
+        let before = &frames[..version - 1];
+        for says in [right, wrong[0], wrong[1]] {
+            let Record::Change(mut change) = Record::read(&frames[version - 1]).unwrap() else {
+                panic!("the story goes on with changes");
+            };
+            change.closes = says;
+            let frame = Record::Change(change).frame().unwrap();
+            let found = right;
+            let expected = if says == right {
+                Ok(())
+            } else {
+                Err(Mismatch::End { run, says, found })
+            };
+            let there = table(1, before).apply(9, &frame);
+            assert_eq!(there, expected, "{says:?} at version {version}");
+            // Nobody can tell before the copy is there.
+            let mut cut = table(9, &[frame]);
+            let nodes = states[version - 2].nodes.clone();
+            let loaded = cut.load(run, world.key(run).clone(), copy(version as u64 - 1), nodes);
+            assert_eq!(loaded, expected, "{says:?} at version {version}");
+        }
+    }
+    let wrong = Mismatch::End {
+        run,
+        says: None,
+        found: Some(3),
+    };
+    let expected = format!(
+        "a change says of run {} that it doesn't end, but here it ends and had 3 bytes of data",
+        run.0
+    );
+    assert_eq!(wrong.to_string(), expected);
 }
 
 /// Every place where a tail can begin, with every copy that such a tail can have.

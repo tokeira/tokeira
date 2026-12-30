@@ -137,9 +137,9 @@ The order follows two risks:
   - [ ] 6.5 Write the loader (`loader.rs`): cut runs first, then by `due_at`, overdue deadlines side by side, and the
     rule for a server that comes back with less memory.
     - _Requirements: 10.3, 10.4, 10.5_
-  - [ ] 6.6 Keep the number and the bytes of the running workflows in the log row and in the tail. Measure what a small
-    waiting workflow takes in memory beside the bytes of its data, set the fixed amount of a run (`RUN_BYTES`) by it,
-    and record it in the design.
+  - [ ] 6.6 Keep the number and the bytes of the running workflows in the log row, and for each segment of the tail the
+    difference that its records make (`Record::adds`). Measure what a small waiting workflow takes in memory beside the
+    bytes of its data, set the fixed amount of a run (`RUN_BYTES`) by it, and record it in the design.
     - _Requirements: 13.2_
   - [ ] 6.7 Write the property test for Property 3
     - **Property 3: Trimming changes nothing**

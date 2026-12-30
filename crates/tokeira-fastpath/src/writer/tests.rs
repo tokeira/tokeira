@@ -19,8 +19,8 @@ use crate::{
     residents::Table,
     serving::Serving,
     testing::{
-        Attempt, Lines, NoCopies, Script, State as RunState, Step, Turn, World, frames_of, never,
-        now, only, segments_of, states_of, taken, turns,
+        Attempt, Lines, NoCopies, Script, State as RunState, Step, Turn, World, counted, frames_of,
+        never, now, only, running, segments_of, states_of, taken, turns,
     },
 };
 
@@ -129,6 +129,7 @@ impl Bench {
             assert_eq!(segment.number, number, "the log has a gap");
         }
         let expected = self.world.after(frames_of(&segments));
+        assert_eq!(counted(frames_of(&segments)), running(expected.values()));
         let mut reader = FrameReader::default();
         let mut rebuilt = Table::default();
         for segment in segments {
@@ -863,6 +864,7 @@ fn sized(bytes: usize) -> Frame {
         let change = Change {
             run: RunKey(OWNER),
             version: 2,
+            closes: None,
             nodes: vec![node],
         };
         Record::Change(change).frame().unwrap()

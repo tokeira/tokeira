@@ -506,13 +506,13 @@ async fn a_scanner_at_rest_ends_at_once() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_commit_without_an_answer_announces_its_timer_at_the_pace() {
+async fn a_commit_without_an_answer_announces_its_timer_ten_times_a_second() {
     let wake = TimerWake::default();
     let due = OffsetDateTime::UNIX_EPOCH;
     let (answer, answered) = tokio::sync::oneshot::channel();
     let mut commit = pin!(wake.until_answered(BUSY, Some(due), answered));
     for _ in 0..3 {
-        let waited = tokio::time::timeout(PACE + PACE / 2, &mut commit).await;
+        let waited = tokio::time::timeout(Duration::from_millis(101), &mut commit).await;
         waited.expect_err("there is no answer");
         assert_eq!(wake.take_changed(), BTreeMap::from([(BUSY, due)]));
     }

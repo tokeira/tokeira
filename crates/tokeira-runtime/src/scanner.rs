@@ -54,6 +54,10 @@ use crate::{
 
 /// How far apart the looks at a shard with due timers are, unless a timer comes due sooner.
 const PACE: std::time::Duration = std::time::Duration::from_millis(200);
+/// How often a timer is announced while the commit that writes it isn't answered. The store
+/// tells the other loops of such a commit as often. A timer that is due by the time it can be
+/// read is then found within that time. A shard that never rests takes up to [`PACE`].
+const ANNOUNCED_EVERY: std::time::Duration = std::time::Duration::from_millis(100);
 
 /// Configuration knobs for the background timer scanner.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -439,9 +443,9 @@ impl TimerWake {
     /// and announce the timer again and again until it is there.
     ///
     /// The store may have applied the commit long before its answer arrives, and nobody can
-    /// tell. A shard at rest would hear of the timer only then. So it hears of it at the pace
-    /// of a shard that doesn't rest. A timer that isn't due yet costs no look. The caller
-    /// announces the timer once more if the answer says that it may be written.
+    /// tell. A shard at rest would hear of the timer only then, so it is told every
+    /// [`ANNOUNCED_EVERY`]. A timer that isn't due yet costs no look. The caller announces the
+    /// timer once more if the answer says that it may be written.
     ///
     /// That also counts where the commit holds up the timer's own command. A look notes when
     /// it found the timer due, and history gets that time. What is queued after the timer
@@ -461,7 +465,7 @@ impl TimerWake {
                 // An answer that is there makes one more announcement needless.
                 biased;
                 answer = &mut commit => return answer,
-                () = tokio::time::sleep(PACE) => self.changed(shard, due),
+                () = tokio::time::sleep(ANNOUNCED_EVERY) => self.changed(shard, due),
             }
         }
     }

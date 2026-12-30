@@ -65,6 +65,10 @@ impl<T: Copy + Ord + Add<Duration, Output = T>> LookTimes<T> {
     ///
     /// `pace` is how far apart the looks at a part with work are. `distance` is how close a
     /// wake-up or a due time may bring the next look to the last one. It is at most the pace.
+    ///
+    /// A distance is measured from the time of the last look. So a loop that has one counts,
+    /// where it can, on a clock that never goes back. On another clock a wake-up can wait for
+    /// as long as [`longest_wait`](Self::longest_wait).
     pub fn new(pace: Duration, distance: Duration, now: T) -> Self {
         Self {
             pace,
@@ -78,12 +82,19 @@ impl<T: Copy + Ord + Add<Duration, Output = T>> LookTimes<T> {
         }
     }
 
-    /// When to look next.
+    /// When to look next. A time that is past means at once.
     pub fn next(&self) -> T {
-        let called = self.wake.into_iter().chain(self.due).min();
-        called.map_or(self.planned, |at| {
-            self.planned.min(at.max(self.last + self.distance))
-        })
+        let Some(called) = self.wake.into_iter().chain(self.due).min() else {
+            return self.planned;
+        };
+        // Without a distance the last look plays no part. Its time is no lower bound: a clock
+        // that was put back since then would hold up work that is due by the new time.
+        let called = if self.distance.is_zero() {
+            called
+        } else {
+            called.max(self.last + self.distance)
+        };
+        self.planned.min(called)
     }
 
     /// How far ahead `next` can be at most while the part rests. A loop that reads a wall clock
@@ -222,7 +233,8 @@ mod tests {
         part.begin(now);
         part.wake(now + TICK);
         part.nothing(now + 2 * TICK, None);
-        assert_eq!(part.next(), now + 2 * TICK);
+        // That is past, so the look comes at once.
+        assert_eq!(part.next(), now + TICK);
     }
 
     #[test]
@@ -252,6 +264,29 @@ mod tests {
     }
 
     #[test]
+    fn a_clock_that_is_put_back_delays_no_known_time_of_a_part_without_a_distance() {
+        let mut part = LookTimes::new(2 * TICK, Duration::ZERO, seconds(100));
+        part.begin(seconds(100));
+        part.nothing(seconds(100), None);
+        assert_eq!(part.next(), seconds(101));
+        // The clock says 0 now, and a timer is written that is due in a second.
+        part.wake(SECOND);
+        assert_eq!(part.next(), SECOND);
+
+        // A look that began before the clock was put back can also report such a time.
+        part.begin(seconds(100));
+        part.nothing(seconds(100), Some(SECOND));
+        assert_eq!(part.next(), SECOND);
+
+        // With a distance the last look counts, and the loop's longest wait bounds the rest.
+        let mut part = LookTimes::new(SECOND, SECOND, seconds(100));
+        part.begin(seconds(100));
+        part.nothing(seconds(100), None);
+        part.wake(SECOND);
+        assert_eq!(part.next(), seconds(101));
+    }
+
+    #[test]
     fn a_clock_that_is_put_back_makes_no_rest_longer_than_a_minute() {
         let part = rested(2 * TICK, Duration::ZERO);
         let put_back = part.last - seconds(100);
@@ -275,6 +310,7 @@ mod tests {
     #[derive(Clone, Debug)]
     enum Step {
         Pass(u32),
+        PutBack(u32),
         Write(u32),
         /// One of the rows is worked on by somebody else, or taken back.
         Gone(prop::sample::Index),
@@ -307,10 +343,11 @@ mod tests {
             1 => time().prop_map(|next| Outcome::Fails { next }),
         ];
         prop_oneof![
-            1 => time().prop_map(Step::Pass),
-            2 => time().prop_map(Step::Write),
-            1 => any::<prop::sample::Index>().prop_map(Step::Gone),
-            4 => (prop::option::weighted(0.9, 0_u32..4), vec((0_u32..5, time()), 0..3), outcome)
+            4 => time().prop_map(Step::Pass),
+            1 => time().prop_map(Step::PutBack),
+            8 => time().prop_map(Step::Write),
+            4 => any::<prop::sample::Index>().prop_map(Step::Gone),
+            16 => (prop::option::weighted(0.9, 0_u32..4), vec((0_u32..5, time()), 0..3), outcome)
                 .prop_map(|(late, writes, outcome)| Step::Look { late, writes, outcome }),
         ]
     }
@@ -423,7 +460,11 @@ mod tests {
 
         fn check(&self, part: &LookTimes<Duration>) -> Result<(), TestCaseError> {
             let next = part.next();
-            let called = |at: &Duration| (*at).max(self.last + self.distance);
+            // Without a distance the last look holds nothing up, whatever the clock said then.
+            let called = |at: &Duration| match self.distance {
+                Duration::ZERO => *at,
+                distance => (*at).max(self.last + distance),
+            };
             let must = self.must.iter().chain(&self.due).map(called).min();
             let may = self.may.iter().map(called);
             // The earliest and the latest that the table allows. They are the same unless a
@@ -436,7 +477,11 @@ mod tests {
             prop_assert_eq!(part.rests(), !self.rests.is_empty());
             if part.rests() {
                 prop_assert!(next <= self.last + part.longest_wait());
-                prop_assert!(next >= self.last + self.distance);
+                prop_assert!(
+                    self.distance.is_zero() || next >= self.last + self.distance,
+                    "{next:?} is too close to {:?}",
+                    self.last
+                );
             }
             Ok(())
         }
@@ -459,6 +504,7 @@ mod tests {
             for step in steps {
                 match step {
                     Step::Pass(ticks) => model.now += ticks * TICK,
+                    Step::PutBack(ticks) => model.now = model.now.saturating_sub(ticks * TICK),
                     Step::Write(after) => model.write(&mut part, after),
                     Step::Gone(row) => if !model.rows.is_empty() {
                         let row = row.index(model.rows.len());

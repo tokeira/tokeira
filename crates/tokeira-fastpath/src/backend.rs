@@ -20,7 +20,8 @@
 //! ([`opening`]).
 //!
 //! What clients ask for is in [`clients`], [`updates`] and [`queries`]. Workers are asked for in
-//! [`polls`], and their answers are in [`completion`] and [`activities`].
+//! [`polls`], and their answers are in [`completion`] and [`activities`]. How a workflow goes on in
+//! another run is in [`chains`].
 
 use std::{fmt, sync::Arc};
 
@@ -36,8 +37,8 @@ use tokeira_kernel::{Command, DispatchOp, HistoryEvent, Reject, Transition, Work
 use tokeira_runtime::{
     BufferedQueryRegistry, KernelRejected, NexusNamespaceResolver, QueryAnswers,
     chasm::{
-        ChasmEngine, CommitOutcome, DispatchMultiplexer, Engine as _, NoopVisibilitySink,
-        TransitionContext, TypedEngine, UpdateRequest,
+        ChasmEngine, CommitOutcome, DispatchMultiplexer, Engine as _, NewExecution,
+        NoopVisibilitySink, TransitionContext, TypedEngine, UpdateRequest,
     },
     record_speculative_workflow_task_outcome,
 };
@@ -58,6 +59,7 @@ use crate::{
 };
 
 mod activities;
+mod chains;
 mod clients;
 mod completion;
 mod opening;
@@ -293,22 +295,29 @@ impl FastPath {
     {
         let Loaded { mut run, version } = self.loaded(key)?;
         let mut ctx = TransitionContext::new(key.clone(), version, self.engine.now());
+        let had_closed = run.is_closed()?;
         match decide(&mut run, &mut ctx)? {
             Step::Keep(answer) => Ok(answer),
             Step::Commit(done) => {
-                self.commit(guard, version, run, ctx, move |fast| then(fast, done))
+                let next = match had_closed {
+                    false => chains::next_run(&run, self.engine.now())?,
+                    true => None,
+                };
+                self.commit(guard, version, run, ctx, next, |fast| then(fast, done))
                     .await
             }
         }
     }
 
-    /// Make `run` durable, which was made from `version` in `ctx`, and go on with `then`.
+    /// Make `run` durable, which was made from `version` in `ctx`, and go on with `then`. If the
+    /// change closes the run and another one follows, that is `next`, and it begins with it.
     async fn commit<A, F>(
         self: &Arc<Self>,
         guard: IdGuard,
         version: VersionedTransition,
         run: WorkflowRun,
         mut ctx: TransitionContext,
+        next: Option<NewExecution>,
         then: impl FnOnce(Arc<Self>) -> F + Send + 'static,
     ) -> Result<A>
     where
@@ -328,7 +337,14 @@ impl FastPath {
         let fast = Arc::clone(self);
         carried_through(async move {
             let _until_told = guard.clone();
-            let (outcome, refused) = committing(guard, fast.engine.update_component(request)).await;
+            let engine = &fast.engine;
+            let written = async {
+                match next {
+                    Some(next) => engine.update_and_start(request, next).await,
+                    None => engine.update_component(request).await,
+                }
+            };
+            let (outcome, refused) = committing(guard, written).await;
             if let Some(refused) = refused {
                 return Err(refusal(refused));
             }

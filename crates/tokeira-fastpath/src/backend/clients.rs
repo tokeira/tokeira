@@ -217,10 +217,6 @@ pub(super) fn refuse_start(req: &StartRequest) -> Result<(), NotOnFastPath> {
         || req.inherited_versioning_info.is_some()
     {
         "worker versioning"
-    } else if req.retry_policy.is_some() {
-        "a retry policy for a workflow"
-    } else if req.client_cron_schedule.is_some() || req.cron_schedule.is_some() {
-        "a cron schedule"
     } else if !req.completion_callbacks.is_empty() {
         "a completion callback"
     } else {

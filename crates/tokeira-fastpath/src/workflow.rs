@@ -597,6 +597,17 @@ impl WorkflowRun {
         command: Command,
         ctx: &mut dyn MutableContext,
     ) -> Result<Transition, WorkflowError> {
+        self.apply_unless(command, ctx, |_| Ok(()))
+    }
+
+    /// [`Self::apply`], unless `refuse` refuses what the kernel would make of the run. Nothing has
+    /// changed then.
+    pub fn apply_unless(
+        &mut self,
+        command: Command,
+        ctx: &mut dyn MutableContext,
+        refuse: impl FnOnce(&Transition) -> Result<(), WorkflowError>,
+    ) -> Result<Transition, WorkflowError> {
         let loaded = self.loaded()?;
         let before = match &loaded {
             LoadedRun::Existing(state) => Before::Open(started_task(state)),
@@ -611,6 +622,7 @@ impl WorkflowRun {
         let transition = BasicKernel
             .apply(loaded, command)
             .map_err(WorkflowError::Rejected)?;
+        refuse(&transition)?;
         self.record(&transition, before, close_attempt, signal_id, ctx)?;
         Ok(transition)
     }

@@ -13,8 +13,8 @@ use tokeira_kernel::{
     WorkflowTaskType,
 };
 use tokeira_runtime::{
-    CompletionDeployment, KernelRejected, QueryAnswers, StartedActivityTask, StartedWorkflowTask,
-    WorkflowTaskHeartbeatTimedOut, WorkflowTaskPageError,
+    CompletionDeployment, ContinueAsNewError, KernelRejected, QueryAnswers, StartedActivityTask,
+    StartedWorkflowTask, WorkflowTaskHeartbeatTimedOut, WorkflowTaskPageError,
     chasm::TransitionContext,
     continue_as_new_advice_policy,
     decisions::{
@@ -28,9 +28,11 @@ use tokeira_types::{
 };
 
 use super::{
-    Arc, FastPath, NotOnFastPath, Step, WorkflowRun, bytes_of_history, decided,
+    Arc, FastPath, NotOnFastPath, Step, WorkflowRun, bytes_of_history,
+    chains::{completion_command, refuse_successor},
+    decided,
     polls::{Schedule, started_activity_task, started_workflow_task, sticky_of},
-    state_of,
+    rejection, state_of,
 };
 use crate::updates::answered_after_close;
 
@@ -76,8 +78,9 @@ struct Completed {
 impl FastPath {
     /// Complete a workflow task.
     ///
-    /// `deployment` is how the worker has named its version, and `answers` are its answers to the
-    /// queries that came with the task.
+    /// `deployment` is how the worker has named its version. `fault` is what the edge has found
+    /// wrong with a continue-as-new that closes the run, and the task fails for it. `answers` are
+    /// the worker's to the queries that came with the task.
     ///
     /// The kernel decides whether the next task starts with the completion, as v1.32.0 does
     /// (`bypassTaskGeneration`, `respondworkflowtaskcompleted/api.go:567-621 @ v1.32.0`). Then
@@ -92,6 +95,7 @@ impl FastPath {
         self: &Arc<Self>,
         req: WorkflowTaskCompletedRequest,
         deployment: CompletionDeployment,
+        fault: Option<ContinueAsNewError>,
         answers: QueryAnswers,
     ) -> Result<CompletedWorkflowTask> {
         let key = self.key_of(req.token.run_key).await?;
@@ -99,7 +103,7 @@ impl FastPath {
             &key,
             |run, ctx| {
                 let token = req.token.clone();
-                self.complete(run, ctx, req, deployment)
+                self.complete(run, ctx, req, deployment, fault)
                     .or_else(|error| self.refuse(run, ctx, token, error))
                     .map(Step::Commit)
             },
@@ -152,6 +156,7 @@ impl FastPath {
         ctx: &mut TransitionContext,
         mut req: WorkflowTaskCompletedRequest,
         deployment: CompletionDeployment,
+        fault: Option<ContinueAsNewError>,
     ) -> Result<Settling> {
         judge(run, &req, deployment)?;
         let token = req.token.clone();
@@ -183,9 +188,15 @@ impl FastPath {
             token: token.clone(),
             end,
         };
-        let error = match decided(run, Command::WorkflowTaskCompleted(req), ctx) {
-            Ok(transition) => return Ok(settling(transition, End::Completed(completed))),
-            Err(error) => error,
+        let (command, refused) = completion_command(run, req, fault)?;
+        let applied = run.apply_unless(command, ctx, |closing| {
+            refuse_successor(closing, refused.as_ref())
+        });
+        let error = match applied {
+            Ok(transition) => {
+                return Ok(settling(Box::new(transition), End::Completed(completed)));
+            }
+            Err(error) => rejection(error),
         };
         let gone = || KernelRejected(Reject::NoPendingWorkflowTask).into();
         // v1.32.0 looks for the run and its task together and has one answer for both
@@ -456,7 +467,6 @@ fn refuse_commands(req: &WorkflowTaskCompletedRequest) -> Result<(), NotOnFastPa
                 "the cancellation of a workflow by another one"
             }
             WorkflowCommand::ScheduleNexusOperation { .. } => "a Nexus operation",
-            WorkflowCommand::ContinueAsNew { .. } => "continue-as-new",
             _ => continue,
         };
         return Err(NotOnFastPath { feature });

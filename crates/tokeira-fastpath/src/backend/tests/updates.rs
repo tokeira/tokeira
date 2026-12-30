@@ -86,7 +86,7 @@ impl Server {
         sent
     }
 
-    async fn updates(&self, update_id: &str) -> Waiting {
+    pub(super) async fn updates(&self, update_id: &str) -> Waiting {
         self.sends(self.update_call(update_id)).await
     }
 

@@ -462,13 +462,6 @@ async fn a_request_to_cancel_is_written_once_and_the_worker_closes_the_run() {
 async fn a_start_with_something_that_isnt_there_is_refused_and_writes_nothing() {
     let server = Server::new();
     let plain = server.start_request();
-    let retries = tokeira_types::RetryPolicy {
-        initial_interval: time::Duration::seconds(1),
-        backoff_coefficient: 2.0,
-        maximum_interval: None,
-        maximum_attempts: 3,
-        non_retryable_error_types: Vec::new(),
-    };
     let starts = [
         (
             "worker versioning",
@@ -482,20 +475,6 @@ async fn a_start_with_something_that_isnt_there_is_refused_and_writes_nothing() 
             StartRequest {
                 deployment: Some(DeploymentId("deployment".into())),
                 build_id: Some(BuildId("v1".into())),
-                ..plain.clone()
-            },
-        ),
-        (
-            "a retry policy for a workflow",
-            StartRequest {
-                retry_policy: Some(retries),
-                ..plain.clone()
-            },
-        ),
-        (
-            "a cron schedule",
-            StartRequest {
-                client_cron_schedule: Some("* * * * *".into()),
                 ..plain.clone()
             },
         ),

@@ -61,7 +61,7 @@ async fn a_worker_answers_a_query_together_with_its_task() {
         };
         let completion = server.completion(commands).await;
         let completed = server
-            .complete_workflow_task(completion, CompletionDeployment::None, answers)
+            .complete_workflow_task(completion, CompletionDeployment::None, None, answers)
             .await;
         assert_eq!(completed.is_err(), fails);
         assert_eq!(asked.await.unwrap().unwrap(), answer);

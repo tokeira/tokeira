@@ -29,6 +29,7 @@ use crate::testing::{
 };
 
 mod activities;
+mod chains;
 mod clients;
 mod completion;
 mod polls;
@@ -60,6 +61,8 @@ struct Server {
     store: InMemoryFastPathStore,
     /// Whether the store can't be reached at the moment.
     down: Arc<AtomicBool>,
+    /// Whether the store can't be reached any more once it has written something.
+    loses_an_answer: Arc<AtomicBool>,
     /// How often this server has called it.
     calls: Arc<AtomicUsize>,
     clock: Clock,
@@ -91,11 +94,16 @@ impl Server {
         clock: Clock,
         change: impl FnOnce(&mut FastPathConfig),
     ) -> Self {
-        let (down, calls) = <(Arc<AtomicBool>, Arc<AtomicUsize>)>::default();
+        let calls = Arc::<AtomicUsize>::default();
+        let (down, loses_an_answer) = <(Arc<AtomicBool>, Arc<AtomicBool>)>::default();
         let (is_down, count) = (down.clone(), calls.clone());
+        let loses = loses_an_answer.clone();
         let faults = Script(move |_: Call<'_>, step| {
             if step == At::Sent {
                 count.fetch_add(1, Ordering::Relaxed);
+            }
+            if step == At::Written && loses.swap(false, Ordering::Relaxed) {
+                is_down.store(true, Ordering::Relaxed);
             }
             at_once(is_down.load(Ordering::Relaxed).then_some(Fault::NoAnswer))
         });
@@ -118,11 +126,18 @@ impl Server {
             fast,
             store,
             down,
+            loses_an_answer,
             calls,
             clock,
             queries,
             waits,
         }
+    }
+
+    /// This server hangs, and another one takes its store over.
+    fn replaced(self) -> Self {
+        self.down.store(true, Ordering::Relaxed);
+        Self::on(self.store, self.clock)
     }
 
     /// This server stops, and the next one takes its store.
@@ -227,7 +242,7 @@ impl Server {
 
     async fn answer(&self, req: WorkflowTaskCompletedRequest) -> Result<CompletedWorkflowTask> {
         let deployment = CompletionDeployment::default();
-        self.complete_workflow_task(req, deployment, QueryAnswers::new())
+        self.complete_workflow_task(req, deployment, None, QueryAnswers::new())
             .await
     }
 

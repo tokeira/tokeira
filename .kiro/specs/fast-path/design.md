@@ -194,9 +194,10 @@ visibility tables.
 |---|---|---|
 | First fast-path namespace registered | The registration is answered when the namespace's record is durable. The logs open after that, and calls for the namespace wait for it. | Nothing else. The new namespace answers in under a second. |
 | Storing and trimming | Rides on appends, in small portions | Nothing |
-| Restart or upgrade | Takes over, reads the tails, serves | Fast-path namespaces, for at most 5 seconds after the process holds its claim. Doesn't grow with data. |
+| Restart or upgrade | Takes over, reads the tails, serves | Fast-path namespaces, for at most 5 seconds after the process holds its claim. Doesn't grow with data. Only while DSQL refuses the rows of a run does it take longer, by reading the whole of that run (see The keeper). |
 | Storing can't keep up with the changes | A tail over one and a half times its bound slows its log down to what its copies cover | Nothing. Changes of that log wait longer, and new workflows are refused with an error that says why. |
-| A change over 8 MiB | Its log takes nothing else until its last part is durable | Changes of that log, for as long as two or three large appends take. The other three logs go on. |
+| A change over 8 MiB | Its log takes nothing else until its last part is durable | Changes of that log, for as long as two large appends take. The other three logs go on. |
+| DSQL refuses the rows of a run | The whole run goes into its log, which takes nothing else meanwhile | Changes of that log, for up to eight large appends, about 0.8 seconds, each time the run is written. The other three logs go on. |
 | A connection too slow for a large append | It goes in smaller pieces | Changes of that log that aren't in it are refused after 5 seconds, until the first piece is through. The other three logs go on. |
 | DSQL not answering | New changes are refused after 5 seconds. Answers from memory end when the claim runs out. | Fast-path namespaces, as long as the outage. No restart is needed. |
 | Much less memory than before | Loads running workflows only when a call names them or they fall due | Workflows for which no memory is left, until others finish |
@@ -463,7 +464,8 @@ before. It gains the following.
 - **Changes over 8 MiB.** A frame that doesn't fit goes on in the next append. Until its last byte is durable nothing of
   it is applied, and nothing else goes into that log. If the server dies in between, the next owner's claim follows the
   cut frame. A reader that meets a segment marked as a claim, or as a new frame, drops the frame that it cuts off. The
-  growth limits allow a change of about 12 MiB, so this takes two appends.
+  growth limits allow a change of about 12 MiB, so this takes two appends. The `Whole` record of a run of 58 MiB takes
+  eight.
 - **Failures.** After `Unknown` or `Taken` the writer reads the log at the append's first number, and asks until the log
   answers. The same bytes there mean that the append is durable. Other bytes mean that the server was replaced. Only if
   nothing is there does it send the append again. Before each further call it pauses, 50 ms at first and then twice as
@@ -546,6 +548,10 @@ struct LastRun {
   go first, when the cache of settled runs passes its bound.
 - **Owing.** A finished run that owes something stays in memory, and counts with the running workflows towards their
   share. So a visibility store that falls behind leads to refused starts and not to full memory.
+- **What a run counts.** A run takes much more memory than the bytes of its data, for its keys, its maps, its timers and
+  its waiting tasks. In the prototype a small waiting workflow with 1 to 2 KiB of data took 7.3 KiB. So wherever memory
+  is held against a bound, a run counts with a fixed amount beside its bytes. That is 6 KiB until it is measured on the
+  finished crate.
 - **Looking up.** Every read of a run goes through one place. If the run isn't there, that place reads the store, once
   for all who ask at the same time, and keeps the run pinned while they use it.
 - **Unknown isn't absent.** If memory doesn't know a workflow ID, the answer is "unknown" until the store has been
@@ -596,7 +602,8 @@ run already. So once a tail is over one and a half times its bound, an append ta
 copies cover, and leaves room for them. A change over 8 MiB is taken only while the tail is under one and a quarter
 times its bound. Changes keep their order: none overtakes one that waits for room, and the keeper brings the tail down
 with appends of its own until that one fits. So changes wait longer, but nothing fails, none waits for ever, and the
-tail stays under twice its bound.
+tail stays under twice its bound. The bound is higher while a run lies in the tail as a whole because DSQL refuses its
+rows (see below). Otherwise one such run would keep the brake on for everybody.
 
 **What storing costs at high rates.** At 3,000 workflows a second on one log, a tail of 32 MiB is replaced about every
 two seconds. A workflow that is done by then is stored once, as a new row. One that lives longer is stored again after
@@ -616,14 +623,20 @@ few seconds reach about 6,000 a second on four logs with ease, and 8,000 at the 
 state that needs a copy each time is possible about 700 times a second on one log. The test on DSQL measures the full
 append with its commit.
 
-**Large runs.** A run over 960 KiB is stored in parts, over several appends. The row holds the run's state and the list
-of its parts. The parts hold its history in order, each as much as fits. History only grows, so a full part never
-changes, and a new copy writes only the last part and what came after it. Otherwise a running workflow of 50 MiB would
-be written whole at each turn of the tail. The final `Stored` record makes the parts count, and parts that the new list
-doesn't name are deleted with it. If the server dies before the final record, the `StoredPart` records tell the next
-owner which parts to delete. The log keeps them for as long as it needs the change that made their version, so parts are
-only written of a version that the store has no copy of. An append that is already close to 8 MiB or to 2,500 rows
-carries no stored runs.
+**Large runs.** A run over 960 KiB is stored in parts of at most that size, over several appends. The row holds the
+run's state and the list of its parts. The parts hold its history in order, each as much as fits. v1.32.0 allows 8 MiB
+of state beside 50 MiB of history (`crates/tokeira-kernel/src/limits.rs`). A state that doesn't fit the row goes into
+parts too, after those of the history, and the row then holds only the list.
+
+History only grows, so a full part of it never changes. A new copy writes the last part of the history, what came after
+it, and all parts of the state anew. So a copy of the largest run writes at most about 9 MiB beside new history, over
+two appends. Otherwise a running workflow of 50 MiB would be written whole at each turn of the tail.
+
+The final `Stored` record makes the parts count, and parts that the new list doesn't name, such as those of the older
+state, are deleted with it. If the server dies before the final record, the `StoredPart` records tell the next owner
+which parts to delete. The log keeps them for as long as it needs the change that made their version, so parts are only
+written of a version that the store has no copy of. An append that is already close to 8 MiB or to 2,500 rows carries no
+stored runs.
 
 **A finished run whose visibility record isn't written yet** is stored in the table of finished runs all the same,
 because the record is nearly always written within a second or two. The run's `Stored` record says that it is owed. That
@@ -643,9 +656,22 @@ ones, pays or sees that it has paid, and is moved in the same way. So each finis
 retention finds it.
 
 **If DSQL refuses the rows of one run**, the keeper reports it and puts the run's whole state at the end of the log, as
-a `Whole` record. That record covers all changes before it, so one run can't hold the tail for ever. The keeper tries to
-store the run again when that record has become the oldest. If a copy fails for any other reason, the whole append has
-failed, and is repeated like any other.
+a `Whole` record. That record covers all changes before it, so one run can't hold the tail for ever. This is the last
+resort, for a reason that nobody has thought of: all columns are numbers, times, UUIDs and bytes, and each value has at
+most 960 KiB. If a copy fails for any other reason, the whole append has failed, and is repeated like any other.
+
+Such a record is as large as the run, at most 58 MiB, and that is more than a tail may hold. If it counted like the
+rest, the tail would never get back within its bound. The keeper would write the run again and again without any
+traffic, and the brake would stay on for everybody. So the bytes of the whole records in a tail are added to its bound.
+When the tail is over that higher bound, or a deletion pass needs room, the keeper tries to store such a run again, but
+only if this frees something else or the run has changed. If the rows are refused once more, the run goes to the end of
+the log once more. While nothing changes, nothing is written.
+
+What this costs, as long as DSQL refuses the rows:
+
+- The tail can be over its usual bound by the size of that run, and by twice that while the record is written anew.
+- A start reads that too, and so it can take longer than 5 seconds.
+- Each time the run is written, its log takes nothing else for up to eight appends.
 
 ### Loading in the background (`tokeira-fastpath/src/loader.rs`)
 
@@ -702,8 +728,11 @@ pub trait ChasmNodeRepository {
 
 Both runs share a workflow ID, so they share a log. Every close goes through `FastPath::transition`, a worker's
 completion and a timer's timeout alike, and that is where the next run is planned (`successor.rs`). The next run's times
-are those of the close, as in v1.32.0. If the next run turns out too large for the growth limits, the close is refused
-as v1.32.0 refuses it.
+are those of the close, as in v1.32.0, but later by as many nanoseconds as the close's event ID says. The edge makes an
+event's task ID from its time and its event ID (`event_task_id` in `history_serializer.rs`), and the next run's event
+IDs begin at 1 again. Dated exactly at the close, its first task IDs would be lower than that of the close, and
+`TestWorkflowContinueAsNewTaskID` (`tests/continue_as_new_test.go @ v1.32.0`) wants them to grow along the chain. If the
+next run turns out too large for the growth limits, the close is refused as v1.32.0 refuses it.
 
 ### Refusals
 
@@ -759,7 +788,9 @@ Both are checked in memory at each start. Nothing else is refused for load.
 **Counting runs that aren't loaded.** The log row holds the number and the bytes of the running workflows as of the last
 trimmed segment. The tail holds what changed since. A `Create` adds a run, a close takes it away, and each change says
 how long its nodes were and are. So the count is right before a single run has been loaded. Memory keeps the difference
-that each segment of the tail makes, so that a trim can write the count that belongs to the new start of the tail.
+that each segment of the tail makes, so that a trim can write the count that belongs to the new start of the tail. The
+fixed amount of each run counts here too, and the number of runs says how often. The row keeps that number and the bytes
+of the data apart, so a release that measures another amount still counts what is there rightly.
 
 ### Deletion (`tokeira-fastpath/src/deletion.rs`)
 
@@ -909,7 +940,8 @@ CREATE TABLE fast_path_finished_run (    -- finished and owing nothing
 );
 -- index (log, delete_at, run_key); index (namespace_id, run_key)
 
-CREATE TABLE fast_path_run_part (        -- a copy over 960 KiB: its history, in order
+CREATE TABLE fast_path_run_part (        -- a copy over 960 KiB: its history, in order, and
+                                         -- then its state if the row can't hold that
     run_key  UUID     NOT NULL,
     part     SMALLINT NOT NULL,
     version  BIGINT   NOT NULL,          -- of the copy that wrote it
@@ -941,11 +973,13 @@ struct StoredRun {
     archetype: u32,
     version: u64,
     /// Every node with its metadata, which carries the tasks that still wait. The history of
-    /// a run in parts isn't here.
+    /// a run in parts isn't here. If the state is in parts too, this is empty.
     nodes: Vec<StoredNode>,
-    /// The parts that hold its history, each with the version that wrote it. Empty for a
-    /// run that fits into its row.
+    /// The parts, each with the version that wrote it: first those of the history, then those
+    /// of the state. Empty for a run that fits into its row.
     parts: Vec<PartRef>,
+    /// How many of them hold the state. None if the row has it.
+    state_parts: u16,
 
     delete_at: Option<OffsetDateTime>,
 }
@@ -971,8 +1005,10 @@ version if it writes a newer one. A release reads all earlier versions.
 |---|---|---|
 | Tail of a log, bytes | 1/256 of memory, at least 16 and at most 32 MiB | A start reads twice this for four logs in under 5 seconds. A larger tail means that fewer running workflows are stored. |
 | Page of a tail at a start | 8 MiB, and less over a slow connection | 256 full segments would be 240 MiB |
+| What is added to that for a run whose rows DSQL refuses | The bytes of its whole records in the tail: the size of the run, at most 58 MiB, and twice that while it is written anew | The tail couldn't get back within its bound otherwise. A start reads this as well, and takes longer by it. |
 | Tail of a log, segments | 4,096 | At a low rate each change is a segment of its own |
 | Memory for running workflows and those that owe | Half of the memory, or 1 GiB where it can't be read | About 280,000 small waiting workflows on 4 GiB |
+| What a run counts beside its data | 6 KiB, to be measured on the finished crate | 7.3 KiB in the prototype with 1 to 2 KiB of data |
 | Settled runs kept in memory once stored | 1/32 of the memory, at least 16 MiB | They are a cache only |
 | Append | 8 MiB in segments of 960 KiB | DSQL's limits are 10 MiB and 1 MiB |
 | Stored runs in one append | 16 or 64 KiB, or as many as cover one and a quarter times what it adds | Stays small and keeps pace |
@@ -1098,10 +1134,11 @@ server could have taken the store. On an orderly stop, none leaves after the cla
 ### Property 7: Memory and tails stay within bounds
 
 *For any* workload whose running workflows fit, any lag of the visibility store, and with a store that works: each tail
-stays under twice its bound, whatever running workflows do and also while one run's rows are refused, no append touches
-more than 2,500 rows, the settled runs in memory stay under theirs, and a running workflow is stored at most once for
-each turn of the tail. When a bound is passed, client starts are refused, nothing else is, and starts are taken again
-once it isn't.
+stays under twice its bound, whatever running workflows do, no append touches more than 2,500 rows, the settled runs in
+memory stay under theirs, and a running workflow is stored at most once for each turn of the tail. While the rows of a
+run are refused, the tail's bound is higher by the bytes of that run's whole records, at most 58 MiB for each, and the
+rest of the tail stays within what it may have otherwise. When a bound is passed, client starts are refused, nothing
+else is, and starts are taken again once it isn't.
 
 **Validates: Requirements 8.1, 8.2, 8.7, 9.1, 9.5, 9.8, 13.2, 13.3**
 
@@ -1126,7 +1163,8 @@ the ID, but for the two cases in which it reads the last run as well.
 ### Property 10: A close and its next run are one
 
 *For any* chain by continue-as-new, retry or cron, and any fault at the close, both the close and the next run are
-durable or neither is. The next run's times are those that v1.32.0 gives it.
+durable or neither is. The next run's times are those that v1.32.0 gives it, but for the nanoseconds that keep the task
+IDs of its events above those of the close.
 
 **Validates: Requirements 6.5**
 
@@ -1162,7 +1200,8 @@ had never come.
 ### Property 15: Quiet means silent
 
 *For any* state of the fast path in which no tail is over its bound, no deadline and no deletion is due and no
-visibility record is owed, any number of polls, heartbeats and any passage of time cause no operation on the store.
+visibility record is owed, any number of polls, heartbeats and any passage of time cause no operation on the store. That
+also holds while a tail has the whole record of a run whose rows are refused, however large it is.
 
 **Validates: Requirements 9.6, 11.1, 11.2, 11.3, 11.5**
 

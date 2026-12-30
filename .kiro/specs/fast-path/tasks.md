@@ -38,7 +38,7 @@ The order follows two risks:
     request's arrival to the hand-over to the writer. The normal engine's limit and its tests don't change.
     - _Requirements: 13.1_
 
-- [ ] 2. The tables and the store
+- [x] 2. The tables and the store
   - [x] 2.1 Add the migrations for the six `fast_path_*` tables and their four indexes, one statement each, from the
     next free number on. Move the schema contract, the baseline lock, the build information and the counts in tests, and
     name the migrations in `crates/tokeira-storage/AGENTS.md`.
@@ -64,7 +64,7 @@ The order follows two risks:
     design.
     - _Requirements: 17.4, 17.9_
 
-- [ ] 3. Checkpoint: the bar passes, the price is known, and the design holds the measured figures.
+- [x] 3. Checkpoint: the bar passes, the price is known, and the design holds the measured figures.
 
 - [ ] 4. The crate: records, writer, memory and start
   - [x] 4.1 Create `crates/tokeira-fastpath` as a member of the workspace, with module docs and the lint wall. It has no
@@ -83,7 +83,9 @@ The order follows two risks:
     - _Requirements: 5.3, 6.2, 6.3, 7.1, 10.1, 10.2, 15.2, 15.4_
   - [ ] 4.6 Move the workflow component, the backend, children, calls to other runs, callbacks, Nexus and updates from
     the prototype. Mark every key that the fast path derives, and route by the mark and not by what memory knows. Leave
-    out `failure.rs`, which nothing uses.
+    out `failure.rs`, which nothing uses. Two things differ from the prototype. A worker's Nexus task that nobody
+    answers follows the runtime's limit and not the prototype's. And the principals of a batch of events lie beside that
+    batch in the data, not in a list behind the whole history, because every change would carry the whole list again.
     - _Requirements: 1.9, 2.1, 6.6_
   - [ ] 4.7 Write the test workload with its model: any sequence of starts, signals, updates, completions, timers,
     children, chains, callbacks and deletions over several namespaces, with faults and restarts, on Tokio's paused
@@ -108,18 +110,26 @@ The order follows two risks:
     - **Property 21: Versions**
     - **Validates: Requirements 15.2, 15.3, 15.4**
 
-- [ ] 5. Checkpoint: the prototype's own tests pass on the new crate, and the bar passes.
+  - [ ] 4.14 Measure one change of a run with a history near 50 MiB, on one core. Each change encodes the whole history,
+    and holds a thread of the runtime while it does. Record the time in the design.
+    - _Requirements: 5.1, 5.2_
+
+- [ ] 5. Checkpoint: the prototype's own tests pass on the new crate, the cost of a change to the largest history is
+  known, and the bar passes.
 
 - [ ] 6. Finished runs leave memory and the log stays short
   - [ ] 6.1 Write the stored form of a run, whole and in parts, and rebuild a run from it with the code that rebuilds it
-    from the log. Keep recorded files of it.
+    from the log. A state that doesn't fit the row goes into parts too, after those of the history. Keep recorded files
+    of the form. Test with random runs that each comes back as it was, also one with 8 MiB of state, and that a new copy
+    leaves the full parts of the history alone.
     - _Requirements: 8.3, 15.2, 15.3_
   - [ ] 6.2 Write the keeper (`keeper.rs`): the oldest runs first, at a pace set by the bytes that its copies cover, the
     trim in every append, parts of large runs, and the brake.
     - _Requirements: 8.1, 9.1, 9.2, 9.5, 9.6, 9.7, 9.8_
   - [ ] 6.3 Give each kind of debt its place: a visibility record in the `Stored` record, up to a quarter of the tail's
     bound, and every other debt in the table of active runs. Move a copy when its debt is paid. Put a run whose rows are
-    refused at the end of the log as a whole.
+    refused at the end of the log as a whole, add the bytes of such records to the tail's bound, and try to store the
+    run again only if that frees something else or the run has changed.
     - _Requirements: 8.6, 9.2, 9.8_
   - [ ] 6.4 Drop settled runs from memory, and read a run or a workflow ID from the store when memory doesn't know it:
     one read for all who wait, and an unknown ID never treated as a free one.
@@ -127,13 +137,15 @@ The order follows two risks:
   - [ ] 6.5 Write the loader (`loader.rs`): cut runs first, then by `due_at`, overdue deadlines side by side, and the
     rule for a server that comes back with less memory.
     - _Requirements: 10.3, 10.4, 10.5_
-  - [ ] 6.6 Keep the number and the bytes of the running workflows in the log row and in the tail.
+  - [ ] 6.6 Keep the number and the bytes of the running workflows in the log row and in the tail. Measure what a small
+    waiting workflow takes in memory beside the bytes of its data, set the fixed amount of a run (`RUN_BYTES`) by it,
+    and record it in the design.
     - _Requirements: 13.2_
   - [ ] 6.7 Write the property test for Property 3
     - **Property 3: Trimming changes nothing**
     - **Validates: Requirements 9.2, 9.3, 9.4, 10.2, 13.2**
   - [ ] 6.8 Write the property test for Property 7, with a visibility store that lags and stops, running workflows with
-    large states, and one run whose rows are refused
+    large states, and one run whose rows are refused and that is larger than the tail's bound
     - **Property 7: Memory and tails stay within bounds**
     - **Validates: Requirements 8.1, 8.2, 8.7, 9.1, 9.5, 9.8, 13.2, 13.3**
   - [ ] 6.9 Write the property test for Property 8
@@ -159,8 +171,10 @@ The order follows two risks:
   - [ ] 7.2 Add `SignalWithStartWorkflowExecution`: one change for start and signal, a repeated signal recognised while
     the workflow runs, and the reuse policy after that.
     - _Requirements: 4.1, 4.2, 4.3, 4.4, 4.5_
-  - [ ] 7.3 Write a chain's close and its next run as one record through `update_and_start`, with the close's times. A
-    next run that is too large refuses the close.
+  - [ ] 7.3 Write a chain's close and its next run as one record through `update_and_start`, with the close's times.
+    Date the next run later than the close by the close's event ID in nanoseconds, because the edge makes task IDs from
+    an event's time and number (`event_task_id`), and `TestWorkflowContinueAsNewTaskID` wants them to grow along the
+    chain. A next run that is too large refuses the close.
     - _Requirements: 6.5_
   - [ ] 7.4 Write the property test for Property 9, against a model that follows v1.32.0's rules
     - **Property 9: Starts decide by the last run**
@@ -213,7 +227,7 @@ The order follows two risks:
     - _Requirements: 11.4, 14.6, 14.7, 14.8, 14.9_
   - [ ] 9.5 Implement `NamespaceDeletionApi` for fast-path namespaces, and go on with a deletion after a restart.
     - _Requirements: 14.4, 14.5_
-  - [ ] 9.6 Write the property test for Property 15
+  - [ ] 9.6 Write the property test for Property 15, also with a run in the log whose rows are refused
     - **Property 15: Quiet means silent**
     - **Validates: Requirements 9.6, 11.1, 11.2, 11.3, 11.5**
   - [ ] 9.7 Write the property test for Property 16
@@ -243,7 +257,10 @@ The order follows two risks:
     the key at registration. Name the reason for each failure, and fix those that have none.
     - _Requirements: 2.1, 17.8_
   - [ ] 10.8 Prepare the crate for publishing, and add its page to `docs/crates/`. Write an operator's page: how to opt
-    in, what is refused, what stops answering and for how long, what it costs, and what each metric means. Update
+    in, what is refused, what stops answering and for how long, what it costs, and what each metric means. Name one
+    limit for users as well: one run takes about one change for each durable step. In the prototype that was about 80
+    changes a second at 12 ms a step, and it is fewer while the keeper stores. Many signals to one workflow, or many
+    children of one parent, meet that limit. The page gives the figure as measured again on the finished build. Update
     `docs/architecture/000-overview.md`.
     - _Requirements: 1.2, 2.2, 16.4_
 
@@ -260,7 +277,7 @@ The order follows two risks:
     and record them in the design.
     - _Requirements: 10.1, 17.7_
   - [ ] 11.5 Measure CPU and median latency beside the normal engine on one machine, at a rate that both hold, with the
-    share of storing and trimming.
+    share of storing and trimming. Measure how many changes a second one run takes, and put that on the operator's page.
     - _Requirements: 17.5, 17.6_
 
 - [ ] 12. Deferral sweep
@@ -279,7 +296,7 @@ The order follows two risks:
     { "id": 3, "tasks": ["4.1", "4.2"] },
     { "id": 4, "tasks": ["4.3", "4.4"] },
     { "id": 5, "tasks": ["4.5", "4.6"] },
-    { "id": 6, "tasks": ["4.7", "4.8", "4.11", "4.12", "4.13"] },
+    { "id": 6, "tasks": ["4.7", "4.8", "4.11", "4.12", "4.13", "4.14"] },
     { "id": 7, "tasks": ["4.9", "4.10", "6.1", "8.1", "8.2", "8.3", "8.4", "9.1"] },
     { "id": 8, "tasks": ["6.2", "6.4", "6.6", "8.6", "8.7", "8.8"] },
     { "id": 9, "tasks": ["6.3", "6.5", "7.1", "7.3", "9.2"] },

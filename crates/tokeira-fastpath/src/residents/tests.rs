@@ -95,7 +95,8 @@ fn a_run_is_what_its_changes_make_it() {
         let resident = table.get(run).unwrap();
         assert_eq!(resident.nodes(), &states[index].nodes);
         assert_eq!(resident.version(), states[index].version);
-        assert_eq!(resident.bytes(), data_of(resident.nodes()));
+        let data = data_of(resident.nodes());
+        assert_eq!(resident.bytes(), RUN_BYTES + data);
         assert_eq!(resident.key(), Some(world.key(run)));
         let stage = if index == 5 {
             Stage::Owing
@@ -180,7 +181,7 @@ fn a_run_that_was_cut_is_the_same_once_its_copy_is_loaded() {
             assert_eq!(resident.stage(), &Stage::Cut { changes });
             assert_eq!(resident.version(), 6);
             assert_eq!(resident.needed_from(), Some(begins));
-            assert_eq!(resident.bytes(), bytes_of(tail));
+            assert_eq!(resident.bytes(), RUN_BYTES + bytes_of(tail));
 
             let copied = &states[usize::try_from(version).unwrap() - 1];
             let (key, nodes) = (world.key(run).clone(), copied.nodes.clone());

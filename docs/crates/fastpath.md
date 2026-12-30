@@ -18,6 +18,7 @@ namespace runs on it.
 | `record` | What a log says about a run (`Record`, and `Frame` for its bytes), how records lie in the segments (`Layout`, `FrameReader`), the claim of a new owner, and the log of a workflow ID (`log_for`) |
 | `residents` | What memory knows of the runs of each log (`Table`, `Resident`, `Stage`), from where on the log is still needed, the locks of the workflow IDs, and the lookups of last runs (`LastRuns`) |
 | `writer` | Makes the changes of a log durable, brings them into memory and answers them (`Queue`, `Entry`), and what it does when an append fails. It asks a source for the copies of runs that go into the store with an append (`CopySource`, `RunCopy`) |
+| `metrics` | The names of what the crate measures, for the list that a server checks when it starts (`METRIC_NAMES`) |
 | `serving` | The way to the logs (`Logs`): takes them over and reads them at a start, lets calls wait for that, and ends in order. It says whether the server serves the fast path, and why not (`Serving`, `StopReason`) |
 
 ## Contracts

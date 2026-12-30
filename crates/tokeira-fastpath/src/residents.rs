@@ -220,6 +220,14 @@ struct Uncovered {
     bytes: usize,
 }
 
+/// What a run takes in memory beside the bytes of its data: its keys, its maps, its timers and
+/// its waiting tasks. A bound on memory that counted only the data would let in several times as
+/// many small runs as fit.
+///
+/// The prototype measured 7.3 KiB for a small waiting workflow with 1 to 2 KiB of data. The
+/// amount has to be measured again once all that a run has in memory is in this crate.
+pub const RUN_BYTES: usize = 6 * 1024;
+
 /// What memory knows of one run.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Resident {
@@ -237,6 +245,7 @@ pub struct Resident {
     /// Whether a later run of its workflow ID has begun. That one can be gone again.
     followed: bool,
     stage: Stage,
+    /// The bytes of its data.
     bytes: usize,
     /// Shared with everybody who has pinned the run. New shares are only made under the lock of
     /// the table, so whoever has that and finds no other share can let the run go.
@@ -326,10 +335,10 @@ impl Resident {
         self.uncovered.iter().map(|change| change.bytes).sum()
     }
 
-    /// The bytes that it holds.
+    /// What it takes in memory: the bytes of its data, and [`RUN_BYTES`] for everything else.
     #[must_use]
     pub fn bytes(&self) -> usize {
-        self.bytes
+        RUN_BYTES + self.bytes
     }
 
     /// Whether memory can do without it: it has finished and owes nothing, its copy says all of

@@ -10,9 +10,12 @@ use bytes::Bytes;
 use metrics_util::debugging::{DebugValue, DebuggingRecorder};
 use proptest::prelude::*;
 use time::OffsetDateTime;
-use tokeira_storage::fast_path::{
-    ActiveCursor, Append, AppendError, Begins, Call, Fault, Faults, FinishedRow,
-    InMemoryFastPathStore, LastRunRow, LogRow, Segment, Step as At, StoredRunRow, Trim,
+use tokeira_storage::{
+    codec::UnknownStoredForm,
+    fast_path::{
+        ActiveCursor, Append, AppendError, Begins, Call, Fault, Faults, FinishedRow,
+        InMemoryFastPathStore, LastRunRow, LogRow, Segment, Step as At, StoredRunRow, Trim,
+    },
 };
 use tokeira_types::{NamespaceId, RunKey};
 use tokio::{sync::Semaphore, time::Instant};
@@ -23,7 +26,7 @@ use crate::{
     residents::{Table, id_hash},
     testing::{
         ARCHETYPE, NAMESPACE, Script, State as RunState, Step, Turn, World, frames_of, never, now,
-        segments_of, states_of, turns,
+        segments_of, states_of, taken, turns,
     },
     writer::Rows,
 };
@@ -287,6 +290,210 @@ fn at_step(
     (steps, script)
 }
 
+/// Another server appends one segment to a log that it has. If `begins` says so, the log begins
+/// there afterwards.
+async fn append(
+    store: &InMemoryFastPathStore,
+    owner: Uuid,
+    log: u8,
+    segment: Segment,
+    begins: Option<u64>,
+) {
+    let from = store.logs().await.unwrap()[usize::from(log)].first_segment;
+    let append = Append {
+        log,
+        owner,
+        first: segment.number,
+        segments: &[segment],
+        stored: &[],
+        parts: &[],
+        deleted: &[],
+        trim: begins.map(|first_segment| Trim {
+            from,
+            first_segment,
+            running: 0,
+            running_bytes: 0,
+        }),
+    };
+    store.append(append).await.unwrap();
+}
+
+fn frame_at(number: u64, frame: &[u8]) -> Segment {
+    Segment {
+        number,
+        begins: Begins::Frame,
+        body: frame.to_vec(),
+    }
+}
+
+/// What a start gives for `store` while `holds` says whether it holds the claim of the node.
+async fn opened(
+    store: impl FastPathStore + 'static,
+    holds: impl Fn() -> bool + Send + Sync + 'static,
+) -> Result<start::Opened, start::Failed> {
+    let store: Arc<dyn FastPathStore> = Arc::new(store);
+    let holds: Arc<Holds> = Arc::new(holds);
+    start::open(&store, &holds).await
+}
+
+/// While a start sleeps at one of its steps, another server takes the logs over and writes, and
+/// may trim them as well. Then the pages that the start still reads lack something, or have more
+/// than was there. It either comes to nothing or has everything up to its claims.
+#[tokio::test(start_paused = true)]
+async fn a_start_has_all_that_is_before_its_claims_or_comes_to_nothing() {
+    let owner = Uuid::from_u128(9);
+    let cases = (0..8).map(|case| (case & 1 > 0, case & 2 > 0, case & 4 > 0));
+    for (trims, short_pages, notices) in cases {
+        let (mut number, mut ended) = (0, 0);
+        loop {
+            let store = InMemoryFastPathStore::default();
+            let world = Mutex::<World>::default();
+            let before = served(store.clone());
+            fill(&before, &world).await;
+            before.shut_down().await;
+            let frame = world.lock().unwrap().create("another", LAST, false).1;
+
+            let holds = Arc::new(AtomicBool::new(true));
+            let (clean, lost) = (store.clone(), holds.clone());
+            let (steps, script) = at_step(number, move |_, _| {
+                // Without this the start has to find out from the logs alone.
+                lost.store(!notices, Ordering::Relaxed);
+                let (clean, frame) = (clean.clone(), frame.clone());
+                Box::pin(async move {
+                    for log in 0..LOGS {
+                        let next = taken(&clean, log, owner).await;
+                        let begins = trims.then_some(next);
+                        append(&clean, owner, log, frame_at(next, &frame), begins).await;
+                    }
+                    None
+                })
+            });
+            let slow = store.with_faults(faults(short_pages, script));
+            let result = opened(slow, move || holds.load(Ordering::Relaxed)).await;
+            if steps.load(Ordering::Relaxed) <= number {
+                assert_eq!(ended > 0, !notices);
+                break;
+            }
+            match result {
+                Ok(opened) => {
+                    assert!(!notices, "step {number}");
+                    for (log, opened) in (0..).zip(opened.logs) {
+                        // The other server came before the start had read the logs' rows, or
+                        // after its last claim.
+                        let expected = if number < 2 {
+                            let segments = segments_of(&store, log).await;
+                            world.lock().unwrap().after(frames_of(&segments))
+                        } else {
+                            states_of(&before.residents().table(log))
+                        };
+                        assert_eq!(states_of(&opened.table), expected, "step {number}");
+                    }
+                    ended += 1;
+                }
+                Err(start::Failed::Again(_)) => {}
+                Err(start::Failed::Stop(reason)) => panic!("step {number}: {reason}"),
+            }
+            number += 1;
+        }
+    }
+}
+
+/// An append of the owner before was under way when a start took the log over. It lands at one of
+/// the start's steps, or never.
+#[tokio::test(start_paused = true)]
+async fn an_append_that_was_under_way_is_read_or_never_lands() {
+    let log = log_for(NAMESPACE, "a");
+    for short_pages in [false, true] {
+        let (mut number, mut landed) = (0, Vec::new());
+        loop {
+            let store = InMemoryFastPathStore::default();
+            let world = Arc::new(Mutex::default());
+            let is_last = Arc::new(AtomicBool::new(false));
+            let gate = Arc::new(Semaphore::new(0));
+            let (waits, goes) = (is_last.clone(), gate.clone());
+            let before = served(
+                store.with_faults(Arc::new(Script(move |call: Call<'_>, at| {
+                    let is_append = matches!((call, at), (Call::Append(_), At::Read));
+                    if !is_append || !waits.load(Ordering::Relaxed) {
+                        return now(None);
+                    }
+                    let goes = goes.clone();
+                    Box::pin(async move {
+                        goes.acquire().await.unwrap().forget();
+                        None
+                    })
+                }))),
+            );
+            fill(&before, &world).await;
+            is_last.store(true, Ordering::Relaxed);
+            let (theirs, made) = (before.clone(), world.clone());
+            let asked =
+                tokio::spawn(async move { act(&theirs, &made, "a", Act::Change(SMALL)).await });
+            turns().await;
+
+            let (steps, script) = at_step(number, move |_, _| {
+                gate.add_permits(1);
+                Box::pin(async {
+                    turns().await;
+                    None
+                })
+            });
+            let logs = served(store.with_faults(faults(short_pages, script)));
+            logs.ready().await.unwrap();
+            if steps.load(Ordering::Relaxed) <= number {
+                break;
+            }
+            agrees(&logs, &store, &world).await;
+            let (frame, answer) = asked.await.unwrap().unwrap();
+            let there = frames_of(&segments_of(&store, log).await).contains(&frame);
+            match answer {
+                Ok(()) => assert!(there, "step {number}"),
+                Err(WriteError::Stopped(StopReason::Replaced { .. })) => {
+                    assert!(!there, "step {number}");
+                }
+                Err(error) => panic!("step {number}: {error}"),
+            }
+            landed.push(there);
+            number += 1;
+        }
+        // Before the start has begun it lands, and when all claims are there it doesn't.
+        assert!(landed[0] && !landed[number - 1]);
+    }
+}
+
+/// Another server writes each time that a start reads. The start would never come to the end.
+#[tokio::test(start_paused = true)]
+async fn a_start_does_not_follow_a_busy_server_for_ever() {
+    let store = InMemoryFastPathStore::default();
+    let owner = Uuid::from_u128(9);
+    let world = Mutex::<World>::default();
+    let next = Arc::new(AtomicU64::new(0));
+    let clean = store.clone();
+    let busy = store.with_faults(Arc::new(Script(move |call: Call<'_>, at| {
+        let (Call::Segments { log: 0, .. }, At::Sent) = (call, at) else {
+            return now(None);
+        };
+        let frame = world.lock().unwrap().create("a", LAST, false).1;
+        let (clean, next) = (clean.clone(), next.clone());
+        Box::pin(async move {
+            let mut number = next.load(Ordering::Relaxed);
+            if number == 0 {
+                number = taken(&clean, 0, owner).await;
+            }
+            assert!(number < 100, "it doesn't look at the claim of the node");
+            append(&clean, owner, 0, frame_at(number, &frame), None).await;
+            next.store(number + 1, Ordering::Relaxed);
+            None
+        })
+    })));
+    let looks = AtomicUsize::new(0);
+    let result = opened(busy, move || looks.fetch_add(1, Ordering::Relaxed) < 30).await;
+    let Err(start::Failed::Again(why)) = result else {
+        panic!("it has log 0");
+    };
+    assert_eq!(why, "this server doesn't hold the claim of the node");
+}
+
 /// Between any two steps of a start another server can come, take the logs and write. The first
 /// one then never writes a change.
 #[tokio::test(start_paused = true)]
@@ -337,17 +544,20 @@ async fn a_server_that_comes_in_between_two_steps_has_the_logs() {
         slow.shut_down().await;
         number += 1;
     }
-    // Two for the rows, and for each log three to take it over, three for the claim and two
-    // for the page.
-    assert_eq!(number, 2 + 4 * 8);
+    assert_eq!(number, STEPS);
 }
+
+/// The steps of a start on a tail that fits into a page. There are two for the rows, and for
+/// each log three to take it over, two for the page, two for the empty page after it and three
+/// for the claim.
+const STEPS: usize = 2 + 4 * 10;
 
 /// Whatever answer of the store is lost, a start comes to its end. Each name that it uses is in
 /// a log once.
 #[tokio::test(start_paused = true)]
 async fn a_start_gets_over_each_answer_that_it_does_not_get() {
     for fault in [Some(Fault::NoAnswer), None] {
-        for number in 0..34 {
+        for number in 0..STEPS {
             let store = InMemoryFastPathStore::default();
             let world = Mutex::default();
             let before = served(store.clone());
@@ -425,18 +635,30 @@ async fn a_claim_that_arrives_late_changes_nothing() {
     agrees(&logs, &store, &world).await;
 }
 
-/// Pages that end after their first row.
+/// A script with pages that end after their first row.
 #[derive(Debug)]
-struct ShortPages;
+struct ShortPages(Arc<dyn Faults>);
 
 #[async_trait]
 impl Faults for ShortPages {
-    async fn at(&self, _: Call<'_>, _: At) -> Option<Fault> {
-        None
+    async fn at(&self, call: Call<'_>, step: At) -> Option<Fault> {
+        self.0.at(call, step).await
     }
 
     fn page(&self, _: Call<'_>, _: usize) -> usize {
         1
+    }
+}
+
+fn faults(
+    short_pages: bool,
+    script: impl Fn(Call<'_>, At) -> Turn + Send + Sync + 'static,
+) -> Arc<dyn Faults> {
+    let script = Arc::new(Script(script));
+    if short_pages {
+        Arc::new(ShortPages(script))
+    } else {
+        script
     }
 }
 
@@ -449,8 +671,8 @@ async fn a_tail_can_have_many_pages() {
     done(&first, &world, "a", Act::Change(LARGE)).await;
     done(&first, &world, "a", Act::Change(SMALL)).await;
     first.shut_down().await;
-    for second in [store.clone(), store.with_faults(Arc::new(ShortPages))] {
-        let second = served(second);
+    for short_pages in [false, true] {
+        let second = served(store.with_faults(faults(short_pages, |_, _| now(None))));
         second.ready().await.unwrap();
         assert_eq!(tables(&second), tables(&first));
         agrees(&second, &store, &world).await;
@@ -520,31 +742,9 @@ async fn a_start_that_loses_a_log_while_it_reads_begins_again() {
         let (clean, frame) = (clean.clone(), frame.clone());
         Box::pin(async move {
             let owner = Uuid::from_u128(9);
-            let previous = clean.logs().await.unwrap()[0].owner;
-            let (_, next) = clean.take_over(0, owner, Some(previous)).await.unwrap();
-            let segments = [Segment {
-                number: next,
-                begins: Begins::Frame,
-                body: frame.to_vec(),
-            }];
+            let next = taken(&clean, 0, owner).await;
             // The log begins with the claim of the very first server.
-            let trim = Trim {
-                from: 1,
-                first_segment: 2,
-                running: 0,
-                running_bytes: 0,
-            };
-            let append = Append {
-                log: 0,
-                owner,
-                first: next,
-                segments: &segments,
-                stored: &[],
-                parts: &[],
-                deleted: &[],
-                trim: Some(trim),
-            };
-            clean.append(append).await.unwrap();
+            append(&clean, owner, 0, frame_at(next, &frame), Some(2)).await;
             None
         })
     })));
@@ -561,15 +761,96 @@ async fn a_log_with_a_gap_stops_the_fast_path() {
     let first = served(store.clone());
     fill(&first, &Mutex::default()).await;
     first.shut_down().await;
+    // Also the one before the last, where the claim would go if the reading ended there.
+    let last = segments_of(&store, 1).await.len() as u64;
+    for (number, short_pages) in (1..last).flat_map(|number| [(number, false), (number, true)]) {
+        let foreign = Foreign {
+            breaks: Some((1, number, Break::Missing)),
+            ..Foreign::new(store.with_faults(faults(short_pages, |_, _| now(None))))
+        };
+        let second = Logs::new(Arc::new(foreign), || true);
+        second.open();
+        let why = format!("segment {number} is missing");
+        let diverged = WriteError::Stopped(StopReason::Diverged { log: 1, why });
+        assert_eq!(second.ready().await, Err(diverged));
+    }
+}
+
+/// The store itself can't make sense of a row. Asking again would never end.
+#[tokio::test(start_paused = true)]
+async fn a_segment_in_an_unknown_form_stops_the_fast_path() {
+    let store = InMemoryFastPathStore::default();
+    let first = served(store.clone());
+    fill(&first, &Mutex::default()).await;
+    first.shut_down().await;
     let foreign = Foreign {
-        hides: Some((1, 3)),
+        breaks: Some((2, 2, Break::UnknownForm)),
         ..Foreign::new(store)
     };
     let second = Logs::new(Arc::new(foreign), || true);
     second.open();
-    let why = "segment 3 is missing".to_owned();
-    let diverged = WriteError::Stopped(StopReason::Diverged { log: 1, why });
-    assert_eq!(second.ready().await, Err(diverged));
+    let begun = Instant::now();
+    let answer = second.ready().await;
+    assert_eq!(begun.elapsed(), Duration::ZERO);
+    let Err(WriteError::Stopped(StopReason::Diverged { log: 2, why })) = answer else {
+        panic!("{answer:?}");
+    };
+    assert!(
+        why.starts_with("segment 2: a beginning has form 0x9, "),
+        "{why}"
+    );
+}
+
+const MIB: usize = 1024 * 1024;
+
+/// The store takes so long for a page of 8 MiB that no attempt would ever end.
+#[tokio::test(start_paused = true)]
+async fn a_tail_is_read_over_a_slow_connection() {
+    let store = InMemoryFastPathStore::default();
+    let world = Mutex::default();
+    let first = served(store.clone());
+    done(&first, &world, "a", Act::Start(LARGE)).await;
+    first.shut_down().await;
+    let log = log_for(NAMESPACE, "a");
+    // The slower one takes 3.75 seconds for a single full segment, and the other for four.
+    for (speed, expected) in [(MIB / 4, [8, 4, 2, 1, 1, 1]), (MIB, [8, 4, 4, 4, 4, 4])] {
+        let foreign = Arc::new(Foreign {
+            speed,
+            ..Foreign::new(store.clone())
+        });
+        let second = Logs::new(foreign.clone(), || true);
+        second.open();
+        while second.ready().await == Err(WriteError::Opening) {}
+        agrees(&second, &store, &world).await;
+        assert_eq!(foreign.pages_of(log)[..6], expected.map(|size| size * MIB));
+        second.shut_down().await;
+    }
+}
+
+/// Small pages are for a slow connection, and not for one that was gone for a moment.
+#[tokio::test(start_paused = true)]
+async fn pages_grow_again_when_they_come_quickly() {
+    let store = InMemoryFastPathStore::default();
+    let world = Mutex::default();
+    let first = served(store.clone());
+    done(&first, &world, "a", Act::Start(LARGE)).await;
+    first.shut_down().await;
+    let log = log_for(NAMESPACE, "a");
+    let attempts = AtomicUsize::new(0);
+    let faulty = store.with_faults(Arc::new(Script(move |call: Call<'_>, at| {
+        let reads = matches!((call, at), (Call::Segments { log: of, .. }, At::Sent) if of == log);
+        if reads && attempts.fetch_add(1, Ordering::Relaxed) < 3 {
+            return never();
+        }
+        now(None)
+    })));
+    let foreign = Arc::new(Foreign::new(faulty));
+    let second = Logs::new(foreign.clone(), || true);
+    second.open();
+    while second.ready().await == Err(WriteError::Opening) {}
+    agrees(&second, &store, &world).await;
+    let expected = [8, 4, 2, 1, 2, 4, 8];
+    assert_eq!(foreign.pages_of(log)[..7], expected.map(|size| size * MIB));
 }
 
 #[tokio::test(start_paused = true)]
@@ -594,8 +875,9 @@ async fn the_logs_are_opened_side_by_side() {
         })
     })));
     let second = served(faulty);
-    // Taking over, claiming and reading, each for all four at the same time.
-    for step in 1..=3 {
+    // Taking over, a page, the empty one after it and the claim, each for all four at the same
+    // time.
+    for step in 1..=4 {
         turns().await;
         assert_eq!(waits.load(Ordering::Relaxed), 4 * step);
         gate.add_permits(4);
@@ -606,33 +888,27 @@ async fn the_logs_are_opened_side_by_side() {
 #[tokio::test(start_paused = true)]
 async fn a_log_that_can_not_be_read_stops_the_fast_path_and_says_where() {
     let owner = Uuid::from_u128(9);
-    for (body, why) in [
+    let segment = |begins, body: &[u8]| Segment {
+        number: 2,
+        begins,
+        body: body.to_vec(),
+    };
+    for (segment, why) in [
         (
-            vec![1, 0, 0, 0, 99],
+            segment(Begins::Frame, &[1, 0, 0, 0, 99]),
             "segment 2: a record has form 99, and this release knows the forms up to 1",
         ),
-        (vec![0, 0, 0, 0], "segment 2: "),
+        (segment(Begins::Frame, &[0, 0, 0, 0]), "segment 2: "),
+        (
+            segment(Begins::Claim, &[0; 19]),
+            "segment 2: a claim has 19 bytes",
+        ),
     ] {
         let store = InMemoryFastPathStore::default();
-        let (_, first) = store.take_over(3, owner, None).await.unwrap();
-        let claim = Claim::new(owner).body();
-        store.claim(3, owner, first, &claim).await.unwrap();
-        let segments = [Segment {
-            number: first + 1,
-            begins: Begins::Frame,
-            body,
-        }];
-        let append = Append {
-            log: 3,
-            owner,
-            first: first + 1,
-            segments: &segments,
-            stored: &[],
-            parts: &[],
-            deleted: &[],
-            trim: None,
-        };
-        store.append(append).await.unwrap();
+        for log in 0..LOGS {
+            taken(&store, log, owner).await;
+        }
+        append(&store, owner, 3, segment, None).await;
         let logs = served(store);
         let Err(WriteError::Stopped(StopReason::Diverged { log: 3, why: said })) =
             logs.ready().await
@@ -725,14 +1001,28 @@ async fn a_start_says_how_long_it_took_and_how_much_the_logs_hold() {
     assert_eq!(found, expected);
 }
 
-/// A store that isn't as this release leaves one. It counts what would change something.
+/// What is wrong with a segment.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Break {
+    /// It isn't there.
+    Missing,
+    /// The store can't read its row.
+    UnknownForm,
+}
+
+/// A store that isn't as this release leaves one, or that is far away. It counts what would
+/// change something.
 #[derive(Debug)]
 struct Foreign {
     store: InMemoryFastPathStore,
     /// The version and the number of logs that each row has.
     says: [(u16, u16); LOGS as usize],
-    /// A log, and a segment of it that isn't there.
-    hides: Option<(u8, u64)>,
+    /// A log, a segment of it and what is wrong with that.
+    breaks: Option<(u8, u64, Break)>,
+    /// How many bytes a second come from a log.
+    speed: usize,
+    /// Of which log each page was asked for, and how large it was to be.
+    pages: Mutex<Vec<(u8, usize)>>,
     writes: AtomicU64,
 }
 
@@ -741,9 +1031,18 @@ impl Foreign {
         Self {
             store,
             says: [(FORMAT, LOGS.into()); LOGS as usize],
-            hides: None,
+            breaks: None,
+            speed: usize::MAX,
+            pages: Mutex::default(),
             writes: AtomicU64::new(0),
         }
+    }
+
+    /// How large each page of `log` was to be.
+    fn pages_of(&self, log: u8) -> Vec<usize> {
+        let pages = self.pages.lock().unwrap();
+        let pages = pages.iter().filter(|(of, _)| *of == log);
+        pages.map(|(_, bytes)| *bytes).collect()
     }
 }
 
@@ -757,12 +1056,7 @@ impl FastPathStore for Foreign {
         Ok(rows)
     }
 
-    async fn take_over(
-        &self,
-        log: u8,
-        owner: Uuid,
-        previous: Option<Uuid>,
-    ) -> Result<(LogRow, u64)> {
+    async fn take_over(&self, log: u8, owner: Uuid, previous: Option<Uuid>) -> Result<LogRow> {
         self.writes.fetch_add(1, Ordering::Relaxed);
         self.store.take_over(log, owner, previous).await
     }
@@ -778,9 +1072,23 @@ impl FastPathStore for Foreign {
         self.store.claim(log, owner, number, claim).await
     }
 
-    async fn segments(&self, log: u8, from: u64, bytes: usize) -> Result<Vec<Segment>> {
+    async fn segments(&self, log: u8, mut from: u64, bytes: usize) -> Result<Vec<Segment>> {
+        self.pages.lock().unwrap().push((log, bytes));
+        let breaks = |number, what| self.breaks == Some((log, number, what));
+        if breaks(from, Break::Missing) {
+            from += 1;
+        }
         let mut page = self.store.segments(log, from, bytes).await?;
-        page.retain(|segment| self.hides != Some((log, segment.number)));
+        page.retain(|segment| !breaks(segment.number, Break::Missing));
+        for Segment { number, .. } in &page {
+            if breaks(*number, Break::UnknownForm) {
+                let (kind, found) = ("a beginning", 9);
+                let error = anyhow::Error::from(UnknownStoredForm { kind, found });
+                return Err(error.context(format!("segment {number}")));
+            }
+        }
+        let bytes: usize = page.iter().map(|segment| segment.body.len()).sum();
+        sleep(Duration::from_secs_f64(bytes as f64 / self.speed as f64)).await;
         Ok(page)
     }
 

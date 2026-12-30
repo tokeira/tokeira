@@ -129,6 +129,15 @@ async fn read_log(
     }
 }
 
+/// Where the claim of the server goes that has got `row` by taking a log over.
+async fn place_of_claim(store: &dyn FastPathStore, row: &LogRow) -> Result<u64> {
+    let first = row.first_segment;
+    let read = read_log(store, row.log, first, usize::MAX).await?;
+    let numbers = first..first + read.len() as u64;
+    assert!(read.iter().map(|segment| segment.number).eq(numbers));
+    Ok(first + read.len() as u64)
+}
+
 /// What an append has besides its segment.
 #[derive(Clone, Copy, Default)]
 struct Rows<'a> {
@@ -142,10 +151,11 @@ impl<'a> Writer<'a> {
     async fn start(store: &'a dyn FastPathStore, log: u8) -> Result<Self> {
         let owner = Uuid::new_v4();
         let previous = log_row(store, log).await?.map(|row| row.owner);
-        let (row, claim) = store.take_over(log, owner, previous).await?;
+        let row = store.take_over(log, owner, previous).await?;
         assert_eq!((row.log, row.owner), (log, owner));
         assert_eq!((row.logs, row.format), (LOGS.into(), FORMAT));
         assert_eq!(log_row(store, log).await?, Some(row));
+        let claim = place_of_claim(store, &row).await?;
         store.claim(log, owner, claim, b"claim").await?;
         Ok(Self {
             store,
@@ -694,7 +704,8 @@ async fn a_replaced_server_writes_nothing(
 
     // Named and not yet claimed: the number is still free.
     let owner = Uuid::new_v4();
-    let (row, claim) = other.take_over(3, owner, Some(old.owner)).await?;
+    let row = other.take_over(3, owner, Some(old.owner)).await?;
+    let claim = place_of_claim(other, &row).await?;
     assert_eq!((row.owner, claim), (owner, old.next));
     let trim = old.trim(old.next);
     let before = all.seen(&old).await?;
@@ -803,24 +814,24 @@ async fn a_late_take_over_changes_nothing(
 ) -> Result<()> {
     let before = Writer::start(one, 3).await?;
     let (first, second) = (Uuid::new_v4(), Uuid::new_v4());
-    let (row, number) = one.take_over(3, first, Some(before.owner)).await?;
-    assert_eq!((row.owner, number), (first, before.next));
+    let row = one.take_over(3, first, Some(before.owner)).await?;
+    assert_eq!(row.owner, first);
     // Asked again it says the same, also when its claim is there.
     let again = one.take_over(3, first, Some(before.owner)).await?;
-    assert_eq!(again, (row, number));
-    one.claim(3, first, number, b"first").await?;
+    assert_eq!(again, row);
+    one.claim(3, first, before.next, b"first").await?;
     let again = one.take_over(3, first, Some(before.owner)).await?;
-    assert_eq!(again, (row, number + 1));
+    assert_eq!(again, row);
 
     let taken = other.take_over(3, second, Some(first)).await?;
-    assert_eq!((taken.0.owner, taken.1), (second, number + 1));
+    assert_eq!(taken.owner, second);
     // The last of these takes the log for one that doesn't exist.
     for previous in [Some(before.owner), Some(first), None] {
         let late = one.take_over(3, first, previous).await?;
         assert_eq!(late, taken, "{previous:?}");
-        assert_eq!(log_row(one, 3).await?, Some(taken.0));
+        assert_eq!(log_row(one, 3).await?, Some(taken));
     }
-    other.claim(3, second, number + 1, b"second").await?;
+    other.claim(3, second, before.next + 1, b"second").await?;
     Ok(())
 }
 
@@ -1367,17 +1378,16 @@ async fn the_largest_number_ends_a_log() -> Result<()> {
     let store = InMemoryFastPathStore::default();
     let largest = i64::MAX.cast_unsigned();
     let owner = Uuid::new_v4();
-    let (row, _) = store.take_over(0, owner, None).await?;
+    let row = store.take_over(0, owner, None).await?;
     let first_segment = largest;
     store.set_log(LogRow {
         first_segment,
         ..row
     });
-    assert_eq!(store.take_over(0, owner, None).await?.1, largest);
     store.claim(0, owner, largest, b"claim").await.unwrap();
     assert_eq!(read_log(&store, 0, 0, 1).await?.len(), 1);
 
-    let (_, next) = store.take_over(0, owner, None).await?;
+    let next = largest + 1;
     let sent = Sent::at(next);
     for result in [
         store.append(sent.append(0, owner)).await,
@@ -1392,11 +1402,11 @@ async fn the_largest_number_ends_a_log() -> Result<()> {
 async fn a_log_in_a_newer_form_is_left_alone() -> Result<()> {
     let store = InMemoryFastPathStore::default();
     let (owner, next) = (Uuid::new_v4(), Uuid::new_v4());
-    let (row, _) = store.take_over(0, owner, None).await?;
+    let row = store.take_over(0, owner, None).await?;
     for (format, taken) in [(FORMAT + 1, false), (FORMAT, true)] {
         let row = LogRow { format, ..row };
         store.set_log(row);
-        let (found, _) = store.take_over(0, next, Some(owner)).await?;
+        let found = store.take_over(0, next, Some(owner)).await?;
         let owner = if taken { next } else { owner };
         assert_eq!(found, LogRow { owner, ..row });
     }
@@ -1421,7 +1431,8 @@ impl Faults for Busy {
                 *left
             };
             if trims > 0 {
-                let (row, next) = self.store.take_over(0, self.owner, None).await.unwrap();
+                let row = self.store.logs().await.unwrap()[0];
+                let next = place_of_claim(&self.store, &row).await.unwrap();
                 let mut sent = Sent::at(next);
                 sent.trim = Some(trim(row.first_segment, next));
                 let append = sent.append(0, self.owner);
@@ -1558,7 +1569,7 @@ impl Faults for Replaced {
         if let (Call::Append(append), Step::Read) = (call, step) {
             let (log, owner) = (append.log, Uuid::new_v4());
             let taken = self.store.take_over(log, owner, Some(append.owner)).await;
-            let (_, number) = taken.unwrap();
+            let number = place_of_claim(&self.store, &taken.unwrap()).await.unwrap();
             if self.claims {
                 self.store.claim(log, owner, number, b"").await.unwrap();
             }

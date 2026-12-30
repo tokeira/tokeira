@@ -28,7 +28,7 @@ use tokio::task::yield_now;
 use uuid::Uuid;
 
 use crate::{
-    record::{Change, Create, NodeChange, Nodes, Record, StoredCopy, Whole},
+    record::{Change, Claim, Create, NodeChange, Nodes, Record, StoredCopy, Whole},
     residents::Table,
 };
 
@@ -335,6 +335,21 @@ pub(crate) async fn segments_of(store: &InMemoryFastPathStore, log: u8) -> Vec<S
         }
         segments.extend(page);
     }
+}
+
+/// Make `owner` the owner of `log`, whoever has it, and write its claim. Gives the number after
+/// that.
+pub(crate) async fn taken(store: &InMemoryFastPathStore, log: u8, owner: Uuid) -> u64 {
+    let rows = store.logs().await.unwrap();
+    let previous = rows.iter().find(|row| row.log == log).map(|row| row.owner);
+    let row = store.take_over(log, owner, previous).await.unwrap();
+    assert_eq!(row.owner, owner);
+    let segments = segments_of(store, log).await;
+    let last = segments.last().map(|segment| segment.number + 1);
+    let number = last.unwrap_or(row.first_segment);
+    let claim = Claim::new(owner).body();
+    store.claim(log, owner, number, &claim).await.unwrap();
+    number + 1
 }
 
 /// The runs of a table as this module sees them.

@@ -344,7 +344,8 @@ mistake never damages workflows.
 #### Acceptance Criteria
 
 1. WHEN a server starts on a store with a fast-path namespace, THE server SHALL take over every log before it reads the
-   log, so that the previous owner can neither add to it nor trim it meanwhile.
+   log, so that the previous owner can begin no append and no trim meanwhile. It SHALL serve only once it has read each
+   log up to a claim of its own, with nothing missing before it.
 2. WHEN another process has taken over a log, THE previous owner's next append to it SHALL fail, and that process SHALL
    stop serving the fast path on every log and say why.
 3. THE same rule SHALL protect stored runs and trimming: a process that no longer owns the logs SHALL NOT change a

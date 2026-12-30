@@ -165,8 +165,12 @@ impl Fixture {
         let owner = Uuid::new_v4();
         let logs = store.logs().await?;
         let before = logs.iter().find(|row| row.log == LOG).map(|row| row.owner);
-        let (row, number) = store.take_over(LOG, owner, before).await?;
+        let row = store.take_over(LOG, owner, before).await?;
         anyhow::ensure!(row.owner == owner, "another server uses this cluster");
+        let mut number = row.first_segment;
+        while let Some(last) = store.segments(LOG, number, PAGE_BYTES).await?.last() {
+            number = last.number + 1;
+        }
         store.claim(LOG, owner, number, b"claim").await?;
         let mut fixture = Self {
             store,
@@ -495,7 +499,7 @@ impl Fixture {
             1,
             bound!(TAKE_OVER, log, next, Uuid::new_v4(), format),
         );
-        add("a log and its newest", 1, bound!(LOG_AND_NEWEST, log));
+        add("a log", 1, bound!(LOG_ROW, log));
         add(
             "a claim",
             1,

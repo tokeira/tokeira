@@ -98,7 +98,7 @@ type Holds = dyn Fn() -> bool + Send + Sync;
 /// The logs of a store and what memory knows of them, for the one server that uses the store.
 pub struct Logs {
     store: Arc<dyn FastPathStore>,
-    holds: Box<Holds>,
+    holds: Arc<Holds>,
     state: Arc<State>,
     residents: Arc<Residents>,
     /// The ways into the logs, once they are open.
@@ -117,7 +117,8 @@ impl fmt::Debug for Logs {
 
 impl Logs {
     /// The logs of `store`, closed. `holds` says whether this server still holds the claim of
-    /// the node. A start asks it each time before it takes anything over.
+    /// the node. A start asks it before it takes anything over, before each page that it reads,
+    /// and once more before it serves.
     #[must_use]
     pub fn new(
         store: Arc<dyn FastPathStore>,
@@ -125,7 +126,7 @@ impl Logs {
     ) -> Arc<Self> {
         Arc::new(Self {
             store,
-            holds: Box::new(holds),
+            holds: Arc::new(holds),
             state: Arc::new(State::new(Serving::Closed)),
             residents: Arc::default(),
             queues: OnceLock::new(),
@@ -239,7 +240,7 @@ impl Logs {
     async fn opened(&self) -> start::Opened {
         let mut pause = FIRST_PAUSE;
         loop {
-            match start::open(&self.store, &*self.holds).await {
+            match start::open(&self.store, &self.holds).await {
                 Ok(opened) => return opened,
                 Err(start::Failed::Stop(reason)) => {
                     self.state.stop(reason);

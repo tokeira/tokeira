@@ -579,12 +579,7 @@ impl FastPathStore for InMemoryFastPathStore {
         Ok(logs)
     }
 
-    async fn take_over(
-        &self,
-        log: u8,
-        owner: Uuid,
-        previous: Option<Uuid>,
-    ) -> Result<(LogRow, u64)> {
+    async fn take_over(&self, log: u8, owner: Uuid, previous: Option<Uuid>) -> Result<LogRow> {
         macro_rules! at {
             ($step:ident) => {
                 turn!(
@@ -617,8 +612,7 @@ impl FastPathStore for InMemoryFastPathStore {
         // A statement of its own on DSQL too, so it sees what others have done since.
         self.read(|rows| {
             let row = rows.logs.get(&log).copied();
-            let row = row.with_context(|| format!("log {log} of the fast path has no row"))?;
-            Ok((row, rows.next_segment(&row)))
+            row.with_context(|| format!("log {log} of the fast path has no row"))
         })
     }
 

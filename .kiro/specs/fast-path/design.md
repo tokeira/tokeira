@@ -107,23 +107,39 @@ sequenceDiagram
     participant D as DSQL
     S->>D: Read the four log rows
     Note over S: Unknown version or number of logs: change nothing, don't serve
-    Note over S: No longer holds the claim of the node: stop
+    Note over S: No longer holds the claim of the node: begin again once it does
     S->>D: Make itself the owner of each log, in place of the one that it read
     Note over S: Another owner is there: begin again
-    S->>D: Write a claim segment to each log, at the number after the newest
-    S->>D: Read each log's tail
+    S->>D: Read each log's tail until nothing more is there
     Note over S: Rebuild the runs of the tails
+    S->>D: Write a claim segment to each log, at the number after the last one read
+    Note over S: That number is taken: read on from it, and claim again after that
+    Note over S: No longer holds the claim of the node: begin again once it does
     Note over S: Serve
     S->>D: Load runs that were cut by the tail's start
     S->>D: Load the other running workflows, earliest due first
 ```
 
 Everything above "Serve" depends on the size of the tails only, and those have a bound. The four logs are read side by
-side.
+side. A page that takes more than five seconds is asked for again at half the size, down to a single segment, so a start
+also ends over a slow connection.
 
 A server takes a log over only from the owner that it read. If it finds another one there, it reads the log rows again
 and starts over, as long as it still holds the claim of the node. It looks at that claim after each read of the rows and
 before it uses them. Then no owner that it read can have come after it, however long it sleeps at any step.
+
+**Where the reading ends.** Only the server's own claim ends it. DSQL writes the claim only while the log names this
+server, so nobody else has written or trimmed before it, and what the server has read up to there is the whole log. A
+page never says that by itself. While the server slept, another one could have taken the log over and trimmed it, and a
+page would then hold only what that one left. So every segment has to follow the one before it without a gap. If one is
+missing, the log rows say why: the log has another owner, and the server starts over, or it is damaged, and the fast
+path stops with the log and the number.
+
+The server looks at the claim of the node before each page as well. Otherwise it could go on reading for ever behind
+another server that is busy writing. It looks a last time when all four logs are read, right before it serves.
+
+What will never work isn't tried again. If a segment has a form that this release doesn't know, the fast path stops with
+the log, the segment's number and what was found there.
 
 An owner's UUID stands for one period of ownership. Each start makes a new one, also a later start of the same process,
 and uses it again only to repeat its own takeovers, claims and appends. If a UUID came back, a takeover that arrives
@@ -146,16 +162,18 @@ So an append checks three things in one statement:
 - **The log doesn't begin after this number.** This stops an attempt that arrives after its number was written and
   trimmed.
 
-Taking over is two transactions. The first names the new owner in the log row. From then on the previous owner can't
-begin an append. The second writes the claim after the newest segment. At most the one append that was already under way
-can take that number first, and then the claim goes after it. In one transaction the claim could lose its number again
-and again to a busy owner.
+Taking over is two transactions, and the server reads the log between them. The first names the new owner in the log
+row. From then on the previous owner can't begin an append. The second writes the claim right after the last segment
+that the server has read. At most the one append that was already under way can take that number first. Then the server
+reads that too, and the claim goes after it. In one transaction the claim could lose its number again and again to a
+busy owner.
 
 Each of the two can arrive late as well. The first changes the owner only if the log still names the one that is being
 replaced, so it can't take a log back from a later server. The second is written at a number that the caller gives,
-under the conditions of an append. If the number is taken, or the outcome isn't known, the server reads the log from
-there. Its own claim there means that it is done. Otherwise it tries the number after the last one. So a late attempt
-meets its own number.
+under the conditions of an append. If the number is taken, or the outcome isn't known, the server reads on from there
+and applies what it finds. Its own claim there means that it is done. Otherwise it tries the number after the last one,
+which is the same number again if nothing was there. So a late attempt meets its own number, and a missing segment can't
+be covered up by the claim.
 
 None of the conditions is enough alone. Together they cover stored runs, last-run rows, trimming and deletion as well,
 because all of them are part of that statement. The first two were tried on DSQL: with another owner in the log row the
@@ -290,10 +308,10 @@ pub trait FastPathStore: Send + Sync + Debug {
     async fn logs(&self) -> Result<Vec<LogRow>>;
     /// Make `owner` the owner of `log` if the log still names `previous`, or doesn't exist if that is `None`, and
     /// if its format isn't newer than this release's. Gives the row as it then is, whose owner says who has the
-    /// log, and the number after the newest segment. A previous owner can begin no append after this. Each start
-    /// has an `owner` of its own.
-    async fn take_over(&self, log: u8, owner: Uuid, previous: Option<Uuid>) -> Result<(LogRow, u64)>;
-    /// Write the claim segment at `number`, under the conditions of an append.
+    /// log. A previous owner can begin no append after this. Each start has an `owner` of its own.
+    async fn take_over(&self, log: u8, owner: Uuid, previous: Option<Uuid>) -> Result<LogRow>;
+    /// Write the claim segment at `number`, under the conditions of an append. The caller has read everything
+    /// before it.
     async fn claim(&self, log: u8, owner: Uuid, number: u64, claim: &[u8]) -> Result<(), AppendError>;
     /// A page of the segments from `from` on, of about `bytes`. Like every page it has at least one row unless
     /// nothing is left, and may end early.
@@ -874,7 +892,7 @@ version if it writes a newer one. A release reads all earlier versions.
 | Bound | Value | Reason |
 |---|---|---|
 | Tail of a log, bytes | 1/256 of memory, at least 16 and at most 32 MiB | A start reads twice this for four logs in under 5 seconds. A larger tail means that fewer running workflows are stored. |
-| Page of a tail at a start | 8 MiB | 256 full segments would be 240 MiB |
+| Page of a tail at a start | 8 MiB, and less over a slow connection | 256 full segments would be 240 MiB |
 | Tail of a log, segments | 4,096 | At a low rate each change is a segment of its own |
 | Memory for running workflows and those that owe | Half of the memory, or 1 GiB where it can't be read | About 280,000 small waiting workflows on 4 GiB |
 | Settled runs kept in memory once stored | 1/32 of the memory, at least 16 MiB | They are a cache only |

@@ -128,7 +128,7 @@ mod tests {
     use uuid::Uuid;
 
     use super::*;
-    use crate::testing::{Script, now};
+    use crate::testing::{Script, now, taken};
 
     fn id(number: usize) -> IdHash {
         IdHash(Uuid::from_u128(number as u128))
@@ -230,7 +230,7 @@ mod tests {
     async fn each_caller_gets_its_own_row() {
         let store = InMemoryFastPathStore::default();
         let owner = Uuid::from_u128(1);
-        let (_, first) = store.take_over(1, owner, None).await.unwrap();
+        let first = taken(&store, 1, owner).await;
         let stored = [2, 4].map(|number| StoreRun {
             run: RunKey(id(number).0),
             namespace: NamespaceId::new(),

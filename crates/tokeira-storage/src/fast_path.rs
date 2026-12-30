@@ -33,10 +33,14 @@
 //!
 //! Taking over has two steps, [`FastPathStore::take_over`] and [`FastPathStore::claim`], and the
 //! second comes only after the first is durable. From the first on, the owner before can begin
-//! no append. At most the one that was under way can still take the claim's number, and then the
-//! claim goes after it. Both steps can arrive late as well. So the first says whom it replaces,
-//! and changes nothing once the log names somebody else. And the second says its number, under
-//! the same three conditions as an append.
+//! no append. Then the new owner reads the log to its end, and the claim goes right after the
+//! last segment that it has read. At most the one append that was under way can still take that
+//! number. Then the new owner reads that too, and the claim goes after it. So once the claim is
+//! there, its owner has read everything before it, and nobody else can have written since.
+//!
+//! Both steps can arrive late as well. So the first says whom it replaces, and changes nothing
+//! once the log names somebody else. And the second says its number, under the same three
+//! conditions as an append.
 //!
 //! # Two stores
 //!
@@ -128,9 +132,8 @@ pub trait FastPathStore: Send + Sync + Debug {
     /// came after. If the log names `owner` already, the call has done its work before, and can
     /// be repeated.
     ///
-    /// Gives the row as it is afterwards, whose [`LogRow::owner`] says who has the log, and the
-    /// number after the newest segment. If that is `owner`, the previous one can begin no append
-    /// any more.
+    /// Gives the row as it is afterwards, whose [`LogRow::owner`] says who has the log. If that
+    /// is `owner`, the previous one can begin no append any more.
     ///
     /// `owner` stands for one period of ownership. Each start makes a new one, and uses it again
     /// only to repeat its own calls. If one came back, a call that arrives late could still take
@@ -139,20 +142,17 @@ pub trait FastPathStore: Send + Sync + Debug {
     /// `previous` comes from [`Self::logs`], and only a server that still holds the claim of the
     /// node after that read may use it. One that slept before the read could find a server there
     /// that came after it.
-    async fn take_over(
-        &self,
-        log: u8,
-        owner: Uuid,
-        previous: Option<Uuid>,
-    ) -> Result<(LogRow, u64)>;
+    async fn take_over(&self, log: u8, owner: Uuid, previous: Option<Uuid>) -> Result<LogRow>;
 
     /// Write the claim segment at `number`, under the conditions of an append, and raise the
     /// log's format to [`FORMAT`]. The owner's next append begins with the number after it.
     ///
-    /// The number comes from [`Self::take_over`]. After [`AppendError::Taken`], as after
-    /// [`AppendError::Unknown`], the caller reads the log from there. If its own claim is there,
-    /// it is done. Otherwise it tries the number after the last one. So an attempt that arrives
-    /// late meets its own number, and the log never has two claims of one server.
+    /// The caller has taken the log over and has then read it from [`LogRow::first_segment`] on,
+    /// without a gap and until a page was empty. `number` is the one after the last segment.
+    /// After [`AppendError::Taken`], as after [`AppendError::Unknown`], the caller reads on from
+    /// `number`. If its own claim is there, it is done. Otherwise it tries the number after the
+    /// last one again, which is the same if nothing is there. So an attempt that arrives late
+    /// meets its own number, and the log never has two claims of one server.
     async fn claim(
         &self,
         log: u8,
@@ -165,7 +165,8 @@ pub trait FastPathStore: Send + Sync + Debug {
     /// `from`.
     ///
     /// The numbers of a log have no gap. The caller checks that, because only it knows with
-    /// which number the page has to begin.
+    /// which number the page has to begin. If another server has trimmed the log, the page
+    /// begins after `from`.
     ///
     /// A page can come from more than one look at the store. So this is for the owner of the
     /// log, at a time when it doesn't trim. If another server trims the log between two looks,

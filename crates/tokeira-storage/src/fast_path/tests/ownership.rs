@@ -166,9 +166,9 @@ impl Server {
         }
     }
 
-    /// Become the owner, and give the log's row and the number of the claim. `None` if another
-    /// server has come.
-    async fn take_over(&self) -> Option<(LogRow, u64)> {
+    /// Become the owner and read the log. Gives where it begins, and the number of the claim,
+    /// before which everything has been read. `None` if another server has come.
+    async fn take_over(&self) -> Option<(u64, u64)> {
         let owner = self.owner;
         'start: loop {
             let store = self.attempt();
@@ -179,47 +179,47 @@ impl Server {
                 return None;
             }
             let previous = logs.first().map(|row| row.owner);
-            let (row, mut number) = loop {
+            let row = loop {
                 let store = self.attempt();
                 let write = async move { store.take_over(LOG, owner, previous).await };
-                if let Some(Ok(taken)) = self.wait(write).await {
-                    break taken;
+                if let Some(Ok(row)) = self.wait(write).await {
+                    break row;
                 }
             };
             if row.owner != owner {
                 continue 'start;
             }
+            let begins = row.first_segment;
+            let mut number = begins;
             loop {
+                for segment in self.segments(number).await {
+                    if segment.number != number {
+                        // Another one has the log and has trimmed it.
+                        continue 'start;
+                    }
+                    if segment == claim(number, owner) {
+                        return Some((begins, number));
+                    }
+                    number += 1;
+                }
                 let store = self.attempt();
                 let write = async move { store.claim(LOG, owner, number, owner.as_bytes()).await };
                 match self.wait(write).await {
-                    Some(Ok(())) => return Some((row, number)),
+                    Some(Ok(())) => return Some((begins, number)),
                     Some(Err(AppendError::NotOwner)) => continue 'start,
                     Some(Err(AppendError::Taken | AppendError::Unknown(_))) | None => {}
                     Some(Err(error)) => panic!("the claim failed: {error}"),
                 }
-                let there = self.segments(number).await;
-                if there.first() == Some(&claim(number, owner)) {
-                    return Some((row, number));
-                }
-                number = there.last().map_or(number, |last| last.number + 1);
             }
         }
     }
 
     /// Become the owner, learn what the one before left, and do `work`.
     async fn run(&mut self, work: &[Work]) -> End {
-        let Some((row, claim)) = self.take_over().await else {
+        let Some((begins, claim)) = self.take_over().await else {
             return End::Replaced;
         };
-        let segments = self.segments(row.first_segment).await;
-        let numbers = segments.iter().map(|segment| segment.number);
-        if !numbers.eq(row.first_segment..=claim) {
-            // Another one has written or trimmed since.
-            return End::Replaced;
-        }
-
-        self.view.first_segment = row.first_segment;
+        self.view.first_segment = begins;
         self.view.next = claim + 1;
         let store = self.attempt();
         for run in (0..RUNS).map(run_key) {

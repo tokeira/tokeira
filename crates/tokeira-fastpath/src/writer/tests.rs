@@ -18,7 +18,7 @@ use crate::{
     serving::Serving,
     testing::{
         Script, State as RunState, Step, Turn, World, frames_of, never, now, segments_of,
-        states_of, turns,
+        states_of, taken, turns,
     },
 };
 
@@ -55,8 +55,7 @@ impl Bench {
     }
 
     async fn with(store: InMemoryFastPathStore, faulty: InMemoryFastPathStore) -> Self {
-        let (_, next) = store.take_over(LOG, OWNER, None).await.unwrap();
-        store.claim(LOG, OWNER, next, b"claim").await.unwrap();
+        let next = taken(&store, LOG, OWNER).await;
         let residents = Arc::new(Residents::default());
         let state = Arc::new(State::new(Serving::Serving));
         let writer = Writer {
@@ -65,7 +64,7 @@ impl Bench {
             state: state.clone(),
             log: LOG,
             owner: OWNER,
-            next: next + 1,
+            next,
         };
         let (queue, task) = writer.start();
         Self {
@@ -651,8 +650,7 @@ fn taken_over(
         }
         let store = store.clone();
         Box::pin(async move {
-            let (_, next) = store.take_over(LOG, OTHER, Some(OWNER)).await.unwrap();
-            store.claim(LOG, OTHER, next, b"other").await.unwrap();
+            taken(&store, LOG, OTHER).await;
             fault
         })
     }

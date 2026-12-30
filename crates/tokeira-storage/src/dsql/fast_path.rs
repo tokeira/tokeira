@@ -72,12 +72,7 @@ const CREATE_LOG: &str = "\
 const TAKE_OVER: &str = "\
     UPDATE fast_path_log SET owner = $2 WHERE log = $1 AND owner = $3 AND format <= $4";
 
-/// The row of a log, and the number of its newest segment.
-const LOG_AND_NEWEST: &str = concat!(
-    log_row!(),
-    ", (SELECT segment FROM fast_path_segment WHERE log = $1 ORDER BY segment DESC LIMIT 1) AS newest
-     FROM fast_path_log WHERE log = $1"
-);
+const LOG_ROW: &str = concat!(log_row!(), " FROM fast_path_log WHERE log = $1");
 
 /// Write a claim, under the conditions of an append.
 const CLAIM: &str = "\
@@ -288,9 +283,11 @@ fn log_row(row: &PgRow) -> Result<LogRow> {
 }
 
 fn segment(row: &PgRow) -> Result<Segment> {
+    let number = count(row, "segment")?;
+    let begins = begins_of(row.try_get("begins")?);
     Ok(Segment {
-        number: count(row, "segment")?,
-        begins: begins_of(row.try_get("begins")?)?,
+        number,
+        begins: begins.with_context(|| format!("segment {number}"))?,
         body: row.try_get("body")?,
     })
 }
@@ -623,12 +620,7 @@ impl FastPathStore for DsqlFastPathStore {
         .await
     }
 
-    async fn take_over(
-        &self,
-        log: u8,
-        owner: Uuid,
-        previous: Option<Uuid>,
-    ) -> Result<(LogRow, u64)> {
+    async fn take_over(&self, log: u8, owner: Uuid, previous: Option<Uuid>) -> Result<LogRow> {
         in_operation(
             tracing::debug_span!("dsql.fast_path.take_over"),
             async move {
@@ -655,18 +647,13 @@ impl FastPathStore for DsqlFastPathStore {
                 // Whether the row was written just now or by an earlier attempt, or belongs to
                 // somebody else, only a look tells.
                 retry_serialization!(READ_RETRIES, {
-                    let found = sqlx::query(LOG_AND_NEWEST)
+                    let found = sqlx::query(LOG_ROW)
                         .bind(i16::from(log))
                         .fetch_optional(permit.connection()?)
                         .await?;
                     let found =
                         found.with_context(|| format!("log {log} of the fast path has no row"))?;
-                    let row = log_row(&found)?;
-                    let next = match found.try_get("newest")? {
-                        Some(newest) => u64_from_i64(newest, "newest")? + 1,
-                        None => row.first_segment,
-                    };
-                    Ok((row, next))
+                    log_row(&found)
                 })
             },
         )

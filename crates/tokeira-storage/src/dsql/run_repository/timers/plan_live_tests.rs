@@ -9,7 +9,7 @@ use time::Duration;
 
 use super::*;
 use crate::dsql::{
-    look_plan_tests::{NextTime, check_pages},
+    look_plan_tests::{NextPart, NextTime, check_pages},
     run_repository::bulk_write_tests::Fixture,
 };
 
@@ -77,12 +77,14 @@ async fn a_look_at_timers_reads_few_rows_however_many_wait() -> Result<()> {
                 .and_then(|()| arguments.add(look_ahead(at(now))));
             bound.expect("the arguments of a look can be encoded");
             let query = sqlx::QueryBuilder::with_arguments(FIRST_DUE_TIMERS, arguments);
-            // The primary key would find it too, but it has the timers' data.
+            // Both begin with the shard and the time, so one entry of either has it.
             let next = NextTime {
-                index: "idx_timer_bucket_shard_fire",
+                indexes: &["idx_timer_bucket_shard_fire", "timer_bucket_pkey"],
                 column: "fire_at",
-                parts: 1,
-                found: usize::from(next.is_some()),
+                parts: vec![NextPart {
+                    place: vec!["shard_id = ".to_owned()],
+                    finds: next.is_some(),
+                }],
             };
             (place, query, Some(next))
         };

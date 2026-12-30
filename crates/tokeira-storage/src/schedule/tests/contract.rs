@@ -1315,7 +1315,7 @@ mod live {
     use super::*;
     use crate::dsql::{
         DsqlPoolConfig, DsqlScheduleRepository, DsqlStore, MigrationRunner, ReservoirConfig,
-        look_plan_tests::{Look, NextTime, check_looks},
+        look_plan_tests::{Look, NextPart, NextTime, check_looks},
         schedule::{SELECT_ASKED, SELECT_DUE},
     };
 
@@ -1496,10 +1496,15 @@ mod live {
             bounds: &["wake_bucket", "wake_at"],
             limit: SCHEDULE_DUE_PER_BUCKET,
             next: Some(NextTime {
-                index: "idx_schedule_wake",
+                indexes: &["idx_schedule_wake"],
                 column: "wake_at",
-                parts: 16,
-                found: 14,
+                // The first two buckets have nothing within two minutes.
+                parts: (0..SCHEDULE_WAKE_BUCKETS)
+                    .map(|bucket| NextPart {
+                        place: vec![format!("wake_bucket = '{bucket}'::smallint")],
+                        finds: bucket > 1,
+                    })
+                    .collect(),
             }),
         };
         let node_a = || {

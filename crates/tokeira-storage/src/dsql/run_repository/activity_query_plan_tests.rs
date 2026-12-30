@@ -13,7 +13,7 @@ use crate::{
     ActivityDiscoveryRange, ActivityDispatchPosition, ActivityDispatchRow, ActivityHomePosition,
     ActivityIncarnation, activity_dispatch_key,
     dsql::{
-        look_plan_tests::{NextTime, check_pages},
+        look_plan_tests::{NextPart, NextTime, check_pages},
         run_repository::activity_dispatch::{due_query, home_query},
     },
 };
@@ -152,7 +152,12 @@ fn activity_dispatch_live_query_plans() -> Result<()> {
         }
         check_pages(&fixture.pool, "ANALYZE activity_dispatch", 64, &|| {
             let page = |(place, now, next): (_, _, Option<i64>)| {
-                let next = NextTime { index: "idx_activity_dispatch_queue_due", column: "dispatch_at", parts: 1, found: usize::from(next.is_some()) };
+                let queue = ["queue_namespace = ", "queue_key = "].map(str::to_owned);
+                let next = NextTime {
+                    indexes: &["idx_activity_dispatch_queue_due"],
+                    column: "dispatch_at",
+                    parts: vec![NextPart { place: queue.into(), finds: next.is_some() }],
+                };
                 (place, due_query(&range, at(now), None, limit), Some(next))
             };
             looks.map(page).into()

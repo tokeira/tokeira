@@ -83,7 +83,9 @@ mod temporal_failure;
 // loop that sends the calls of this engine's runs stays private: it reads and records
 // through this engine's store.
 pub use outbound::{
-    delivery::{child_result_command, external_command},
+    child::child_start_request,
+    delivery::{child_result_command, external_command, parent_close_command},
+    external::{ExternalInitiation, TerminalCause},
     nexus::{
         callback_template, cancel_down, cancel_request_timeout, render_callback,
         set_operation_timeout, start_down, start_outcome, start_request_timeout, start_resolution,

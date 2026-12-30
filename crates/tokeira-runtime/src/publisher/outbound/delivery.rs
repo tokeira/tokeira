@@ -331,37 +331,10 @@ impl<R: RunRepository + 'static> RuntimeDispatchPublisher<R> {
                             key,
                             expected_current: Some(target),
                         };
-                        let request = internal_request(
-                            format!("parent-close:{}:{}", key.source_run.0, key.storage_id()),
-                            now,
-                        );
-                        let command = match policy {
-                            ParentClosePolicy::Terminate => Command::Terminate(TerminateRequest {
-                                first_execution_run_id: None,
-                                reason: "by parent close policy".into(),
-                                details: None,
-                                identity: "history-service".into(),
-                                links: Vec::new(),
-                                request,
-                                now,
-                            }),
-                            ParentClosePolicy::RequestCancel => Command::Cancel(CancelRequest {
-                                first_execution_run_id: None,
-                                reason: String::new(),
-                                external_initiator: Some(ExternalWorkflowExecution {
-                                    namespace_id: source.namespace_id,
-                                    workflow_id: source.workflow_id.clone(),
-                                    run_id: source.run_id,
-                                }),
-                                external_initiated_event_id: 0,
-                                links: Vec::new(),
-                                request,
-                                now,
-                            }),
-                            ParentClosePolicy::Abandon => {
-                                return Err(RecoveryError::Obsolete.into());
-                            }
-                        };
+                        let request_id =
+                            format!("parent-close:{}:{}", key.source_run.0, key.storage_id());
+                        let command = parent_close_command(&source, *policy, request_id, now)
+                            .ok_or(RecoveryError::Obsolete)?;
                         (command, *namespace_id, workflow_id.clone())
                     }
                     (
@@ -405,6 +378,46 @@ fn internal_request(id: String, now: OffsetDateTime) -> RequestContext {
         caller_identity: Some("history-service".into()),
         principal: None,
         received_at: now,
+    }
+}
+
+/// What the closed run `parent` has a child do by its close policy, or `None` if the child
+/// goes on without it (`applyParentClosePolicy`,
+/// `service/history/transfer_queue_active_task_executor.go:1928-1999 @ v1.32.0`).
+///
+/// The command doesn't say which chain it is for. Whoever sends it makes sure that the run
+/// that gets it is still a child of `parent`, and of the chain that `parent` started.
+pub fn parent_close_command(
+    parent: &WorkflowState,
+    policy: ParentClosePolicy,
+    request_id: String,
+    now: OffsetDateTime,
+) -> Option<Command> {
+    let request = internal_request(request_id, now);
+    match policy {
+        ParentClosePolicy::Terminate => Some(Command::Terminate(TerminateRequest {
+            first_execution_run_id: None,
+            reason: "by parent close policy".into(),
+            details: None,
+            identity: "history-service".into(),
+            links: Vec::new(),
+            request,
+            now,
+        })),
+        ParentClosePolicy::RequestCancel => Some(Command::Cancel(CancelRequest {
+            first_execution_run_id: None,
+            reason: String::new(),
+            external_initiator: Some(ExternalWorkflowExecution {
+                namespace_id: parent.namespace_id,
+                workflow_id: parent.workflow_id.clone(),
+                run_id: parent.run_id,
+            }),
+            external_initiated_event_id: 0,
+            links: Vec::new(),
+            request,
+            now,
+        })),
+        ParentClosePolicy::Abandon => None,
     }
 }
 

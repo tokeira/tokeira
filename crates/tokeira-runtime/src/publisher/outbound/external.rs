@@ -4,10 +4,11 @@
 use std::sync::{Arc, RwLock};
 
 use anyhow::{Result, ensure};
+use time::OffsetDateTime;
 use tokeira_kernel::{
-    Command, ExternalCancelResolvedRequest, ExternalCancelResult, ExternalSignalResolvedRequest,
-    ExternalSignalResult, HistoryEventKind, LoadedRun, OperationKind, Reject, WorkflowState,
-    limits::MAXIMUM_SIGNALS_PER_EXECUTION,
+    Command, ExternalCancelResolvedRequest, ExternalCancelResult, ExternalResolutionMetadata,
+    ExternalSignalResolvedRequest, ExternalSignalResult, HistoryEvent, HistoryEventKind, LoadedRun,
+    OperationKind, Reject, WorkflowState, limits::MAXIMUM_SIGNALS_PER_EXECUTION,
 };
 use tokeira_storage::{
     CommitResult, OperationRow, RecoveryError, RunRepository, codec::holds_binary_metadata,
@@ -21,10 +22,15 @@ use crate::{
     shard::ShardOwner,
 };
 
+/// Why a signal or a cancel request for another workflow has failed for good. The
+/// sender's history records it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum TerminalCause {
+pub enum TerminalCause {
+    /// There is no such workflow, or none that can take the call.
     MissingExecution,
+    /// The namespace of the target is gone.
     MissingNamespace,
+    /// The target has as many signals as it can have.
     SignalLimit,
 }
 
@@ -39,7 +45,8 @@ impl TerminalCause {
         }
     }
 
-    fn from_error(error: &anyhow::Error, signal: bool) -> Option<Self> {
+    /// The cause that `error` stands for, or `None` if the call has to be tried again.
+    pub fn from_error(error: &anyhow::Error, signal: bool) -> Option<Self> {
         // Only typed terminal refusals resolve the initiation. Unknown errors
         // retain it for retry even when their text resembles a terminal cause
         // (service/history/transfer_queue_active_task_executor.go:599-613,747-766 @ v1.32.0).
@@ -58,28 +65,21 @@ impl TerminalCause {
     }
 }
 
-impl<R: RunRepository + 'static> RuntimeDispatchPublisher<R> {
-    pub(super) async fn drive_external(
-        &self,
-        row: OperationRow,
-        attempt: Attempt,
-        owner: &Arc<RwLock<ShardOwner>>,
-    ) -> Result<()> {
-        let source = self.operation_source(&row, &attempt, owner).await?;
-        let initiation = row.incarnation.key.initiating_event;
-        let signal = row.incarnation.key.kind == OperationKind::ExternalSignal;
-        let history = self
-            .repo
-            .read_history(source.run_key, initiation - 1, 1)
-            .await?;
-        let event = history
-            .first()
-            .filter(|event| event.event_id == initiation)
-            .ok_or(RecoveryError::InvalidIdentity {
-                run: source.run_key,
-                detail: "external initiation history missing",
-            })?;
-        let (namespace_id, workflow_id, run_id, metadata) = match &event.kind {
+/// What an accepted signal or cancel request for another workflow says of itself.
+#[derive(Clone, Debug)]
+pub struct ExternalInitiation {
+    /// The workflow that it is for.
+    pub target: ExecutionRef,
+    /// Whether it is a signal and not a cancel request.
+    pub signal: bool,
+    initiated_event_id: i64,
+    metadata: ExternalResolutionMetadata,
+}
+
+impl ExternalInitiation {
+    /// What `event` has asked for, or `None` if it is about something else.
+    pub fn of(event: &HistoryEvent) -> Option<Self> {
+        let (namespace_id, workflow_id, run_id, completion, control) = match &event.kind {
             HistoryEventKind::SignalExternalWorkflowExecutionInitiated {
                 namespace_id,
                 target_workflow_id,
@@ -119,31 +119,105 @@ impl<R: RunRepository + 'static> RuntimeDispatchPublisher<R> {
                 workflow_task_completed_event_id,
                 control,
                 ..
-            } if signal
-                == matches!(
-                    &event.kind,
-                    HistoryEventKind::SignalExternalWorkflowExecutionInitiated { .. }
-                        | HistoryEventKind::SignalExternalWorkflowExecutionInitiatedChildOnly { .. }
-                ) =>
-            {
-                (
-                    *namespace_id,
-                    target_workflow_id,
-                    *target_run_id,
-                    tokeira_kernel::ExternalResolutionMetadata {
-                        workflow_task_completed_event_id: *workflow_task_completed_event_id,
-                        control: control.clone(),
-                    },
-                )
-            }
-            _ => {
-                return Err(RecoveryError::InvalidIdentity {
-                    run: source.run_key,
-                    detail: "external initiation kind mismatch",
-                }
-                .into());
-            }
+            } => (
+                *namespace_id,
+                target_workflow_id,
+                *target_run_id,
+                *workflow_task_completed_event_id,
+                control,
+            ),
+            _ => return None,
         };
+        Some(Self {
+            target: ExecutionRef {
+                namespace_id,
+                workflow_id: workflow_id.clone(),
+                run_id,
+            },
+            signal: matches!(
+                &event.kind,
+                HistoryEventKind::SignalExternalWorkflowExecutionInitiated { .. }
+                    | HistoryEventKind::SignalExternalWorkflowExecutionInitiatedChildOnly { .. }
+            ),
+            initiated_event_id: event.event_id,
+            metadata: ExternalResolutionMetadata {
+                workflow_task_completed_event_id: completion,
+                control: control.clone(),
+            },
+        })
+    }
+
+    /// The command that tells the sender how its request has ended.
+    pub fn resolved(
+        self,
+        refused: Option<TerminalCause>,
+        target_namespace: Option<String>,
+        now: OffsetDateTime,
+    ) -> Command {
+        let cause = refused.map(|cause| cause.name().to_owned());
+        if self.signal {
+            Command::ExternalSignalResolvedV2 {
+                metadata: self.metadata,
+                request: ExternalSignalResolvedRequest {
+                    initiated_event_id: self.initiated_event_id,
+                    result: match cause {
+                        None => ExternalSignalResult::Signaled,
+                        Some(cause) => ExternalSignalResult::Failed { cause },
+                    },
+                    target_namespace,
+                    now,
+                },
+            }
+        } else {
+            Command::ExternalCancelResolvedV2 {
+                metadata: self.metadata,
+                request: ExternalCancelResolvedRequest {
+                    initiated_event_id: self.initiated_event_id,
+                    result: match cause {
+                        None => ExternalCancelResult::CancelRequested,
+                        Some(cause) => ExternalCancelResult::Failed { cause },
+                    },
+                    target_namespace,
+                    now,
+                },
+            }
+        }
+    }
+}
+
+impl<R: RunRepository + 'static> RuntimeDispatchPublisher<R> {
+    pub(super) async fn drive_external(
+        &self,
+        row: OperationRow,
+        attempt: Attempt,
+        owner: &Arc<RwLock<ShardOwner>>,
+    ) -> Result<()> {
+        let source = self.operation_source(&row, &attempt, owner).await?;
+        let initiation = row.incarnation.key.initiating_event;
+        let signal = row.incarnation.key.kind == OperationKind::ExternalSignal;
+        let history = self
+            .repo
+            .read_history(source.run_key, initiation - 1, 1)
+            .await?;
+        let event = history
+            .first()
+            .filter(|event| event.event_id == initiation)
+            .ok_or(RecoveryError::InvalidIdentity {
+                run: source.run_key,
+                detail: "external initiation history missing",
+            })?;
+        let accepted = ExternalInitiation::of(event)
+            .filter(|accepted| accepted.signal == signal)
+            .ok_or(RecoveryError::InvalidIdentity {
+                run: source.run_key,
+                detail: "external initiation kind mismatch",
+            })?;
+        let execution = accepted.target.clone();
+        let (namespace_id, workflow_id, run_id) = (
+            execution.namespace_id,
+            &execution.workflow_id,
+            execution.run_id,
+        );
         let target_namespace = match &self.namespace_resolver {
             Some(resolver) => resolver.name_for_id(namespace_id).await?,
             None => None,
@@ -153,11 +227,6 @@ impl<R: RunRepository + 'static> RuntimeDispatchPublisher<R> {
             if signal { "signal" } else { "cancel" },
             source.run_key
         ));
-        let execution = ExecutionRef {
-            namespace_id,
-            workflow_id: workflow_id.clone(),
-            run_id,
-        };
         let missing_namespace = self.namespace_resolver.is_some() && target_namespace.is_none();
         let outcome = if missing_namespace {
             Some(TerminalCause::MissingNamespace)
@@ -251,38 +320,7 @@ impl<R: RunRepository + 'static> RuntimeDispatchPublisher<R> {
         } else {
             Some(TerminalCause::MissingExecution)
         };
-        let now = self.clock.now();
-        let command = if signal {
-            Command::ExternalSignalResolvedV2 {
-                metadata,
-                request: ExternalSignalResolvedRequest {
-                    initiated_event_id: initiation,
-                    result: match outcome {
-                        None => ExternalSignalResult::Signaled,
-                        Some(cause) => ExternalSignalResult::Failed {
-                            cause: cause.name().into(),
-                        },
-                    },
-                    target_namespace,
-                    now,
-                },
-            }
-        } else {
-            Command::ExternalCancelResolvedV2 {
-                metadata,
-                request: ExternalCancelResolvedRequest {
-                    initiated_event_id: initiation,
-                    result: match outcome {
-                        None => ExternalCancelResult::CancelRequested,
-                        Some(cause) => ExternalCancelResult::Failed {
-                            cause: cause.name().into(),
-                        },
-                    },
-                    target_namespace,
-                    now,
-                },
-            }
-        };
+        let command = accepted.resolved(outcome, target_namespace, self.clock.now());
         require_applied(self.source_outcome(&row, command, &attempt, owner).await?)?;
         Ok(())
     }

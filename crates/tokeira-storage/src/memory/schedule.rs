@@ -17,6 +17,7 @@ use uuid::Uuid;
 use super::StoreState;
 use crate::{
     InMemoryStore,
+    api::look_ahead,
     record_lease::{LeaseClaim, RecordWrite},
     schedule::{
         AcceptedChange, Decision, DueSchedule, DueSchedules, FoundSchedule, ListedSchedule,
@@ -243,6 +244,7 @@ impl ScheduleRepository for InMemoryStore {
     async fn due_schedules(&self, owner: &str) -> Result<DueSchedules> {
         let store = self.inner.lock().await;
         let now = self.clock.now();
+        let end = look_ahead(now);
         let node = Some(node_number(owner));
         let (mut asked, mut due) = (Vec::new(), Vec::new());
         let mut next: Option<OffsetDateTime> = None;
@@ -264,8 +266,10 @@ impl ScheduleRepository for InMemoryStore {
                     bucket: wake_bucket(name),
                     found: found(columns.wake_at),
                 }),
-                Some(wake_at) => next = Some(next.map_or(wake_at, |next| next.min(wake_at))),
-                None => {}
+                Some(wake_at) if wake_at <= end => {
+                    next = Some(next.map_or(wake_at, |next| next.min(wake_at)));
+                }
+                _ => {}
             }
         }
         asked.sort_by_key(|(asked_at, _, _)| *asked_at);

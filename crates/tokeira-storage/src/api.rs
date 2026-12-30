@@ -17,6 +17,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 use time::OffsetDateTime;
+use tokeira_clock::look_times::LOOK_AHEAD;
 use tokeira_kernel::{
     ActivityOp, CurrentRunSeen, DispatchOp, HistoryEvent, LoadedRun, RequestIdInfo, RetiredField,
     TimerOp, Transition, WorkflowState,
@@ -2569,12 +2570,18 @@ pub struct DueTimer {
 pub struct DueTimers {
     /// Those that are due, or a page of them.
     pub found: Vec<DueTimer>,
-    /// When the first timer that isn't due yet comes due, if there is one. Only a look that
-    /// begins at the first timer asks for it.
+    /// When the first timer that isn't due yet comes due, if that is within [`LOOK_AHEAD`].
+    /// Only a look that begins at the first timer asks for it.
     ///
     /// It can belong to a run that is still being written in parts. The look at that time
     /// then doesn't find it, because such a run's timers are left out until it is published.
     pub next: Option<OffsetDateTime>,
+}
+
+/// The last time that a look for what is due at `now` reports as that of the next work.
+pub(crate) fn look_ahead(now: OffsetDateTime) -> OffsetDateTime {
+    let ahead = time::Duration::try_from(LOOK_AHEAD);
+    now.saturating_add(ahead.expect("a few minutes are in range"))
 }
 
 /// Sweep entry for reconstructing workflow timeout tracking

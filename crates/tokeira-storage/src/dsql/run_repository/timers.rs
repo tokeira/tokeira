@@ -2,6 +2,7 @@
 //! timers before its hot row is visible.
 
 use super::*;
+use crate::api::look_ahead;
 
 #[cfg(all(test, feature = "dsql-integration"))]
 mod plan_live_tests;
@@ -12,12 +13,15 @@ pub(super) const KEEP_TIMER: &str =
          OR EXISTS (SELECT 1 FROM run_bulk_write WHERE run_key = $1 AND phase = $2)";
 
 /// The first page of a shard's due timers, and as a row without a run the time of the first
-/// timer after them. Its parameters are the shard, the time and the limit.
+/// timer after them. Its parameters are the shard, the time, the limit and the last time that
+/// is asked for.
 ///
-/// The last row has a range of its own that ends after one entry. It asks for nothing but the
-/// time, which `idx_timer_bucket_shard_fire` has as well as the primary key. It doesn't leave
-/// out the timers of a run that is still being written in parts, as the page does. To find
-/// the first of another run, it might have to read thousands of them.
+/// The last row has a range of its own that ends after one entry. DSQL reads a page of the
+/// index even for that, so the range also ends where a time no longer counts, and is mostly
+/// empty. It asks for nothing but the time, which `idx_timer_bucket_shard_fire` has as well as
+/// the primary key. It doesn't leave out the timers of a run that is still being written in
+/// parts, as the page does. To find the first of another run, it might have to read thousands
+/// of them.
 pub(super) const FIRST_DUE_TIMERS: &str = "SELECT run_key, timer_id, fire_at FROM (
          (SELECT run_key, timer_id, fire_at
           FROM timer_bucket
@@ -28,7 +32,7 @@ pub(super) const FIRST_DUE_TIMERS: &str = "SELECT run_key, timer_id, fire_at FRO
          UNION ALL
          (SELECT NULL, NULL, fire_at
           FROM timer_bucket
-          WHERE shard_id = $1 AND fire_at > $2
+          WHERE shard_id = $1 AND fire_at > $2 AND fire_at <= $4
           ORDER BY fire_at ASC
           LIMIT 1)
      ) AS timers
@@ -89,6 +93,7 @@ impl DsqlRunRepository {
                         .bind(Self::shard_id_to_uuid(shard_id))
                         .bind(now)
                         .bind(i64::try_from(limit)?)
+                        .bind(look_ahead(now))
                         .fetch_all(permit.connection()?)
                         .await?
                 }

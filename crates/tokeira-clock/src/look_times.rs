@@ -16,6 +16,14 @@ const FIRST_REST: Duration = Duration::from_secs(1);
 /// How long a part rests at most. Work whose wake-up was lost waits no longer than this.
 const LONGEST_REST: Duration = Duration::from_secs(60);
 
+/// How far ahead a look asks for the time of the next work.
+///
+/// A part never rests for longer than a minute, so a time further away wouldn't change when
+/// the next look is. A later look finds it. One minute alone would be too short: a look takes
+/// time itself, and the rest counts from its end, so work that is due just behind the minute
+/// would be late by that much.
+pub const LOOK_AHEAD: Duration = LONGEST_REST.saturating_mul(2);
+
 /// When a loop looks at one part of its work again. It knows no store and no clock.
 ///
 /// The loop calls [`begin`](Self::begin) before each look, and after it either
@@ -132,7 +140,8 @@ impl<T: Copy + Ord + Add<Duration, Output = T>> LookTimes<T> {
         self.rest = None;
     }
 
-    /// The look found nothing. `due` is the next time at which there will be work, if known.
+    /// The look found nothing. `due` is the next time at which there will be work, if known. It
+    /// need not be told if it is further away than [`LOOK_AHEAD`].
     pub fn nothing(&mut self, now: T, due: Option<T>) {
         let rest = match self.rest {
             // Nobody asked for this look, and it found nothing either.
@@ -268,6 +277,36 @@ mod tests {
         part.begin(now + seconds(30));
         part.nothing(now + seconds(30), None);
         assert_eq!(part.next(), now + seconds(90));
+    }
+
+    // Each look tells only what is due within its range, and also takes a while.
+    #[test]
+    fn work_that_a_look_does_not_tell_of_is_found_on_time_by_a_later_one() {
+        let (rest, range) = (LONGEST_REST, LOOK_AHEAD);
+        for takes in [Duration::ZERO, SECOND, seconds(59)] {
+            for after in [rest + TICK, range, range + TICK, 10 * rest] {
+                let mut part = rested(2 * TICK, Duration::ZERO);
+                let first = part.next();
+                let due = first + after;
+                let (mut now, mut ended) = (first, first);
+                while now < due {
+                    part.begin(now);
+                    ended = now + takes;
+                    part.nothing(ended, (due <= now + range).then_some(due));
+                    if now == first {
+                        // The rest is the same whether the look has told the time or not.
+                        assert_eq!(part.next(), due.min(ended + rest));
+                    }
+                    now = part.next().max(ended);
+                }
+                // It is late only by what was left of a look that was under way.
+                assert_eq!(
+                    now,
+                    due.max(ended),
+                    "due after {after:?}, looks of {takes:?}"
+                );
+            }
+        }
     }
 
     #[test]

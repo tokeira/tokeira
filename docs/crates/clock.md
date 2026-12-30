@@ -17,6 +17,7 @@ and leaving this crate out of its dependencies means it has no clock to read.
 | `SystemClock` | The host's UTC clock, which production uses everywhere |
 | `system_clock()` | A shared `SystemClock`, for constructors that default to it |
 | `look_times::LookTimes` | When a background loop looks at one part of its work again |
+| `look_times::LOOK_AHEAD` | How far ahead a look asks for the time of its next work: two minutes |
 
 ## Contracts
 

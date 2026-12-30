@@ -140,18 +140,22 @@ fn activity_dispatch_live_query_plans() -> Result<()> {
             report.push_str(&format!("\nHome offset={offset}:\n{}\n", plan.join("\n")));
         }
         // A look at the queue, before all tasks, between them and behind them. The rows that
-        // are due at one time are 2,048, and the first page says when the next ones are.
-        let looks = [("before the first task", -1, Some(0)), ("among the tasks", 1, Some(2)), ("behind the last task", 3, None)];
+        // are due at one time are 2,048, and the first page says when the next ones are, unless
+        // that is too far ahead.
+        let looks = [("long before the first task", -600, None), ("before the first task", -1, Some(0)), ("among the tasks", 1, Some(2)), ("behind the last task", 3, None)];
         let at = |second| base + Duration::seconds(second);
         for (place, now, next) in looks {
             let page = fixture.activity_repo().list_activity_dispatch_page(&range, at(now), None, limit).await?;
             assert_eq!(page.next_due, next.map(at), "{place}");
             let plan = explain(&fixture.pool, &mut due_query(&range, at(now), None, limit)).await?;
-            require_seek(&plan, &["queue_namespace =", "queue_key =", "dispatch_at >"]);
+            require_seek(&plan, &["queue_namespace =", "queue_key =", "dispatch_at >", "dispatch_at <="]);
         }
-        let next = NextTime { index: "idx_activity_dispatch_queue_due", column: "dispatch_at", parts: 1 };
-        check_pages(&fixture.pool, "ANALYZE activity_dispatch", 64, Some(next), &|| {
-            looks.map(|(place, now, _)| (place, due_query(&range, at(now), None, limit))).into()
+        check_pages(&fixture.pool, "ANALYZE activity_dispatch", 64, &|| {
+            let page = |(place, now, next): (_, _, Option<i64>)| {
+                let next = NextTime { index: "idx_activity_dispatch_queue_due", column: "dispatch_at", parts: 1, found: usize::from(next.is_some()) };
+                (place, due_query(&range, at(now), None, limit), Some(next))
+            };
+            looks.map(page).into()
         }).await?;
         let mut cursor = None;
         let mut traversed = Vec::new();

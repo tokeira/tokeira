@@ -12,7 +12,7 @@ use super::*;
 use crate::{
     ACTIVITY_DISPATCH_PAGE_LIMIT, ActivityDiscoveryRange, ActivityDispatchCandidate,
     ActivityDispatchPage, ActivityDispatchPosition, ActivityDispatchRow, ActivityHomePage,
-    ActivityHomePosition, ActivityIncarnation, activity_dispatch_key,
+    ActivityHomePosition, ActivityIncarnation, activity_dispatch_key, api::look_ahead,
 };
 
 pub(super) const COLUMNS: &str = "key, run_key, activity_id, shard_id, queue_namespace,
@@ -210,7 +210,7 @@ async fn reconcile_existing(
 }
 
 /// A page of the tasks of `range` that are due at `cutoff`. The first page has one more row if
-/// a task is due later: the earliest such time, with every other column null.
+/// a task comes due soon after it: the earliest such time, with every other column null.
 pub(super) fn due_query(
     range: &ActivityDiscoveryRange,
     cutoff: OffsetDateTime,
@@ -269,7 +269,8 @@ pub(super) fn due_query(
         return query;
     }
     // The next time is a range of its own that ends after one entry of the same index. It
-    // isn't joined, so it reads no task's row.
+    // isn't joined, so it reads no task's row. DSQL reads a page of the index even for one
+    // entry, so the range also ends where a time no longer counts, and is mostly empty.
     query.push(") UNION ALL (");
     let time_alone = columns(&|column| match column {
         "dispatch_at" => column.to_owned(),
@@ -279,6 +280,8 @@ pub(super) fn due_query(
     query
         .push(" AND dispatch_at>")
         .push_bind(cutoff)
+        .push(" AND dispatch_at<=")
+        .push_bind(look_ahead(cutoff))
         .push(" ORDER BY dispatch_at LIMIT 1) ORDER BY dispatch_at,key");
     query
 }

@@ -196,8 +196,14 @@ for a later time is kept too.
 
 Two wake-ups for one part can be merged into the earlier one. If the later one's row is committed after that look
 begins, it wakes the part again. If it is committed before, the look sees the row, and the part stays busy. If the look
-passes over it because it isn't due yet, the look reports its due time. This is why each look at work that can lie in
-the future also returns the next due time: timers, schedules and activities.
+passes over it because it isn't due yet, that look or a later one reports its due time. This is why each look at work
+that can lie in the future also returns the next due time: timers, schedules and activities.
+
+**A look returns that time only if it is at most two minutes ahead**, on both stores alike (`LOOK_AHEAD`). A part never
+rests for longer than a minute, so a time further away wouldn't change the next look, and a later look finds it. One
+minute alone would be too short: a look takes time itself, and the rest counts from its end, so work that is due just
+behind the minute would be late by that much. The limit is there for the cost. Even for one row DSQL reads a page of
+about 100 index entries (0.019 DPU). A range without any costs 0.001 DPU, and most ranges are empty then.
 
 ### What the store tells (`crates/tokeira-storage/src/wakes.rs`)
 
@@ -266,8 +272,8 @@ A renewed claim or lease and a change on the fast path write none of these rows,
 
 - Each shard gets a `LookTimes`. The common full pass every 200 ms goes away.
 - A look reads the timers that are due within 200 ms, at most 100, as today. The same statement also returns the time of
-  the first timer after those, from the same index with `LIMIT 1`. The loop waits for exactly that time. So a safety
-  look is only there for a lost wake-up, however far away the next timer is.
+  the first timer in the two minutes after those, from an index with `LIMIT 1`. The loop waits for exactly that time. A
+  timer further away is found by a later look, because no shard rests for longer than a minute.
 - `TimerWake` stays. A committed timer that is due before the planned look moves it. One that is due later is only
   remembered and costs no look.
 - Today a timer is announced only if the commit's answer arrives. It must be announced also if the outcome is unknown,
@@ -319,16 +325,17 @@ In a fleet a record can come from another server, so the projectors keep today's
 /// What a look has found.
 pub struct DueSchedules {
     pub found: Vec<FoundSchedule>,
-    /// How long until the next one is due, by the store's clock.
+    /// How long until the next one is due, by the store's clock. `None` if none comes due
+    /// within two minutes.
     pub next_in: Option<Duration>,
 }
 
 async fn due_schedules(&self, owner: &str) -> Result<DueSchedules>;
 ```
 
-The statement that finds the due schedules also returns, for each of the 16 buckets, the first time after now. It reads
-it from the same index with `LIMIT 1`, so a look still sends two statements and its cost doesn't depend on how many
-schedules there are. No migration is needed.
+The statement that finds the due schedules also returns, for each of the 16 buckets, the first time in the two minutes
+after now, by the store's clock. It reads it from the same index with `LIMIT 1`, so a look still sends two statements
+and its cost doesn't depend on how many schedules there are. No migration is needed.
 
 The loop measures the wait on its own monotonic clock, as it does for all times of schedules. The time of a schedule
 that this server holds is the end of its lease. A look at that time finds nothing, because the lease was renewed.
@@ -345,7 +352,7 @@ that this server holds is the end of its lease. A look at that time finds nothin
 - This also covers a task that was never offered: after a reset, after a failure on the way to the task queue, and after
   a commit whose answer was lost. Discovery finds these today as well, within about a second.
 - An activity that waits for its next attempt is stored with its due time, and the wake-up carries that time. A look at
-  activities also returns the next due time after now, from the same index with `LIMIT 1`.
+  activities also returns the next due time in the two minutes after now, from the same index with `LIMIT 1`.
 - The first page of workflow tasks is read by one plain statement, as those of sticky tasks and activities are already.
 - A queue without a waiting poll isn't looked at, as today. Its next look stays due, so the first poll that comes gets
   it at once. A name that no poll has registered is dropped when the loop takes it.

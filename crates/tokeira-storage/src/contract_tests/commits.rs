@@ -228,16 +228,24 @@ async fn verify(
         next: None,
     };
     equal(&timers, &due, "winner's timer")?;
-    // A microsecond is the smallest step that both stores keep.
-    let timers = backend
-        .repo()
-        .list_due_timers_for_shard(HOMES[0], fire_at - Duration::MICROSECOND, None, 100)
-        .await?;
-    let not_due = crate::DueTimers {
-        found: vec![],
-        next: Some(fire_at),
-    };
-    equal(&timers, &not_due, "winner's timer before it is due")?;
+    // A look tells of it from two minutes before. A microsecond is the smallest step that both
+    // stores keep.
+    let (step, ahead) = (Duration::MICROSECOND, Duration::minutes(2));
+    for (before, next) in [
+        (step, Some(fire_at)),
+        (ahead, Some(fire_at)),
+        (ahead + step, None),
+    ] {
+        let timers = backend
+            .repo()
+            .list_due_timers_for_shard(HOMES[0], fire_at - before, None, 100)
+            .await?;
+        let not_due = crate::DueTimers {
+            found: vec![],
+            next,
+        };
+        equal(&timers, &not_due, "winner's timer before it is due")?;
+    }
     let activities = backend
         .repo()
         .list_due_dispatchable_activity_tasks_for_shard(HOMES[0], now(), None, 100)

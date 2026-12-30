@@ -1510,10 +1510,11 @@ schedule at the same moment, and a request meets a commit. Exactly one of each p
 succeed, without an error to the other. A lease is left to end by itself, which takes 30
 seconds, and the schedule must then come due without another write. Last, among 11,000
 schedules, the look for due ones must read two ranges of `idx_schedule_wake` for each of
-the 16 buckets, one for those that are due and one for the next time, and the look for a
-node's own requests one range of `idx_schedule_asked`. No step of either plan may filter,
-or return more rows than its limit: 16 for the due ones of a bucket, one for its next time
-and 64 for the node. DSQL's lowest step, the B-tree scan, reads an index in pages of 100
+the 16 buckets, one for those that are due and one for the next time within two minutes,
+and the look for a node's own requests one range of `idx_schedule_asked`. No step of either
+plan may filter, or return more rows than its limit: 16 for the due ones of a bucket, one
+for its next time and 64 for the node. Two buckets have nothing within the two minutes, and
+there that range may not read a single entry. DSQL's lowest step, the B-tree scan, reads an index in pages of 100
 entries. It may read one page of each range, although one bucket has more than 1,000
 schedules that are due.
 
@@ -1536,13 +1537,14 @@ fails an explicitly selected run.
 
 ## Next due times and wake-ups
 
-A look for due timers or activity tasks also returns when the next one is due.
-`a_look_at_timers_reads_few_rows_however_many_wait` writes 4,002 timers of two shards and
-explains the look at one shard from four places. The other shard's timers come half a
-second earlier. `activity_dispatch_live_query_plans` explains the look at a queue with
-8,192 tasks from three places, beside its other checks. The part of a plan that finds the
-next time must read its own index alone and return at most one row, and no step may sort
-more than a page. The plans are checked before and after `ANALYZE`, and
+A look for due timers or activity tasks also returns when the next one is due, if that is
+within two minutes. `a_look_at_timers_reads_few_rows_however_many_wait` writes 4,002
+timers of two shards and explains the look at one shard from five places. The other
+shard's timers come half a second earlier. `activity_dispatch_live_query_plans` explains
+the look at a queue with 8,192 tasks from four places, beside its other checks. The part of
+a plan that finds the next time must read its own index alone and return one row. Where
+nothing comes due within two minutes, it may not read a single entry. No step may sort more
+than a page. The plans are checked before and after `ANALYZE`, and
 `TOKEIRA_LOOK_PLAN_OUTPUT` keeps them.
 
 `dsql_what_is_written_wakes_its_part_and_nothing_else` makes every kind of write that a

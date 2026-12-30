@@ -398,10 +398,13 @@ proptest! {
     }
 
     // The timer read returns the timers a walk over all of them finds due, and the time of the
-    // first one that it finds later.
+    // first one that it finds within the two minutes after that.
     #[test]
     fn due_timers_are_those_a_walk_over_every_timer_finds(
-        timers in prop::collection::vec((0u32..3, 0u128..4, "[ab]", 0i64..5), 0..40),
+        timers in prop::collection::vec(
+            (0u32..3, 0u128..4, "[ab]", prop_oneof![2 => 0i64..5, 1 => 119i64..128]),
+            0..40,
+        ),
         shard in 0u32..3,
         now in 0i64..6,
         after in prop::option::of((0u128..4, "[ab]", 0i64..5)),
@@ -424,8 +427,9 @@ proptest! {
         expected.sort_by_key(key);
         expected.dedup();
         expected.truncate(limit);
-        let later = timers.iter().filter(|(home, _, _, fire_at)| *home == shard && *fire_at > now);
-        let next = later.map(|(_, _, _, fire_at)| at(*fire_at)).min();
+        let own = timers.iter().filter(|(home, _, _, _)| *home == shard);
+        let later = own.map(|(_, _, _, fire_at)| *fire_at);
+        let next = later.filter(|fire_at| (now + 1..=now + 120).contains(fire_at)).min().map(at);
         let expected = DueTimers {
             found: expected,
             next: next.filter(|_| after.is_none() && limit > 0),

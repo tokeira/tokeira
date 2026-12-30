@@ -1060,6 +1060,20 @@ pub(crate) fn ordered_cases(repo: &dyn RunRepository, runtime: &tokio::runtime::
                         namespace_id: state.namespace_id,
                         queue_name: TaskQueueName("activity-contract".into()),
                     };
+                    // The first page tells of the first one from two minutes before it is due.
+                    let first = times.iter().copied().min().map(at).unwrap();
+                    let ahead = Duration::minutes(2);
+                    for (before, next) in
+                        [(ahead, Some(first)), (ahead + Duration::MICROSECOND, None)]
+                    {
+                        let size = NonZeroU32::new(page_size).unwrap();
+                        let page = repo
+                            .list_activity_dispatch_page(&range, first - before, None, size)
+                            .await
+                            .unwrap();
+                        prop_assert!(page.candidates.is_empty() && page.exhausted);
+                        prop_assert_eq!(page.next_due, next);
+                    }
                     let mut after = None;
                     let mut seen = BTreeMap::new();
                     let mut deleted = false;

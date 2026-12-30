@@ -18,6 +18,7 @@ use anyhow::{Result, bail};
 use async_trait::async_trait;
 use sqlx::{PgConnection, Row, postgres::PgRow};
 use time::OffsetDateTime;
+use tokeira_clock::look_times::LOOK_AHEAD;
 use tokeira_types::NamespaceId;
 use uuid::Uuid;
 
@@ -59,9 +60,11 @@ const SELECT_ROW: &str = "SELECT schedule_key, version, conflict_token, wake_at,
      FROM tokeira_schedule
      WHERE namespace_id = $1 AND schedule_id = $2";
 
-/// Two ranges of `idx_schedule_wake` for each bucket: those that are due, and the first after
-/// now, which has only its time. A single range over all buckets would have to read every row
-/// to find the earliest.
+/// Two ranges of `idx_schedule_wake` for each bucket: those that are due, and the first that
+/// comes due within [`LOOK_AHEAD`], which has only its time. A single range over all buckets
+/// would have to read every row to find the earliest. The second range has an end because
+/// DSQL reads a page of 100 entries even for one row, and next to nothing where there are
+/// none.
 ///
 /// The range is the only condition. DSQL stops reading at the limit when it can test every
 /// condition in the index, and with one that it can't, on the lease for example, it reads
@@ -72,6 +75,7 @@ const SELECT_ROW: &str = "SELECT schedule_key, version, conflict_token, wake_at,
 /// whole table by its primary key for as long as it takes that for a small one. The version
 /// is left out, because each write of a schedule would then write the index too.
 pub(crate) static SELECT_DUE: LazyLock<String> = LazyLock::new(|| {
+    let ahead = LOOK_AHEAD.as_secs();
     let bucket = |bucket| {
         format!(
             "(SELECT wake_bucket, wake_at, namespace_id, schedule_id, schedule_key,
@@ -84,6 +88,7 @@ pub(crate) static SELECT_DUE: LazyLock<String> = LazyLock::new(|| {
              (SELECT wake_bucket, wake_at, NULL, NULL, NULL, now()
               FROM tokeira_schedule
               WHERE wake_bucket = {bucket}::SMALLINT AND wake_at > now()
+                AND wake_at <= now() + INTERVAL '{ahead} seconds'
               ORDER BY wake_at
               LIMIT 1)"
         )

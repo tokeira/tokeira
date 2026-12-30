@@ -118,9 +118,10 @@ pub struct FoundSchedule {
 pub struct DueSchedules {
     /// Those that the node should turn to, in this order.
     pub found: Vec<FoundSchedule>,
-    /// How long until the next one is due, by the store's clock. `None` if none has a time
-    /// that is still to come. A node that holds a schedule renews its lease before that
-    /// lapses, so one that is held can have a later time by then.
+    /// How long until the next one is due, by the store's clock. `None` if none comes due
+    /// within [`LOOK_AHEAD`](tokeira_clock::look_times::LOOK_AHEAD). A node that holds a
+    /// schedule renews its lease before that lapses, so one that is held can have a later
+    /// time by then.
     ///
     /// It is a distance and not a time, because the node's clock can differ from the store's.
     pub next_in: Option<std::time::Duration>,

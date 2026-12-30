@@ -50,8 +50,10 @@ async fn a_look_at_timers_reads_few_rows_however_many_wait() -> Result<()> {
         insert.build().execute(&fixture.pool).await?;
     }
 
-    // The last second that is over, how many a look finds, and when the next one is due.
+    // The last second that is over, how many a look finds, and when the next one is due, unless
+    // that is too far ahead.
     let looks = [
+        ("long before the first timer", -600, 0, None),
         ("before the first timer", -1, 0, Some(0)),
         ("with few due", 9, 10, Some(10)),
         ("with many due and many to come", 999, LIMIT, Some(1_000)),
@@ -65,30 +67,26 @@ async fn a_look_at_timers_reads_few_rows_however_many_wait() -> Result<()> {
         assert_eq!(look.next, next.map(at), "{place}");
     }
 
-    // The primary key would find it too, but it has the timers' data.
-    let next = NextTime {
-        index: "idx_timer_bucket_shard_fire",
-        column: "fire_at",
-        parts: 1,
-    };
-    check_pages(
-        &fixture.pool,
-        "ANALYZE timer_bucket",
-        LIMIT,
-        Some(next),
-        &|| {
-            let page = |(place, now, _, _)| {
-                let mut arguments = PgArguments::default();
-                let bound = arguments
-                    .add(DsqlRunRepository::shard_id_to_uuid(HOME))
-                    .and_then(|()| arguments.add(at(now)))
-                    .and_then(|()| arguments.add(LIMIT as i64));
-                bound.expect("the arguments of a look can be encoded");
-                let query = sqlx::QueryBuilder::with_arguments(FIRST_DUE_TIMERS, arguments);
-                (place, query)
+    check_pages(&fixture.pool, "ANALYZE timer_bucket", LIMIT, &|| {
+        let page = |(place, now, _, next): (_, _, _, Option<i64>)| {
+            let mut arguments = PgArguments::default();
+            let bound = arguments
+                .add(DsqlRunRepository::shard_id_to_uuid(HOME))
+                .and_then(|()| arguments.add(at(now)))
+                .and_then(|()| arguments.add(LIMIT as i64))
+                .and_then(|()| arguments.add(look_ahead(at(now))));
+            bound.expect("the arguments of a look can be encoded");
+            let query = sqlx::QueryBuilder::with_arguments(FIRST_DUE_TIMERS, arguments);
+            // The primary key would find it too, but it has the timers' data.
+            let next = NextTime {
+                index: "idx_timer_bucket_shard_fire",
+                column: "fire_at",
+                parts: 1,
+                found: usize::from(next.is_some()),
             };
-            looks.map(page).into()
-        },
-    )
+            (place, query, Some(next))
+        };
+        looks.map(page).into()
+    })
     .await
 }

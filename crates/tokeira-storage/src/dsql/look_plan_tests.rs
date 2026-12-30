@@ -39,7 +39,7 @@ pub(crate) struct Look<'a> {
 }
 
 /// The parts of a look that find the time at which its next work is due. Each is a range of an
-/// index that begins after the present and ends after one entry.
+/// index from the present to a short while ahead, and ends after one entry.
 #[derive(Clone, Copy)]
 pub(crate) struct NextTime<'a> {
     /// The index that they read, and nothing else.
@@ -47,6 +47,8 @@ pub(crate) struct NextTime<'a> {
     /// The column that has the time.
     pub(crate) column: &'a str,
     pub(crate) parts: usize,
+    /// How many of the parts find a time. The others may not read a single entry.
+    pub(crate) found: usize,
 }
 
 impl NextTime<'_> {
@@ -58,8 +60,11 @@ impl NextTime<'_> {
         let starts = |line: &String| line.contains(" Scan using ");
         let scans = plan.chunk_by(|_, next| !starts(next));
         let begins = format!("({} > ", self.column);
-        let of_next = |line: &String| line.contains("Index Cond:") && line.contains(&begins);
-        let parts: Vec<_> = scans.filter(|scan| scan.iter().any(of_next)).collect();
+        let ends = format!("({} <= ", self.column);
+        let of_next = |line: &&String| line.contains("Index Cond:") && line.contains(&begins);
+        let parts: Vec<_> = scans
+            .filter(|scan| scan.iter().any(|line| of_next(&line)))
+            .collect();
         if parts.len() != self.parts {
             return Some("the next time has other parts than expected");
         }
@@ -67,16 +72,27 @@ impl NextTime<'_> {
         if !parts.iter().all(|scan| scan[0].contains(&own)) {
             return Some("the next time doesn't come from its index alone");
         }
-        let steps = parts.into_iter().flatten();
-        for step in steps.filter(|line| line.contains(self.index)) {
-            let most = if step.contains("B-Tree Scan ") {
-                BTREE_PAGE_ENTRIES
-            } else {
-                1
-            };
-            if actual_rows(step).is_none_or(|rows| rows > most) {
-                return Some("a part for the next time returns more than one row");
+        let mut conditions = parts.iter().copied().flatten().filter(of_next);
+        if !conditions.all(|line| line.contains(&ends)) {
+            return Some("a range for the next time has no end");
+        }
+        let mut found = 0;
+        for scan in parts {
+            let rows = actual_rows(&scan[0]);
+            for step in scan.iter().filter(|line| line.contains(self.index)) {
+                let most = match rows {
+                    Some(0) => 0,
+                    _ if step.contains("B-Tree Scan ") => BTREE_PAGE_ENTRIES,
+                    _ => 1,
+                };
+                if actual_rows(step).is_none_or(|rows| rows > most) {
+                    return Some("a part for the next time reads more than its row");
+                }
             }
+            found += rows.unwrap_or_default();
+        }
+        if found != self.found {
+            return Some("the next time is found in other parts than expected");
         }
         // The step that a sort reads from is the first one below it.
         let sorts = |line: &String| line.contains("Sort  (cost=") && line.contains("(actual ");
@@ -307,22 +323,25 @@ fn most_rows(plan: &[String]) -> Option<usize> {
     plan.iter().filter_map(|line| all_rows(line)).max()
 }
 
-/// The pages of a scan: the place where each begins, and its statement.
+/// The pages of a scan: the place where each begins, its statement, and how it finds the time
+/// of its next work, if it asks for that.
 #[cfg(feature = "dsql-integration")]
-pub(crate) type Pages = Vec<(&'static str, QueryBuilder<Postgres>)>;
+pub(crate) type Pages = Vec<(
+    &'static str,
+    QueryBuilder<Postgres>,
+    Option<NextTime<'static>>,
+)>;
 
 /// Check that no step of a page reads more than three times the `limit` of its rows, before
 /// `analyze` renews the table's statistics and after. `analyze` is `ANALYZE` and the table's
 /// name, and the table has to have many rows.
 ///
 /// Three times leaves room for the [`BTREE_PAGE_ENTRIES`] that the lowest step reads at once.
-/// `next` is how each page finds the time of its next work, if it asks for that.
 #[cfg(feature = "dsql-integration")]
 pub(crate) async fn check_pages(
     pool: &PgPool,
     analyze: &'static str,
     limit: usize,
-    next: Option<NextTime<'_>>,
     pages: &dyn Fn() -> Pages,
 ) -> Result<()> {
     let (mut report, mut faults) = (String::new(), Vec::new());
@@ -330,7 +349,7 @@ pub(crate) async fn check_pages(
         if renewed {
             sqlx::query(analyze).execute(pool).await?;
         }
-        for (place, mut page) in pages() {
+        for (place, mut page, next) in pages() {
             let mut query = page.build();
             let arguments = query.take_arguments().map_err(anyhow::Error::from_boxed)?;
             let arguments = arguments.expect("a page binds its shard");
@@ -498,14 +517,15 @@ Sort  (cost=208.40..208.65 rows=101 width=40) (actual time=3.1..3.2 rows=101 loo
           -> B-Tree Scan on timer_bucket_pkey  (cost=100.14..104.15 rows=1 width=40 loops=1) (actual rows=100 loops=1)
     ->  Limit  (cost=100.14..104.15 rows=1 width=40) (actual time=0.4..0.4 rows=1 loops=1)
       ->  Index Only Scan using idx_timers on timer_bucket  (cost=100.14..104.15 rows=1 width=8) (actual time=0.4..0.4 rows=1 loops=1)
-        Index Cond: ((shard_id = 'a'::uuid) AND (fire_at > '1970-01-01'::timestamp with time zone))
-        -> Storage Scan on idx_timers  (cost=100.14..104.15 rows=1 width=8 loops=1) (actual rows=1 loops=1)
+        Index Cond: ((shard_id = 'a'::uuid) AND (fire_at > '1970-01-01'::timestamp with time zone) AND (fire_at <= '1970-01-02'::timestamp with time zone))
+        -> Storage Scan on idx_timers (cost=100.14..104.15 rows=1 width=8 loops=1) (actual rows=1 loops=1)
           -> B-Tree Scan on idx_timers  (cost=100.14..104.15 rows=1 width=8 loops=1) (actual rows=100 loops=1)
-            Index Cond: ((shard_id = 'a'::uuid) AND (fire_at > '1970-01-01'::timestamp with time zone))";
+            Index Cond: ((shard_id = 'a'::uuid) AND (fire_at > '1970-01-01'::timestamp with time zone) AND (fire_at <= '1970-01-02'::timestamp with time zone))";
     let next = NextTime {
         index: "idx_timers",
         column: "fire_at",
         parts: 1,
+        found: 1,
     };
     let live: Vec<_> = PLAN.lines().map(str::to_owned).collect();
     let fault = |plan: &[String]| next.fault(plan, 100);
@@ -520,8 +540,7 @@ Sort  (cost=208.40..208.65 rows=101 width=40) (actual time=3.1..3.2 rows=101 loo
         assert_ne!(plan, live);
         plan
     };
-    // No timer is due later, and none that is due needs an order.
-    assert_eq!(fault(&with(8, "rows=1 loops=1)", "rows=0 loops=1)")), None);
+    // None that is due needs an order.
     assert_eq!(fault(&live[2..]), None);
 
     let other_parts = Some("the next time has other parts than expected");
@@ -537,10 +556,30 @@ Sort  (cost=208.40..208.65 rows=101 width=40) (actual time=3.1..3.2 rows=101 loo
     );
     assert_eq!(fault(&with(9, "Index Only Scan", "Index Scan")), elsewhere);
 
-    let more = Some("a part for the next time returns more than one row");
+    let open = Some("a range for the next time has no end");
+    assert_eq!(fault(&with(9, " AND (fire_at <= ", " OR (")), open);
+    assert_eq!(fault(&with(12, " AND (fire_at <= ", " OR (")), open);
+
+    let more = Some("a part for the next time reads more than its row");
     assert_eq!(fault(&with(9, "rows=1 loops=1)", "rows=2 loops=1)")), more);
     assert_eq!(fault(&with(11, "rows=1 loops=1)", "rows=2 loops=1)")), more);
     assert_eq!(fault(&with(12, "rows=100 loops", "rows=101 loops")), more);
+
+    // Where nothing is due soon, not even the lowest step may read an entry.
+    let nothing = with(8, "rows=1 loops=1)", "rows=0 loops=1)");
+    let without = NextTime { found: 0, ..next };
+    assert_eq!(without.fault(&nothing, 100), more);
+    let last = nothing
+        .iter()
+        .map(|line| match line.contains("idx_timers") {
+            true => line.replace("rows=100 loops", "rows=0 loops"),
+            false => line.clone(),
+        });
+    let nothing: Vec<_> = last.collect();
+    assert_eq!(without.fault(&nothing, 100), None);
+    let elsewhere = Some("the next time is found in other parts than expected");
+    assert_eq!(fault(&nothing), elsewhere);
+    assert_eq!(without.fault(&live, 100), elsewhere);
 
     // The rows that a sort returns can be fewer than those that it reads.
     let mut all = live.clone();

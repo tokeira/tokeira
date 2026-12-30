@@ -755,8 +755,11 @@ async fn due_contract(backend: &dyn Backend) {
     assert!(released.applied().is_some());
     assert!(!is_due(backend, &name, "a").await);
 
-    // On a cluster, a lease that an earlier part of the contract left can lapse before this
-    // one is due. The store's clock says how long, and not the clock of this process.
+    // An hour is too far away to be told. On a cluster, a lease that an earlier part of the
+    // contract left can lapse before, and below before this one is due. The store's clock says
+    // how long that is, and not the clock of this process.
+    let look = backend.repository().due_schedules("a").await.unwrap();
+    assert!(look.next_in.is_none_or(|next| next <= Duration::minutes(2)));
     let held = claim(backend, &name, "a").await;
     let wake_at = Some(held.head.store_time + Duration::seconds(20));
     let soon = ScheduleHandover::Release { wake_at };
@@ -1287,16 +1290,19 @@ async fn a_look_says_how_long_it_is_until_the_next_schedule_is_due() {
     assert!(released.applied().is_some());
     assert_eq!(next_in().await, None);
 
-    let mut wait = Duration::HOUR;
+    // It is told from two minutes before. A microsecond is the smallest step that a store keeps.
+    let ahead = Duration::minutes(2);
+    let mut wait = ahead + Duration::microseconds(8);
     for names in buckets.values() {
-        wait -= Duration::MINUTE;
         let held = claim(&store, &names[1], "a").await;
         let wake_at = Some(held.head.store_time + wait);
         let later = ScheduleHandover::Release { wake_at };
         let released = commit(&store, &held, &claim_of(&held), later).await;
         assert!(released.applied().is_some());
-        assert_eq!(next_in().await, Some(wait));
+        assert_eq!(next_in().await, (wait <= ahead).then_some(wait));
+        wait -= Duration::MICROSECOND;
     }
+    assert!(wait < ahead);
 }
 
 #[cfg(feature = "dsql")]
@@ -1375,7 +1381,9 @@ mod live {
 
     /// How long after `now` a row of [`plan_contract`] is due. The first bucket has none that
     /// is due, the second five, the third over a thousand and the others over a hundred. The
-    /// rest come due later or never.
+    /// rest come due later or never. In the first two buckets that is in an hour at least. In
+    /// the others one comes due every 20 seconds, so that there is always one within two
+    /// minutes, however long the test takes.
     fn planned_wake(row: i64) -> Option<Duration> {
         let (bucket, turn) = planned_place(row);
         let due = match bucket {
@@ -1383,10 +1391,14 @@ mod live {
             1 => turn < 5,
             _ => turn % 4 == 0 || row >= 10_000,
         };
+        let later = match bucket {
+            0 | 1 => Duration::hours(1) + Duration::seconds(turn),
+            _ => Duration::seconds(10 * turn),
+        };
         if due {
             Some(-Duration::minutes(1) - Duration::seconds(turn))
         } else {
-            (turn % 2 == 1).then(|| Duration::hours(1) + Duration::seconds(turn))
+            (turn % 2 == 1).then_some(later)
         }
     }
 
@@ -1413,10 +1425,15 @@ mod live {
 
     // Among 11,000 schedules, a look reads two short ranges of the index for each bucket. The
     // first ends at the present, or a bucket whose schedules come due later would be read
-    // whole. The second begins there and ends after one. It reads one more for the node's own
+    // whole. The second begins there and ends after one, or after two minutes: the two buckets
+    // that have nothing until then read nothing. It reads one more for the node's own
     // schedules.
     async fn plan_contract(backend: &Dsql) -> Result<()> {
         assert_eq!(SCHEDULE_WAKE_BUCKETS, 16);
+        // Earlier parts of the contract leave leases, and those end within two minutes.
+        sqlx::query("UPDATE tokeira_schedule SET wake_at = NULL WHERE wake_at IS NOT NULL")
+            .execute(&backend.pool)
+            .await?;
         let namespace_id = NamespaceId::new();
         let now = OffsetDateTime::now_utc();
         let later = now + Duration::hours(1);
@@ -1460,6 +1477,7 @@ mod live {
                 index: "idx_schedule_wake",
                 column: "wake_at",
                 parts: 16,
+                found: 14,
             }),
         };
         let node_a = || {
@@ -1480,13 +1498,11 @@ mod live {
         let looks = [due, asked];
         let analyze = "ANALYZE tokeira_schedule";
         check_looks(&backend.pool, analyze, &looks, &OTHER_FORMS).await?;
-        // A lease that an earlier part of the contract left can lapse now. Its schedule comes
-        // after all of these.
         let found = async |owner: &str| {
             let look = backend.repository.due_schedules(owner).await?;
-            assert!(look.next_in.is_some_and(|next| next <= 2 * Duration::HOUR));
-            let own = |due: &FoundSchedule| due.name.namespace_id == namespace_id;
-            anyhow::Ok(look.found.into_iter().filter(own).count())
+            let next_in = look.next_in.expect("one comes due every 20 seconds");
+            assert!(next_in <= Duration::minutes(2));
+            anyhow::Ok(look.found.len())
         };
         let due = found("nobody").await?;
         assert_eq!(due, 5 + 14 * SCHEDULE_DUE_PER_BUCKET);

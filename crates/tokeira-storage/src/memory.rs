@@ -3726,6 +3726,7 @@ impl RunRepository for InMemoryStore {
         let store = self.inner.lock().await;
         let digest = range.lookup_key();
         let limit = limit.get().min(crate::ACTIVITY_DISPATCH_PAGE_LIMIT) as usize;
+        let end = crate::api::look_ahead(cutoff);
         let mut next_due = None;
         let mut entries: Vec<_> = store
             .activity_dispatch
@@ -3741,7 +3742,7 @@ impl RunRepository for InMemoryStore {
                 };
                 if entry.dispatch_at > cutoff {
                     // Only the first page says it.
-                    if after.is_none() {
+                    if after.is_none() && entry.dispatch_at <= end {
                         let first = next_due.get_or_insert(entry.dispatch_at);
                         *first = entry.dispatch_at.min(*first);
                     }
@@ -4331,6 +4332,7 @@ impl RunRepository for InMemoryStore {
         let later = later.filter(|_| after.is_none());
         let next = later.and_then(|later| rows(at(later)).next());
         let next = next.map(|(position, _)| position.fire_at);
+        let next = next.filter(|next| *next <= crate::api::look_ahead(now));
         #[cfg(feature = "test-support")]
         store.observe_runs(found.iter().map(|timer| timer.run_key));
         Ok(DueTimers { found, next })

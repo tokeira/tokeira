@@ -255,8 +255,9 @@ pub struct ActivityDispatchPage {
     pub last_examined: Option<ActivityDispatchPosition>,
     /// True when fewer than the effective limit were observed.
     pub exhausted: bool,
-    /// When the first task after the cutoff is due, if there is one. Only the first page
-    /// asks for it.
+    /// When the first task after the cutoff is due, if that is within
+    /// [`LOOK_AHEAD`](tokeira_clock::look_times::LOOK_AHEAD) of it. Only the first page asks
+    /// for it.
     pub next_due: Option<OffsetDateTime>,
 }
 

@@ -1228,7 +1228,7 @@ content, every change that isn't refused becomes durable once, in order, and onl
 *For any* pattern of failing appends, pauses between attempts grow and never exceed 5 seconds, a change that arrives
 after 5 seconds of failure is refused at once, no change is applied twice, and the first append that works restores
 service without a restart. A store that is too slow for a large append still takes it, in pieces that count together,
-and with more time for each attempt when they can't get smaller.
+and with more time for each attempt when they can't get smaller. For an append with rows that holds from 1.1 Mbit/s on.
 
 **Validates: Requirements 5.4, 5.6, 6.4**
 

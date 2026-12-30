@@ -902,6 +902,36 @@ async fn a_copy_with_a_part_that_a_later_one_took_away_is_not_sent() {
     it.restart().await;
 }
 
+/// The log has let go of the changes between the two. If the older copy took the place of the
+/// newer one, nothing would have them any more.
+#[tokio::test(start_paused = true)]
+async fn a_copy_that_is_older_than_the_one_in_the_store_is_not_sent() {
+    let mut it = Copying::new().await;
+    let run = it.started("a", SMALL).await;
+    let late = copy_of(&it.table(), run, ROW);
+    let change = it.change(run, SMALL).await;
+    it.finish([change]).await;
+    it.copied(run, ROW).await;
+    // The same version may be stored once more.
+    it.copied(run, ROW).await;
+    assert_eq!(it.refused(), []);
+    let change = it.change(run, SMALL).await;
+    it.finish([change]).await;
+
+    let (appends, before) = (it.appends.count(), it.table().clone());
+    it.wants.given.lock().unwrap().push(late);
+    it.finish([]).await;
+    let why = "a copy of version 1 is older than the store's, which has version 2";
+    let told = [(vec![run], AppendError::Refused(why.into()))];
+    assert_eq!(it.refused(), told);
+    assert_eq!(it.appends.count(), appends);
+    assert_eq!(*it.table(), before, "it needs the log for version 3");
+    let row = it.bench.store.run(run).await.unwrap().unwrap();
+    assert_eq!(row.version, 2);
+    it.agrees().await;
+    it.restart().await;
+}
+
 /// Each part of a copy comes with it, or came before for the same version, or is at the same
 /// place in the last complete copy.
 #[tokio::test(start_paused = true)]

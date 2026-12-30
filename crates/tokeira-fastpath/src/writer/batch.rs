@@ -48,9 +48,9 @@ pub trait CopySource: Debug + Send + Sync {
     /// least one of these is to blame. If the source gives all of them again as they were, the
     /// next append fails in the same way.
     ///
-    /// The writer says the same of a row that names a part which the store doesn't have, and
-    /// doesn't send that ([`RunCopy::Row::all_parts`]). In either case it asks again, so the
-    /// source can give another copy at once.
+    /// The writer says the same of a row that it doesn't send, because it is older than the copy
+    /// that the store has, or names a part which the store doesn't have ([`RunCopy::Row`]). In
+    /// each case it asks again, so the source can give another copy at once.
     fn refused(&self, log: u8, runs: &[RunKey], why: &AppendError);
 }
 
@@ -92,7 +92,8 @@ pub enum RunCopy {
     Row {
         /// The run.
         run: RunKey,
-        /// The version that is copied.
+        /// The version that is copied. It can be that of the copy that the store has. If it is
+        /// a lower one, the writer refuses the copy ([`CopySource::refused`]).
         version: u64,
         /// The namespace.
         namespace: NamespaceId,
@@ -376,11 +377,16 @@ fn correct(frame: &mut Frame, named: impl FnOnce(IdHash) -> Option<Option<RunKey
     }
 }
 
-/// Why the store must not get `copy`, if its row names a part that wouldn't be there.
+/// Why the store must not get `copy`, if its row is older than the one that the store has, or
+/// names a part that wouldn't be there.
 ///
-/// The store would take it, and the log would be trimmed. Then nobody could read the run any
-/// more. A source that has kept a copy for a while can be wrong in this way, because parts of a
-/// later version can have taken the place of those that the copy counts on.
+/// The store would take either, and the run would be lost. The log needs no change any more that
+/// the newer copy covers. If the older one took its place, the changes between the two would be
+/// nowhere. And without one of its parts nobody could read the run once the log is trimmed.
+///
+/// A source that has kept a copy for a while can be wrong in both ways: a later one can be
+/// complete by now, or its parts can have taken the place of those that the copy counts on. The
+/// same version may come once more, for example to say that no visibility record is owed.
 fn refusal(copy: &RunCopy, log: u8, residents: &Residents) -> Option<AppendError> {
     let RunCopy::Row {
         run,
@@ -394,6 +400,12 @@ fn refusal(copy: &RunCopy, log: u8, residents: &Residents) -> Option<AppendError
     };
     let table = residents.table(log);
     let resident = table.get(*run).filter(|run| run.key().is_some())?;
+    if let Some(last) = resident.copy().filter(|last| last.version > *version) {
+        return Some(AppendError::Refused(format!(
+            "a copy of version {version} is older than the store's, which has version {}",
+            last.version
+        )));
+    }
     let last = resident.copy().map_or(&[][..], |copy| &copy.parts);
     let is_there = |part: usize, of: u64| {
         let number = |other: u16| usize::from(other) == part;

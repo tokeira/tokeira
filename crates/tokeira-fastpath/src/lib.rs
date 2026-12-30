@@ -24,6 +24,8 @@ pub mod metrics;
 pub mod record;
 pub mod residents;
 pub mod serving;
+pub mod successor;
 #[cfg(test)]
 mod testing;
+pub mod workflow;
 pub mod writer;

@@ -166,17 +166,18 @@ impl Statement {
 
     /// The rows by which a start decides.
     fn last_runs(&mut self, append: &Append<'_>) {
-        let gone: Vec<Uuid> = append
-            .deleted
-            .iter()
-            .filter_map(|gone| gone.last_run)
-            .map(|id| id.0)
-            .collect();
-        if !gone.is_empty() {
+        let gone = append.deleted.iter().filter_map(|gone| gone.last_run);
+        let (ids, named): (Vec<Uuid>, Vec<Uuid>) = gone.map(|(id, run)| (id.0, run.0)).unzip();
+        if !ids.is_empty() {
             self.part("ids_gone")
                 .push("DELETE FROM fast_path_last_run WHERE ");
-            self.one_of("id_hash", gone, "uuid");
-            self.0.push(")");
+            self.one_of("id_hash", ids, "uuid");
+            // The rows are found by their keys, and this only looks at what is found. A run
+            // belongs to one workflow ID, so it needs no join to say which run goes with which.
+            self.0
+                .push(" AND run_key = ANY(")
+                .push_bind(named)
+                .push("::uuid[]))");
         }
 
         let rows = append

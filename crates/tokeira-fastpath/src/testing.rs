@@ -1,0 +1,609 @@
+//! A small state for tests, in place of the workflows.
+//!
+//! [`World`] makes changes of runs and remembers for each frame what the runs are once the log
+//! has it. So a test can say from the log's bytes alone what memory should have, without the
+//! code that it tests.
+
+use std::{
+    borrow::Cow,
+    collections::{BTreeMap, HashMap},
+    fmt, future,
+    pin::Pin,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+use async_trait::async_trait;
+use bytes::Bytes;
+use tokeira_chasm::{
+    ChasmNode, ExecutionKey, LifecycleState, NodeMetadata, ScheduledTask, TaskId, TaskKind,
+    VersionedTransition,
+};
+use tokeira_storage::{
+    ExpectedVersion, NodeWrite,
+    fast_path::{
+        Append, AppendError, Begins, Call, DeleteRun, FastPathStore, Fault, Faults,
+        InMemoryFastPathStore, RunPart, Segment, Step as At, StoreRun,
+    },
+};
+use tokeira_types::{NamespaceId, RunKey};
+use tokio::{
+    task::yield_now,
+    time::{advance, sleep},
+};
+use tracing::{Subscriber, field::Field, span};
+use uuid::Uuid;
+
+use crate::{
+    record::{Change, Claim, Create, Frame, NodeChange, Nodes, Record, StoredCopy, Whole},
+    residents::{Residents, Table},
+    writer::{CopySource, Room, RunCopy},
+};
+
+/// The namespace of all runs here.
+pub(crate) const NAMESPACE: &str = "0b5a3f0e-6a0c-4f43-9a57-6d0f3d0c1a11";
+/// Their kind.
+pub(crate) const ARCHETYPE: u32 = 7;
+
+/// [`NAMESPACE`] as the store has it.
+pub(crate) fn namespace() -> NamespaceId {
+    NamespaceId(NAMESPACE.parse().unwrap())
+}
+
+/// A run as of one of its changes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct State {
+    pub(crate) version: u64,
+    pub(crate) nodes: Nodes,
+}
+
+/// What a change does to a run.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Step {
+    /// How many bytes its history gains, about.
+    pub(crate) bytes: usize,
+    /// Whether it closes the run.
+    pub(crate) closes: bool,
+}
+
+/// What a run is once a frame is in the log. `None` for one that is gone.
+type Effect = (RunKey, Option<State>);
+
+/// Everything that a test has made.
+#[derive(Debug, Default)]
+pub(crate) struct World {
+    /// By the frame, without what it says of stored rows. The writer can set that right.
+    effects: HashMap<Bytes, Vec<Effect>>,
+    keys: BTreeMap<RunKey, ExecutionKey>,
+    /// Counts what was made, so that no two frames are the same.
+    made: u32,
+}
+
+impl World {
+    pub(crate) fn key(&self, run: RunKey) -> &ExecutionKey {
+        &self.keys[&run]
+    }
+
+    pub(crate) fn create(
+        &mut self,
+        workflow_id: &str,
+        step: Step,
+        last_run_row: Option<RunKey>,
+    ) -> (RunKey, Frame) {
+        let (run, writes) = self.begin(workflow_id, step);
+        let frame = Record::Create(first(run, &self.keys[&run], &writes, last_run_row));
+        let frame = frame.frame().unwrap();
+        self.remember(&frame, vec![(run, Some(state(1, None, writes)))]);
+        (run, frame)
+    }
+
+    pub(crate) fn change(&mut self, run: RunKey, before: &State, step: Step) -> Frame {
+        let writes = self.write(Some(before), step);
+        let frame = Record::Change(change(run, before, &writes))
+            .frame()
+            .unwrap();
+        let after = state(before.version + 1, Some(before), writes);
+        self.remember(&frame, vec![(run, Some(after))]);
+        frame
+    }
+
+    pub(crate) fn close_and_start(
+        &mut self,
+        run: RunKey,
+        before: &State,
+        last_run_row: Option<RunKey>,
+    ) -> (RunKey, Frame) {
+        let step = |closes| Step { bytes: 40, closes };
+        let close = self.write(Some(before), step(true));
+        let workflow_id = self.keys[&run].business_id.clone();
+        let (next, start) = self.begin(&workflow_id, step(false));
+        let frame = Record::CloseAndStart {
+            close: change(run, before, &close),
+            start: first(next, &self.keys[&next], &start, last_run_row),
+        };
+        let frame = frame.frame().unwrap();
+        let closed = state(before.version + 1, Some(before), close);
+        let started = state(1, None, start);
+        self.remember(&frame, vec![(run, Some(closed)), (next, Some(started))]);
+        (next, frame)
+    }
+
+    /// All of a run, which is known to be the last of its workflow ID if `last_run_row` says
+    /// which run the ID's row names.
+    pub(crate) fn whole(
+        &self,
+        run: RunKey,
+        now: &State,
+        last_run_row: Option<Option<RunKey>>,
+        copy: Option<StoredCopy>,
+        loose_parts: &[(u64, u16)],
+    ) -> Frame {
+        let nodes = now.nodes.iter();
+        let record = Record::Whole(Whole {
+            run,
+            key: Cow::Borrowed(&self.keys[&run]),
+            version: now.version,
+            last_run_row,
+            copy,
+            loose_parts: loose_parts.to_vec(),
+            nodes: nodes
+                .map(|(path, node)| NodeChange::whole(path, node))
+                .collect(),
+        });
+        record.frame().unwrap()
+    }
+
+    /// The end of what there is of a run. `now` is the run if it can still run. If it does, it
+    /// stands for callback deliveries here, and otherwise for a workflow.
+    pub(crate) fn deleted(&mut self, run: RunKey, now: Option<&State>) -> Frame {
+        let ran = now.and_then(ran);
+        let record = Record::Deleted {
+            run,
+            ran,
+            visibility_in: ran.is_none().then(namespace),
+        };
+        let frame = record.frame().unwrap();
+        self.effects.insert(Bytes::clone(&frame), vec![(run, None)]);
+        frame
+    }
+
+    /// What the runs are if a log holds these frames, in this order.
+    pub(crate) fn after(
+        &self,
+        frames: impl IntoIterator<Item = impl Into<Bytes>>,
+    ) -> BTreeMap<RunKey, State> {
+        let mut runs = BTreeMap::new();
+        for frame in frames.into_iter().map(Into::into) {
+            if let Record::Whole(whole) = Record::read(&frame).unwrap() {
+                let state = State {
+                    version: whole.version,
+                    nodes: nodes_of(whole.nodes),
+                };
+                let before = runs.insert(whole.run, state.clone());
+                assert!(
+                    before.is_none_or(|before| before == state),
+                    "it is what the run was"
+                );
+                continue;
+            }
+            for (run, state) in self.effects.get(&bare(&frame)).into_iter().flatten() {
+                match state {
+                    Some(state) => runs.insert(*run, state.clone()),
+                    None => runs.remove(run),
+                };
+            }
+        }
+        runs
+    }
+
+    fn remember(&mut self, frame: &Bytes, effects: Vec<Effect>) {
+        let before = self.effects.insert(bare(frame), effects);
+        assert!(before.is_none(), "no two changes are the same");
+    }
+
+    fn begin(&mut self, workflow_id: &str, step: Step) -> (RunKey, Vec<NodeWrite>) {
+        self.made += 1;
+        let id = Uuid::from_u128(u128::from(self.made));
+        let run = RunKey(id);
+        let key = ExecutionKey::new(NAMESPACE, workflow_id, id.to_string());
+        self.keys.insert(run, key);
+        (run, self.write(None, step))
+    }
+
+    /// The root's data is the history, which only grows, and then something that is different
+    /// each time. A second node comes later, and has data now and then.
+    fn write(&mut self, before: Option<&State>, step: Step) -> Vec<NodeWrite> {
+        self.made += 1;
+        let made = self.made;
+        let data = |path: &[u8]| before.and_then(|state| state.nodes.get(path)?.data.clone());
+        let mut history = data(b"").unwrap_or_default();
+        let ends = history.iter().rposition(|byte| *byte == b'|');
+        history.truncate(ends.unwrap_or(0));
+        history.extend_from_slice(format!("event {made};").as_bytes());
+        history.resize(history.len() + step.bytes, b'x');
+        history.extend_from_slice(format!("|state {made}").as_bytes());
+
+        let state = if step.closes {
+            LifecycleState::Completed
+        } else {
+            LifecycleState::Running
+        };
+        let mut writes = vec![node_write(b"", metadata(made, Some(state)), Some(history))];
+        if made.is_multiple_of(3) {
+            let data = made.is_multiple_of(2).then(|| made.to_le_bytes().to_vec());
+            writes.push(node_write(b"child", metadata(made, None), data));
+        }
+        writes
+    }
+}
+
+/// A frame without what it says of stored rows.
+fn bare(frame: &Bytes) -> Bytes {
+    let mut record = Record::read(frame).unwrap();
+    if let Record::Create(start) | Record::CloseAndStart { start, .. } = &mut record {
+        start.last_run_row = None;
+    }
+    Bytes::clone(&record.frame().unwrap())
+}
+
+/// The nodes that a list with all of them says.
+pub(crate) fn nodes_of(all: Vec<NodeChange<'_>>) -> Nodes {
+    let nodes = all.into_iter().map(|node| {
+        let (metadata, data) = (node.metadata.into_owned(), node.rest.map(<[u8]>::to_vec));
+        (node.path.to_vec(), ChasmNode { metadata, data })
+    });
+    nodes.collect()
+}
+
+fn metadata(made: u32, state: Option<LifecycleState>) -> NodeMetadata {
+    let at = VersionedTransition {
+        namespace_failover_version: 0,
+        transition_count: made.into(),
+    };
+    let mut metadata = NodeMetadata::new(ARCHETYPE, state, at);
+    metadata.outbox.push(ScheduledTask {
+        kind: TaskKind::SideEffect,
+        task_type_id: 1,
+        payload: made.to_le_bytes().to_vec(),
+        fire_at_unix_nanos: None,
+        id: TaskId {
+            versioned_transition: at,
+            offset: 0,
+        },
+    });
+    metadata
+}
+
+fn node_write(path: &[u8], metadata: NodeMetadata, data: Option<Vec<u8>>) -> NodeWrite {
+    NodeWrite {
+        encoded_path: path.to_vec(),
+        node: ChasmNode { metadata, data },
+        expected: ExpectedVersion::Absent,
+    }
+}
+
+fn change<'a>(run: RunKey, before: &State, writes: &'a [NodeWrite]) -> Change<'a> {
+    let nodes = writes
+        .iter()
+        .map(|write| NodeChange::new(write, before.nodes.get(&write.encoded_path)).unwrap());
+    let ends = writes.iter().any(|write| closed(&write.node));
+    Change {
+        run,
+        version: before.version + 1,
+        closes: ran(before).filter(|_| ends),
+        nodes: nodes.collect(),
+    }
+}
+
+/// How many bytes of data a run has if it still runs.
+pub(crate) fn ran(state: &State) -> Option<u64> {
+    let (runs, bytes) = running([state]);
+    (runs == 1).then_some(bytes)
+}
+
+fn closed(node: &ChasmNode) -> bool {
+    node.metadata.lifecycle_state == Some(LifecycleState::Completed)
+}
+
+/// How many of these runs still run, and how many bytes of data those have.
+pub(crate) fn running<'a>(states: impl IntoIterator<Item = &'a State>) -> (u64, u64) {
+    let states = states.into_iter();
+    let running = states.filter(|state| !state.nodes.values().any(closed));
+    running.fold((0, 0), |(runs, bytes), state| {
+        let data = state.nodes.values().filter_map(|node| node.data.as_ref());
+        (runs + 1, bytes + data.map(Vec::len).sum::<usize>() as u64)
+    })
+}
+
+/// How many runs still run once a log holds these frames, and how many bytes of data they have,
+/// as the frames alone say it.
+pub(crate) fn counted(frames: impl IntoIterator<Item = impl Into<Bytes>>) -> (u64, u64) {
+    counted_on((0, 0), frames)
+}
+
+/// The same if `before` is what the frames before these came to.
+pub(crate) fn counted_on(
+    before: (u64, u64),
+    frames: impl IntoIterator<Item = impl Into<Bytes>>,
+) -> (u64, u64) {
+    let adds = frames.into_iter().map(|frame| {
+        let frame = frame.into();
+        Record::read(&frame).unwrap().adds()
+    });
+    let before = (before.0 as i64, before.1 as i64);
+    let (runs, bytes) = adds.fold(before, |sum, adds| (sum.0 + adds.0, sum.1 + adds.1));
+    (runs.try_into().unwrap(), bytes.try_into().unwrap())
+}
+
+fn first<'a>(
+    run: RunKey,
+    key: &'a ExecutionKey,
+    writes: &'a [NodeWrite],
+    last_run_row: Option<RunKey>,
+) -> Create<'a> {
+    let nodes = writes
+        .iter()
+        .map(|write| NodeChange::new(write, None).unwrap());
+    Create {
+        run,
+        key: Cow::Borrowed(key),
+        last_run_row,
+        nodes: nodes.collect(),
+    }
+}
+
+fn state(version: u64, before: Option<&State>, writes: Vec<NodeWrite>) -> State {
+    let mut nodes = before.map(|state| state.nodes.clone()).unwrap_or_default();
+    nodes.extend(
+        writes
+            .into_iter()
+            .map(|write| (write.encoded_path, write.node)),
+    );
+    State { version, nodes }
+}
+
+/// What the caller says of a run that memory has, when it deletes it.
+pub(crate) fn only(run: RunKey) -> DeleteRun {
+    DeleteRun {
+        run,
+        copy: None,
+        parts: Vec::new(),
+        last_run: None,
+    }
+}
+
+/// A source that never has a copy.
+#[derive(Debug)]
+pub(crate) struct NoCopies;
+
+impl CopySource for NoCopies {
+    fn copies(&self, _: u8, _: &Residents, _: Room) -> Vec<RunCopy> {
+        Vec::new()
+    }
+
+    fn refused(&self, _: u8, runs: &[RunKey], _: &AppendError) {
+        panic!("nobody has copied {runs:?}");
+    }
+}
+
+/// What a [`Script`] does at one step of a call. It has nothing of the call any more, so it can
+/// wait and call the store itself.
+pub(crate) type Turn = Pin<Box<dyn Future<Output = Option<Fault>> + Send>>;
+
+/// The faults of one test: what it does at each step of each call.
+pub(crate) struct Script<F>(pub(crate) F);
+
+impl<F> fmt::Debug for Script<F> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Script")
+    }
+}
+
+#[async_trait]
+impl<F: Fn(Call<'_>, At) -> Turn + Send + Sync> Faults for Script<F> {
+    async fn at(&self, call: Call<'_>, step: At) -> Option<Fault> {
+        (self.0)(call, step).await
+    }
+}
+
+/// The turn that does `fault` at once.
+pub(crate) fn now(fault: Option<Fault>) -> Turn {
+    Box::pin(future::ready(fault))
+}
+
+/// The turn of a call that never ends.
+pub(crate) fn never() -> Turn {
+    Box::pin(future::pending())
+}
+
+/// The turn of a call for which the store needs so long.
+pub(crate) fn takes(time: Duration) -> Turn {
+    Box::pin(async move {
+        sleep(time).await;
+        None
+    })
+}
+
+/// An append that is still on its way to the store, although its sender has given it up.
+#[derive(Debug)]
+pub(crate) struct Attempt {
+    log: u8,
+    owner: Uuid,
+    first: u64,
+    pub(crate) segments: Vec<Segment>,
+    stored: Vec<StoreRun>,
+    parts: Vec<RunPart>,
+    deleted: Vec<DeleteRun>,
+}
+
+impl Attempt {
+    pub(crate) fn of(append: Append<'_>) -> Self {
+        Self {
+            log: append.log,
+            owner: append.owner,
+            first: append.first,
+            segments: append.segments.to_vec(),
+            stored: append.stored.to_vec(),
+            parts: append.parts.to_vec(),
+            deleted: append.deleted.to_vec(),
+        }
+    }
+
+    /// It arrives now.
+    pub(crate) async fn arrive(self, store: &InMemoryFastPathStore) -> Result<(), AppendError> {
+        let append = Append {
+            log: self.log,
+            owner: self.owner,
+            first: self.first,
+            segments: &self.segments,
+            stored: &self.stored,
+            parts: &self.parts,
+            deleted: &self.deleted,
+            trim: None,
+        };
+        store.append(append).await
+    }
+}
+
+/// The whole frames in `segments`, found by putting the segments together and not by the
+/// reader that the crate has.
+pub(crate) fn frames_of(segments: &[Segment]) -> Vec<Bytes> {
+    let mut stretches: Vec<Vec<u8>> = Vec::new();
+    for segment in segments {
+        match segment.begins {
+            Begins::Claim => stretches.push(Vec::new()),
+            Begins::Frame => stretches.push(segment.body.clone()),
+            Begins::Rest => stretches.last_mut().unwrap().extend(&segment.body),
+        }
+    }
+    let mut frames = Vec::new();
+    for stretch in stretches {
+        for frame in in_a_row(&stretch) {
+            // One that holds others says 0 in place of its form.
+            if frame[4] == 0 {
+                frames.extend(in_a_row(&frame[5..]).map(Bytes::copy_from_slice));
+            } else {
+                frames.push(Bytes::copy_from_slice(frame));
+            }
+        }
+    }
+    frames
+}
+
+/// The frames at the beginning of `bytes`, as far as they are whole.
+fn in_a_row(mut bytes: &[u8]) -> impl Iterator<Item = &[u8]> {
+    std::iter::from_fn(move || {
+        let (length, _) = bytes.split_first_chunk::<4>()?;
+        let length = 4 + u32::from_le_bytes(*length) as usize;
+        let (frame, after) = bytes.split_at_checked(length)?;
+        bytes = after;
+        Some(frame)
+    })
+}
+
+/// Everything that a log holds.
+pub(crate) async fn segments_of(store: &InMemoryFastPathStore, log: u8) -> Vec<Segment> {
+    let mut segments: Vec<Segment> = Vec::new();
+    loop {
+        let from = segments.last().map_or(0, |segment| segment.number + 1);
+        let page = store.segments(log, from, usize::MAX).await.unwrap();
+        if page.is_empty() {
+            return segments;
+        }
+        segments.extend(page);
+    }
+}
+
+/// Make `owner` the owner of `log`, whoever has it, and write its claim. Gives the number after
+/// that.
+pub(crate) async fn taken(store: &InMemoryFastPathStore, log: u8, owner: Uuid) -> u64 {
+    let rows = store.logs().await.unwrap();
+    let previous = rows.iter().find(|row| row.log == log).map(|row| row.owner);
+    let row = store.take_over(log, owner, previous).await.unwrap();
+    assert_eq!(row.owner, owner);
+    let segments = segments_of(store, log).await;
+    let last = segments.last().map(|segment| segment.number + 1);
+    let number = last.unwrap_or(row.first_segment);
+    let claim = Claim::new(owner).body();
+    store.claim(log, owner, number, &claim).await.unwrap();
+    number + 1
+}
+
+/// The runs of a table as this module sees them.
+pub(crate) fn states_of(table: &Table) -> BTreeMap<RunKey, State> {
+    let runs = table.runs().map(|(run, resident)| {
+        let (version, nodes) = (resident.version(), resident.nodes().clone());
+        (run, State { version, nodes })
+    });
+    runs.collect()
+}
+
+/// The lines of the log output, for `tracing::subscriber::set_default`.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Lines(Arc<Mutex<Vec<String>>>);
+
+impl Lines {
+    /// Those that have `text` in them.
+    pub(crate) fn with(&self, text: &str) -> Vec<String> {
+        let lines = self
+            .0
+            .lock()
+            .expect("no test panics while it writes a line");
+        let with = lines.iter().filter(|line| line.contains(text));
+        with.cloned().collect()
+    }
+}
+
+impl Subscriber for Lines {
+    fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+        true
+    }
+
+    fn new_span(&self, _: &span::Attributes<'_>) -> span::Id {
+        span::Id::from_u64(1)
+    }
+
+    fn record(&self, _: &span::Id, _: &span::Record<'_>) {}
+
+    fn record_follows_from(&self, _: &span::Id, _: &span::Id) {}
+
+    fn event(&self, event: &tracing::Event<'_>) {
+        let mut line = event.metadata().level().to_string();
+        event.record(&mut |field: &Field, value: &dyn fmt::Debug| {
+            line += &format!(" {field}={value:?}");
+        });
+        let mut lines = self
+            .0
+            .lock()
+            .expect("no test panics while it writes a line");
+        lines.push(line);
+    }
+
+    fn enter(&self, _: &span::Id) {}
+
+    fn exit(&self, _: &span::Id) {}
+}
+
+/// Run `test` on a paused clock.
+pub(crate) fn on_a_paused_clock<T>(test: impl Future<Output = T>) -> T {
+    let mut runtime = tokio::runtime::Builder::new_current_thread();
+    let runtime = runtime.enable_time().start_paused(true).build().unwrap();
+    runtime.block_on(test)
+}
+
+/// Let `time` pass on the paused clock, in steps, so that what falls due in between has happened
+/// by about then.
+pub(crate) async fn pass(time: Duration) {
+    const STEPS: u32 = 50;
+    for _ in 0..STEPS {
+        advance(time / STEPS).await;
+        turns().await;
+    }
+}
+
+/// Let every task go on as far as it can without time passing.
+pub(crate) async fn turns() {
+    for _ in 0..50 {
+        yield_now().await;
+    }
+}

@@ -14,7 +14,7 @@ use std::{collections::BTreeSet, fmt::Write as _, fs::OpenOptions, io::Write as 
 
 use anyhow::Result;
 #[cfg(feature = "dsql-integration")]
-use sqlx::Execute;
+use sqlx::{Connection as _, Execute, PgConnection};
 use sqlx::{PgExecutor, PgPool, Postgres, QueryBuilder, postgres::PgArguments};
 
 /// How many entries the lowest step of a plan, the B-tree scan, reads at least if the range
@@ -515,11 +515,35 @@ pub(crate) struct ByKeys {
     pub(crate) rows: usize,
 }
 
+/// What a statement costs, in the units that DSQL bills.
+///
+/// The first statement that a connection sends for a table can also have to read the table's
+/// description and its statistics. That costs about 0.02 DPU, and more if the statistics hold
+/// long values. A server pays it at most once for each connection and table: its pool gives out
+/// the connection that was used last, and one lives for 50 minutes. So what is sent over and
+/// over costs `again`, and what comes once in a long while can cost `first`. If each statement
+/// were measured once, on any connection of a pool, this cost would fall on another one in each
+/// run of a test.
+///
+/// `first` can be as low as `again`, because a new connection may meet a process of DSQL that
+/// knows the table already. So a sum that counts a statement at `first` can differ between two
+/// runs of a test, though nothing got dearer.
+#[cfg(feature = "dsql-integration")]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Price {
+    /// As the first statement of its connection.
+    pub(crate) first: f64,
+    /// Right after that, on the same connection.
+    pub(crate) again: f64,
+}
+
 /// Check that none of `statements` fetches its rows one by one, or has a step that reads more
-/// than it may, and give what each costs: before the statistics are renewed, and after. Every
-/// statement runs in a transaction that is rolled back, first with the statistics as they are
-/// and then once more after `analyze`, which has one `ANALYZE` for each table. The tables have
-/// to have many rows.
+/// than it may, and give what each costs: before the statistics are renewed, and after. The
+/// statements run with the statistics as they are, and once more after `analyze`, which has one
+/// `ANALYZE` for each table. The tables have to have many rows.
+///
+/// Each statement gets a connection of its own and runs on it twice, for its two prices. Both
+/// times it is in a transaction that is rolled back, and both plans are checked.
 ///
 /// A step that runs once for each row is what makes a statement slow here, because each time
 /// asks the storage again. Two such rounds are allowed for a table that is read in two ways.
@@ -532,10 +556,10 @@ pub(crate) async fn check_by_keys(
     pool: &PgPool,
     analyze: &[&'static str],
     statements: &dyn Fn() -> Result<Vec<ByKeys>>,
-) -> Result<[BTreeMap<&'static str, f64>; 2]> {
+) -> Result<[BTreeMap<&'static str, Price>; 2]> {
     let (mut report, mut faults) = (String::new(), Vec::new());
     let mut both = [BTreeMap::new(), BTreeMap::new()];
-    for (renewed, costs) in [false, true].into_iter().zip(&mut both) {
+    for (renewed, prices) in [false, true].into_iter().zip(&mut both) {
         if renewed {
             for analyze in analyze {
                 sqlx::query(*analyze).execute(pool).await?;
@@ -544,28 +568,37 @@ pub(crate) async fn check_by_keys(
         for mut by_keys in statements()? {
             let mut query = by_keys.statement.build();
             let arguments = query.take_arguments().map_err(anyhow::Error::from_boxed)?;
+            let arguments = arguments.unwrap_or_default();
             let sql = query.sql().as_str().to_owned();
-            let mut tx = pool.begin().await?;
-            let how = "EXPLAIN (ANALYZE, VERBOSE) ";
-            let plan = explain(&mut *tx, how, &sql, arguments.unwrap_or_default()).await?;
-            tx.rollback().await?;
+            let mut connection = PgConnection::connect_with(&pool.connect_options()).await?;
+            let mut costs = [None; 2];
+            for (cost, time) in costs.iter_mut().zip(["first", "again"]) {
+                #[allow(clippy::disallowed_methods)] // The connection isn't one of the reservoir's.
+                let mut tx = connection.begin().await?;
+                let how = "EXPLAIN (ANALYZE, VERBOSE) ";
+                let plan = explain(&mut *tx, how, &sql, arguments.clone()).await?;
+                tx.rollback().await?;
 
-            let state = format!("{}, statistics renewed: {renewed}", by_keys.name);
-            let (loops, rows) = (most_loops(&plan), most_rows(&plan));
-            if loops.is_none_or(|loops| loops > 2) {
-                faults.push(format!("{state}: a step ran {loops:?} times"));
-            }
-            let enough = 3 * by_keys.rows.max(BTREE_PAGE_ENTRIES);
-            if rows.is_none_or(|rows| rows > enough) {
-                faults.push(format!("{state}: a step reads {rows:?} rows"));
-            }
-            match total_cost(&plan) {
-                Some(cost) => {
-                    costs.insert(by_keys.name, cost);
+                let name = by_keys.name;
+                let state = format!("{name}, statistics renewed: {renewed}, {time}");
+                let (loops, rows) = (most_loops(&plan), most_rows(&plan));
+                if loops.is_none_or(|loops| loops > 2) {
+                    faults.push(format!("{state}: a step ran {loops:?} times"));
                 }
-                None => faults.push(format!("{state}: DSQL doesn't say what it costs")),
+                let enough = 3 * by_keys.rows.max(BTREE_PAGE_ENTRIES);
+                if rows.is_none_or(|rows| rows > enough) {
+                    faults.push(format!("{state}: a step reads {rows:?} rows"));
+                }
+                *cost = total_cost(&plan);
+                if cost.is_none() {
+                    faults.push(format!("{state}: DSQL doesn't say what it costs"));
+                }
+                writeln!(report, "\n{state}\n{sql}\n{}", plan.join("\n"))?;
             }
-            writeln!(report, "\n{state}\n{sql}\n{}", plan.join("\n"))?;
+            connection.close().await?;
+            if let [Some(first), Some(again)] = costs {
+                prices.insert(by_keys.name, Price { first, again });
+            }
         }
     }
     keep(&report)?;

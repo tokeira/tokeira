@@ -12,7 +12,7 @@
 //! as fit if each has the largest size there is, and then for more, going by the largest that it
 //! has seen.
 
-use std::{collections::HashMap, sync::Arc};
+use std::{collections::HashMap, num::TryFromIntError, sync::Arc};
 
 use anyhow::{Context, Result};
 use async_trait::async_trait;
@@ -22,9 +22,7 @@ use tokeira_types::{NamespaceId, RunKey};
 use uuid::Uuid;
 
 use super::{
-    DsqlConnectionAcquirer, DsqlConnectionDirector,
-    convert::u64_from_i64,
-    in_operation,
+    DsqlConnectionAcquirer, DsqlConnectionDirector, in_operation,
     run_repository::{READ_RETRIES, repeat_read, retry_serialization},
 };
 use crate::{
@@ -72,12 +70,7 @@ const CREATE_LOG: &str = "\
 const TAKE_OVER: &str = "\
     UPDATE fast_path_log SET owner = $2 WHERE log = $1 AND owner = $3 AND format <= $4";
 
-/// The row of a log, and the number of its newest segment.
-const LOG_AND_NEWEST: &str = concat!(
-    log_row!(),
-    ", (SELECT segment FROM fast_path_segment WHERE log = $1 ORDER BY segment DESC LIMIT 1) AS newest
-     FROM fast_path_log WHERE log = $1"
-);
+const LOG_ROW: &str = concat!(log_row!(), " FROM fast_path_log WHERE log = $1");
 
 /// Write a claim, under the conditions of an append.
 const CLAIM: &str = "\
@@ -212,11 +205,15 @@ fn begins_of(code: i16) -> Result<Begins> {
 ///
 /// It goes by the largest row that it has seen. Later ones can be larger, so it asks for at most
 /// four times as many rows as it has, and never for more than [`ROWS_READ`].
+///
+/// A page that could be filled by one row has only one. Whoever asks for so little has a
+/// connection that is too slow for more, and small rows say nothing of how large the next are.
 #[derive(Debug)]
 struct Room {
     bytes: usize,
     rows: usize,
     largest: usize,
+    is_least: bool,
 }
 
 impl Room {
@@ -225,6 +222,7 @@ impl Room {
             bytes,
             rows: 0,
             largest: 1,
+            is_least: bytes <= VALUE_BYTES,
         }
     }
 
@@ -232,6 +230,7 @@ impl Room {
     fn ask(&self) -> usize {
         match self.rows {
             0 => (self.bytes / VALUE_BYTES).clamp(1, ROWS_READ),
+            _ if self.is_least => 0,
             rows => (self.bytes / self.largest).min(4 * rows).min(ROWS_READ),
         }
     }
@@ -260,37 +259,50 @@ struct CopyRow {
     body: Vec<u8>,
 }
 
-/// A small number that a release can have written.
+/// What a release wrote into `column`, if one can have written that. If not, the error is one of
+/// those that [`is_unreadable`](crate::fast_path::is_unreadable) knows.
+fn number<T>(value: impl Into<i64>, column: &str) -> Result<T>
+where
+    T: TryFrom<i64, Error = TryFromIntError>,
+{
+    let value = value.into();
+    T::try_from(value).with_context(|| format!("{column} is {value} in a row of the fast path"))
+}
+
 fn small(row: &PgRow, column: &str) -> Result<u16> {
-    let value: i16 = row.try_get(column)?;
-    u16::try_from(value).with_context(|| format!("{column} is {value} in a row of the fast path"))
+    number(row.try_get::<i16, _>(column)?, column)
 }
 
 fn log_number(row: &PgRow) -> Result<u8> {
-    let log = small(row, "log")?;
-    u8::try_from(log).with_context(|| format!("the fast path has a log {log}"))
+    number(row.try_get::<i16, _>("log")?, "log")
 }
 
 fn count(row: &PgRow, column: &str) -> Result<u64> {
-    u64_from_i64(row.try_get(column)?, column)
+    number(row.try_get::<i64, _>(column)?, column)
 }
 
 fn log_row(row: &PgRow) -> Result<LogRow> {
-    Ok(LogRow {
-        log: log_number(row)?,
-        logs: small(row, "logs")?,
-        format: small(row, "format")?,
-        owner: row.try_get("owner")?,
-        first_segment: count(row, "first_segment")?,
-        running: count(row, "running")?,
-        running_bytes: count(row, "running_bytes")?,
-    })
+    let log = log_number(row)?;
+    let read = || {
+        anyhow::Ok(LogRow {
+            log,
+            logs: small(row, "logs")?,
+            format: small(row, "format")?,
+            owner: row.try_get("owner")?,
+            first_segment: count(row, "first_segment")?,
+            running: count(row, "running")?,
+            running_bytes: count(row, "running_bytes")?,
+        })
+    };
+    read().with_context(|| format!("log {log}"))
 }
 
 fn segment(row: &PgRow) -> Result<Segment> {
+    let number = count(row, "segment")?;
+    let begins = begins_of(row.try_get("begins")?);
     Ok(Segment {
-        number: count(row, "segment")?,
-        begins: begins_of(row.try_get("begins")?)?,
+        number,
+        begins: begins.with_context(|| format!("segment {number}"))?,
         body: row.try_get("body")?,
     })
 }
@@ -449,7 +461,7 @@ async fn with_part_keys(tx: &mut PgConnection, copies: Vec<CopyRow>) -> Result<V
     for key in keys {
         parts.entry(key.run_key).or_default().push(PartKey {
             part: u16::try_from(key.part).context("the number of a part is negative")?,
-            version: u64_from_i64(key.version, "version")?,
+            version: number(key.version, "version")?,
         });
     }
     Ok(copies
@@ -623,12 +635,7 @@ impl FastPathStore for DsqlFastPathStore {
         .await
     }
 
-    async fn take_over(
-        &self,
-        log: u8,
-        owner: Uuid,
-        previous: Option<Uuid>,
-    ) -> Result<(LogRow, u64)> {
+    async fn take_over(&self, log: u8, owner: Uuid, previous: Option<Uuid>) -> Result<LogRow> {
         in_operation(
             tracing::debug_span!("dsql.fast_path.take_over"),
             async move {
@@ -655,18 +662,13 @@ impl FastPathStore for DsqlFastPathStore {
                 // Whether the row was written just now or by an earlier attempt, or belongs to
                 // somebody else, only a look tells.
                 retry_serialization!(READ_RETRIES, {
-                    let found = sqlx::query(LOG_AND_NEWEST)
+                    let found = sqlx::query(LOG_ROW)
                         .bind(i16::from(log))
                         .fetch_optional(permit.connection()?)
                         .await?;
                     let found =
                         found.with_context(|| format!("log {log} of the fast path has no row"))?;
-                    let row = log_row(&found)?;
-                    let next = match found.try_get("newest")? {
-                        Some(newest) => u64_from_i64(newest, "newest")? + 1,
-                        None => row.first_segment,
-                    };
-                    Ok((row, next))
+                    log_row(&found)
                 })
             },
         )

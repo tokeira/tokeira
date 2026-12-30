@@ -80,12 +80,18 @@ flowchart LR
 ### The path of a change
 
 1. The fast path takes the run's lock, computes the change with the kernel, and hands it to the writer of the run's log.
-2. The writer has one append in flight. When that one is durable it takes everything that is waiting, up to 8 MiB, as
-   the next batch. It never waits for company.
+2. The writer has one append in flight. When that one is durable and applied it takes everything that is waiting, up to
+   8 MiB, as the next batch. It never waits for company.
 3. When the batch is durable, its changes are applied to memory in log order. Only then are callers answered, tasks
    handed out, timers set and other services called.
 
-This is the prototype's path, unchanged.
+The prototype goes this way too, with one difference: it sends the next append while it still applies the last one. The
+fast path doesn't. What an append does to stored rows is decided from memory when it is put together, and memory has to
+be exactly what the log is at that moment (see The writer). The price is an estimate. The prototype compared both ways
+once, on one log with 16 cores and 6,000 workflows a second: the durable step took 42.0 ms without the overlap and 34.9
+ms with it. For four logs that comes to an estimated 0.6 to 0.9 ms of a step of 17.5 ms at 6,000 a second, and to 2 to 3
+ms of 21.8 ms at 12,000. Nobody has measured four logs without the overlap. All other figures that were measured on the
+prototype include it.
 
 ### The path of a finished run
 
@@ -106,24 +112,47 @@ sequenceDiagram
     participant S as Server
     participant D as DSQL
     S->>D: Read the four log rows
-    Note over S: Unknown version or number of logs: change nothing, don't serve
-    Note over S: No longer holds the claim of the node: stop
+    Note over S: Unknown version or number of logs, or a row that can't be read: change nothing, don't serve
+    Note over S: No longer holds the claim of the node: begin again once it does
     S->>D: Make itself the owner of each log, in place of the one that it read
     Note over S: Another owner is there: begin again
-    S->>D: Write a claim segment to each log, at the number after the newest
-    S->>D: Read each log's tail
+    S->>D: Read each log's tail until nothing more is there
     Note over S: Rebuild the runs of the tails
+    S->>D: Write a claim segment to each log, at the number after the last one read
+    Note over S: That number is taken: read on from it, and claim again after that
+    Note over S: No longer holds the claim of the node: begin again once it does
     Note over S: Serve
     S->>D: Load runs that were cut by the tail's start
     S->>D: Load the other running workflows, earliest due first
 ```
 
 Everything above "Serve" depends on the size of the tails only, and those have a bound. The four logs are read side by
-side.
+side. A page that takes more than five seconds is asked for again at half the size, down to a single segment. That one
+may take twice as long each time, up to a minute. So a start also ends over a slow connection.
 
 A server takes a log over only from the owner that it read. If it finds another one there, it reads the log rows again
 and starts over, as long as it still holds the claim of the node. It looks at that claim after each read of the rows and
 before it uses them. Then no owner that it read can have come after it, however long it sleeps at any step.
+
+**Where the reading ends.** Only the server's own claim ends it. DSQL writes the claim only while the log names this
+server, so nobody else has written or trimmed before it, and what the server has read up to there is the whole log. A
+page never says that by itself. While the server slept, another one could have taken the log over and trimmed it, and a
+page would then hold only what that one left. So every segment has to follow the one before it without a gap. If one is
+missing, the log rows say why: the log has another owner, and the server starts over, or it is damaged, and the fast
+path stops with the log and the number.
+
+The server looks at the claim of the node before each page as well. Otherwise it could go on reading for ever behind
+another server that is busy writing. It looks a last time when all four logs are read, right before it serves.
+
+What will never work isn't tried again. If a segment has a form that this release doesn't know, the fast path stops with
+the log, the segment's number and what was found there. It also stops if the row of a log has an unknown form or has a
+number that no release writes there, and then it has changed nothing. A claim says the version and the number of logs of
+the server that wrote it. If the start doesn't know one of the two, it stops with `UnknownFormat`, as it does for the
+row. By then it has taken the logs over, but it has served nothing.
+
+A claim that DSQL refuses is another matter. There is nothing in it that DSQL could dislike, so the store itself is
+broken, and once it is repaired the same claim works. The start begins again after growing pauses and says why each
+time, and nobody has to restart the server after the repair.
 
 An owner's UUID stands for one period of ownership. Each start makes a new one, also a later start of the same process,
 and uses it again only to repeat its own takeovers, claims and appends. If a UUID came back, a takeover that arrives
@@ -146,16 +175,18 @@ So an append checks three things in one statement:
 - **The log doesn't begin after this number.** This stops an attempt that arrives after its number was written and
   trimmed.
 
-Taking over is two transactions. The first names the new owner in the log row. From then on the previous owner can't
-begin an append. The second writes the claim after the newest segment. At most the one append that was already under way
-can take that number first, and then the claim goes after it. In one transaction the claim could lose its number again
-and again to a busy owner.
+Taking over is two transactions, and the server reads the log between them. The first names the new owner in the log
+row. From then on the previous owner can't begin an append. The second writes the claim right after the last segment
+that the server has read. At most the one append that was already under way can take that number first. Then the server
+reads that too, and the claim goes after it. In one transaction the claim could lose its number again and again to a
+busy owner.
 
 Each of the two can arrive late as well. The first changes the owner only if the log still names the one that is being
 replaced, so it can't take a log back from a later server. The second is written at a number that the caller gives,
-under the conditions of an append. If the number is taken, or the outcome isn't known, the server reads the log from
-there. Its own claim there means that it is done. Otherwise it tries the number after the last one. So a late attempt
-meets its own number.
+under the conditions of an append. If the number is taken, or the outcome isn't known, the server reads on from there
+and applies what it finds. Its own claim there means that it is done. Otherwise it tries the number after the last one,
+which is the same number again if nothing was there. So a late attempt meets its own number, and a missing segment can't
+be covered up by the claim.
 
 None of the conditions is enough alone. Together they cover stored runs, last-run rows, trimming and deletion as well,
 because all of them are part of that statement. The first two were tried on DSQL: with another owner in the log row the
@@ -170,10 +201,12 @@ visibility tables.
 |---|---|---|
 | First fast-path namespace registered | The registration is answered when the namespace's record is durable. The logs open after that, and calls for the namespace wait for it. | Nothing else. The new namespace answers in under a second. |
 | Storing and trimming | Rides on appends, in small portions | Nothing |
-| Restart or upgrade | Takes over, reads the tails, serves | Fast-path namespaces, for at most 5 seconds after the process holds its claim. Doesn't grow with data. |
+| Restart or upgrade | Takes over, reads the tails, serves | Fast-path namespaces, for at most 5 seconds after the process holds its claim. Doesn't grow with data. Only while DSQL refuses the rows of a run does it take longer, by reading the whole of that run (see The keeper). |
 | Storing can't keep up with the changes | A tail over one and a half times its bound slows its log down to what its copies cover | Nothing. Changes of that log wait longer, and new workflows are refused with an error that says why. |
-| A change over 8 MiB | Its log takes nothing else until its last part is durable | Changes of that log, for as long as two or three large appends take. The other three logs go on. |
-| DSQL not answering | New changes are refused after 5 seconds. Answers from memory end when the claim runs out. | Fast-path namespaces, as long as the outage. No restart is needed. |
+| A change over 8 MiB | Its log takes nothing else until its last part is durable | Changes of that log, for as long as two large appends take. The other three logs go on. |
+| DSQL refuses the rows of a run | The whole run goes into its log, which takes nothing else meanwhile | Changes of that log, for up to eight large appends, about 0.8 seconds, each time the run is written. The other three logs go on. |
+| A connection too slow for a large append | It goes in smaller pieces, and what can't get smaller gets up to a minute for each attempt | Changes of that log that aren't in it are refused after 5 seconds, until the first piece is through. The other three logs go on. |
+| DSQL not answering | New changes are refused after 5 seconds. Answers from memory end when the claim runs out. | Fast-path namespaces, as long as the outage. A log can take up to a minute more, if an attempt that can't get smaller is on a connection that is gone. No restart is needed. |
 | Much less memory than before | Loads running workflows only when a call names them or they fall due | Workflows for which no memory is left, until others finish |
 | Stored run that can't be read | The run is set aside | Calls for that workflow |
 
@@ -246,7 +279,14 @@ pub enum Serving {
     Stopped(StopReason),
 }
 
-pub enum StopReason { Replaced { log: u8, by: Uuid }, UnknownFormat { … }, Diverged { … }, ShuttingDown }
+pub enum StopReason {
+    Replaced { log: u8, by: Option<Uuid> },
+    UnknownFormat { … },
+    /// The row of a log can't be read, for the reason given.
+    UnreadableRow(String),
+    Diverged { … },
+    ShuttingDown,
+}
 ```
 
 `FastPath::open` is called at start and by the first registration. A failed attempt to open, such as DSQL not answering,
@@ -278,8 +318,9 @@ impl ConfirmedClaim {
 - With today's claim of 60 seconds, answers from memory end 54 seconds after the last renewal that worked. With a claim
   of 6 seconds they end after 5.4.
 
-On shutdown the fast path refuses new calls first, waits for the append in flight, and stops. Only then does the server
-give up its claim.
+On shutdown the fast path refuses new calls first, waits for the append in flight, answers everybody who waits, and
+stops. Only then does the server give up its claim. One task has the start and the writers. So a shutdown can be asked
+for more than once, or be given up halfway, and each call still ends only when the last writer has.
 
 ### The store (`tokeira-storage/src/fast_path.rs`)
 
@@ -290,10 +331,10 @@ pub trait FastPathStore: Send + Sync + Debug {
     async fn logs(&self) -> Result<Vec<LogRow>>;
     /// Make `owner` the owner of `log` if the log still names `previous`, or doesn't exist if that is `None`, and
     /// if its format isn't newer than this release's. Gives the row as it then is, whose owner says who has the
-    /// log, and the number after the newest segment. A previous owner can begin no append after this. Each start
-    /// has an `owner` of its own.
-    async fn take_over(&self, log: u8, owner: Uuid, previous: Option<Uuid>) -> Result<(LogRow, u64)>;
-    /// Write the claim segment at `number`, under the conditions of an append.
+    /// log. A previous owner can begin no append after this. Each start has an `owner` of its own.
+    async fn take_over(&self, log: u8, owner: Uuid, previous: Option<Uuid>) -> Result<LogRow>;
+    /// Write the claim segment at `number`, under the conditions of an append. The caller has read everything
+    /// before it.
     async fn claim(&self, log: u8, owner: Uuid, number: u64, claim: &[u8]) -> Result<(), AppendError>;
     /// A page of the segments from `from` on, of about `bytes`. Like every page it has at least one row unless
     /// nothing is left, and may end early.
@@ -362,6 +403,9 @@ and a test keeps them:
   $7::uuid[] FROM own)::uuid[])` finds nothing for a server that isn't the owner. The cast behind the parentheses makes
   the query a single value, so that `ANY` looks into the array. 55 rows take 3 to 4 ms together. With a separate
   `EXISTS (SELECT 1 FROM own)`, or with `RETURNING`, a delete takes 14 to 16 ms.
+- **A deletion takes a last-run row only if the row names the run that the writer says.** `id_hash = ANY((SELECT
+  $10::uuid[] FROM own)::uuid[]) AND run_key = ANY($11::uuid[])` needs no join, because a run key belongs to one
+  workflow ID only. The look-up still goes by the key, and a wrong guess of the writer deletes no other run's row.
 - **Segments are trimmed by range**, `segment >= $8 AND segment < (SELECT $9::bigint FROM own)`. 100 small ones take
   4 ms.
 - **Look-ups go by an array of keys too.** 100 workflow IDs take 1.3 ms.
@@ -369,7 +413,8 @@ and a test keeps them:
   would come back each time.
 - **An append names each row once.** PostgreSQL applies only one change if two parts of a statement touch the same row.
   So the writer merges what an append has for one run or one workflow ID: a deletion beats a copy, and of a chain only
-  the newest run writes the last-run row.
+  the newest run writes the last-run row. Several deletions may name the same last-run row, because all of them stand in
+  one array.
 - **A unique violation is told apart by its constraint.** On the segments' key it means `Taken`. PostgreSQL doesn't
   promise which violation it reports first, so on any other the store looks whether the first segment is there. If it
   is, the answer is `Taken` too, and otherwise `RowExists`. If that look fails, it is `Unknown`.
@@ -391,16 +436,33 @@ A reader never has to guess from the bytes, which a workflow's payload could imi
 | Record | Holds | New |
 |---|---|---|
 | `Claim` | Owner, format version, number of logs | Extended |
-| `Change` | The run, its new version, and what each of its nodes became, as the part it shares with the node before and the new bytes | |
-| `Create` | The same for a run's first change, and whether its workflow ID had a last-run row | Extended |
+| `Change` | The run, its new version, and what each of its nodes became, as the part it shares with the node before and the new bytes. If the run ends with it, also how many bytes of data the whole run had before | |
+| `Create` | The same for a run's first change, and which run the last-run row of its workflow ID names, if there is one | Extended |
 | `CloseAndStart` | A `Change` that closes a run and the `Create` of the next one | Yes |
 | `StoredPart` | The run, a version, and which parts of its copy this append carries | Yes |
-| `Stored` | The run, the version of the copy, the table it is in, its number of parts, whether its last-run row was written, and whether its visibility record is still owed | Yes |
-| `Whole` | A run's whole state, in place of a row that DSQL refused | Yes |
-| `Deleted` | The run's key only, so that the log keeps nothing of the workflow | Changed |
+| `Stored` | The run, the version of the copy, the table it is in, the version of each of its parts, whether its last-run row was written, and whether its visibility record is still owed | Yes |
+| `Whole` | A run's whole state, in place of a row that DSQL refused, and what the store has of it: its copy, the parts that no copy names, and the run that the last-run row names if this is the last run of its ID | Yes |
+| `Deleted` | The run's key, so that the log keeps nothing of the workflow. If the run still ran, also how many bytes of data it had. For a workflow, also the namespace whose visibility record of it still has to be removed | Changed |
 
 `Stored` is what lets a start skip work. It tells from the log alone that a run has a copy and how new that is, without
 a look into the tables.
+
+The records also say what each append did to the other tables. So for every run of a tail, memory knows which rows the
+store has of it, and which run the last-run row of its workflow ID names, before and after a restart alike. It isn't
+enough to know that there is such a row. If run A is stored with the row, B follows and A is deleted together with the
+row, then B's copy has to write a new one. An update would find nothing, DSQL wouldn't say so, and after a restart the
+ID would look free.
+
+A run that still ran when it was copied is the last one of its workflow ID, unless the tail says that another one came
+after it. That is so if it ended in a `CloseAndStart`, or if its `Stored` record says that the last-run row wasn't
+written: a copy can be taken while the run runs and be complete only after the next one has begun. The next one can be
+deleted by the time that a start loads such a copy, and then nothing else says that there was one. The run still answers
+to its run ID, and the workflow ID is free.
+
+If an append has several records and more than one segment, it is one frame that holds the frames of its records. So
+all of them count or none does. The writer can need several transactions for such an append (see The writer), and the
+rows of the other tables come with the last. If the server ended before that, a `Stored` or `Deleted` record in an
+earlier one would speak of rows that aren't there.
 
 A record names its execution. That is a workflow run or a run's callback deliveries, which are an execution of their own
 (`callback.rs`). Both are stored, loaded and deleted alike, and "run" below means either.
@@ -410,25 +472,60 @@ A record names its execution. That is a workflow run or a run's callback deliver
 The writer keeps the prototype's rules: one append in flight for each log, changes applied in log order, nobody answered
 before. It gains the following.
 
+- **What an append does to stored rows is decided when it is put together**, from what memory has then. Only the writer
+  brings changes into memory, and it applies one append before it puts the next one together. So at that moment memory
+  is exactly what the log says, and at no other. Whoever queues a change has looked earlier, and an append may have
+  stored or deleted something since.
+  - *Copies* aren't queued. The writer asks the keeper for them, and finds out by itself which rows are new, which older
+    parts go, and whether the run is the last of its workflow ID and so writes the last-run row.
+  - *A deletion* names the run. If memory has all of it, what goes with it comes from there. If the run is cut or
+    memory doesn't know it, the run is stored and nobody copies it again before it is loaded. Only the store knows its
+    copy and its workflow ID then, so the caller reads them first, and that counts. A deletion that has only the key of
+    such a run is refused, and nothing goes. Otherwise its rows would stay for ever.
+  - *What `Create` says of the last-run row* is made right if a copy of the run before has written the row since.
 - **Changes over 8 MiB.** A frame that doesn't fit goes on in the next append. Until its last byte is durable nothing of
   it is applied, and nothing else goes into that log. If the server dies in between, the next owner's claim follows the
   cut frame. A reader that meets a segment marked as a claim, or as a new frame, drops the frame that it cuts off. The
-  growth limits allow a change of about 12 MiB, so this takes two appends.
-- **Failures.** After `Unknown` or `Taken` the writer reads the log from the append's first number. The same bytes there
-  mean that it is durable. Other bytes mean that the server was replaced. If there is nothing, it sends the append
-  again, after 50 ms and then twice as long each time, up to 5 seconds. Each attempt is logged with the error and
-  counted. An attempt that has no answer after 5 seconds counts as `Unknown`; it may still arrive later, and the check
-  of the log's beginning refuses it then.
+  growth limits allow a change of about 12 MiB, so this takes two appends. The `Whole` record of a run of 58 MiB takes
+  eight.
+- **Failures.** After `Unknown` or `Taken` the writer reads the log at the append's first number, and asks until the log
+  answers. The same bytes there mean that the append is durable. Other bytes mean that the server was replaced. Only if
+  nothing is there does it send the append again. Before each further call it pauses, 50 ms at first and then twice as
+  long each time, up to 5 seconds. Each failure is logged with the error and counted. An attempt that has no answer
+  after 5 seconds counts as `Unknown`. It may still arrive later, and either has the right bytes or finds its number
+  taken. A segment there that this release can't read isn't this server's, so it means that the server was replaced.
+- **A connection that is too slow.** 8 MiB in 5 seconds need about 13 Mbit/s. On less, the same append would fail again
+  and again. So after 5 seconds without an answer the writer sends the first half of the segments, down to a single one,
+  and the others after them. The segments stay as they were cut, with the same numbers. If an older attempt with all of
+  them arrives after all, its bytes are the right ones. The rows of the other tables go with the last piece. When an
+  append takes less than a quarter of that time, and has at least half of what it may have, twice as much goes from then
+  on. The rows can't be split in this way. So the keeper gets no more room than what got through before, but at least
+  two values of 960 KiB.
+- **An append that can't get smaller.** It has a single segment, or it has rows. If such an attempt takes too long, the
+  next one may take twice as long, up to 60 seconds, and so may each reading of the log after it. Once the append is
+  through, the limit is 5 seconds again. Nobody else waits for this: other changes of the log are refused after 5
+  seconds as before. An append with rows has at most 8 MiB, and that gets through in a minute at 1.1 Mbit/s. Below that
+  speed the log takes nothing until the line is faster, and its callers are refused after 5 seconds. A server with so
+  little to its database couldn't run the fast path anyway. After a stop, an attempt that has taken 5 seconds already
+  ends at once, so a shutdown takes no longer than with a fast connection.
 - **Answers during a failure.** When a failure has lasted 5 seconds, new changes are answered `UNAVAILABLE` at once, and
   so are those that wait but aren't part of the append in doubt. Those in it wait for the outcome or for their caller's
   deadline. The first append that works ends this.
+- **Callers that are gone.** If nobody waits any more for a change that no append has had, it is dropped, together with
+  the lock of its workflow ID. That happens when the writer next looks at its queue, not at the moment when the caller
+  goes. So the callers that are there bound what waits. A change that the server makes by itself needs somebody who
+  waits for it, or sends it again. Once an append has had a change, it is carried out or refused, and a caller that goes
+  away changes nothing. That is so as well if the store refuses that append because of another change.
 - **Content that DSQL refuses.** After `Refused` the writer sends the append without its copies. If that is refused too,
-  it sends the changes one by one. The one that is refused again gets an error and nothing of it is applied. All columns
-  are numbers, times, UUIDs and bytes, so no text of a workflow can cause this. It is the safety net for a limit that
-  nobody has thought of.
+  it sends the changes one by one, also those whose callers have gone, and each keeps its lock until its turn is over.
+  The one that is refused again gets an error and nothing of it is applied. All columns are numbers, times, UUIDs and
+  bytes, so no text of a workflow can cause this. It is the safety net for a limit that nobody has thought of.
 - **A row that exists already.** After `RowExists` the writer sends the append again without its copies, so changes
-  don't wait. The keeper reports the error, looks the rows up by their keys, and stores those runs again as updates.
-- **Being replaced.** `NotOwner`, or other bytes under this server's number, stops all four writers.
+  don't wait. The keeper hears of it once that has worked, as it does after `Refused`. It reports the error, looks the
+  rows up by their keys, and puts what it finds into memory, so that the next copies of those runs are updates.
+- **Being replaced.** `NotOwner`, or other bytes under this server's number, stops all four writers at once. If those
+  bytes are a claim, they name the new owner. Otherwise the writer looks it up afterwards, when everybody is answered,
+  and only the log output gets it. If the log row still names this server, the log output says that as a defect.
 
 ### Runs in memory (`tokeira-fastpath/src/residents.rs`)
 
@@ -443,11 +540,14 @@ struct Resident {
     needed_from: Option<u64>,
     /// The bytes of its changes that no copy covers.
     uncovered: u32,
-    /// The copy in the store: version, table, parts.
+    /// The copy in the store: version, table, and the version of each part.
     copy: Option<Copy>,
+    /// Parts in the store that no copy names, by version and number.
+    loose_parts: Vec<(u64, u16)>,
     stage: Stage,
     bytes: u32,
-    pins: u32,
+    /// Each pin is a share of it. Dropping one needs no lock and can't count for a later run.
+    pins: Arc<()>,
 }
 
 enum Stage {
@@ -461,21 +561,37 @@ enum Stage {
     /// Its copy can't be read. Holds the reason.
     Aside(Arc<str>),
 }
+
+/// The last run of a workflow ID.
+struct LastRun {
+    run: RunKey,
+    /// The run that the ID's last-run row names, if there is one: this run once a copy of it
+    /// is stored, and an earlier one until then.
+    row: Option<RunKey>,
+}
 ```
 
 - **Dropping.** A run may leave memory when it is `Settled`, the log needs nothing of it, its copy is in the table of
-  finished runs, and nobody has it pinned. Dropping also clears it from the CHASM engine's timers and from the run
-  index. The least recently used go first, when the cache of settled runs passes its bound.
+  finished runs, nobody has it pinned, and nobody has the lock of its workflow ID, because what memory knows of the ID
+  goes with it. Dropping also clears it from the CHASM engine's timers and from the run index. The least recently used
+  go first, when the cache of settled runs passes its bound.
 - **Owing.** A finished run that owes something stays in memory, and counts with the running workflows towards their
   share. So a visibility store that falls behind leads to refused starts and not to full memory.
+- **What a run counts.** A run takes much more memory than the bytes of its data, for its keys, its maps, its timers and
+  its waiting tasks. In the prototype a small waiting workflow with 1 to 2 KiB of data took 7.3 KiB. So wherever memory
+  is held against a bound, a run counts with a fixed amount beside its bytes. That is 6 KiB until it is measured on the
+  finished crate.
 - **Looking up.** Every read of a run goes through one place. If the run isn't there, that place reads the store, once
   for all who ask at the same time, and keeps the run pinned while they use it.
 - **Unknown isn't absent.** If memory doesn't know a workflow ID, the answer is "unknown" until the store has been
   asked. The start's lock on the workflow ID is held from the lookup until the new run is durable. Nobody else can own
   the logs meanwhile, so what the start decided by is still true then. The prototype shares 4,096 locks among all runs.
-  That becomes 65,536, because at high rates some 1,800 are held at any moment and lookups hold theirs longer.
+  Here each log has 16,384 of its own. At high rates some 1,800 are held at any moment in all, and lookups hold theirs
+  longer. IDs of two logs never share a lock. Otherwise a change of one log could wait for an append of another that is
+  in doubt, and nobody would tell it.
 - **Lookups travel together.** Each log has at most one lookup of workflow IDs in flight. IDs that arrive meanwhile go
-  with the next one, up to 500 at a time. At 3,000 starts a second that is a handful of IDs in about a millisecond.
+  with the next one, up to 500 at a time. At 3,000 starts a second that is a handful of IDs in about a millisecond. A
+  start waits five seconds at most, the lookup before its own included.
 
 A run that is loaded forgets what v1.32.0 also keeps only in memory, such as a speculative workflow task. Its timers are
 set and its waiting tasks are handed to matching again. This is what the prototype does after a replay (`reset_volatile`
@@ -484,13 +600,15 @@ in `workflow.rs`).
 ### The keeper (`tokeira-fastpath/src/keeper.rs`)
 
 One keeper for each log decides what to store and what to trim. It has no clock. It works while an append would leave
-the tail over its bound, and when the deletion pass asks it to. Memory holds for each run where its oldest change is
+the tail over its bound, and when the deletion pass asks it to. The writer asks it each time it puts an append together,
+and once more when the keeper wakes it although no change waits. Memory holds for each run where its oldest change is
 that no copy covers, and how many bytes such changes take.
 
 1. It takes the run with the lowest `needed_from`.
-2. It copies the run as of its last durable change, version *v*, and gives the writer the row together with a `Stored`
-   record that names *v*. It takes no lock, so the run goes on meanwhile. Changes after *v* stay needed. If the run is
-   deleted before the append is put together, the writer leaves the copy out.
+2. It copies the run as of its last durable change, version *v*, and gives the copy to the writer. The writer adds the
+   `Stored` record, which names *v*, and all that depends on which rows the store has (see The writer). The keeper takes
+   no lock, so the run goes on meanwhile. Changes after *v* stay needed. The writer leaves the copy out if the run is
+   gone by then or goes with the same append.
 3. It repeats that until the copies of this append cover one and a quarter times as many bytes of changes as the append
    adds, or until the tail is back within its bound.
 
@@ -503,7 +621,8 @@ the tail for a moment. If the keeper went on until something is freed, it would 
 to young workflows that must be stored again soon. The tail stays at its bound and isn't emptied further. So a workflow
 has the longest possible time to finish before it is stored, and the work is spread evenly. While a tail is over its
 bound, an append carries at least 16 runs or 64 KiB of them, even if its own changes are few. If traffic stops, the
-keeper sends its own appends until the tail is within its bound. Then it is quiet.
+keeper sends its own appends until the tail is within its bound. Then it is quiet. The writer says how much room there
+is. After an append that took too long it is less, and the keeper brings less.
 
 **The brake.** Two kinds of work can outrun this. One is many running workflows with a large state that each change
 about once in every turn of the tail, because then each small change needs a whole copy. The other is appends of nearly
@@ -512,7 +631,8 @@ run already. So once a tail is over one and a half times its bound, an append ta
 copies cover, and leaves room for them. A change over 8 MiB is taken only while the tail is under one and a quarter
 times its bound. Changes keep their order: none overtakes one that waits for room, and the keeper brings the tail down
 with appends of its own until that one fits. So changes wait longer, but nothing fails, none waits for ever, and the
-tail stays under twice its bound.
+tail stays under twice its bound. The bound is higher while a run lies in the tail as a whole because DSQL refuses its
+rows (see below). Otherwise one such run would keep the brake on for everybody.
 
 **What storing costs at high rates.** At 3,000 workflows a second on one log, a tail of 32 MiB is replaced about every
 two seconds. A workflow that is done by then is stored once, as a new row. One that lives longer is stored again after
@@ -532,12 +652,25 @@ few seconds reach about 6,000 a second on four logs with ease, and 8,000 at the 
 state that needs a copy each time is possible about 700 times a second on one log. The test on DSQL measures the full
 append with its commit.
 
-**Large runs.** A run over 960 KiB is stored in parts, over several appends. The row holds the run's state and the list
-of its parts. The parts hold its history in order, each as much as fits. History only grows, so a full part never
-changes, and a new copy writes only the last part and what came after it. Otherwise a running workflow of 50 MiB would
-be written whole at each turn of the tail. The final `Stored` record makes the parts count, and parts that the new list
-doesn't name are deleted after that. If the server dies before the final record, the `StoredPart` records tell the next
-owner which parts to delete. An append that is already close to 8 MiB or to 2,500 rows carries no stored runs.
+**Large runs.** A run over 960 KiB is stored in parts of at most that size, over several appends. The row holds the
+run's state and the list of its parts. The parts hold its history in order, each as much as fits. v1.32.0 allows 8 MiB
+of state beside 50 MiB of history (`crates/tokeira-kernel/src/limits.rs`). A state that doesn't fit the row goes into
+parts too, after those of the history, and the row then holds only the list.
+
+History only grows, so a full part of it never changes. A new copy writes the last part of the history, what came after
+it, and all parts of the state anew. So a copy of the largest run writes at most about 9 MiB beside new history, over
+two appends. Otherwise a running workflow of 50 MiB would be written whole at each turn of the tail.
+
+The final `Stored` record makes the parts count, and parts that the new list doesn't name, such as those of the older
+state, are deleted with it. If the server dies before the final record, the `StoredPart` records tell the next owner
+which parts to delete. The log keeps them for as long as it needs the change that made their version, so parts are only
+written of a version that the store has no copy of. An append that is already close to 8 MiB or to 2,500 rows carries no
+stored runs.
+
+If the final record never comes, for example because DSQL refuses the row, the parts are left over. The first parts of
+the next version delete them in the same append, and a reader of their `StoredPart` record forgets them too. So a run
+has such parts of one version at most, however often its copy fails, and its deletion always fits one transaction. A
+copy therefore uses only parts of the last complete copy and those that it has written itself.
 
 **A finished run whose visibility record isn't written yet** is stored in the table of finished runs all the same,
 because the record is nearly always written within a second or two. The run's `Stored` record says that it is owed. That
@@ -557,9 +690,22 @@ ones, pays or sees that it has paid, and is moved in the same way. So each finis
 retention finds it.
 
 **If DSQL refuses the rows of one run**, the keeper reports it and puts the run's whole state at the end of the log, as
-a `Whole` record. That record covers all changes before it, so one run can't hold the tail for ever. The keeper tries to
-store the run again when that record has become the oldest. If a copy fails for any other reason, the whole append has
-failed, and is repeated like any other.
+a `Whole` record. That record covers all changes before it, so one run can't hold the tail for ever. This is the last
+resort, for a reason that nobody has thought of: all columns are numbers, times, UUIDs and bytes, and each value has at
+most 960 KiB. If a copy fails for any other reason, the whole append has failed, and is repeated like any other.
+
+Such a record is as large as the run, at most 58 MiB, and that is more than a tail may hold. If it counted like the
+rest, the tail would never get back within its bound. The keeper would write the run again and again without any
+traffic, and the brake would stay on for everybody. So the bytes of the whole records in a tail are added to its bound.
+When the tail is over that higher bound, or a deletion pass needs room, the keeper tries to store such a run again, but
+only if this frees something else or the run has changed. If the rows are refused once more, the run goes to the end of
+the log once more. While nothing changes, nothing is written.
+
+What this costs, as long as DSQL refuses the rows:
+
+- The tail can be over its usual bound by the size of that run, and by twice that while the record is written anew.
+- A start reads that too, and so it can take longer than 5 seconds.
+- Each time the run is written, its log takes nothing else for up to eight appends.
 
 ### Loading in the background (`tokeira-fastpath/src/loader.rs`)
 
@@ -616,8 +762,11 @@ pub trait ChasmNodeRepository {
 
 Both runs share a workflow ID, so they share a log. Every close goes through `FastPath::transition`, a worker's
 completion and a timer's timeout alike, and that is where the next run is planned (`successor.rs`). The next run's times
-are those of the close, as in v1.32.0. If the next run turns out too large for the growth limits, the close is refused
-as v1.32.0 refuses it.
+are those of the close, as in v1.32.0, but later by as many nanoseconds as the close's event ID says. The edge makes an
+event's task ID from its time and its event ID (`event_task_id` in `history_serializer.rs`), and the next run's event
+IDs begin at 1 again. Dated exactly at the close, its first task IDs would be lower than that of the close, and
+`TestWorkflowContinueAsNewTaskID` (`tests/continue_as_new_test.go @ v1.32.0`) wants them to grow along the chain. If the
+next run turns out too large for the growth limits, the close is refused as v1.32.0 refuses it.
 
 ### Refusals
 
@@ -663,6 +812,11 @@ past what the prototype's machine could do, an append took 12.6 ms and a change 
 took 3.6 seconds. The new measurement gets the limits of the wait for a connection: it counts as overload when it is
 more than twice what is usual for this server, where that limit is at least 300 and at most 400 ms.
 
+The DSQL store measures how long an append waits for a connection, around its own acquire, and records it in
+`StorageSignals::permit_wait`. These `StorageSignals` are the fast path's own and never the pool's. Each reading of such
+a signal empties it. If both start limits read the same one, each would take samples from the other, and neither would
+see all of them.
+
 In addition the fast path refuses a client's start, with the same error, while one of these is true:
 
 - running workflows, loaded or not, and finished ones that still owe something take more than their share of memory;
@@ -671,14 +825,28 @@ In addition the fast path refuses a client's start, with the same error, while o
 Both are checked in memory at each start. Nothing else is refused for load.
 
 **Counting runs that aren't loaded.** The log row holds the number and the bytes of the running workflows as of the last
-trimmed segment. The tail holds what changed since. A `Create` adds a run, a close takes it away, and each change says
-how long its nodes were and are. So the count is right before a single run has been loaded. Memory keeps the difference
-that each segment of the tail makes, so that a trim can write the count that belongs to the new start of the tail.
+trimmed segment. The tail holds what changed since. A `Create` adds a run. Each change names the root, which says
+whether the run runs, and says how long its nodes were and are. The change with which a run ends touches only some of
+its nodes, and what the others had may lie before the tail. So it also says how many bytes of data all of them had, and
+takes just that away. A change after the end takes nothing, and neither does the deletion of a run that has ended. But
+callback deliveries can still run when they go (see Deletion). Then their `Deleted` record says how many bytes they had,
+and takes them away. When a change or a deletion is applied to a run that is loaded, what it says is held against what
+memory has, and a difference stops the fast path. So each record says by itself what it adds, and the count is right
+before a single run has been loaded. Memory keeps the difference that each segment of the tail makes, so that a trim can
+write the count that belongs to the new start of the tail. The fixed amount of each run counts here too, and the number
+of runs says how often. The row keeps that number and the bytes of the data apart, so a release that measures another
+amount still counts what is there rightly.
 
 ### Deletion (`tokeira-fastpath/src/deletion.rs`)
 
 **On request.** A finished run is deleted with one `Deleted` record, and the same append deletes its rows: the copy and
-its parts, its callback deliveries, and the last-run row if it still names this run. The call is answered when that is
+its parts, and the last-run row. That row goes with the last run of the workflow ID, whichever run it names. The ID is
+free then, even if an earlier run still exists, as it is in v1.32.0 once the current run is deleted
+(`DeleteCurrentWorkflowExecution`, `common/persistence/sql/execution.go @ v1.32.0`). An earlier run takes the row with
+it only if the row names that run. The run's callback deliveries go in the same append, with a `Deleted` record of their
+own. One of them can still wait for its next attempt, so they are the only execution that is ever deleted while it runs.
+Their record then says how many bytes of data they had. Whoever deletes a run has the lock of its workflow ID until the
+deletion is applied, so no start decides by a run that is on its way out. The call is answered when the record is
 durable. A running workflow is first terminated, with v1.32.0's reason and identity (`deleteworkflow/api.go @ v1.32.0`).
 The same change marks it for deletion, and the call is answered then. It is deleted once it has reported to its parent
 and applied its parent-close policy. A finished run that hasn't done so yet is marked in the same way. v1.32.0 waits for
@@ -713,9 +881,12 @@ keep a late image from bringing the record back:
   minutes at most. So once this server has owned the logs for 5 minutes, such a record is removed in one step. Before
   that it takes both steps too, because a removal that finds no row would conflict with nothing.
 
-Until the record is removed, the `Deleted` record stays in the log, and a restart removes it again. If the visibility
-store fails for long, the keeper writes the `Deleted` record anew at the end of the log, so that it holds no segment
-back. Such records share the quarter of the tail's bound with the finished runs that wait for their visibility record
+Until the record is removed, the `Deleted` record stays in the log, and a restart removes it again. The `Deleted` record
+names the workflow's namespace, because the key of the visibility tables begins with it, and a look by the run's key
+alone finds no row to mark while the first insert of a replaced server is still under way. If the visibility store
+fails for long, the keeper writes the `Deleted` record anew at the end of the log, so that it holds no segment back. The
+new record names the namespace too. It says nothing of bytes, because the first one has taken the run off the count
+already. Such records share the quarter of the tail's bound with the finished runs that wait for their visibility record
 (see The keeper). While that quarter is full, no further run is deleted: a pass stops, and a deletion on request or of a
 namespace only marks its runs. They are deleted once the visibility store works again. A marked run counts as one that
 owes something, so it is found again after a restart.
@@ -751,15 +922,21 @@ New here besides:
 
 | Metric | Labels |
 |---|---|
-| `tokeira_fastpath_tail_bytes`, `_tail_segments`, `_tail_bound_bytes`, `_tail_bound_segments` | `log` |
-| `tokeira_fastpath_append_seconds`, `_append_connection_wait_seconds`, `_append_changes`, `_append_bytes` | `log` |
-| `tokeira_fastpath_append_failures_total` | `log`, `kind` |
+| `tokeira_fastpath_log_tail_bytes`, `_log_tail_segments`, `_log_tail_bound_bytes`, `_log_tail_bound_segments` | `log` |
+| `tokeira_fastpath_log_append_seconds`, `_log_append_changes`, `_log_append_bytes` | `log` |
+| `tokeira_fastpath_log_append_pause_seconds`, from the end of an append to the next one, while something waits | `log` |
+| `tokeira_fastpath_log_append_failures_total` | `log`, `kind` |
 | `tokeira_fastpath_hand_over_seconds`, from a request's arrival to the writer | |
-| `tokeira_fastpath_running_workflows`, `_running_bytes`, `_running_bound_bytes`, `_unloaded_workflows` | |
-| `tokeira_fastpath_finished_bytes`, `_finished_bound_bytes` | |
+| `tokeira_fastpath_memory_running_workflows`, `_memory_running_bytes`, `_memory_running_bound_bytes` | |
+| `tokeira_fastpath_memory_unloaded_workflows`, `_memory_finished_bytes`, `_memory_finished_bound_bytes` | |
 | `tokeira_fastpath_stored_runs_total`, `_dropped_runs_total`, `_loaded_runs_total`, `_deleted_runs_total`, `_runs_set_aside` | |
-| `tokeira_fastpath_start_seconds` | `phase` |
+| `tokeira_fastpath_start_phase_seconds` | `phase` |
 | `tokeira_fastpath_visibility_*` | As in the prototype |
+
+A server lists the names of its metrics when it starts, and doesn't start if one of them has fewer than four words after
+`tokeira_`. A test checks those of the fast path. Each append is counted by itself, also when a change takes several.
+The change then counts with the last of them. How long an append waited for a database connection isn't among them,
+because the pool reports that wait itself, for all of its users.
 
 Workflows started and finished are counted with the counters of the normal engine and their labels. When the fast path
 stops, one line at level error gives the reason of `StopReason` and what to do about it.
@@ -813,7 +990,8 @@ CREATE TABLE fast_path_finished_run (    -- finished and owing nothing
 );
 -- index (log, delete_at, run_key); index (namespace_id, run_key)
 
-CREATE TABLE fast_path_run_part (        -- a copy over 960 KiB: its history, in order
+CREATE TABLE fast_path_run_part (        -- a copy over 960 KiB: its history, in order, and
+                                         -- then its state if the row can't hold that
     run_key  UUID     NOT NULL,
     part     SMALLINT NOT NULL,
     version  BIGINT   NOT NULL,          -- of the copy that wrote it
@@ -845,11 +1023,13 @@ struct StoredRun {
     archetype: u32,
     version: u64,
     /// Every node with its metadata, which carries the tasks that still wait. The history of
-    /// a run in parts isn't here.
+    /// a run in parts isn't here. If the state is in parts too, this is empty.
     nodes: Vec<StoredNode>,
-    /// The parts that hold its history, each with the version that wrote it. Empty for a
-    /// run that fits into its row.
+    /// The parts, each with the version that wrote it: first those of the history, then those
+    /// of the state. Empty for a run that fits into its row.
     parts: Vec<PartRef>,
+    /// How many of them hold the state. None if the row has it.
+    state_parts: u16,
 
     delete_at: Option<OffsetDateTime>,
 }
@@ -874,9 +1054,11 @@ version if it writes a newer one. A release reads all earlier versions.
 | Bound | Value | Reason |
 |---|---|---|
 | Tail of a log, bytes | 1/256 of memory, at least 16 and at most 32 MiB | A start reads twice this for four logs in under 5 seconds. A larger tail means that fewer running workflows are stored. |
-| Page of a tail at a start | 8 MiB | 256 full segments would be 240 MiB |
+| Page of a tail at a start | 8 MiB, and less over a slow connection | 256 full segments would be 240 MiB |
+| What is added to that for a run whose rows DSQL refuses | The bytes of its whole records in the tail: the size of the run, at most 58 MiB, and twice that while it is written anew | The tail couldn't get back within its bound otherwise. A start reads this as well, and takes longer by it. |
 | Tail of a log, segments | 4,096 | At a low rate each change is a segment of its own |
 | Memory for running workflows and those that owe | Half of the memory, or 1 GiB where it can't be read | About 280,000 small waiting workflows on 4 GiB |
+| What a run counts beside its data | 6 KiB, to be measured on the finished crate | 7.3 KiB in the prototype with 1 to 2 KiB of data |
 | Settled runs kept in memory once stored | 1/32 of the memory, at least 16 MiB | They are a cache only |
 | Append | 8 MiB in segments of 960 KiB | DSQL's limits are 10 MiB and 1 MiB |
 | Stored runs in one append | 16 or 64 KiB, or as many as cover one and a quarter times what it adds | Stays small and keeps pace |
@@ -1002,10 +1184,11 @@ server could have taken the store. On an orderly stop, none leaves after the cla
 ### Property 7: Memory and tails stay within bounds
 
 *For any* workload whose running workflows fit, any lag of the visibility store, and with a store that works: each tail
-stays under twice its bound, whatever running workflows do and also while one run's rows are refused, no append touches
-more than 2,500 rows, the settled runs in memory stay under theirs, and a running workflow is stored at most once for
-each turn of the tail. When a bound is passed, client starts are refused, nothing else is, and starts are taken again
-once it isn't.
+stays under twice its bound, whatever running workflows do, no append touches more than 2,500 rows, the settled runs in
+memory stay under theirs, and a running workflow is stored at most once for each turn of the tail. While the rows of a
+run are refused, the tail's bound is higher by the bytes of that run's whole records, at most 58 MiB for each, and the
+rest of the tail stays within what it may have otherwise. When a bound is passed, client starts are refused, nothing
+else is, and starts are taken again once it isn't.
 
 **Validates: Requirements 8.1, 8.2, 8.7, 9.1, 9.5, 9.8, 13.2, 13.3**
 
@@ -1030,7 +1213,8 @@ the ID, but for the two cases in which it reads the last run as well.
 ### Property 10: A close and its next run are one
 
 *For any* chain by continue-as-new, retry or cron, and any fault at the close, both the close and the next run are
-durable or neither is. The next run's times are those that v1.32.0 gives it.
+durable or neither is. The next run's times are those that v1.32.0 gives it, but for the nanoseconds that keep the task
+IDs of its events above those of the close.
 
 **Validates: Requirements 6.5**
 
@@ -1045,7 +1229,8 @@ content, every change that isn't refused becomes durable once, in order, and onl
 
 *For any* pattern of failing appends, pauses between attempts grow and never exceed 5 seconds, a change that arrives
 after 5 seconds of failure is refused at once, no change is applied twice, and the first append that works restores
-service without a restart.
+service without a restart. A store that is too slow for a large append still takes it, in pieces that count together,
+and with more time for each attempt when they can't get smaller. For an append with rows that holds from 1.1 Mbit/s on.
 
 **Validates: Requirements 5.4, 5.6, 6.4**
 
@@ -1066,7 +1251,8 @@ had never come.
 ### Property 15: Quiet means silent
 
 *For any* state of the fast path in which no tail is over its bound, no deadline and no deletion is due and no
-visibility record is owed, any number of polls, heartbeats and any passage of time cause no operation on the store.
+visibility record is owed, any number of polls, heartbeats and any passage of time cause no operation on the store. That
+also holds while a tail has the whole record of a run whose rows are refused, however large it is.
 
 **Validates: Requirements 9.6, 11.1, 11.2, 11.3, 11.5**
 
@@ -1133,7 +1319,7 @@ nothing.
 | A refused call or field | `NotOnFastPath { feature }` | `UNIMPLEMENTED` |
 | A refused command | `RefusedCommand`, recorded with the cause `FEATURE_DISABLED` | `INVALID_ARGUMENT` to the worker |
 | The logs are being opened, for more than 5 seconds | `Serving::Opening` | `UNAVAILABLE` |
-| The server was replaced, is stopping, or memory and log disagree | `StopReason` | `UNAVAILABLE` |
+| The server was replaced, is stopping, can't read a log or its row, or memory and log disagree | `StopReason` | `UNAVAILABLE` |
 | Unknown format or number of logs | `StopReason::UnknownFormat` | `FAILED_PRECONDITION` naming the release that can read it |
 | The claim has run out | `ClaimLapsed` | `UNAVAILABLE` |
 | Appends have failed for 5 seconds | `AppendsFailing` | `UNAVAILABLE` |

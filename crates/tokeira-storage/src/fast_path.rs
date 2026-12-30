@@ -33,10 +33,14 @@
 //!
 //! Taking over has two steps, [`FastPathStore::take_over`] and [`FastPathStore::claim`], and the
 //! second comes only after the first is durable. From the first on, the owner before can begin
-//! no append. At most the one that was under way can still take the claim's number, and then the
-//! claim goes after it. Both steps can arrive late as well. So the first says whom it replaces,
-//! and changes nothing once the log names somebody else. And the second says its number, under
-//! the same three conditions as an append.
+//! no append. Then the new owner reads the log to its end, and the claim goes right after the
+//! last segment that it has read. At most the one append that was under way can still take that
+//! number. Then the new owner reads that too, and the claim goes after it. So once the claim is
+//! there, its owner has read everything before it, and nobody else can have written since.
+//!
+//! Both steps can arrive late as well. So the first says whom it replaces, and changes nothing
+//! once the log names somebody else. And the second says its number, under the same three
+//! conditions as an append.
 //!
 //! # Two stores
 //!
@@ -48,7 +52,7 @@
 //! Neither has a deadline of its own. A caller that gives up on a write learns nothing about it,
 //! and goes on as after [`AppendError::Unknown`].
 
-use std::{collections::HashSet, fmt::Debug};
+use std::{collections::HashSet, fmt::Debug, num::TryFromIntError};
 
 use anyhow::Result;
 use async_trait::async_trait;
@@ -56,7 +60,7 @@ use time::{OffsetDateTime, macros::datetime};
 use tokeira_types::{NamespaceId, RunKey};
 use uuid::Uuid;
 
-use crate::value_parts::PART_BYTES;
+use crate::{codec::UnknownStoredForm, value_parts::PART_BYTES};
 
 mod memory;
 #[cfg(test)]
@@ -112,6 +116,9 @@ pub(crate) const BEFORE_ALL: OffsetDateTime = datetime!(0001-01-01 00:00 UTC);
 ///
 /// Some reads give a page at a time. A page can end anywhere after its first row, however much
 /// room is left in it. Only an empty one says that nothing is left. A limit is at least 1.
+///
+/// If a row is one that this release can't read, [`is_unreadable`] tells the error from those
+/// after which a read can be tried again.
 #[async_trait]
 pub trait FastPathStore: Send + Sync + Debug {
     /// The rows of all logs. Empty for a store that has none yet.
@@ -128,9 +135,8 @@ pub trait FastPathStore: Send + Sync + Debug {
     /// came after. If the log names `owner` already, the call has done its work before, and can
     /// be repeated.
     ///
-    /// Gives the row as it is afterwards, whose [`LogRow::owner`] says who has the log, and the
-    /// number after the newest segment. If that is `owner`, the previous one can begin no append
-    /// any more.
+    /// Gives the row as it is afterwards, whose [`LogRow::owner`] says who has the log. If that
+    /// is `owner`, the previous one can begin no append any more.
     ///
     /// `owner` stands for one period of ownership. Each start makes a new one, and uses it again
     /// only to repeat its own calls. If one came back, a call that arrives late could still take
@@ -139,20 +145,17 @@ pub trait FastPathStore: Send + Sync + Debug {
     /// `previous` comes from [`Self::logs`], and only a server that still holds the claim of the
     /// node after that read may use it. One that slept before the read could find a server there
     /// that came after it.
-    async fn take_over(
-        &self,
-        log: u8,
-        owner: Uuid,
-        previous: Option<Uuid>,
-    ) -> Result<(LogRow, u64)>;
+    async fn take_over(&self, log: u8, owner: Uuid, previous: Option<Uuid>) -> Result<LogRow>;
 
     /// Write the claim segment at `number`, under the conditions of an append, and raise the
     /// log's format to [`FORMAT`]. The owner's next append begins with the number after it.
     ///
-    /// The number comes from [`Self::take_over`]. After [`AppendError::Taken`], as after
-    /// [`AppendError::Unknown`], the caller reads the log from there. If its own claim is there,
-    /// it is done. Otherwise it tries the number after the last one. So an attempt that arrives
-    /// late meets its own number, and the log never has two claims of one server.
+    /// The caller has taken the log over and has then read it from [`LogRow::first_segment`] on,
+    /// without a gap and until a page was empty. `number` is the one after the last segment.
+    /// After [`AppendError::Taken`], as after [`AppendError::Unknown`], the caller reads on from
+    /// `number`. If its own claim is there, it is done. Otherwise it tries the number after the
+    /// last one again, which is the same if nothing is there. So an attempt that arrives late
+    /// meets its own number, and the log never has two claims of one server.
     async fn claim(
         &self,
         log: u8,
@@ -165,7 +168,8 @@ pub trait FastPathStore: Send + Sync + Debug {
     /// `from`.
     ///
     /// The numbers of a log have no gap. The caller checks that, because only it knows with
-    /// which number the page has to begin.
+    /// which number the page has to begin. If another server has trimmed the log, the page
+    /// begins after `from`.
     ///
     /// A page can come from more than one look at the store. So this is for the owner of the
     /// log, at a time when it doesn't trim. If another server trims the log between two looks,
@@ -277,7 +281,7 @@ pub struct IdHash(pub Uuid);
 ///
 /// It names each row once. PostgreSQL applies only one change if two parts of a statement touch
 /// the same row, and doesn't say which. So the caller merges what it has for a run or for a
-/// workflow ID.
+/// workflow ID. Only [`DeleteRun::last_run`] can name the same row more than once.
 #[derive(Clone, Copy, Debug)]
 pub struct Append<'a> {
     /// The log that the segments go to, and that every stored run here belongs to.
@@ -416,7 +420,7 @@ pub struct PartKey {
     pub version: u64,
 }
 
-/// The rows of a run that go. Each of them has to exist.
+/// The rows of a run that go. Its copy and its parts have to exist.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DeleteRun {
     /// The run.
@@ -425,8 +429,16 @@ pub struct DeleteRun {
     pub copy: Option<RunTable>,
     /// Parts of the run.
     pub parts: Vec<PartKey>,
-    /// The row of the run's workflow ID, if it names this run.
-    pub last_run: Option<IdHash>,
+    /// The run's workflow ID and a run. The ID's row goes if it names that run, and otherwise
+    /// stays as it is. So a caller that doesn't know which run the row names can't take the row
+    /// of another one. Several runs of one ID can go in one append, each with the ID, if no copy
+    /// in it writes the ID's row.
+    ///
+    /// It is the deleted run, or an older one of the ID if the deleted run was the ID's last and
+    /// wasn't stored itself. Once the last run is deleted, a start finds nothing for the ID,
+    /// whatever older runs there are (`DeleteWorkflowExecution`,
+    /// `service/history/shard/context_impl.go @ v1.32.0`).
+    pub last_run: Option<(IdHash, RunKey)>,
 }
 
 /// What a start decides by for one workflow ID.
@@ -527,6 +539,16 @@ pub enum AppendError {
     Unknown(String),
 }
 
+/// Whether `error`, from a read of a [`FastPathStore`], says that a row is there and this release
+/// can't read it: its form is unknown, or it has a number that no release writes there.
+///
+/// The store says the same each time, so nobody should ask again. Any other error says nothing
+/// about the rows.
+pub fn is_unreadable(error: &anyhow::Error) -> bool {
+    UnknownStoredForm::in_chain(error).is_some()
+        || error.chain().any(|cause| cause.is::<TryFromIntError>())
+}
+
 /// `value` as a column for large numbers holds it, if it does.
 pub(crate) fn large(value: u64, what: &str) -> Result<i64, AppendError> {
     i64::try_from(value).map_err(|_| AppendError::Refused(format!("{what} is {value}")))
@@ -607,8 +629,12 @@ impl Append<'_> {
             return refuse(format!("the append has {bytes} bytes"));
         }
 
+        // Several runs of one workflow ID can go at once, each with the ID. The ID's row goes at
+        // most once, with the one that it names.
+        let gone = self.deleted.iter().filter_map(|gone| gone.last_run);
+        let last_runs: HashSet<_> = gone.map(|(id, _)| Row::LastRun(id)).collect();
         let mut rows = HashSet::new();
-        for row in self.rows() {
+        for row in self.rows().chain(last_runs) {
             if !rows.insert(row) {
                 return refuse(format!("the append names {row:?} twice"));
             }
@@ -664,7 +690,8 @@ impl Append<'_> {
             .map(Vec::as_slice)
     }
 
-    /// Every row that the append writes or deletes, besides those of the log.
+    /// Every row that the append writes or deletes, besides those of the log and those that go
+    /// with [`DeleteRun::last_run`].
     fn rows(&self) -> impl Iterator<Item = Row> {
         let stored = self.stored.iter().flat_map(|run| {
             let table = run.place.table();
@@ -686,9 +713,7 @@ impl Append<'_> {
         let deleted = self.deleted.iter().flat_map(|gone| {
             let copy = gone.copy.map(|table| Row::Run(table, gone.run));
             let parts = gone.parts.iter().map(|key| Row::Part(gone.run, *key));
-            copy.into_iter()
-                .chain(parts)
-                .chain(gone.last_run.map(Row::LastRun))
+            copy.into_iter().chain(parts)
         });
         stored.chain(parts).chain(deleted)
     }

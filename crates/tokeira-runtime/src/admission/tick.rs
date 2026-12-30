@@ -73,10 +73,14 @@ pub fn spawn(
 /// Spawn the tick loop for `limit`, the fast path's own start limit, so that trouble on
 /// one path refuses no starts on the other.
 ///
-/// `appends` is what the fast path's writer records of its appends: how long each took,
-/// how long it waited for a connection, and whether it failed. A store in memory leaves
-/// it empty. `hand_over` times each request from its arrival until its change is handed
-/// to the writer.
+/// `appends` is what is measured of the fast path's appends: how long each took, whether it
+/// failed, and how long it waited for a connection. The DSQL store measures that wait around
+/// its own acquire. A store in memory leaves `appends` empty. `hand_over` times each request
+/// from its arrival until its change is handed to the writer.
+///
+/// `appends` must be the fast path's own and not those of the pool, although the pool measures
+/// the same waits. Each reading empties a signal, so two limits that read the same one would
+/// take samples from each other.
 ///
 /// The limit moves by the same rule as the normal engine's. The loop leaves the start
 /// admission's gauges and its count of decisions to that engine and only logs what

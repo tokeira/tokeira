@@ -9653,6 +9653,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "tokeira-fastpath"
+version = "0.10.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "bytes",
+ "metrics",
+ "metrics-util",
+ "postcard",
+ "proptest",
+ "serde",
+ "thiserror 2.0.18",
+ "time",
+ "tokeira-chasm",
+ "tokeira-runtime",
+ "tokeira-storage",
+ "tokeira-types",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
 name = "tokeira-iac"
 version = "0.1.0"
 dependencies = [

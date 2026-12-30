@@ -85,9 +85,9 @@ In plain words, this is what stops answering, and for how long:
 |---|---|---|---|
 | Registering the first fast-path namespace | Nothing. The new namespace answers once its logs are open. | Under a second | No |
 | Storing finished runs and trimming | Nothing | - | - |
-| Restart, or an upgrade to a new release | Fast-path namespaces | The time the process is down, then at most 5 seconds | No |
-| Crash of the server | The whole service | Until the dead process's claim on the store lapses: about 6 minutes today, 6 seconds with [durable-deadlines-immediate-serving](../durable-deadlines-immediate-serving/requirements.md). Then at most 5 seconds for the fast path. | No |
-| DSQL not answering | Changes to fast-path runs at once. Answers from memory when the claim runs out, because the server can't tell an outage from having been replaced: after at most a minute today, 6 seconds with the spec named above. | As long as the outage | No |
+| Restart, or an upgrade to a new release | Fast-path namespaces | The time the process is down, then at most 5 seconds. Only while DSQL refuses the rows of a run can it take longer, by the time to read that run's whole state from the log. | No |
+| Crash of the server | The whole service | Until the dead process's claim on the store lapses: about 6 minutes today, 6 seconds with [durable-deadlines-immediate-serving](../durable-deadlines-immediate-serving/requirements.md). Then at most 5 seconds for the fast path, with the exception that a restart has. | No |
+| DSQL not answering | Changes to fast-path runs at once. Answers from memory when the claim runs out, because the server can't tell an outage from having been replaced: after at most a minute today, 6 seconds with the spec named above. | As long as the outage. The changes of a log can take up to a minute more, if an append that can't get smaller is on a connection that is gone. | No |
 | A stored run that can't be read | Calls for that workflow | Until it is repaired | No |
 
 A long-running workflow in a fast-path namespace is allowed and correct. After a restart it is loaded when a call names
@@ -344,7 +344,8 @@ mistake never damages workflows.
 #### Acceptance Criteria
 
 1. WHEN a server starts on a store with a fast-path namespace, THE server SHALL take over every log before it reads the
-   log, so that the previous owner can neither add to it nor trim it meanwhile.
+   log, so that the previous owner can begin no append and no trim meanwhile. It SHALL serve only once it has read each
+   log up to a claim of its own, with nothing missing before it.
 2. WHEN another process has taken over a log, THE previous owner's next append to it SHALL fail, and that process SHALL
    stop serving the fast path on every log and say why.
 3. THE same rule SHALL protect stored runs and trimming: a process that no longer owns the logs SHALL NOT change a
@@ -410,6 +411,8 @@ outage.
 
 1. WHEN a server has taken over the logs, THE fast path SHALL serve within 5 seconds, however many runs the store holds,
    also when each tail has reached twice its bound. The bound SHALL limit both the bytes and the segments of a tail.
+   WHILE DSQL refuses the rows of a run, that run's whole state is in the log, and a start MAY take longer by the time
+   that it takes to read it.
 2. Before it serves, THE fast path SHALL read only the tails, and what a run in a tail needs from its stored run. It
    SHALL NOT list the running workflows first, because their number grows with use.
 3. WHEN a call, a task's result or a due timer needs a running workflow that isn't loaded yet, THE fast path SHALL load
@@ -518,8 +521,8 @@ do.
 
 #### Acceptance Criteria
 
-1. THE fast path SHALL export, for each log, the size of its tail, the time an append takes, the time it waited for a
-   connection, the changes and bytes of each append, and its failures.
+1. THE fast path SHALL export, for each log, the size of its tail, the time an append takes, the changes and bytes of
+   each append, and its failures.
 2. THE fast path SHALL export its running workflows, the memory it uses against its bounds, the runs it stored and
    dropped, and how long the last start took.
 3. THE counters of started and finished workflows that the normal engine exports SHALL count fast-path runs too, with

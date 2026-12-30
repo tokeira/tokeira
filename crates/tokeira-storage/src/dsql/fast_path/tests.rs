@@ -6,7 +6,7 @@ use proptest::prelude::*;
 use sqlx::error::ErrorKind;
 
 use super::*;
-use crate::fast_path::{APPEND_ROWS, DeleteRun, StoreLastRun, StoreRun, Trim};
+use crate::fast_path::{APPEND_ROWS, DeleteRun, StoreLastRun, StoreRun, Trim, is_unreadable};
 
 const OWNER: Uuid = Uuid::from_u128(1);
 
@@ -56,7 +56,7 @@ impl Everything {
             run: RunKey(next()),
             copy: Some(table),
             parts: [0, 1].map(|part| PartKey { part, version: 1 }).to_vec(),
-            last_run: Some(IdHash(next())),
+            last_run: Some((IdHash(next()), RunKey(next()))),
         });
         Self {
             segments: [5, 6].map(|number| Segment {
@@ -158,6 +158,12 @@ fn each_part_of_an_append_has_the_form_that_dsql_is_fast_with() {
                 let (_, keys) = statement.split_once(" = ANY((SELECT $").unwrap();
                 // The cast behind the parentheses makes one value of what is in them.
                 assert!(keys.contains("::uuid[] FROM own)::uuid[])"), "{part}");
+                if name == "ids_gone" {
+                    // Which run a row names is only looked at once its key has found it.
+                    let (_, named) = keys.split_once(" FROM own)::uuid[]) AND ").unwrap();
+                    assert!(named.starts_with("run_key = ANY($"), "{part}");
+                    assert!(named.ends_with("::uuid[]))"), "{part}");
+                }
             }
             _ => panic!("an unknown part: {part}"),
         }
@@ -258,9 +264,21 @@ struct Changing<'a> {
     later: &'a [Segment],
     before: usize,
     reads: usize,
+    /// How many segments the reads have brought.
+    fetched: usize,
 }
 
-impl Changing<'_> {
+impl<'a> Changing<'a> {
+    fn new(there: &'a [Segment], later: &'a [Segment], before: usize) -> Self {
+        Self {
+            there,
+            later,
+            before,
+            reads: 0,
+            fetched: 0,
+        }
+    }
+
     fn read(&mut self) -> &[Segment] {
         self.reads += 1;
         assert!(self.reads < 100, "the page never ends");
@@ -277,7 +295,9 @@ impl SegmentReads for Changing<'_> {
         let range = from.cast_unsigned()..=to.cast_unsigned();
         let there = self.read().iter();
         let there = there.filter(|segment| range.contains(&segment.number));
-        Ok(there.cloned().collect())
+        let there: Vec<_> = there.cloned().collect();
+        self.fetched += there.len();
+        Ok(there)
     }
 
     async fn next(&mut self, _: i16, from: i64) -> Result<Option<i64>> {
@@ -305,13 +325,28 @@ async fn read_changing(
     from: i64,
     bytes: usize,
 ) -> Vec<Segment> {
-    let mut log = Changing {
-        there,
-        later,
-        before,
-        reads: 0,
-    };
+    let mut log = Changing::new(there, later, before);
     read_segments(&mut log, 0, from, bytes).await.unwrap()
+}
+
+/// A reader with a slow connection comes down to this page. If the store brought more than the
+/// page has, it would never get through, because a small segment says nothing of those behind it.
+#[tokio::test]
+async fn the_least_page_fetches_one_segment() {
+    let small = numbered(1..=5);
+    let large = numbered(6..=23).into_iter().map(|segment| Segment {
+        body: vec![1; VALUE_BYTES],
+        ..segment
+    });
+    let there: Vec<_> = small.into_iter().chain(large).collect();
+    for bytes in [0, 7, VALUE_BYTES / 2, VALUE_BYTES] {
+        for (from, first) in [(1, 0), (3, 2), (6, 5)] {
+            let mut log = Changing::new(&there, &there, 0);
+            let page = read_segments(&mut log, 0, from, bytes).await.unwrap();
+            assert_eq!(log.fetched, 1, "{bytes} bytes from {from} on");
+            assert!(page == there[first..=first]);
+        }
+    }
 }
 
 // To the owner, a log that goes on with another number than the next is one that somebody else
@@ -366,7 +401,8 @@ async fn a_page_ends_at_the_largest_number() {
         let from = async |from| read_changing(&there, &there, 0, from, bytes).await;
         assert_eq!(from(i64::MAX).await, there[1..], "{bytes}");
         let all = from(i64::MAX - 1).await;
-        let expected = if bytes == 1 { &there[..1] } else { &there[..] };
+        let is_least = bytes <= VALUE_BYTES;
+        let expected = if is_least { &there[..1] } else { &there[..] };
         assert_eq!(all, expected, "{bytes}");
         let nothing = read_changing(&there[..1], &there[..1], 0, i64::MAX, bytes).await;
         assert_eq!(nothing, [], "{bytes}");
@@ -560,10 +596,35 @@ fn begins_survives_the_store() {
     let error = begins_of(3).unwrap_err();
     let unknown = UnknownStoredForm::in_chain(&error).expect("an unknown form");
     assert_eq!(unknown.found, 3);
+    assert!(is_unreadable(&error.context("segment 7")));
+}
+
+/// Whoever reads such a row would ask for ever if this looked like a store that is gone.
+#[test]
+fn a_number_that_no_release_writes_is_told_from_a_failure() {
+    assert_eq!(number::<u16>(i16::MAX, "format").unwrap(), 32_767);
+    assert_eq!(number::<u64>(i64::MAX, "running").unwrap(), u64::MAX / 2);
+    let errors = [
+        number::<u16>(-1_i16, "format").map(drop),
+        number::<u8>(256_i16, "log").map(drop),
+        number::<u64>(-1_i64, "running").map(drop),
+    ];
+    let says = [
+        "format is -1 in a row of the fast path",
+        "log is 256 in a row of the fast path",
+        "running is -1 in a row of the fast path",
+    ];
+    for (error, says) in errors.into_iter().zip(says) {
+        let error = error.unwrap_err();
+        assert_eq!(error.to_string(), says);
+        assert!(is_unreadable(&error.context("log 2")));
+    }
+    assert!(!is_unreadable(&sqlx::Error::PoolTimedOut.into()));
+    assert!(!is_unreadable(&anyhow::anyhow!("connection reset")));
 }
 
 // Feature: fast-path. A page has the rows up to the first that doesn't fit, at least one, and
-// few rows are read for it and not used.
+// few rows are read for it and not used. The least page has one, and none is read beside it.
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(500))]
 
@@ -595,6 +656,10 @@ proptest! {
         let fits = |rows: &[usize]| rows.iter().sum::<usize>() <= bytes;
         prop_assert!(page <= 1 || fits(&rows[..page]));
         prop_assert!(page >= 1 || rows.is_empty());
+        if bytes <= VALUE_BYTES {
+            prop_assert!(read <= 1, "{read} for the least page");
+            return Ok(());
+        }
         // It ends early only where the next row could be too large for it.
         if let Some(next) = rows.get(page) {
             let largest = rows[..=page].iter().max().unwrap();

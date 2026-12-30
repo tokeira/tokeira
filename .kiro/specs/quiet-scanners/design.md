@@ -80,13 +80,15 @@ can't be kept.
 A wake-up doesn't always mean "this instant". A workflow of a few steps makes about seven commits within a moment, and a
 pass over the visibility records for each of them would cost more than today. So most loops keep their pace as the
 shortest distance between two looks, also when they are woken. A part that has rested for longer than its pace is looked
-at instantly. Timers and outgoing work have no such distance, as today.
+at instantly. Timers have no such distance, as today. Outgoing work has none while every stream rests. While another
+stream has work, a woken one waits for the next round, or for its turn if the other one is in the same shard ([Outbound
+driver](#outbound-driver-cratestokeira-runtimesrcoutbounddriverrs)).
 
 | Loop | Pace | Shortest distance after a wake-up | A look finds nothing when |
 |---|---|---|---|
 | Timer scanner | 200 ms | None | No timer of the shard is due |
-| Outbound driver | 100 ms for 16 streams, so 1.6 s for each of 256 | None | A scan of the stream from its start has no row |
-| Sticky sweep | 1 s | 1 s after the commit, as today | The shard has no pending sticky task |
+| Outbound driver | 100 ms for 16 streams, so 1.6 s for each of 256 | None if all rest | A scan of the stream from its start has no row |
+| Sticky sweep | 1 s | 1 s after the task was scheduled, as today | The shard has no pending sticky task |
 | Projectors | 1 s | 1 s | The partition has no record and none waits for a retry |
 | Schedule driver | 1 s | 1 s | No schedule is due and none held here has a new request |
 | Workflow and activity discovery | 1 s for each queue | 1 s after the commit | The queue has no task that is due, whatever its version |
@@ -117,7 +119,11 @@ new owner looks at everything first.
 Nothing stops answering at any time, at start or later. Serving never waits for these loops, so the first call after a
 quiet night takes as long as any other. No work here grows with what is stored.
 
-Three things can get slower, each only after a fault:
+Outgoing work that isn't announced to the driver can be tried later than today while other outgoing work is waiting: by
+up to 100 ms on a server with one or two shards, and at its stream's turn on one with more. The section on the outbound
+driver says when.
+
+Three other things can get slower, each only after a fault:
 
 - **A lost wake-up.** The work it stood for is found by the next safety look: after a second or two if the part was busy
   shortly before, and after at most a minute if it had rested for long. Today it takes one or two seconds. A wake-up is
@@ -225,12 +231,12 @@ pub(crate) struct Written { /* private */ }
 
 impl StoreWakes {
     /// Called once the transaction is over, unless it certainly wrote nothing. Called earlier too if the answer to the
-    /// commit takes longer than a second or the caller goes away before it.
+    /// commit takes longer than a tenth of a second or the caller goes away before it.
     pub(crate) fn tell(&self, written: Written);
     /// Wait until a visibility record was written into `partition`.
     pub async fn image(&self, partition: u32);
-    /// Wait until a sticky task was written for a run of `home`.
-    pub async fn sticky(&self, home: ShardId);
+    /// Wait until sticky tasks were written for runs of `home`. Returns when the first of them was scheduled.
+    pub async fn sticky(&self, home: ShardId) -> OffsetDateTime;
     /// Wait until a schedule was written.
     pub async fn schedule(&self);
     /// Wait until rows of outgoing work were written, and take the names of their streams.
@@ -257,12 +263,14 @@ impl StoreWakes {
 - **When it tells.** After the commit has succeeded, and also when its outcome is unknown, because the rows may be
   there. A commit that was certainly refused, because it lost against another one or was too large, has written nothing
   and tells nothing.
-- **A commit whose answer takes longer than a second.** The store may have applied it already, and only the answer is
-  lost. So the loops are told before the outcome is known, once a second from the first second on, and once more when
-  the answer comes. A certain refusal then adds no wake-up, and the loops have looked in vain.
+- **A commit whose answer takes longer than a tenth of a second.** The store may have applied it already, and only the
+  answer is late or lost. A loop that never rests would find the rows meanwhile. So the loops are told before the
+  outcome is known, every 100 ms from the first 100 ms on, and once more when the answer comes. While an answer is
+  outstanding, the parts of its commit are therefore looked at as often as parts with work. DSQL normally answers within
+  10 to 40 ms, so as a rule this costs nothing. A certain refusal adds no wake-up, and the loops have looked in vain.
 - **A caller that goes away during the commit.** Nobody reads the answer then. The store may have applied the commit
   already, or it may do so seconds later. So the names stay with the connection. The loops are told when the caller
-  goes, once a second while the connection settles, and once more when it has settled, or when it is closed because it
+  goes, every 100 ms while the connection settles, and once more when it has settled, or when it is closed because it
   didn't settle within five seconds.
 - **A commit that is applied even after that.** It is found by the looks that follow the last wake-up: each waits longer
   than the one before, first one second, then two, then four. So it can be found later than today by about as long as it
@@ -290,29 +298,46 @@ A renewed claim or lease and a change on the fast path write none of these rows,
   timer further away is found by a later look, because no shard rests for longer than a minute.
 - The loop waits by the wall clock, because timers are due by it. That clock can jump ahead while the loop waits. So
   every 200 ms, today's pace, it compares its clock with the time of the next look. That asks the store nothing.
+- The clock can also be put back while a shard rests. A small step can't be told from a look that was planned that far
+  ahead, and several of them could put the look off again and again. So a rest also ends by a clock that nobody can put
+  back, at most a minute after the last look.
 - `TimerWake` stays. A committed timer that is due before the planned look moves it. One that is due later is only
   remembered and costs no look.
 - Today a timer is announced only if the commit's answer arrives. It must be announced also if the outcome is unknown,
   because the timer may be stored. If it isn't, the announcement costs one look.
+- While the answer to any commit that writes a timer is outstanding, the timer is announced every 100 ms, by the same
+  rule as above. A look notes when it found a timer due, and history gets that time. So a timer whose commit is answered
+  late still fires at its time, and before a signal that comes after it.
 - A shard with a full page, or with a timer whose command failed, keeps today's pace. Failed timers are tried again
   after 200 ms, as today.
 
 ### Outbound driver (`crates/tokeira-runtime/src/outbound/driver.rs`)
 
 - Each stream gets a `LookTimes` next to its place in the scan. A round goes through the streams in today's order,
-  passes over those that aren't due, and visits at most 16. The next round comes when the next stream is due, but not
-  sooner than 100 ms after the last.
-- A stream with work is visited as often as today, once in a full circle over all streams. That is 1.6 s with 256.
+  passes over those that aren't due, and visits at most 16, each of them once. A visit can read a second page, as today.
+- Rounds have one clock. The next one begins 100 ms after the start of the last, whatever led to that one and however
+  long it took. So the order goes on at one speed, and a stream with work comes to its turn once in a full circle over
+  all streams, which takes 1.6 s with 256.
 - A stream rests after a scan from its start to its end has found no row. The scan begins with a statement that asks for
   the last row. It becomes a plain one, and a transaction is opened only if there is a row. So an empty stream takes one
   statement instead of three. The last row only says how far the scan goes, and later pages are read in transactions of
   their own already.
 - A row whose call failed waits in the store for its next attempt. It keeps its stream at today's pace, so Requirement
   3.1 holds without a rule of its own. However many such rows there are, a stream sends no more than today.
-- After a commit, a round visits only the streams that the store names. Today each commit that hands out a task is
-  followed by a round over the next 16 streams, whatever it wrote. A server with much work saves those too.
 - What a commit announces is still tried at once and without a read. Retries, circuit breakers and moved shards work as
-  today.
+  today. The next three points are about rows that aren't announced, such as those of a commit whose answer was lost.
+- If every stream rests, the streams that a commit names are visited at once, also shortly after the last round. A
+  stream that is found to have work doesn't rest any more, so this can't repeat itself.
+- If a stream has work, those that a commit names are visited with the next round, up to 100 ms later, before their
+  turn. They must take nothing from a stream whose turn comes soon. So none is visited before its turn whose shard has a
+  stream with work, because the streams of a shard share its eight places for attempts. And none is if fewer than 16 of
+  the 32 places for all shards are free, so that eight are left for a shard after the visit. The wake-up of such a
+  stream stays, and it is visited at its turn, within a full circle.
+- Today each commit that hands out a task is followed at once by a round over the next 16 streams, whatever it wrote. A
+  server with one or two shards has no more than 16, so it reads a new row at once. From now on it can take up to 100 ms
+  while another stream has work. A server with more shards reads the row at its stream's turn, today and from now on.
+  Today the rounds after commits bring that turn forward when there are many of them, below the 1.6 s with 32 shards.
+  From now on nothing does. In return no commit starts a round that reads what nobody has written.
 
 The model of the driver's order (`spec/tla/42_outbound_discovery.tla`) gets resting streams and wake-ups. It must show
 that a row in a resting stream always has a wake-up under way, and that the longest wait of a busy stream stays the
@@ -320,8 +345,10 @@ same.
 
 ### Sticky sweep (`crates/tokeira-runtime/src/workflow_delivery/sweep.rs`)
 
-Each shard's task rests by a `LookTimes`. A committed sticky task wakes it for one second later, because the sweep
-leaves younger tasks to the ordinary delivery. While a sticky task is pending, the sweep keeps its pace.
+Each shard's task rests by a `LookTimes`. A committed sticky task wakes it for one second after the task was scheduled,
+because the sweep leaves younger tasks to the ordinary delivery. The wake-up carries that time. So a task whose commit
+is answered late, or never, is offered as early as today, also if its worker's queue takes it for two seconds only.
+While a sticky task is pending, the sweep keeps its pace.
 
 Every sticky task wakes it, not only one that couldn't be handed over. Another server can accept a task and then crash.
 The first server never learns of that, and only its own sweep finds the task again.
@@ -456,9 +483,9 @@ work says so. A wake-up that arrives during a look SHALL lead to another look.
 becomes due later, SHALL belong to a part that the commit named, with a time at most one second after the row can be
 worked on. Each named part SHALL have such a row, a changed one, or a waiting workflow task that the commit or a repair
 wrote again: that one names its queue whether or not it changed. The same SHALL hold for a commit whose outcome is
-unknown to the caller, if it was applied. A commit whose answer takes longer than a second SHALL be told of before its
-outcome is known. A commit whose caller learnt within that second that it was certainly refused, a renewed claim or
-lease and a change on the fast path SHALL name nothing. A certain refusal after that second SHALL add no wake-up.
+unknown to the caller, if it was applied. A commit whose answer takes longer than a tenth of a second SHALL be told of
+before its outcome is known. A commit whose caller learnt within that time that it was certainly refused, a renewed
+claim or lease and a change on the fast path SHALL name nothing. A certain refusal after that time SHALL add no wake-up.
 
 **Validates: Requirements 1.4, 1.5, 2.1**
 
@@ -540,9 +567,11 @@ commit since then has woken it.
   sequence. Property 2 in `tokeira-storage`: it compares what each loop's read returns before and after a commit, for
   the store in memory in every test run and for DSQL in the live tests with a few dozen commits. Properties 4 and 7 in
   the crate of each loop, with a clock that the test moves.
-- **Simulation.** Properties 3, 5 and 6 in `tools/simulation`, on one server and in a fleet. Wake-ups go through the
-  hint gate that the tests have (`tokeira_storage::test_hooks::HintGate`), which can drop or delay each of them. The
-  tests fail if a wake-up exists that the gate doesn't see.
+- **Simulation.** Properties 3, 5 and 6 in `tools/simulation`, on one server and in a fleet. For Property 3 the two runs
+  are compared piece by piece, each piece by the bound of its kind. Answers are lost, and also held back while the rows
+  are in the store already. Wake-ups go through the hint gate that the tests have
+  (`tokeira_storage::test_hooks::HintGate`), which can drop or delay each of them. The tests fail if a wake-up exists
+  that the gate doesn't see. The tests of the loops in their own crate let one wake-up through at a time.
 - **Counting.** Property 8 with the store in memory and ten simulated minutes, idle and under the light load, with no
   run stored and with 10,000. The store's test hook sees each call. A table gives the number of statements behind it,
   those that begin and end a transaction included, and a live test compares that table with what DSQL receives. Property

@@ -233,7 +233,8 @@ impl Hosts {
         self.stores
             .iter()
             .flat_map(|(host, store)| {
-                LeaseCall::ALL.map(|call| ((*host, call), store.lease_calls(call)))
+                let calls = LeaseCall::ALL.iter();
+                calls.map(|&call| ((*host, call), store.lease_calls(call)))
             })
             .collect()
     }

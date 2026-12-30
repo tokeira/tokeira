@@ -5,7 +5,10 @@
 //! model of the driver's order is `spec/tla/42_outbound_discovery`.
 //!
 //! The work is a list of errands with breaks of up to more than a minute between them, so
-//! that the loops rest for up to a minute at a time ([`errands`]).
+//! that the loops rest for up to a minute at a time ([`errands`]). Each kind of work has its
+//! own bound, which counts from when a loop could have found it. What the messages after that
+//! take comes on top, where there are any. The times are those of the histories, so a timer
+//! is judged by when it fired and not by when its workflow heard of it.
 
 use std::{collections::BTreeSet, time::Duration};
 
@@ -15,30 +18,21 @@ use turmoil_sim::{
     oracle,
     topology::{self, Cluster, NODE, NODES, Run},
     wakes::Unreliable,
-    workload::errands::{self, Errand, Kind, Wait, Work},
+    workload::errands::{self, Errand, FOR_EVER, Kind, Wait, Work},
 };
 
 use crate::{logs, seed};
 
-/// What a loop that never rests needs at most to find a piece of work, with nothing lost
-/// but the answer to the commit.
-fn pace(work: Work) -> Duration {
-    match work {
-        Work::Timer => Duration::from_millis(200),
-        // One full circle over the streams of four shards, 16 of 32 every 100 ms.
-        Work::ChildStart | Work::ChildResult => Duration::from_millis(200),
-        // The sweep looks once a second and leaves tasks alone that are younger than that.
-        Work::StickyTask => Duration::from_secs(2),
-    }
-}
-
-/// How long work may take once it is found: a few messages between the nodes, up to 100 ms
-/// each, and the worker's next poll.
-const DONE_WITHIN: Duration = Duration::from_millis(1_500);
 /// The longest that a loop rests.
 const LONGEST_REST: Duration = Duration::from_secs(60);
+/// How far apart the rounds of the outbound driver are, and how often the loops are told of a
+/// commit that isn't answered.
+const ROUND: Duration = Duration::from_millis(100);
 /// How long a node may take to recover a shard before it serves it.
 const RECOVERY: Duration = Duration::from_secs(1);
+/// How long it may take besides until work is handed over whose node has just ended: others ask
+/// that node first, and wait before they ask again.
+const AFTER_AN_END: Duration = Duration::from_millis(1_500);
 
 /// Whom the errands are for.
 #[derive(Clone, Copy, Debug)]
@@ -70,7 +64,38 @@ impl Fleet {
         }
     }
 
-    /// Carry the errands out with the answers that they lose, and with `faults` besides.
+    /// How long after it could have been found a piece of work is found at the latest, by a
+    /// loop that never rests, and also by one that does if no wake-up is lost.
+    fn found_within(self, work: Work) -> Duration {
+        match work {
+            // The scanner knows when it is due.
+            Work::Timer => Duration::ZERO,
+            // A round visits 16 streams, and a shard has eight. The place where a shard begins
+            // moves, which can cost six visits more. At rest the driver looks at once. But if
+            // the commit isn't answered it hears of the work with the next telling, and if
+            // others have work it waits for the next round, or for the stream's turn.
+            Work::ChildStart | Work::ChildResult => ROUND * (self.shards() * 8 + 6).div_ceil(16),
+            // At rest the sweep looks as soon as the task is old enough. But two looks are a
+            // second apart, and one that comes just before finds the task too young.
+            Work::StickyTask => Duration::from_secs(1),
+        }
+    }
+
+    /// How long the messages between the nodes take that lie between the look and the time in
+    /// the history, at up to 100 milliseconds each.
+    fn messages(self, work: Work) -> Duration {
+        let messages = match (self, work) {
+            // The scanner notes the time itself, and on one node the worker waits already.
+            (Self::OneNode, _) | (_, Work::Timer) => 0,
+            // One call to the other node, which may have to connect to it first.
+            (Self::TwoNodes, Work::ChildStart | Work::ChildResult) => 3,
+            // The same to the node that has the queue, and once more back to the workflow's.
+            (Self::TwoNodes, Work::StickyTask) => 6,
+        };
+        Duration::from_millis(100) * messages
+    }
+
+    /// Carry the errands out with their own faults, and with `faults` besides.
     fn drive(self, mut run: Run, errands: &[Errand], faults: Vec<Fault>) -> (Trace, Vec<Wait>) {
         let list = errands.to_vec();
         match self {
@@ -80,8 +105,8 @@ impl Fleet {
                 run.worker(|trace| errands::run_on_cluster(trace, store, list));
             }
         }
-        let answers = errands.iter().filter_map(|it| it.fault(self.hosts()));
-        let faults = answers.chain(faults).collect::<Vec<_>>();
+        let own = errands.iter().filter_map(|it| it.planned(self.hosts()));
+        let faults = own.chain(faults).collect::<Vec<_>>();
         let trace = run.drive(faults).expect("the simulation runs to the end");
         let waits = errands::waits(&trace, errands, self.shards())
             .unwrap_or_else(|error| panic!("{error:#}:\n{trace}"));
@@ -99,33 +124,58 @@ fn took_at_most(trace: &Trace, wait: &Wait, since: Duration, most: Duration) {
     );
 }
 
+/// Carry the same errands out twice, once by loops that never rest and once by loops that do.
+/// Then compare the two runs errand by errand: each piece of work has to be found within its
+/// own bound in both.
+fn nothing_is_later(fleet: Fleet, errands: &[Errand]) {
+    let [(steady, never), (quiet, rests)] = [true, false].map(|never_rest| {
+        let run = fleet.build();
+        if never_rest {
+            run.never_rest();
+        }
+        fleet.drive(run, errands, Vec::new())
+    });
+    assert_eq!(never.len(), rests.len());
+    for (never, rests) in never.iter().zip(&rests) {
+        let (errand, work) = (never.errand, never.work);
+        assert_eq!((errand, work), (rests.errand, rests.work));
+        let most = fleet.found_within(work) + fleet.messages(work);
+        let [never, rests] = [never.time(), rests.time()];
+        assert!(
+            never.max(rests) <= most,
+            "{work:?} of {errand} waited {never:?} for a loop that never rests, and {rests:?} \
+             for one that does, of at most {most:?}:\n{steady}\n{quiet}"
+        );
+    }
+}
+
 // Feature: quiet-scanners, Property 3
-// The same errands are carried out by loops that rest and by loops that never do, and in
-// both runs each piece of work is found within the pace of a loop that never rests.
+// Each piece of work is found by a loop that rests within the bound of one that never does.
 #[test]
 fn nothing_is_later_on_one_node_than_with_loops_that_never_rest() {
-    nothing_is_later(Fleet::OneNode);
+    nothing_is_later(Fleet::OneNode, &errands::draw(seed()));
 }
 
 // Feature: quiet-scanners, Property 3
 // As above, on two nodes that share the shards.
 #[test]
 fn nothing_is_later_on_two_nodes_than_with_loops_that_never_rest() {
-    nothing_is_later(Fleet::TwoNodes);
+    nothing_is_later(Fleet::TwoNodes, &errands::draw(seed()));
 }
 
-fn nothing_is_later(fleet: Fleet) {
-    let errands = errands::draw(seed());
-    for rests in [false, true] {
-        let run = fleet.build();
-        if !rests {
-            run.never_rest();
-        }
-        let (trace, waits) = fleet.drive(run, &errands, Vec::new());
-        for wait in &waits {
-            took_at_most(&trace, wait, Duration::ZERO, pace(wait.work) + DONE_WITHIN);
-        }
-    }
+// Feature: quiet-scanners, Property 3
+// The work is in the store for two seconds and more before its commit is answered. It is found
+// meanwhile, and the sticky task is offered long before its queue gives it up.
+#[test]
+fn a_late_answer_makes_nothing_later_on_one_node() {
+    nothing_is_later(Fleet::OneNode, &errands::draw_held(seed()));
+}
+
+// Feature: quiet-scanners, Property 3
+// As above, on two nodes that share the shards.
+#[test]
+fn a_late_answer_makes_nothing_later_on_two_nodes() {
+    nothing_is_later(Fleet::TwoNodes, &errands::draw_held(seed()));
 }
 
 // Feature: quiet-scanners, Property 5
@@ -143,18 +193,21 @@ fn a_node_that_starts_again_looks_at_everything_before_it_rests() {
     a_new_owner_looks_at_everything(Fleet::OneNode);
 }
 
+/// The steps of the trace that say `what`, by their times.
+fn steps(trace: &Trace, what: &str) -> Vec<Duration> {
+    let steps = trace.steps.iter();
+    let steps = steps.filter_map(|step| step.trim_start().split_once(" ms  "));
+    let times = steps.filter(|(_, it)| *it == what).map(|(at, _)| at);
+    times
+        .map(|at| Duration::from_millis(at.parse().expect("a step begins with its time")))
+        .collect()
+}
+
 /// When [`NODE`] last started again before `by`. A process without a controller has no leases
 /// in the store that show it.
 fn last_start(trace: &Trace, by: Duration) -> Duration {
-    let starts = trace.steps.iter().filter_map(|step| {
-        let (at, what) = step.trim_start().split_once(" ms  ")?;
-        (what == format!("fault: bounce {NODE}")).then_some(at)
-    });
-    starts
-        .map(|at| Duration::from_millis(at.parse().expect("a step begins with its time")))
-        .take_while(|at| *at <= by)
-        .last()
-        .unwrap_or_default()
+    let starts = steps(trace, &format!("fault: bounce {NODE}")).into_iter();
+    starts.take_while(|at| *at <= by).last().unwrap_or_default()
 }
 
 fn a_new_owner_looks_at_everything(fleet: Fleet) {
@@ -181,7 +234,8 @@ fn a_new_owner_looks_at_everything(fleet: Fleet) {
     let mut found_by_new_owners = BTreeSet::new();
     for wait in &waits {
         let [home, goes_to] = wait.shards.map(|shard| taken(shard, wait));
-        let mut most = pace(wait.work) + DONE_WITHIN;
+        let found = fleet.found_within(wait.work);
+        let mut most = found + fleet.messages(wait.work) + AFTER_AN_END;
         if home < wait.made {
             // The owner that committed the work found it as well, with a later look.
             most += LONGEST_REST;
@@ -195,6 +249,19 @@ fn a_new_owner_looks_at_everything(fleet: Fleet) {
         found_by_new_owners.len() >= 2,
         "new owners had only {found_by_new_owners:?} to find:\n{trace}"
     );
+}
+
+/// Every piece of work was found, with the next safety look at the latest.
+fn found_by_a_safety_look(fleet: Fleet, trace: &Trace, waits: &[Wait]) {
+    for wait in waits {
+        let found = LONGEST_REST + fleet.found_within(wait.work);
+        took_at_most(
+            trace,
+            wait,
+            Duration::ZERO,
+            found + fleet.messages(wait.work),
+        );
+    }
 }
 
 // Feature: quiet-scanners, Property 6
@@ -217,10 +284,7 @@ fn a_lost_wake_up_costs_time_only(fleet: Fleet) {
     let run = fleet.build();
     run.gate_wakes(Unreliable::at_random(seed(), run.trace_handle()));
     let (trace, waits) = fleet.drive(run, &errands, Vec::new());
-    for wait in &waits {
-        let most = LONGEST_REST + pace(wait.work) + DONE_WITHIN;
-        took_at_most(&trace, wait, Duration::ZERO, most);
-    }
+    found_by_a_safety_look(fleet, &trace, &waits);
 }
 
 /// Two minutes after a loop has begun to rest, its last look was just over and the next one
@@ -246,7 +310,7 @@ fn no_wake_up_passes_the_gate_by(fleet: Fleet) {
     let kinds = [
         Kind::Timer(Duration::from_secs(1)),
         Kind::Child,
-        Kind::StickyTask,
+        Kind::StickyTask(FOR_EVER),
     ];
     let errands = Errand::at_once(JUST_LOOKED, &kinds);
     let run = fleet.build();
@@ -259,8 +323,25 @@ fn no_wake_up_passes_the_gate_by(fleet: Fleet) {
             "{wait:?} took only {:?}, so something woke the loop:\n{trace}",
             wait.time()
         );
-        let most = LONGEST_REST + pace(wait.work) + DONE_WITHIN;
-        took_at_most(&trace, wait, Duration::ZERO, most);
+    }
+    found_by_a_safety_look(fleet, &trace, &waits);
+    // The gate was asked for each of them. A loop that finds its work late doesn't show that.
+    let mut hints = vec![
+        "timer_deadline",
+        "stored_outgoing_work",
+        "stored_sticky_task",
+    ];
+    if let Fleet::OneNode = fleet {
+        // On two nodes the child can be on the other one, and only work that stays on its
+        // node is announced.
+        hints.push("outbound_announcement");
+    }
+    for hint in hints {
+        let lost = steps(&trace, &format!("a wake-up is lost: {hint}"));
+        assert!(
+            lost.iter().any(|at| *at >= JUST_LOOKED),
+            "the gate wasn't asked for {hint}:\n{trace}"
+        );
     }
 }
 
@@ -275,6 +356,7 @@ fn loops_that_never_rest_need_no_wake_up() {
     run.gate_wakes(Unreliable::never(run.trace_handle()));
     let (trace, waits) = fleet.drive(run, &errands, Vec::new());
     for wait in &waits {
-        took_at_most(&trace, wait, Duration::ZERO, pace(wait.work) + DONE_WITHIN);
+        let found = fleet.found_within(wait.work);
+        took_at_most(&trace, wait, Duration::ZERO, found);
     }
 }

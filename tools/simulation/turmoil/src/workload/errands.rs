@@ -12,6 +12,8 @@
 //! The answer to the commit that makes the work can be lost. The node then hands nothing on,
 //! because it doesn't know whether there is anything, and only the loop finds the work. A
 //! sticky task reaches its worker without the sweep otherwise, so its answer is always lost.
+//! The answer can also be held back while the work is in the store already ([`draw_held`]).
+//! The loop has to find it meanwhile.
 
 use std::{
     collections::BTreeSet,
@@ -59,7 +61,12 @@ const NAMES: [&str; 7] = [
     "errand A", "errand B", "errand C", "errand D", "errand E", "errand F", "errand G",
 ];
 /// Longer than any run, so that a task stays in its sticky queue until somebody takes it.
-const STICKY_FOR: Duration = Duration::from_secs(24 * 60 * 60);
+pub const FOR_EVER: Duration = Duration::from_secs(24 * 60 * 60);
+/// The shortest that a loop that never rests can always meet: it offers a task up to two
+/// seconds after it was scheduled, and on two nodes the messages come on top.
+const SHORT_WINDOW: Duration = Duration::from_secs(3);
+/// How old a sticky task has to be before the sweep offers it.
+const LEFT_ALONE: Duration = Duration::from_secs(1);
 
 /// What an errand needs a loop for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -68,8 +75,14 @@ pub enum Kind {
     Timer(Duration),
     /// A child workflow and its result.
     Child,
-    /// A signal for a workflow whose worker waits on a sticky queue.
-    StickyTask,
+    /// The same, but the commit that counts is the one that ends the child. The parent's lane
+    /// is free then, so its history shows when the driver found the result. A start shows
+    /// less: the driver first commits the child's run id to the parent, and that waits until
+    /// the commit before it is answered, however early the driver found the row.
+    ChildResult,
+    /// A signal for a workflow whose worker waits on a sticky queue. The task moves to the
+    /// normal queue if nobody has taken it after this time.
+    StickyTask(Duration),
 }
 
 /// One workflow that needs one of the loops.
@@ -81,8 +94,8 @@ pub struct Errand {
     pub kind: Kind,
     /// When it begins, after the worker has found the nodes ready.
     pub at: Duration,
-    /// Whether the answer to the commit that makes its work is lost.
-    pub answer_lost: bool,
+    /// What goes wrong with the commit that makes its work, or rather with its answer.
+    pub fault: Option<CallFault>,
 }
 
 impl Errand {
@@ -95,24 +108,36 @@ impl Errand {
                 name,
                 kind,
                 at,
-                answer_lost: kind == Kind::StickyTask,
+                fault: matches!(kind, Kind::StickyTask(_)).then_some(CallFault::LostAnswer),
             })
             .collect()
     }
 
-    /// The fault that loses the answer, for a run whose nodes are `hosts`.
-    pub fn fault(&self, hosts: &'static [&'static str]) -> Option<Fault> {
-        self.answer_lost.then(|| {
+    /// Its fault, for a run whose nodes are `hosts`.
+    pub fn planned(&self, hosts: &'static [&'static str]) -> Option<Fault> {
+        let commits = match self.kind {
+            Kind::ChildResult => self.child(),
+            _ => self.workflow(),
+        };
+        self.fault.map(|fault| {
             Fault::when_seen(
                 self.name,
                 Action::FailCall {
                     hosts,
-                    fault: PlannedFault::next(LeaseCall::Commit, CallFault::LostAnswer)
-                        .for_workflow(WorkflowId(self.workflow())),
+                    fault: PlannedFault::next(LeaseCall::Commit, fault)
+                        .for_workflow(WorkflowId(commits)),
                     then: Aftermath::Nothing,
                 },
             )
         })
+    }
+
+    /// How long after the commit is sent its work is in the store.
+    fn visible_after(&self) -> Duration {
+        match self.fault {
+            Some(CallFault::HeldBack { applied, .. }) => applied,
+            _ => Duration::ZERO,
+        }
     }
 
     /// The id of its workflow.
@@ -170,13 +195,46 @@ fn draw_with(seed: u64, break_before: impl Fn(&mut Draw, bool) -> Duration) -> V
         let kind = match kind {
             0 => Kind::Timer(Duration::from_secs(u64::from(draw.within(1, 15)))),
             1 => Kind::Child,
-            _ => Kind::StickyTask,
+            _ => Kind::StickyTask(FOR_EVER),
         };
+        let lost = !any || matches!(kind, Kind::StickyTask(_)) || draw.coin();
         errands.push(Errand {
             name,
             kind,
             at,
-            answer_lost: !any || kind == Kind::StickyTask || draw.coin(),
+            fault: lost.then_some(CallFault::LostAnswer),
+        });
+    }
+    errands
+}
+
+/// One errand for each loop, each after a break that is long enough for every loop to rest. The
+/// work is in the store up to 300 milliseconds after its commit was sent. The answer comes two
+/// to three and a half seconds after that, or the connection breaks then. So a loop that hears
+/// of its work only with the answer is always too late. The timer runs for half a second only,
+/// and the sticky queue keeps its task for three.
+pub fn draw_held(seed: u64) -> Vec<Errand> {
+    let mut draw = Draw::new(seed);
+    let first = draw.below(3);
+    let mut at = Duration::ZERO;
+    let mut errands = Vec::new();
+    for (place, name) in (0..3).zip(NAMES) {
+        at += draw.seconds(35, 65);
+        let applied = draw.up_to(Duration::from_millis(300));
+        let answered = applied + Duration::from_secs(2) + draw.up_to(Duration::from_millis(1_500));
+        errands.push(Errand {
+            name,
+            kind: match (first + place) % 3 {
+                0 => Kind::Timer(Duration::from_millis(500)),
+                1 => Kind::ChildResult,
+                _ => Kind::StickyTask(SHORT_WINDOW),
+            },
+            at,
+            fault: Some(CallFault::HeldBack {
+                applied,
+                answered,
+                lost: draw.coin(),
+            }),
         });
     }
     errands
@@ -292,8 +350,8 @@ impl Worker {
         let id = errand.workflow();
         let kind = match errand.kind {
             Kind::Timer(_) => "timed",
-            Kind::Child => "parent",
-            Kind::StickyTask => "signaled",
+            Kind::Child | Kind::ChildResult => "parent",
+            Kind::StickyTask(_) => "signaled",
         };
         ensure!(self.start(&id, kind, queue).await, "nobody starts it");
         let sticky_queue = errand.sticky_queue();
@@ -318,7 +376,10 @@ impl Worker {
             let mut signals = false;
             let mut done = false;
             match kind {
-                Some("child") => request.commands = vec![complete_workflow("finished")],
+                Some("child") => {
+                    request.commands = vec![complete_workflow("finished")];
+                    asks = errand.kind == Kind::ChildResult;
+                }
                 _ if has(EventType::TimerFired)
                     || has(EventType::ChildWorkflowExecutionCompleted)
                     || has(EventType::WorkflowExecutionSignaled) =>
@@ -335,12 +396,15 @@ impl Worker {
                 }
                 Some("parent") if !has(EventType::StartChildWorkflowExecutionInitiated) => {
                     request.commands = vec![start_child(&errand.child(), queue)];
-                    asks = true;
+                    asks = errand.kind == Kind::Child;
                 }
                 Some("signaled") => {
+                    let Kind::StickyTask(window) = errand.kind else {
+                        bail!("a signaled workflow has a sticky queue");
+                    };
                     request.sticky_attributes = Some(StickyExecutionAttributes {
                         worker_task_queue: sticky(&sticky_queue, queue),
-                        schedule_to_start_timeout: Some(proto_duration(STICKY_FOR)),
+                        schedule_to_start_timeout: Some(proto_duration(window)),
                     });
                     signals = true;
                 }
@@ -369,7 +433,7 @@ impl Worker {
             ensure!(signal.await?, "nobody takes the signal");
         }
         ensure!(self.record_history(errand.name, &id).await, "no history");
-        if errand.kind == Kind::Child {
+        if let Kind::Child | Kind::ChildResult = errand.kind {
             let role = child_role(errand);
             ensure!(self.record_history(&role, &errand.child()).await);
         }
@@ -538,9 +602,10 @@ pub struct Wait {
     /// The shard whose owner had to find it, and the one that it was handed to. Without an
     /// owner of both it can't be done.
     pub shards: [ShardId; 2],
-    /// When it was committed, since the start of the run.
+    /// When its commit was sent, since the start of the run.
     pub made: Duration,
-    /// When it could have been done, since the start of the run.
+    /// When it could have been done, since the start of the run: once it was in the store, and
+    /// a timer was due or a sticky task old enough for the sweep.
     pub from: Duration,
     /// When it was done.
     pub until: Duration,
@@ -565,17 +630,22 @@ pub fn waits(trace: &Trace, errands: &[Errand], shards: u32) -> anyhow::Result<V
         let child_name = child_role(errand);
         let child = Times(trace, &child_name);
         let mut wait = |work, shards, made, until| {
-            // A timer is no work before it is due.
-            let runs = match (work, errand.kind) {
-                (Work::Timer, Kind::Timer(length)) => length,
-                _ => Duration::ZERO,
+            let visible = errand.visible_after();
+            let ready = match (work, errand.kind) {
+                (Work::Timer, Kind::Timer(length)) => length.max(visible),
+                (Work::StickyTask, _) => LEFT_ALONE.max(visible),
+                // Of a child's two commits only one can have a fault.
+                (Work::ChildStart, Kind::ChildResult) | (Work::ChildResult, Kind::Child) => {
+                    Duration::ZERO
+                }
+                _ => visible,
             };
             waits.push(Wait {
                 errand: errand.name,
                 work,
                 shards,
                 made,
-                from: made + runs,
+                from: made + ready,
                 until,
             });
         };
@@ -588,7 +658,7 @@ pub fn waits(trace: &Trace, errands: &[Errand], shards: u32) -> anyhow::Result<V
                 own.of(EventType::TimerStarted)?,
                 own.of(EventType::TimerFired)?,
             ),
-            Kind::Child => {
+            Kind::Child | Kind::ChildResult => {
                 wait(
                     Work::ChildStart,
                     [home, child_home],
@@ -602,17 +672,20 @@ pub fn waits(trace: &Trace, errands: &[Errand], shards: u32) -> anyhow::Result<V
                     own.of(EventType::ChildWorkflowExecutionCompleted)?,
                 );
             }
-            Kind::StickyTask => {
-                let from = own.of(EventType::WorkflowExecutionSignaled)?;
-                let taken = own.next(EventType::WorkflowTaskStarted, from);
+            Kind::StickyTask(_) => {
+                let signaled = own.of(EventType::WorkflowExecutionSignaled)?;
+                let taken = own.next(EventType::WorkflowTaskStarted, signaled);
                 let taken = taken.context("nobody took the task after the signal")?;
                 let queue = queue_home(&errand.sticky_queue(), shards);
-                wait(Work::StickyTask, [home, queue], from, taken);
+                wait(Work::StickyTask, [home, queue], signaled, taken);
             }
         }
         own.of(EventType::WorkflowExecutionCompleted)?;
     }
     for wait in &waits {
+        // `Wait::time` can't tell early from in time.
+        let early = wait.work == Work::Timer && wait.until < wait.from;
+        ensure!(!early, "a timer fired before it was due: {wait:?}");
         // For reading a passing run, as `Run::drive` does with the trace.
         tracing::debug!(
             target: "turmoil_sim::waits",

@@ -22,7 +22,10 @@ use tokeira_storage::{
     },
 };
 use tokeira_types::{NamespaceId, RunKey};
-use tokio::{sync::Semaphore, time::Instant};
+use tokio::{
+    sync::Semaphore,
+    time::{Instant, timeout},
+};
 
 use super::*;
 use crate::{
@@ -826,6 +829,97 @@ async fn a_segment_in_an_unknown_form_stops_the_fast_path() {
     );
 }
 
+/// Nobody can say what a log holds whose own row makes no sense. It wouldn't make more of it
+/// the next time.
+#[tokio::test(start_paused = true)]
+async fn a_log_whose_row_can_not_be_read_stops_the_fast_path() {
+    let impossible: fn() -> anyhow::Error = || {
+        let error = u16::try_from(-1_i16).unwrap_err();
+        anyhow::Error::from(error).context("format is -1 in a row of the fast path")
+    };
+    let unknown: fn() -> anyhow::Error = || {
+        let (kind, found) = ("the row of a log", 9);
+        UnknownStoredForm { kind, found }.into()
+    };
+    for (row, says) in [
+        (impossible, "log 2: format is -1 in a row of the fast path"),
+        (unknown, "log 2: the row of a log has form 0x9, "),
+    ] {
+        let store = InMemoryFastPathStore::default();
+        let first = served(store.clone());
+        fill(&first, &Mutex::default()).await;
+        first.shut_down().await;
+        let before = contents(&store).await;
+        let foreign = Arc::new(Foreign {
+            unreadable: Some(row),
+            ..Foreign::new(store.clone())
+        });
+        let second = logs_of(foreign.clone(), || true);
+        second.open();
+        let begun = Instant::now();
+        let answer = second.ready().await;
+        assert_eq!(begun.elapsed(), Duration::ZERO);
+        let Err(WriteError::Stopped(StopReason::UnreadableRow(why))) = answer else {
+            panic!("{answer:?}");
+        };
+        assert!(why.starts_with(says), "{why}");
+        turns().await;
+        assert_eq!(foreign.writes.load(Ordering::Relaxed), 0);
+        assert_eq!(contents(&store).await, before);
+    }
+}
+
+/// The row of its log says nothing of the kind, but nobody can know what else is in this log.
+#[tokio::test(start_paused = true)]
+async fn a_claim_of_an_unknown_release_stops_the_fast_path() {
+    for (format, of) in [(FORMAT + 1, u16::from(LOGS)), (FORMAT, 8)] {
+        let store = InMemoryFastPathStore::default();
+        for log in 0..LOGS {
+            taken(&store, log, Uuid::from_u128(9)).await;
+        }
+        let owner = Uuid::from_u128(10);
+        let next = taken(&store, 1, owner).await;
+        let claim = Claim {
+            owner,
+            format,
+            logs: of,
+        };
+        store.claim(1, owner, next, &claim.body()).await.unwrap();
+        let logs = served(store);
+        let reason = StopReason::UnknownFormat {
+            log: 1,
+            format,
+            logs: of,
+        };
+        assert_eq!(logs.ready().await, Err(WriteError::Stopped(reason)));
+    }
+}
+
+/// A server of a later release has the number that an append in doubt has, with a segment that
+/// this release can't read. It isn't this server's, so the store needs to be asked only once.
+#[tokio::test(start_paused = true)]
+async fn a_segment_in_an_unknown_form_is_another_servers() {
+    let store = InMemoryFastPathStore::default();
+    let world = Mutex::default();
+    let log = log_for(NAMESPACE, "a");
+    let lost = store.with_faults(Arc::new(Script(|call: Call<'_>, at| {
+        let is_append = matches!((call, at), (Call::Append(_), At::Written));
+        now(is_append.then_some(Fault::NoAnswer))
+    })));
+    // The first segment of a new log is the claim.
+    let foreign = Foreign {
+        breaks: Some((log, 2, Break::UnknownForm)),
+        ..Foreign::new(lost)
+    };
+    let logs = logs_of(Arc::new(foreign), || true);
+    logs.open();
+    logs.ready().await.unwrap();
+    let answer = act(&logs, &world, "a", Act::Start(SMALL));
+    let answer = timeout(PATIENCE, answer).await.expect("asked for ever");
+    let reason = StopReason::Replaced { log, by: None };
+    assert_eq!(answer.unwrap().1, Err(WriteError::Stopped(reason)));
+}
+
 const MIB: usize = 1024 * 1024;
 
 /// The store takes so long for a page of 8 MiB that no attempt would ever end.
@@ -837,17 +931,27 @@ async fn a_tail_is_read_over_a_slow_connection() {
     done(&first, &world, "a", Act::Start(LARGE)).await;
     first.shut_down().await;
     let log = log_for(NAMESPACE, "a");
-    // The slower one takes 3.75 seconds for a single full segment, and the other for four.
-    for (speed, expected) in [(MIB / 4, [8, 4, 2, 1, 1, 1]), (MIB, [8, 4, 4, 4, 4, 4])] {
+    // The slowest one takes 15 seconds for a single full segment, the next one 3.75 seconds, and
+    // the last one that for four. Half a MiB is less than such a segment, so then only more time
+    // helps: 20 seconds in the end. The page before that has only the claim and comes quickly.
+    for (speed, expected) in [
+        (MIB / 16, &[16, 8, 4, 2, 1, 2, 1, 1, 1][..]),
+        (MIB / 4, &[16, 8, 4, 2, 2, 2]),
+        (MIB, &[16, 8, 8, 8, 8, 8]),
+    ] {
         let foreign = Arc::new(Foreign {
             speed,
             ..Foreign::new(store.clone())
         });
         let second = logs_of(foreign.clone(), || true);
         second.open();
-        while second.ready().await == Err(WriteError::Opening) {}
+        let opened = async { while second.ready().await == Err(WriteError::Opening) {} };
+        let opened = timeout(Duration::from_secs(3_600), opened).await;
+        opened.expect("read for ever");
         agrees(&second, &store, &world).await;
-        assert_eq!(foreign.pages_of(log)[..6], expected.map(|size| size * MIB));
+        let pages = foreign.pages_of(log).into_iter();
+        let halves: Vec<usize> = pages.map(|bytes| bytes / (MIB / 2)).collect();
+        assert_eq!(&halves[..expected.len()], expected);
         second.shut_down().await;
     }
 }
@@ -1040,6 +1144,8 @@ struct Foreign {
     store: InMemoryFastPathStore,
     /// The version and the number of logs that each row has.
     says: [(u16, u16); LOGS as usize],
+    /// Why the row of log 2 can't be read.
+    unreadable: Option<fn() -> anyhow::Error>,
     /// A log, a segment of it and what is wrong with that.
     breaks: Option<(u8, u64, Break)>,
     /// How many bytes a second come from a log.
@@ -1054,6 +1160,7 @@ impl Foreign {
         Self {
             store,
             says: [(FORMAT, LOGS.into()); LOGS as usize],
+            unreadable: None,
             breaks: None,
             speed: usize::MAX,
             pages: Mutex::default(),
@@ -1072,6 +1179,9 @@ impl Foreign {
 #[async_trait]
 impl FastPathStore for Foreign {
     async fn logs(&self) -> Result<Vec<LogRow>> {
+        if let Some(why) = self.unreadable {
+            return Err(why().context("log 2"));
+        }
         let mut rows = self.store.logs().await?;
         for row in &mut rows {
             (row.format, row.logs) = self.says[usize::from(row.log)];

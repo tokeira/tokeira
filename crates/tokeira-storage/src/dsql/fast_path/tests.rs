@@ -6,7 +6,7 @@ use proptest::prelude::*;
 use sqlx::error::ErrorKind;
 
 use super::*;
-use crate::fast_path::{APPEND_ROWS, DeleteRun, StoreLastRun, StoreRun, Trim};
+use crate::fast_path::{APPEND_ROWS, DeleteRun, StoreLastRun, StoreRun, Trim, is_unreadable};
 
 const OWNER: Uuid = Uuid::from_u128(1);
 
@@ -566,6 +566,31 @@ fn begins_survives_the_store() {
     let error = begins_of(3).unwrap_err();
     let unknown = UnknownStoredForm::in_chain(&error).expect("an unknown form");
     assert_eq!(unknown.found, 3);
+    assert!(is_unreadable(&error.context("segment 7")));
+}
+
+/// Whoever reads such a row would ask for ever if this looked like a store that is gone.
+#[test]
+fn a_number_that_no_release_writes_is_told_from_a_failure() {
+    assert_eq!(number::<u16>(i16::MAX, "format").unwrap(), 32_767);
+    assert_eq!(number::<u64>(i64::MAX, "running").unwrap(), u64::MAX / 2);
+    let errors = [
+        number::<u16>(-1_i16, "format").map(drop),
+        number::<u8>(256_i16, "log").map(drop),
+        number::<u64>(-1_i64, "running").map(drop),
+    ];
+    let says = [
+        "format is -1 in a row of the fast path",
+        "log is 256 in a row of the fast path",
+        "running is -1 in a row of the fast path",
+    ];
+    for (error, says) in errors.into_iter().zip(says) {
+        let error = error.unwrap_err();
+        assert_eq!(error.to_string(), says);
+        assert!(is_unreadable(&error.context("log 2")));
+    }
+    assert!(!is_unreadable(&sqlx::Error::PoolTimedOut.into()));
+    assert!(!is_unreadable(&anyhow::anyhow!("connection reset")));
 }
 
 // Feature: fast-path. A page has the rows up to the first that doesn't fit, at least one, and

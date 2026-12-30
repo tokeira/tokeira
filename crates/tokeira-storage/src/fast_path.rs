@@ -52,7 +52,7 @@
 //! Neither has a deadline of its own. A caller that gives up on a write learns nothing about it,
 //! and goes on as after [`AppendError::Unknown`].
 
-use std::{collections::HashSet, fmt::Debug};
+use std::{collections::HashSet, fmt::Debug, num::TryFromIntError};
 
 use anyhow::Result;
 use async_trait::async_trait;
@@ -60,7 +60,7 @@ use time::{OffsetDateTime, macros::datetime};
 use tokeira_types::{NamespaceId, RunKey};
 use uuid::Uuid;
 
-use crate::value_parts::PART_BYTES;
+use crate::{codec::UnknownStoredForm, value_parts::PART_BYTES};
 
 mod memory;
 #[cfg(test)]
@@ -116,6 +116,9 @@ pub(crate) const BEFORE_ALL: OffsetDateTime = datetime!(0001-01-01 00:00 UTC);
 ///
 /// Some reads give a page at a time. A page can end anywhere after its first row, however much
 /// room is left in it. Only an empty one says that nothing is left. A limit is at least 1.
+///
+/// If a row is one that this release can't read, [`is_unreadable`] tells the error from those
+/// after which a read can be tried again.
 #[async_trait]
 pub trait FastPathStore: Send + Sync + Debug {
     /// The rows of all logs. Empty for a store that has none yet.
@@ -534,6 +537,16 @@ pub enum AppendError {
     /// It may or may not have become durable.
     #[error("whether the write became durable isn't known: {0}")]
     Unknown(String),
+}
+
+/// Whether `error`, from a read of a [`FastPathStore`], says that a row is there and this release
+/// can't read it: its form is unknown, or it has a number that no release writes there.
+///
+/// The store says the same each time, so nobody should ask again. Any other error says nothing
+/// about the rows.
+pub fn is_unreadable(error: &anyhow::Error) -> bool {
+    UnknownStoredForm::in_chain(error).is_some()
+        || error.chain().any(|cause| cause.is::<TryFromIntError>())
 }
 
 /// `value` as a column for large numbers holds it, if it does.

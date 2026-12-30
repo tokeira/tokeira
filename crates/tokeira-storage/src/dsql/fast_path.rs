@@ -12,7 +12,7 @@
 //! as fit if each has the largest size there is, and then for more, going by the largest that it
 //! has seen.
 
-use std::{collections::HashMap, sync::Arc};
+use std::{collections::HashMap, num::TryFromIntError, sync::Arc};
 
 use anyhow::{Context, Result};
 use async_trait::async_trait;
@@ -22,9 +22,7 @@ use tokeira_types::{NamespaceId, RunKey};
 use uuid::Uuid;
 
 use super::{
-    DsqlConnectionAcquirer, DsqlConnectionDirector,
-    convert::u64_from_i64,
-    in_operation,
+    DsqlConnectionAcquirer, DsqlConnectionDirector, in_operation,
     run_repository::{READ_RETRIES, repeat_read, retry_serialization},
 };
 use crate::{
@@ -255,31 +253,42 @@ struct CopyRow {
     body: Vec<u8>,
 }
 
-/// A small number that a release can have written.
+/// What a release wrote into `column`, if one can have written that. If not, the error is one of
+/// those that [`is_unreadable`](crate::fast_path::is_unreadable) knows.
+fn number<T>(value: impl Into<i64>, column: &str) -> Result<T>
+where
+    T: TryFrom<i64, Error = TryFromIntError>,
+{
+    let value = value.into();
+    T::try_from(value).with_context(|| format!("{column} is {value} in a row of the fast path"))
+}
+
 fn small(row: &PgRow, column: &str) -> Result<u16> {
-    let value: i16 = row.try_get(column)?;
-    u16::try_from(value).with_context(|| format!("{column} is {value} in a row of the fast path"))
+    number(row.try_get::<i16, _>(column)?, column)
 }
 
 fn log_number(row: &PgRow) -> Result<u8> {
-    let log = small(row, "log")?;
-    u8::try_from(log).with_context(|| format!("the fast path has a log {log}"))
+    number(row.try_get::<i16, _>("log")?, "log")
 }
 
 fn count(row: &PgRow, column: &str) -> Result<u64> {
-    u64_from_i64(row.try_get(column)?, column)
+    number(row.try_get::<i64, _>(column)?, column)
 }
 
 fn log_row(row: &PgRow) -> Result<LogRow> {
-    Ok(LogRow {
-        log: log_number(row)?,
-        logs: small(row, "logs")?,
-        format: small(row, "format")?,
-        owner: row.try_get("owner")?,
-        first_segment: count(row, "first_segment")?,
-        running: count(row, "running")?,
-        running_bytes: count(row, "running_bytes")?,
-    })
+    let log = log_number(row)?;
+    let read = || {
+        anyhow::Ok(LogRow {
+            log,
+            logs: small(row, "logs")?,
+            format: small(row, "format")?,
+            owner: row.try_get("owner")?,
+            first_segment: count(row, "first_segment")?,
+            running: count(row, "running")?,
+            running_bytes: count(row, "running_bytes")?,
+        })
+    };
+    read().with_context(|| format!("log {log}"))
 }
 
 fn segment(row: &PgRow) -> Result<Segment> {
@@ -446,7 +455,7 @@ async fn with_part_keys(tx: &mut PgConnection, copies: Vec<CopyRow>) -> Result<V
     for key in keys {
         parts.entry(key.run_key).or_default().push(PartKey {
             part: u16::try_from(key.part).context("the number of a part is negative")?,
-            version: u64_from_i64(key.version, "version")?,
+            version: number(key.version, "version")?,
         });
     }
     Ok(copies

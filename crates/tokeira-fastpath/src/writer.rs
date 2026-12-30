@@ -35,7 +35,10 @@
 //!   append of all of them arrives after all, it has the same bytes. The rows of the other
 //!   tables go with the last segment. Therefore an append of more than one segment is one frame,
 //!   which counts only once all of it is there ([`Layout::several`]). Once appends are fast
-//!   again, they get larger again.
+//!   again, they get larger again. A single segment can't be split, and neither can the rows.
+//!   So if an attempt had no more than that, or had rows, the next one may take twice as long,
+//!   up to a minute. The first that works ends this. Everybody else is refused after five
+//!   seconds all the same, and a server that stops waits for no attempt that has taken longer.
 //! - **The store refuses the content, or has a row that was taken for new.** The writer sends
 //!   the changes again without the copies of runs that were to go with them, and tells the
 //!   source of the copies if that works. If the store still refuses, it sends the changes one by
@@ -57,7 +60,7 @@ use bytes::Bytes;
 use metrics::{counter, gauge, histogram};
 use tokeira_storage::fast_path::{
     APPEND_BYTES, APPEND_ROWS, Append, AppendError, Begins, DeleteRun, FastPathStore, Segment,
-    VALUE_BYTES,
+    VALUE_BYTES, is_unreadable,
 };
 use tokeira_types::RunKey;
 use tokio::{
@@ -87,6 +90,10 @@ pub use batch::{CopySource, Room, RunCopy};
 /// How long one call of the store may take, how long an append may fail before others are
 /// refused, and the longest pause between two attempts.
 pub(crate) const PATIENCE: Duration = Duration::from_secs(5);
+
+/// How long a call may take at most that is slow and can't ask for less ([`longer`]). At this
+/// a segment gets through at 16 KiB in a second.
+const MOST_PATIENCE: Duration = Duration::from_secs(60);
 
 /// The pause before the second attempt.
 pub(crate) const FIRST_PAUSE: Duration = Duration::from_millis(50);
@@ -489,7 +496,7 @@ impl Task {
         }
         self.deadline = begun + PATIENCE;
         let (store, state) = (self.writer.store.clone(), self.writer.state.clone());
-        let mut pause = FIRST_PAUSE;
+        let (mut pause, mut patience) = (FIRST_PAUSE, PATIENCE);
         let mut attempt = 0;
         let durable = loop {
             if let Some(reason) = state.stopped() {
@@ -511,17 +518,20 @@ impl Task {
                 trim: None,
             };
             let sent_at = Instant::now();
-            let sent = timeout(PATIENCE, store.append(append));
-            let error = match self.meanwhile(sent).await {
+            let error = match self.answer(patience, store.append(append)).await {
                 Ok(Ok(())) => {
                     let bytes = bytes_of(piece) + batch.map_or(0, Batch::row_bytes);
                     self.took(bytes, sent_at.elapsed());
                     break piece;
                 }
                 Ok(Err(error)) => error,
-                Err(_) => {
+                Err(why) => {
+                    // Otherwise what can't get smaller would be tried for ever.
+                    if piece.len() == 1 || batch.is_some_and(Batch::has_rows) {
+                        patience = longer(patience);
+                    }
                     self.at_a_time = (piece.len() / 2).max(1);
-                    AppendError::Unknown(no_answer())
+                    AppendError::Unknown(why)
                 }
             };
             let (kind, why) = describe(&error);
@@ -576,6 +586,30 @@ impl Task {
         *pause = (2 * *pause).min(PATIENCE);
     }
 
+    /// What the store answers to `call`, or that it hasn't answered for as long as `patience`
+    /// says. Once the server stops, it waits for [`PATIENCE`] and no longer.
+    async fn answer<T>(
+        &mut self,
+        patience: Duration,
+        call: impl Future<Output = T>,
+    ) -> Result<T, String> {
+        let (state, begun) = (self.writer.state.clone(), Instant::now());
+        let stops = async {
+            sleep(PATIENCE).await;
+            state.until_stopped().await
+        };
+        let answer = async {
+            tokio::select! {
+                biased;
+                answer = call => Some(answer),
+                () = sleep(patience) => None,
+                _ = stops => None,
+            }
+        };
+        let answer = self.meanwhile(answer).await;
+        answer.ok_or_else(|| no_answer(begun.elapsed()))
+    }
+
     /// Wait for `work`. If the append has been tried for too long by then, refuse everybody who
     /// isn't in it, and from then on whoever comes.
     async fn meanwhile<T>(&mut self, work: impl Future<Output = T>) -> T {
@@ -595,7 +629,8 @@ impl Task {
     }
 
     fn refuse_others(&mut self) {
-        let error = self.newest_error.clone().unwrap_or_else(no_answer);
+        let error = self.newest_error.clone();
+        let error = error.unwrap_or_else(|| no_answer(PATIENCE));
         tracing::warn!(
             log = self.writer.log,
             %error,
@@ -628,7 +663,8 @@ impl Task {
     ///
     /// The first segment says it for all of them. An append is there as a whole or not at all,
     /// and no attempt before it had fewer segments. A store that is too slow for the whole
-    /// append can still say this in time.
+    /// append can still say this in time. If it is too slow for that one, each further call may
+    /// take longer.
     async fn read_back(
         &mut self,
         first: &Segment,
@@ -636,9 +672,10 @@ impl Task {
         pause: &mut Duration,
     ) -> Result<Found, NotDurable> {
         let (store, state) = (self.writer.store.clone(), self.writer.state.clone());
+        let mut patience = PATIENCE;
         loop {
             let read = store.segments(self.writer.log, first.number, first.body.len());
-            let error = match self.meanwhile(timeout(PATIENCE, read)).await {
+            let error = match self.answer(patience, read).await {
                 Ok(Ok(page)) => {
                     return Ok(match page.first() {
                         None => Found::Nothing,
@@ -650,8 +687,16 @@ impl Task {
                         }
                     });
                 }
+                // This server writes only what it can read, so this is somebody else's. The store
+                // would say the same each time.
+                Ok(Err(error)) if is_unreadable(&error) => {
+                    return Ok(Found::Others(None));
+                }
                 Ok(Err(error)) => format!("{error:#}"),
-                Err(_) => no_answer(),
+                Err(why) => {
+                    patience = longer(patience);
+                    why
+                }
             };
             self.failed("read", attempt, &error);
             self.rest(pause).await;
@@ -695,7 +740,7 @@ impl Task {
                 None => "the store doesn't know the log".to_owned(),
             },
             Ok(Err(error)) => format!("{error:#}"),
-            Err(_) => no_answer(),
+            Err(_) => no_answer(PATIENCE),
         };
         tracing::warn!(
             log,
@@ -807,9 +852,15 @@ fn lay_out(first: u64, batch: &Batch) -> (Vec<Vec<Segment>>, Vec<u64>) {
     (appends, vec![first])
 }
 
-/// What there is to say of a call of the store that took too long.
-pub(crate) fn no_answer() -> String {
-    format!("no answer after {PATIENCE:?}")
+/// How long the next call may take after one that was given up at `patience`, if it can't ask for
+/// less than that one.
+pub(crate) fn longer(patience: Duration) -> Duration {
+    (2 * patience).min(MOST_PATIENCE)
+}
+
+/// What there is to say of a call of the store that was given up after this time.
+pub(crate) fn no_answer(after: Duration) -> String {
+    format!("no answer after {}s", after.as_secs())
 }
 
 /// An error as the metrics name it, and what the store said.

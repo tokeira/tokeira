@@ -62,7 +62,9 @@ pub enum StopReason {
         /// log output has it, as soon as the store has said it.
         by: Option<Uuid>,
     },
-    /// The store is that of another release. Nothing in it was changed.
+    /// The store is that of another release. If the row of the log says so, nothing in the store
+    /// was changed. If only a claim in the log does, this server has taken the logs over by then,
+    /// and has served nothing.
     #[error(
         "log {log} of the fast path has format {format} and is one of {logs}. This release knows \
          formats up to {FORMAT} and stores with {LOGS} logs. Run the release that ran on this \
@@ -76,6 +78,13 @@ pub enum StopReason {
         /// How many logs the store has.
         logs: u16,
     },
+    /// The row of a log has something that no release known here writes, so nobody can say what
+    /// the log holds. Nothing in the store was changed.
+    #[error(
+        "a log of the fast path can't be read: {0}. If a later release has run on this store, run \
+         that one. If not, the row is damaged. Repair it from a known good backup and restart"
+    )]
+    UnreadableRow(String),
     /// Memory and the log disagree, or the log can't be read. Neither can be used to go on.
     #[error(
         "memory and log {log} of the fast path disagree: {why}. A restart reads the log again. \

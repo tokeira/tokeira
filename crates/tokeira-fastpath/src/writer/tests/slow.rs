@@ -112,6 +112,18 @@ impl Slow {
     }
 }
 
+/// The turn of an append over a line that takes so many KiB in a second.
+fn crosses(append: Append<'_>, speed: usize) -> Turn {
+    let last_run = |run: &StoreRun| run.last_run.as_ref().map_or(0, |row| row.body.len());
+    let rows = append.stored.iter();
+    let rows = rows.map(|run| run.body.len() + last_run(run));
+    let parts = append.parts.iter().map(|part| part.body.len());
+    let bytes = bytes_of(append.segments) + rows.chain(parts).sum::<usize>();
+    takes(Duration::from_secs_f64(
+        bytes as f64 / 1024.0 / speed as f64,
+    ))
+}
+
 /// The store takes 600 KiB in a second, so three segments are the most in five seconds.
 #[tokio::test(start_paused = true)]
 async fn an_append_that_takes_too_long_goes_in_pieces_that_do_not() {
@@ -122,8 +134,7 @@ async fn an_append_that_takes_too_long_goes_in_pieces_that_do_not() {
             return now(None);
         };
         noted.note(append);
-        let bytes = bytes_of(append.segments) as f64;
-        takes(Duration::from_secs_f64(bytes / (600.0 * 1024.0)))
+        crosses(append, 600)
     })
     .await;
     let (_, large) = bench.create("a", LARGE).await;
@@ -140,6 +151,112 @@ async fn an_append_that_takes_too_long_goes_in_pieces_that_do_not() {
     let full = |segment: &&Segment| segment.body.len() == VALUE_BYTES;
     let expected = 2 * (APPEND_BYTES / VALUE_BYTES) + LARGE.bytes % APPEND_BYTES / VALUE_BYTES;
     assert_eq!(segments.iter().filter(full).count(), expected);
+    bench.agrees().await;
+}
+
+/// The change has a segment of its own and the copy that goes with it a row. Together they are
+/// 1.7 MB, and the append can't have less.
+#[tokio::test(start_paused = true)]
+async fn an_append_that_can_not_get_smaller_gets_more_time() {
+    const MOST_OF_A_SEGMENT: Step = Step {
+        bytes: 850 * 1024,
+        closes: false,
+    };
+    for (speed, seconds) in [(300, &[5, 10][..]), (30, &[5, 10, 20, 40, 60])] {
+        let line = Arc::new(AtomicUsize::new(usize::MAX));
+        let (store, appends) = (InMemoryFastPathStore::default(), Appends::default());
+        let (noted, now_takes) = (appends.clone(), line.clone());
+        let faulty = store.with_faults(Arc::new(Script(move |call: Call<'_>, at| {
+            let (Call::Append(append), At::Sent) = (call, at) else {
+                return now(None);
+            };
+            noted.note(append);
+            crosses(append, now_takes.load(Ordering::Relaxed))
+        })));
+        let wants = Arc::<Wants>::default();
+        let mut bench = Bench::copying(store, faulty, wants.clone(), Table::default()).await;
+        let (copied, first) = bench.create("copied", MOST_OF_A_SEGMENT).await;
+        assert_eq!(first.await.unwrap(), Ok(()));
+
+        wants.want(copied, ROW);
+        line.store(speed, Ordering::Relaxed);
+        let begun = Instant::now();
+        let (_, slow) = bench.create("a", MOST_OF_A_SEGMENT).await;
+        let (_, other) = bench.create("b", SMALL).await;
+        let refused = other.await.unwrap();
+        assert!(matches!(refused, Err(WriteError::AppendsFailing(_))));
+        assert_eq!(begun.elapsed(), PATIENCE, "nobody else waits for longer");
+        let through = timeout(ms(600_000), slow).await.expect("tried for ever");
+        assert_eq!(through.unwrap(), Ok(()));
+        assert_eq!(appends.segments(), vec![1; 1 + seconds.len()]);
+        let table = bench.residents.table(LOG).clone();
+        assert!(table.get(copied).unwrap().copy().is_some());
+
+        // Once it is through, five seconds are the limit again.
+        line.store(100, Ordering::Relaxed);
+        let (_, next) = bench.create("c", MOST_OF_A_SEGMENT).await;
+        assert_eq!(next.await.unwrap(), Ok(()));
+        bench.agrees().await;
+        let pauses = appends.pauses();
+        // The last attempt of "a" got through. After it, only the first one of "c" didn't.
+        let failed = pauses[1..seconds.len()].iter().chain(pauses.last());
+        let given = seconds[..seconds.len() - 1].iter().chain(&[5]);
+        for (seconds, pause) in given.zip(failed) {
+            let patience = Duration::from_secs(*seconds);
+            assert!(
+                (patience..=patience + PATIENCE).contains(pause),
+                "{pause:?}"
+            );
+        }
+    }
+}
+
+/// The second attempt may take ten seconds. A server that is told to stop waits for it no
+/// longer than for any other.
+#[tokio::test(start_paused = true)]
+async fn a_server_that_stops_gives_a_slow_append_five_seconds() {
+    for (stops, ends) in [(ms(2_000), PATIENCE), (ms(7_000), ms(7_000))] {
+        let appends = Appends::default();
+        let noted = appends.clone();
+        let mut bench = Bench::new(move |call: Call<'_>, at| match (call, at) {
+            (Call::Append(append), At::Sent) => {
+                noted.note(append);
+                never()
+            }
+            _ => now(None),
+        })
+        .await;
+        let (_, mut in_doubt) = bench.create("a", SMALL).await;
+        appends.reach(2).await;
+        let sent_at = Instant::now();
+        timeout(stops, &mut in_doubt).await.unwrap_err();
+        bench.state.stop(StopReason::ShuttingDown);
+        let stopped = Err(WriteError::Stopped(StopReason::ShuttingDown));
+        assert_eq!(in_doubt.await.unwrap(), stopped);
+        bench.task.await.unwrap();
+        assert_eq!(sent_at.elapsed(), ends);
+        assert_eq!(appends.count(), 2);
+    }
+}
+
+/// A segment that took long to send takes long to read, too.
+#[tokio::test(start_paused = true)]
+async fn an_append_in_doubt_is_found_in_a_log_that_is_slow_to_read() {
+    let reads = Arc::new(AtomicUsize::new(0));
+    let counted = reads.clone();
+    let mut bench = Bench::new(move |call: Call<'_>, at| match (call, at) {
+        (Call::Append(_), At::Written) => now(Some(Fault::NoAnswer)),
+        (Call::Segments { .. }, At::Sent) => {
+            counted.fetch_add(1, Ordering::Relaxed);
+            takes(ms(9_000))
+        }
+        _ => now(None),
+    })
+    .await;
+    let (_, sent) = bench.create("a", SMALL).await;
+    let found = timeout(ms(600_000), sent).await.expect("read for ever");
+    assert_eq!(found.unwrap(), Ok(()));
+    assert_eq!(reads.load(Ordering::Relaxed), 2);
     bench.agrees().await;
 }
 

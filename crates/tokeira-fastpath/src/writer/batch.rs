@@ -207,6 +207,11 @@ impl Batch {
         runs.chain(parts).sum()
     }
 
+    /// Whether it writes or deletes rows of other tables. All of them go in one transaction.
+    pub(super) fn has_rows(&self) -> bool {
+        !(self.stored.is_empty() && self.parts.is_empty() && self.deleted.is_empty())
+    }
+
     /// Whether there is nothing to send.
     pub(super) fn is_empty(&self) -> bool {
         self.records.is_empty() && self.changes.is_empty()

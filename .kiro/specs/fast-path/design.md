@@ -112,7 +112,7 @@ sequenceDiagram
     participant S as Server
     participant D as DSQL
     S->>D: Read the four log rows
-    Note over S: Unknown version or number of logs: change nothing, don't serve
+    Note over S: Unknown version or number of logs, or a row that can't be read: change nothing, don't serve
     Note over S: No longer holds the claim of the node: begin again once it does
     S->>D: Make itself the owner of each log, in place of the one that it read
     Note over S: Another owner is there: begin again
@@ -127,8 +127,8 @@ sequenceDiagram
 ```
 
 Everything above "Serve" depends on the size of the tails only, and those have a bound. The four logs are read side by
-side. A page that takes more than five seconds is asked for again at half the size, down to a single segment, so a start
-also ends over a slow connection.
+side. A page that takes more than five seconds is asked for again at half the size, down to a single segment. That one
+may take twice as long each time, up to a minute. So a start also ends over a slow connection.
 
 A server takes a log over only from the owner that it read. If it finds another one there, it reads the log rows again
 and starts over, as long as it still holds the claim of the node. It looks at that claim after each read of the rows and
@@ -145,7 +145,14 @@ The server looks at the claim of the node before each page as well. Otherwise it
 another server that is busy writing. It looks a last time when all four logs are read, right before it serves.
 
 What will never work isn't tried again. If a segment has a form that this release doesn't know, the fast path stops with
-the log, the segment's number and what was found there.
+the log, the segment's number and what was found there. It also stops if the row of a log has an unknown form or has a
+number that no release writes there, and then it has changed nothing. A claim says the version and the number of logs of
+the server that wrote it. If the start doesn't know one of the two, it stops with `UnknownFormat`, as it does for the
+row. By then it has taken the logs over, but it has served nothing.
+
+A claim that DSQL refuses is another matter. There is nothing in it that DSQL could dislike, so the store itself is
+broken, and once it is repaired the same claim works. The start begins again after growing pauses and says why each
+time, and nobody has to restart the server after the repair.
 
 An owner's UUID stands for one period of ownership. Each start makes a new one, also a later start of the same process,
 and uses it again only to repeat its own takeovers, claims and appends. If a UUID came back, a takeover that arrives
@@ -198,7 +205,7 @@ visibility tables.
 | Storing can't keep up with the changes | A tail over one and a half times its bound slows its log down to what its copies cover | Nothing. Changes of that log wait longer, and new workflows are refused with an error that says why. |
 | A change over 8 MiB | Its log takes nothing else until its last part is durable | Changes of that log, for as long as two large appends take. The other three logs go on. |
 | DSQL refuses the rows of a run | The whole run goes into its log, which takes nothing else meanwhile | Changes of that log, for up to eight large appends, about 0.8 seconds, each time the run is written. The other three logs go on. |
-| A connection too slow for a large append | It goes in smaller pieces | Changes of that log that aren't in it are refused after 5 seconds, until the first piece is through. The other three logs go on. |
+| A connection too slow for a large append | It goes in smaller pieces, and what can't get smaller gets up to a minute for each attempt | Changes of that log that aren't in it are refused after 5 seconds, until the first piece is through. The other three logs go on. |
 | DSQL not answering | New changes are refused after 5 seconds. Answers from memory end when the claim runs out. | Fast-path namespaces, as long as the outage. No restart is needed. |
 | Much less memory than before | Loads running workflows only when a call names them or they fall due | Workflows for which no memory is left, until others finish |
 | Stored run that can't be read | The run is set aside | Calls for that workflow |
@@ -272,7 +279,14 @@ pub enum Serving {
     Stopped(StopReason),
 }
 
-pub enum StopReason { Replaced { log: u8, by: Option<Uuid> }, UnknownFormat { … }, Diverged { … }, ShuttingDown }
+pub enum StopReason {
+    Replaced { log: u8, by: Option<Uuid> },
+    UnknownFormat { … },
+    /// The row of a log can't be read, for the reason given.
+    UnreadableRow(String),
+    Diverged { … },
+    ShuttingDown,
+}
 ```
 
 `FastPath::open` is called at start and by the first registration. A failed attempt to open, such as DSQL not answering,
@@ -479,15 +493,19 @@ before. It gains the following.
   nothing is there does it send the append again. Before each further call it pauses, 50 ms at first and then twice as
   long each time, up to 5 seconds. Each failure is logged with the error and counted. An attempt that has no answer
   after 5 seconds counts as `Unknown`. It may still arrive later, and either has the right bytes or finds its number
-  taken.
+  taken. A segment there that this release can't read isn't this server's, so it means that the server was replaced.
 - **A connection that is too slow.** 8 MiB in 5 seconds need about 13 Mbit/s. On less, the same append would fail again
   and again. So after 5 seconds without an answer the writer sends the first half of the segments, down to a single one,
   and the others after them. The segments stay as they were cut, with the same numbers. If an older attempt with all of
   them arrives after all, its bytes are the right ones. The rows of the other tables go with the last piece. When an
   append takes less than a quarter of that time, and has at least half of what it may have, twice as much goes from then
   on. The rows can't be split in this way. So the keeper gets no more room than what got through before, but at least
-  two values of 960 KiB. An append whose rows alone take longer than 5 seconds holds its log up until the connection is
-  faster.
+  two values of 960 KiB.
+- **An append that can't get smaller.** It has a single segment, or it has rows. If such an attempt takes too long, the
+  next one may take twice as long, up to 60 seconds, and so may each reading of the log after it. Once the append is
+  through, the limit is 5 seconds again. Three values of 960 KiB get through in a minute at 0.4 Mbit/s. Nobody else
+  waits for this: other changes of the log are refused after 5 seconds as before. After a stop, an attempt that has
+  taken 5 seconds already ends at once, so a shutdown takes no longer than with a fast connection.
 - **Answers during a failure.** When a failure has lasted 5 seconds, new changes are answered `UNAVAILABLE` at once, and
   so are those that wait but aren't part of the append in doubt. Those in it wait for the outcome or for their caller's
   deadline. The first append that works ends this.
@@ -1196,7 +1214,8 @@ content, every change that isn't refused becomes durable once, in order, and onl
 
 *For any* pattern of failing appends, pauses between attempts grow and never exceed 5 seconds, a change that arrives
 after 5 seconds of failure is refused at once, no change is applied twice, and the first append that works restores
-service without a restart. A store that is too slow for a large append still takes it, in pieces that count together.
+service without a restart. A store that is too slow for a large append still takes it, in pieces that count together,
+and with more time for each attempt when they can't get smaller.
 
 **Validates: Requirements 5.4, 5.6, 6.4**
 
@@ -1285,7 +1304,7 @@ nothing.
 | A refused call or field | `NotOnFastPath { feature }` | `UNIMPLEMENTED` |
 | A refused command | `RefusedCommand`, recorded with the cause `FEATURE_DISABLED` | `INVALID_ARGUMENT` to the worker |
 | The logs are being opened, for more than 5 seconds | `Serving::Opening` | `UNAVAILABLE` |
-| The server was replaced, is stopping, or memory and log disagree | `StopReason` | `UNAVAILABLE` |
+| The server was replaced, is stopping, can't read a log or its row, or memory and log disagree | `StopReason` | `UNAVAILABLE` |
 | Unknown format or number of logs | `StopReason::UnknownFormat` | `FAILED_PRECONDITION` naming the release that can read it |
 | The claim has run out | `ClaimLapsed` | `UNAVAILABLE` |
 | Appends have failed for 5 seconds | `AppendsFailing` | `UNAVAILABLE` |

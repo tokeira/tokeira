@@ -1,7 +1,7 @@
 //! Takes the logs over and brings what they hold into memory.
 //!
-//! 1. Read the rows of the logs. If one is of a release that this one doesn't know, nothing in
-//!    the store is changed.
+//! 1. Read the rows of the logs. If one is of a release that this one doesn't know, or can't be
+//!    read at all, the fast path ends and nothing in the store is changed.
 //! 2. Look whether this server still holds the claim of the node. Only then is nobody else
 //!    using the store, and the owners in the rows are those of servers that are gone. The
 //!    server may sleep at any point after that: each later step changes something only as long
@@ -37,9 +37,9 @@ use std::{
 };
 
 use anyhow::Result;
-use tokeira_storage::{
-    codec::UnknownStoredForm,
-    fast_path::{AppendError, Begins, FORMAT, FastPathStore, LOGS, LogRow, PAGE_BYTES, Segment},
+use tokeira_storage::fast_path::{
+    AppendError, Begins, FORMAT, FastPathStore, LOGS, LogRow, PAGE_BYTES, Segment, VALUE_BYTES,
+    is_unreadable,
 };
 use tokio::{
     task::{JoinSet, yield_now},
@@ -51,7 +51,7 @@ use super::{Holds, StopReason};
 use crate::{
     record::{Claim, FrameReader},
     residents::{Mismatch, Table},
-    writer::{AT_ONCE, FIRST_PAUSE, PATIENCE, no_answer},
+    writer::{AT_ONCE, FIRST_PAUSE, PATIENCE, longer, no_answer},
 };
 
 /// All logs, taken over and read.
@@ -90,17 +90,11 @@ pub(super) async fn open(
     holds: &Arc<Holds>,
 ) -> Result<Opened, Failed> {
     let begun = Instant::now();
-    let rows = ask("read the logs' rows", || store.logs(), || {}).await;
-    let rows = rows.map_err(Failed::Again)?;
+    let rows = ask("read the logs' rows", || store.logs(), || false).await;
+    let rows = rows.map_err(|why| Failed::Stop(StopReason::UnreadableRow(why)))?;
     still(holds)?;
     for row in &rows {
-        if row.format > FORMAT || row.logs != u16::from(LOGS) || row.log >= LOGS {
-            return Err(Failed::Stop(StopReason::UnknownFormat {
-                log: row.log,
-                format: row.format,
-                logs: row.logs,
-            }));
-        }
+        known(row.log, row.format, row.logs)?;
     }
 
     let owner = Uuid::new_v4();
@@ -138,6 +132,19 @@ pub(super) async fn open(
     })
 }
 
+/// End the fast path if `log` is of a release that this one doesn't know: it has forms up to
+/// `format`, and is one of `logs`.
+fn known(log: u8, format: u16, logs: u16) -> Result<(), Failed> {
+    if format <= FORMAT && logs == u16::from(LOGS) && log < LOGS {
+        return Ok(());
+    }
+    Err(Failed::Stop(StopReason::UnknownFormat {
+        log,
+        format,
+        logs,
+    }))
+}
+
 /// End this start if the server doesn't hold the claim of the node any more.
 fn still(holds: &Arc<Holds>) -> Result<(), Failed> {
     if holds() {
@@ -160,7 +167,7 @@ struct OneLog {
 impl OneLog {
     async fn open(self, previous: Option<Uuid>) -> Result<OpenedLog, Failed> {
         let take_over = || self.store.take_over(self.log, self.owner, previous);
-        let row = self.ask("take a log over", take_over, || {}).await?;
+        let row = self.ask("take a log over", take_over, || false).await?;
         if row.owner != self.owner {
             return Err(self.lost());
         }
@@ -213,11 +220,14 @@ impl OneLog {
                 return Ok(None);
             }
             Ok(Err(error)) => error,
-            Err(_) => AppendError::Unknown(no_answer()),
+            Err(_) => AppendError::Unknown(no_answer(PATIENCE)),
         };
         match error {
             AppendError::Taken | AppendError::Unknown(_) => Ok(Some(error)),
             AppendError::NotOwner => Err(self.lost()),
+            // A claim has nothing that a store could dislike, so the store itself is broken. Once
+            // it is repaired the same claim works, and nobody has to restart the server for it.
+            // Until then each start comes after a longer pause and says why the one before ended.
             AppendError::RowExists | AppendError::Refused(_) => {
                 Err(Failed::Again(error.to_string()))
             }
@@ -248,6 +258,7 @@ impl OneLog {
             if segment.begins == Begins::Claim {
                 let claim = Claim::read(&segment.body);
                 let claim = claim.map_err(|error| self.unreadable(number, error.into()))?;
+                known(self.log, claim.format, claim.logs)?;
                 read.claimed = claim.owner == self.owner;
             }
             read.next += 1;
@@ -274,8 +285,8 @@ impl OneLog {
     /// A page of the log from `from` on.
     ///
     /// One that doesn't come within five seconds is asked for again at half the size, down to a
-    /// single segment. Otherwise a start over a slow connection would never end. Once a page
-    /// comes quickly, the next one is larger again.
+    /// single segment, and that one may take longer each time. Otherwise a start over a slow
+    /// connection would never end. Once a page comes quickly, the next one is larger again.
     async fn page(&self, from: u64) -> Result<Vec<Segment>, Failed> {
         still(&self.holds)?;
         let read = || async {
@@ -289,7 +300,12 @@ impl OneLog {
         };
         let smaller = || {
             let bytes = self.page.load(Ordering::Relaxed);
-            self.page.store((bytes / 2).max(1), Ordering::Relaxed);
+            // This was one segment, unless there are small ones.
+            let is_least = bytes <= VALUE_BYTES;
+            if !is_least {
+                self.page.store(bytes / 2, Ordering::Relaxed);
+            }
+            is_least
         };
         self.ask("read a log", read, smaller).await
     }
@@ -298,7 +314,7 @@ impl OneLog {
     /// server, it is damaged. If not, somebody else has it and may have deleted the segment.
     async fn gap(&self, number: u64) -> Failed {
         let rows = match self
-            .ask("read the logs' rows", || self.store.logs(), || {})
+            .ask("read the logs' rows", || self.store.logs(), || false)
             .await
         {
             Ok(rows) => rows,
@@ -328,7 +344,7 @@ impl OneLog {
         &self,
         what: &str,
         call: impl Fn() -> F,
-        slow: impl Fn(),
+        slow: impl Fn() -> bool,
     ) -> Result<T, Failed>
     where
         F: Future<Output = Result<T>>,
@@ -349,25 +365,29 @@ struct Read {
 }
 
 /// Ask the store until it answers, after pauses that grow. `what` says for what. `slow` is told
-/// of each attempt that takes more than five seconds.
+/// of each attempt that was given up because it took too long, five seconds at first. It says
+/// whether that had asked for the least there is, and then the next one may take longer.
 ///
 /// Gives an error if the store has something that this release can't read, because it says so
 /// each time.
-async fn ask<T, F>(what: &str, call: impl Fn() -> F, slow: impl Fn()) -> Result<T, String>
+async fn ask<T, F>(what: &str, call: impl Fn() -> F, slow: impl Fn() -> bool) -> Result<T, String>
 where
     F: Future<Output = Result<T>>,
 {
-    let mut pause = FIRST_PAUSE;
+    let (mut pause, mut patience) = (FIRST_PAUSE, PATIENCE);
     loop {
-        let error = match timeout(PATIENCE, call()).await {
+        let error = match timeout(patience, call()).await {
             Ok(Ok(answer)) => return Ok(answer),
-            Ok(Err(error)) if UnknownStoredForm::in_chain(&error).is_some() => {
+            Ok(Err(error)) if is_unreadable(&error) => {
                 return Err(format!("{error:#}"));
             }
             Ok(Err(error)) => format!("{error:#}"),
             Err(_) => {
-                slow();
-                no_answer()
+                let given_up = patience;
+                if slow() {
+                    patience = longer(patience);
+                }
+                no_answer(given_up)
             }
         };
         tracing::warn!(error, "the fast path can't {what}, and tries again");

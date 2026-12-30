@@ -2,14 +2,14 @@ use std::{
     collections::BTreeMap,
     sync::{
         Mutex,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
     },
 };
 
 use metrics_util::debugging::{DebugValue, DebuggingRecorder};
 use tokeira_chasm::{ChasmNode, NodeMetadata, VersionedTransition};
 use tokeira_storage::fast_path::{
-    Call, Fault, IdHash, InMemoryFastPathStore, PartKey, RunTable, Step as At,
+    Call, Fault, IdHash, InMemoryFastPathStore, PartKey, RunTable, Step as At, StoreRun,
 };
 use tokio::{sync::Semaphore, task::JoinHandle};
 

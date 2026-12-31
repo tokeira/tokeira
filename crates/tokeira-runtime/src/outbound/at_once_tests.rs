@@ -77,8 +77,16 @@ impl Server {
     }
 
     async fn start_with(construction: RuntimeConstruction) -> Self {
+        Self::build(construction, true).await
+    }
+
+    /// Its loops rest if `rests`. Otherwise they keep the pace that they have with work.
+    async fn build(construction: RuntimeConstruction, rests: bool) -> Self {
         let clock = tokio_store_clock();
         let store = InMemoryStore::with_shard_count(SHARDS).with_clock(clock.clone());
+        if !rests {
+            store.wakes().never_rest();
+        }
         #[cfg(feature = "test-support")]
         store
             .wakes()
@@ -752,11 +760,19 @@ fn a_child_and_its_result_come_from_rest_when_they_are_not_announced() {
         server.rests_for_long(BackgroundLoopLabel::Outgoing).await;
         let (started, returned) = server.child_and_result().await;
         // The start is read at once. The stream that had it isn't found empty before its next
-        // turn, so the release in the same home waits for its own.
-        assert!(started <= TURN + LOOK, "{started:?}");
-        // The child's home has rested until its end, but the parent's still has work.
+        // turn, but it has all the places it needs. So the release in the same home is read
+        // with the next round, and so is the result.
         let round = Duration::from_millis(100);
+        assert!(started <= round + LOOK, "{started:?}");
         assert!(returned <= round + LOOK, "{returned:?}");
+
+        // A server whose streams never rest reads all three at their turns.
+        let server = Server::build(RuntimeConstruction::default(), false).await;
+        server.runtime.lose_announced_work();
+        let never = server.child_and_result().await;
+        assert!(started < never.0 && returned < never.1, "{never:?}");
+        assert!(TURN / 2 < never.0 && never.0 <= TURN * 2, "{never:?}");
+        assert!(never.1 <= TURN, "{never:?}");
     });
 }
 

@@ -89,7 +89,7 @@ fn run_of(home: ShardId) -> RunKey {
     RunKey(uuid::Uuid::from_u128(1_000 + u128::from(home.0)))
 }
 
-fn operation(home: ShardId, kind: OperationKind, event: i64, clock: &dyn Clock) -> Work {
+pub(super) fn operation(home: ShardId, kind: OperationKind, event: i64, clock: &dyn Clock) -> Work {
     Work::Operation(OperationRow {
         incarnation: OperationIncarnation {
             key: OperationKey {
@@ -216,7 +216,7 @@ fn announced_work_leaves_places_for_the_round() {
         driver.executor.announced.add(work.collect());
         settle().await;
         let under_way = driver.executor.under_way.lock().unwrap().clone();
-        assert_eq!(under_way.values().sum::<usize>(), ANNOUNCED_IN_FLIGHT);
+        assert_eq!(under_way.values().sum::<usize>(), EARLY_IN_FLIGHT);
         assert!(
             under_way.values().all(|count| *count == 1),
             "each home has its turn"
@@ -247,7 +247,7 @@ fn announced_work_leaves_places_for_the_round() {
         });
         executor.announced.add(work.collect());
         settle().await;
-        assert_eq!(executor.tried.lock().unwrap().len(), ANNOUNCED_PER_HOME);
+        assert_eq!(executor.tried.lock().unwrap().len(), EARLY_PER_HOME);
         tokio::time::sleep(Duration::from_secs(5)).await;
         for row in tokeira_storage::derive_operations(&state, ShardId(0)).unwrap() {
             let key = Key::of_operation(&row);

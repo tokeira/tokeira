@@ -19,6 +19,10 @@ const SIGNAL: OutgoingStream = OutgoingStream::Operation(OperationKind::External
 const CANCEL: OutgoingStream = OutgoingStream::Operation(OperationKind::ExternalCancel);
 const CALL: OutgoingStream = OutgoingStream::Operation(OperationKind::NexusStart);
 
+/// Long after the start, when the rounds have few streams to read. With 32 homes the order is
+/// then again where it was at the start.
+const SETTLED: Duration = Duration::from_millis(204_800);
+
 type Named = (ShardId, OutgoingStream);
 
 const EVERY_KIND: &[OperationKind] = &[
@@ -34,12 +38,16 @@ const EVERY_KIND: &[OperationKind] = &[
 struct Refuses {
     kinds: &'static [OperationKind],
     attempts: mpsc::UnboundedSender<(Instant, Work)>,
-    /// While this is set, the attempts to send a signal don't end.
-    holds_signals: watch::Receiver<bool>,
+    /// The attempts for these streams don't end while they are named here.
+    held: watch::Receiver<Option<StreamKind>>,
+    announced: Arc<Announced>,
 }
 
 #[async_trait]
 impl Executor for Refuses {
+    fn announced(&self) -> Option<&Arc<Announced>> {
+        Some(&self.announced)
+    }
     fn operation_kinds(&self) -> &'static [OperationKind] {
         self.kinds
     }
@@ -47,13 +55,11 @@ impl Executor for Refuses {
         true
     }
     async fn deliver(&self, work: Work, _: Attempt) -> Result<()> {
-        let is_signal = work.stream().1 == SIGNAL.into();
+        let kind = work.stream().1;
         // The test may be over.
         let _ = self.attempts.send((Instant::now(), work));
-        if is_signal {
-            let mut holds = self.holds_signals.clone();
-            holds.wait_for(|holds| !holds).await?;
-        }
+        let mut held = self.held.clone();
+        held.wait_for(|held| *held != Some(kind)).await?;
         anyhow::bail!("refused by the test")
     }
 }
@@ -66,7 +72,8 @@ struct Driving {
     homes: u32,
     pages: mpsc::UnboundedReceiver<OutgoingPage>,
     attempts: mpsc::UnboundedReceiver<(Instant, Work)>,
-    hold_signals: watch::Sender<bool>,
+    hold: watch::Sender<Option<StreamKind>>,
+    announced: Arc<Announced>,
     cancel: CancellationToken,
     driver: JoinHandle<()>,
     start: Instant,
@@ -94,7 +101,8 @@ impl Driving {
         let (sender, pages) = mpsc::unbounded_channel();
         *repo.outgoing_pages.lock().unwrap() = Some(sender);
         let (sender, attempts) = mpsc::unbounded_channel();
-        let (hold_signals, holds_signals) = watch::channel(false);
+        let (hold, held) = watch::channel(None);
+        let announced = Arc::<Announced>::default();
         let mut owner = ShardOwner::new(homes);
         for home in (0..homes).map(ShardId) {
             owner.record_acquired(home, ShardEpoch(1));
@@ -107,7 +115,8 @@ impl Driving {
             Arc::new(Refuses {
                 kinds,
                 attempts: sender,
-                holds_signals,
+                held,
+                announced: announced.clone(),
             }),
             owner.clone(),
             cancel.clone(),
@@ -120,7 +129,8 @@ impl Driving {
             homes,
             pages,
             attempts,
-            hold_signals,
+            hold,
+            announced,
             cancel,
             driver,
             start: Instant::now(),
@@ -308,6 +318,8 @@ proptest! {
                     Trouble::Later(time) => {
                         let at = Instant::now();
                         written.push((CALL, at));
+                        // The last of these can be at the same instant. It saw the former row.
+                        let earlier = driving.looks.len();
                         let found = CIRCLE * driving.turns_to_find((BUSY, CALL));
                         let run = driving.write((BUSY, CALL), time).await;
                         let tried = driving.next_attempt().await;
@@ -317,7 +329,8 @@ proptest! {
                         driving.go_on(Duration::ZERO).await;
                         let looks = &mut driving.looks;
                         let own = |look: &OutgoingPage| look.stream == (BUSY, CALL);
-                        if looks.iter().any(|it| own(it) && at <= it.at && it.at < tried) {
+                        let seen = |look| own(look) && look.at < tried && look.rows > Some(0);
+                        if looks[earlier..].iter().any(seen) {
                             let last = looks.iter().rposition(|it| own(it) && it.at == tried);
                             looks.remove(last.unwrap());
                         }
@@ -467,8 +480,8 @@ async fn a_commit_has_only_its_own_stream_read_and_at_once() {
 }
 
 // If no stream has work, a round brings nobody's turn forward, so it needs no distance from the
-// last one. While one has work, the others are read with the next round, and those of its own
-// home when the order comes to them.
+// last one. While one has work, the others are read with the next round, also those of its own
+// home.
 #[tokio::test(start_paused = true)]
 async fn a_commit_waits_for_the_next_round_only_while_another_stream_has_work() {
     let [first, second, third] = [1, 2, 3].map(|home| (ShardId(home), SIGNAL));
@@ -493,21 +506,15 @@ async fn a_commit_waits_for_the_next_round_only_while_another_stream_has_work() 
             looks.next().unwrap().at - committed
         };
         let expected = if works {
-            [100, 100, 400]
+            [100, 100, 400, 400]
         } else {
-            [30, 60, 330]
+            [30, 60, 330, 330]
         };
         assert_eq!(
-            [first, second, third].map(first_look),
+            [first, second, third, (BUSY, CANCEL)].map(first_look),
             expected.map(Duration::from_millis),
             "another stream has work: {works}"
         );
-        let of_the_same_home = first_look((BUSY, CANCEL)).as_millis();
-        if works {
-            assert!((400..=2_030).contains(&of_the_same_home));
-        } else {
-            assert_eq!(of_the_same_home, 330);
-        }
         driving.stop().await;
     }
 }
@@ -577,7 +584,7 @@ async fn first_attempts(
             store.wakes().never_rest();
         }
     });
-    driving.hold_signals.send_replace(true);
+    driving.hold.send_replace(Some(SIGNAL.into()));
     for _ in 0..=MAX_PER_HOME {
         driving.write((cancels, CANCEL), Duration::ZERO).await;
     }
@@ -589,7 +596,7 @@ async fn first_attempts(
         }
     }
     driving.go_on(TICK * 2).await;
-    driving.hold_signals.send_replace(false);
+    driving.hold.send_replace(None);
     driving.go_on(Duration::from_secs(1)).await;
 
     let mut seen = BTreeSet::new();
@@ -642,6 +649,193 @@ async fn rows_that_wake_a_stream_take_no_place_from_a_stream_with_work() {
     }
 }
 
+/// What came of [`a_home_with_work`], in milliseconds.
+#[derive(Debug, PartialEq)]
+struct AtWork {
+    /// The first attempts to send the signals.
+    signals: Vec<u128>,
+    /// The first attempts of the cancellations.
+    cancels: Vec<u128>,
+    /// The first look at the stream of calls after each time that it woke up.
+    calls: Vec<u128>,
+}
+
+/// The order comes to each home every 1.6 seconds, and to this one first at 3.2 and then at 4.8.
+/// Its stream of signals has had work from the start. Before the first of these turns nine
+/// cancellations are written there, whose attempts end after it, and then three more signals.
+/// The stream of calls wakes up between the turns, when all places are free, and after the
+/// second. If `fails`, it wakes up only then, and the store can't read the home's streams in
+/// the second turn.
+async fn a_home_with_work(rests: bool, fails: bool) -> AtWork {
+    let mut driving = Driving::with_store(32, |store| {
+        if !rests {
+            store.wakes().never_rest();
+        }
+    });
+    let start = driving.start + SETTLED;
+    let at = |time| start + Duration::from_millis(time) - Instant::now();
+    let first = driving.write((BUSY, SIGNAL), Duration::ZERO).await;
+    driving.go_on(at(2_050)).await;
+    driving.hold.send_replace(Some(CANCEL.into()));
+    for _ in 0..=MAX_PER_HOME {
+        driving.write((BUSY, CANCEL), Duration::ZERO).await;
+    }
+    driving.go_on(at(2_150)).await;
+    // The first one is done, so that only the others are left for the turn.
+    driving.clear(first).await;
+    for _ in 0..3 {
+        driving.write((BUSY, SIGNAL), Duration::ZERO).await;
+    }
+    driving.go_on(at(3_250)).await;
+    driving.hold.send_replace(None);
+    driving.go_on(at(3_350)).await;
+    let mut wakes = vec![4_850];
+    if !fails {
+        wakes.insert(0, 3_350);
+        driving.touch((BUSY, CALL)).await;
+    }
+    driving.go_on(at(4_750)).await;
+    if fails {
+        driving.repo.unlisted.lock().unwrap().insert(BUSY);
+    }
+    driving.go_on(at(4_850)).await;
+    driving.repo.unlisted.lock().unwrap().clear();
+    driving.touch((BUSY, CALL)).await;
+    driving.go_on(at(6_450)).await;
+
+    let mut seen = BTreeSet::new();
+    let mut attempts = BTreeMap::<_, Vec<_>>::new();
+    while let Ok((at, work)) = driving.attempts.try_recv() {
+        let Key::Operation(id, ..) = work.key() else {
+            panic!("{work:?}")
+        };
+        if id.source_run != first && seen.insert(work.key()) {
+            let of_kind = attempts.entry(id.kind).or_default();
+            of_kind.push((at - start).as_millis());
+        }
+    }
+    let looks = driving.scans_of((BUSY, CALL));
+    let first_look = |woken| {
+        let woken = start + Duration::from_millis(woken);
+        let look = looks.iter().find(|look| look.at >= woken).unwrap();
+        (look.at - start).as_millis()
+    };
+    let calls = wakes.into_iter().map(first_look).collect();
+    driving.stop().await;
+    AtWork {
+        signals: attempts.remove(&OperationKind::ExternalSignal).unwrap(),
+        cancels: attempts.remove(&OperationKind::ExternalCancel).unwrap(),
+        calls,
+    }
+}
+
+// A stream that wakes up is read with the next round, although another one of its home has
+// work. It gets six places at most, so that the other one finds two at its turn. Once a stream
+// has left rows behind because the places ran out, none of its home is read out of turn until
+// a turn of that stream leaves none behind.
+#[tokio::test(start_paused = true)]
+async fn a_read_out_of_turn_leaves_places_for_the_streams_in_the_order() {
+    let never = a_home_with_work(false, false).await;
+    let expected = AtWork {
+        signals: vec![3_200; 3],
+        cancels: [[3_200; 5].as_slice(), &[4_800; 4]].concat(),
+        calls: vec![4_800, 6_400],
+    };
+    assert_eq!(never, expected);
+    let rests = a_home_with_work(true, false).await;
+    let expected = AtWork {
+        signals: vec![3_200, 3_200, 4_800],
+        cancels: [[2_100; 6].as_slice(), &[4_800; 3]].concat(),
+        calls: vec![4_800, 4_900],
+    };
+    assert_eq!(rests, expected);
+    // A turn without an answer of the store doesn't show that nothing is left.
+    let rests = a_home_with_work(true, true).await;
+    assert_eq!(rests.calls, [6_400]);
+}
+
+// A stream that has just as many rows as it finds places isn't short of them. With one row more
+// it is, and the other streams of its home wait for their turn, which is at 3.2 seconds.
+#[tokio::test(start_paused = true)]
+async fn a_stream_that_leaves_no_row_behind_holds_up_no_other() {
+    for (rows, read) in [(EARLY_PER_HOME, 2_200), (EARLY_PER_HOME + 1, 3_200)] {
+        let mut driving = Driving::new(32);
+        driving.write((BUSY, SIGNAL), Duration::ZERO).await;
+        driving.go_on(SETTLED + Duration::from_millis(2_050)).await;
+        for _ in 0..rows {
+            driving.write((BUSY, CANCEL), Duration::ZERO).await;
+        }
+        driving.go_on(TICK).await;
+        let woken = Instant::now();
+        driving.touch((BUSY, CALL)).await;
+        driving.go_on(Duration::from_millis(1_100)).await;
+        let looks = driving.scans_of((BUSY, CALL));
+        let look = looks.iter().find(|look| look.at >= woken).unwrap();
+        let at = (look.at - driving.start - SETTLED).as_millis();
+        assert_eq!(at, read, "{rows} rows");
+        driving.stop().await;
+    }
+}
+
+// One commit after the other, and only then a round. The first stream takes every place of its
+// home, so the second would find none. It isn't read, and so it needn't wait for its turn.
+#[tokio::test(start_paused = true)]
+async fn a_stream_whose_home_is_full_is_read_with_the_next_round() {
+    let mut driving = Driving::new(32);
+    driving.go_on(Duration::from_millis(200_030)).await;
+    let committed = Instant::now();
+    for _ in 0..MAX_PER_HOME {
+        driving.write((BUSY, CANCEL), Duration::ZERO).await;
+    }
+    driving.touch((BUSY, CALL)).await;
+    driving.go_on(Duration::from_millis(1_700)).await;
+    let first_look = |stream| {
+        let looks = driving.scans_of(stream);
+        let look = looks.into_iter().find(|look| look.at >= committed);
+        look.map(|look| (look.at - committed, look.rows)).unwrap()
+    };
+    let looks = [CANCEL, CALL].map(|kind| first_look((BUSY, kind)));
+    let expected = [(Duration::ZERO, Some(MAX_PER_HOME)), (TICK, Some(0))];
+    assert_eq!(looks, expected);
+    driving.stop().await;
+}
+
+// Announced work and reads out of turn have six places of a home together. Otherwise the two
+// could fill it, and a stream would find no place at its turn.
+#[tokio::test(start_paused = true)]
+async fn announced_work_and_a_read_out_of_turn_share_their_places() {
+    let mut driving = Driving::new(32);
+    let first = driving.write((BUSY, SIGNAL), Duration::ZERO).await;
+    driving.go_on(SETTLED + Duration::from_millis(2_050)).await;
+    driving.hold.send_replace(Some(CANCEL.into()));
+    for _ in 0..4 {
+        driving.write((BUSY, CANCEL), Duration::ZERO).await;
+    }
+    driving.go_on(TICK).await;
+    let kind = OperationKind::ExternalCancel;
+    let cancel = |event| announced::operation(BUSY, kind, event, &*driving.clock);
+    driving.announced.add((1..=100).map(cancel).collect());
+    for _ in 0..3 {
+        driving.write((BUSY, SIGNAL), Duration::ZERO).await;
+    }
+    driving.clear(first).await;
+    // The next turn of the home is at 3.2 seconds.
+    driving.go_on(Duration::from_millis(1_100)).await;
+    let mut attempts = Vec::new();
+    while let Ok((at, work)) = driving.attempts.try_recv() {
+        let Key::Operation(id, ..) = work.key() else {
+            panic!("{work:?}")
+        };
+        if id.source_run != first {
+            attempts.push((id.kind, (at - driving.start - SETTLED).as_millis()));
+        }
+    }
+    let kinds = [[kind; 6].as_slice(), &[OperationKind::ExternalSignal; 2]].concat();
+    let times = [2_100, 2_100, 2_100, 2_100, 2_150, 2_150, 3_200, 3_200];
+    assert_eq!(attempts, kinds.into_iter().zip(times).collect::<Vec<_>>());
+    driving.stop().await;
+}
+
 // The answer to the commit takes long, and its row is there long before. The stream rests.
 #[tokio::test(start_paused = true)]
 async fn a_row_is_found_in_time_while_its_commit_isnt_answered() {
@@ -677,11 +871,12 @@ async fn a_look_counts_from_when_its_read_is_sent() {
             let store = InMemoryStore::default().with_clock(clock.clone());
             let repo = Arc::new(Repo::with_inner(store));
             let (attempts, _) = mpsc::unbounded_channel();
-            let (_, holds_signals) = watch::channel(false);
+            let (_, held) = watch::channel(None);
             let executor = Arc::new(Refuses {
                 kinds: EVERY_KIND,
                 attempts,
-                holds_signals,
+                held,
+                announced: Arc::default(),
             });
             let cancel = CancellationToken::new();
             let mut pass =
@@ -694,7 +889,7 @@ async fn a_look_counts_from_when_its_read_is_sent() {
             );
             assert_eq!(looks.looks, counted + before);
             let page = if of_scan {
-                PageRead::Discovery
+                PageRead::Discovery { early: false }
             } else {
                 PageRead::Targeted(PageStart::Operation(None).cursor())
             };

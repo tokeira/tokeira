@@ -94,6 +94,9 @@ A long-running workflow in a fast-path namespace is allowed and correct. After a
 it, or in the background with the earliest due first, so a timer that fell due meanwhile can fire late. The server
 answers throughout.
 
+But a fast-path namespace is meant for short-lived workflows only. Workflows that are expected to live long belong in a
+normal namespace. Nothing on the fast path is tuned for them.
+
 ## Evidence From Current Code
 
 The prototype is the crate `spikes/tokeira-fastpath` on branch `agent/claude/fast-path-spike`. Its README holds the

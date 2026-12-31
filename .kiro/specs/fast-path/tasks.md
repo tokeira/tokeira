@@ -260,8 +260,10 @@ The order follows two risks:
     the key at registration. Name the reason for each failure, and fix those that have none.
     - _Requirements: 2.1, 17.8_
   - [ ] 10.8 Prepare the crate for publishing, and add its page to `docs/crates/`. Write an operator's page: how to opt
-    in, what is refused, what stops answering and for how long, what it costs, and what each metric means. Name one
-    limit for users as well: one run takes about one change for each durable step. In the prototype that was about 80
+    in, what is refused, what stops answering and for how long, what it costs, and what each metric means. Say whom it
+    is for: a fast-path namespace is meant for short-lived workflows only, workflows that are expected to live long
+    belong in a normal namespace, and nothing on the fast path is tuned for them. Name one limit for users as well: one
+    run takes about one change for each durable step. In the prototype that was about 80
     changes a second at 12 ms a step, and it is fewer while the keeper stores. Many signals to one workflow, or many
     children of one parent, meet that limit. The page gives the figure as measured again on the finished build. Update
     `docs/architecture/000-overview.md`.

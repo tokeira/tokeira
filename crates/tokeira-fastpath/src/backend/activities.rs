@@ -235,7 +235,8 @@ impl FastPath {
     }
 
     /// Take a heartbeat of an attempt ([`WorkflowRun::record_heartbeat`]). Nothing of it is in
-    /// history, so there is nobody to tell. [`Self::round`] sees whether it keeps a workflow task.
+    /// history, so there is nobody to tell. If it keeps a speculative workflow task, that is seen
+    /// where every change is submitted.
     pub async fn record_heartbeat(
         self: &Arc<Self>,
         attempt: Attempt,

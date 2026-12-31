@@ -496,8 +496,8 @@ impl WorkflowRun {
     /// whether or not a worker has started it, and a close attempt (`update/registry.go:189-215 @
     /// v1.32.0`: only updates that are in history or in the mutable state come back).
     ///
-    /// Only a task that no change has been stored beside is still a speculative one. Every other
-    /// change makes it a normal task ([`Self::commit`]), and that stays.
+    /// Only a task that no change has been stored beside is still a speculative one. The change
+    /// makes it a normal task, and that stays.
     ///
     /// Whoever reads a run that this server hasn't changed yet does this first. So nothing has to
     /// go through all runs at a start, and the first change writes the run without them. It writes

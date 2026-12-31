@@ -134,8 +134,8 @@ impl fmt::Debug for Logs {
 impl Logs {
     /// The logs of `store`, closed. `holds` says whether this server still holds the claim of
     /// the node. A start asks it before it takes anything over, before each page that it reads,
-    /// and once more before it serves. After that, each call to somebody outside asks it
-    /// ([`Self::hold`]). `copies` says which runs the writers copy into the store.
+    /// and once more before it serves. After that, each call to somebody outside asks it. `copies`
+    /// says which runs the writers copy into the store.
     #[must_use]
     pub fn new(
         store: Arc<dyn FastPathStore>,

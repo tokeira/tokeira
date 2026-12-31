@@ -19,13 +19,14 @@ use tokeira_runtime::{
     InvalidNexusCompletion, KeyValue, NexusCancelResult, NexusCompletionToken,
     NexusEndpointRegistry, NexusHttpClient, NexusHttpFailureBody, NexusRequestOptions,
     NexusStartCallback, NexusStartResult, NexusTask, NexusTaskBroker, NexusTaskRequest,
-    SYSTEM_CALLBACK_URL, admit_nexus_completion_failure, nexus::MAX_CONVERSION_FAILURES,
+    NexusWorkflowAttempt, SYSTEM_CALLBACK_URL, admit_nexus_completion_failure,
+    nexus::MAX_CONVERSION_FAILURES,
 };
 use tokeira_storage::{InMemoryStore, NexusEndpointSpec, NexusEndpointSpecTarget};
 use tokeira_types::{Payload, Payloads, Uuid};
 use tokio::sync::watch;
 
-use super::{callbacks::Named, *};
+use super::{callbacks::Named, updates::asks_to_try_again, *};
 use crate::testing::workflows::{complete_workflow, schedule_activity};
 
 /// The endpoint whose calls go to workers, and their queue.
@@ -677,6 +678,42 @@ async fn a_server_that_was_replaced_during_the_look_for_a_name_calls_nobody() {
         assert_eq!(server.ready().await.is_err(), stops);
         nobody_is_called(&deps, &handler, &names).await;
     }
+}
+
+// The claim runs out while memory is asked whether the run still waits. Another server can have made
+// the call by then, and memory doesn't know that. So the claim is asked after the run.
+#[tokio::test(start_paused = true)]
+async fn a_claim_that_runs_out_during_the_look_at_the_run_stops_the_call() {
+    let deps = workers_only().await;
+    let server = Server::with(InMemoryFastPathStore::default(), clock(), uses(&deps));
+    server.ready().await.unwrap();
+    let still_waits = || {
+        server.holds.store(false, Ordering::Relaxed);
+        true
+    };
+    asks_to_try_again(server.may_call(still_waits));
+    server.holds.store(true, Ordering::Relaxed);
+    let request = NexusTaskRequest::CancelOperation {
+        endpoint: WORKERS.into(),
+        service: "greeter".into(),
+        operation: "greet".into(),
+        operation_id: OPERATION_TOKEN.into(),
+        operation_token: OPERATION_TOKEN.into(),
+    };
+    let queued = deps.tasks.publish_call(
+        NAMESPACE_ID,
+        TaskQueueName(NEXUS_QUEUE.into()),
+        run_key(WORKFLOW, RUN),
+        "operation".into(),
+        5,
+        NexusWorkflowAttempt::default(),
+        request,
+        BTreeMap::new(),
+        A_WHILE,
+        || server.may_call(still_waits),
+    );
+    asks_to_try_again(queued.await);
+    no_worker_is_called(&deps).await;
 }
 
 // The store was away for so long that the claim ran out. Nobody else has taken it since.

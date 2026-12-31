@@ -171,10 +171,12 @@ impl FastPath {
     ///
     /// The work goes on after a pause, and its next attempt looks at everything again.
     pub(super) fn may_call(&self, waits: impl FnOnce() -> bool) -> Result<()> {
-        let why = if !self.logs.hold() {
-            "this server can't be sure at the moment that it still has the store"
-        } else if !waits() {
+        let why = if !waits() {
             "the workflow has changed while the call was prepared"
+        } else if !self.logs.hold() {
+            // Asked after the run, because reading that can take a while. If the claim ran out
+            // meanwhile, the next owner could have made the call, and memory wouldn't show it.
+            "this server can't be sure at the moment that it still has the store"
         } else {
             return Ok(());
         };

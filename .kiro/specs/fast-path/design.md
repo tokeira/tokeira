@@ -316,9 +316,12 @@ impl ConfirmedClaim {
   because its append proved the ownership.
 - A task that reaches a worker without an append, such as a query or a speculative workflow task, passes the same check.
 - So does a call to somebody outside, over Nexus or to a callback's address. Before it goes out, names are looked up,
-  and that can take seconds. The check is the last thing before the call, together with the question whether the run
-  still waits for this attempt. If either says no, nothing goes out, and the work comes back after its pause. The claim
-  can still run out while the call is on its way. Then the next owner makes the same call with the same request ID.
+  and that can take seconds. After that memory says whether the run still waits for this attempt, and then comes the
+  check, as the last thing before the call. If either says no, nothing goes out, and the work comes back after its
+  pause. The claim can still run out while the call is on its way. Then the next owner makes the same call again. The
+  start of a Nexus operation comes with the same request ID, and a cancellation names its operation
+  (`components/nexusoperations/executors.go:253-265`, `common/nexus/nexusrpc/handle.go:24-34 @ v1.32.0`). A callback has
+  nothing by which its receiver could know the repeat, as in v1.32.0 (`common/nexus/nexusrpc/completion.go:91-109`).
 - With today's claim of 60 seconds, answers from memory end 54 seconds after the last renewal that worked. With a claim
   of 6 seconds they end after 5.4.
 

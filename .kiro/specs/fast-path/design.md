@@ -315,6 +315,10 @@ impl ConfirmedClaim {
   the claim has run out, the answer is dropped and the call gets `UNAVAILABLE`. An answer to a change needs no check,
   because its append proved the ownership.
 - A task that reaches a worker without an append, such as a query or a speculative workflow task, passes the same check.
+- So does a call to somebody outside, over Nexus or to a callback's address. Before it goes out, names are looked up,
+  and that can take seconds. The check is the last thing before the call, together with the question whether the run
+  still waits for this attempt. If either says no, nothing goes out, and the work comes back after its pause. The claim
+  can still run out while the call is on its way. Then the next owner makes the same call with the same request ID.
 - With today's claim of 60 seconds, answers from memory end 54 seconds after the last renewal that worked. With a claim
   of 6 seconds they end after 5.4.
 
@@ -510,7 +514,10 @@ before. It gains the following.
   ends at once, so a shutdown takes no longer than with a fast connection.
 - **Answers during a failure.** When a failure has lasted 5 seconds, new changes are answered `UNAVAILABLE` at once, and
   so are those that wait but aren't part of the append in doubt. Those in it wait for the outcome or for their caller's
-  deadline. The first append that works ends this.
+  deadline. The first append that works ends this. A close that waits for a call to a run of such a log is answered in
+  the same way. A worker's poll isn't: a task of such a log waits aside until the log is back, the poll goes on to the
+  next task, and it comes back empty if there is none (`matching_engine.go:848-857 @ v1.32.0`). The task keeps its place
+  in the queue.
 - **Callers that are gone.** If nobody waits any more for a change that no append has had, it is dropped, together with
   the lock of its workflow ID. That happens when the writer next looks at its queue, not at the moment when the caller
   goes. So the callers that are there bound what waits. A change that the server makes by itself needs somebody who
@@ -718,16 +725,22 @@ order in which they were added. A run that a call has loaded meanwhile is skippe
 
 The runs that a start has whole from the tail are in memory when the server serves. What they owe goes out in the
 background as well. For each log the runs with tasks have their turn one after the other, and beside them the runs with
-a deadline, the earliest first. A run's place among those with tasks is where in the log its oldest task was added, and
-it comes first if a stored run covers that change. So the tasks of a log get back into their queues in the order in which
-their segments were written. There is no order between logs. The places are kept while the tail is read, so nothing waits
+a deadline, the earliest first. A run's turn among those with tasks comes by where in the log its oldest task was added,
+and it is the first if a stored run covers that change. These turns are kept while the tail is read, so nothing waits
 until all runs are looked through.
+
+Each task goes back to its old place in its queue, by the time at which it was added, which the run knows. All of them
+come before what this server adds, and `DescribeTaskQueue` shows them with their real age. While a start still hands
+out, a worker can get a later task before an earlier one that hasn't had its turn. That lasts as long as the handing
+out, which was 0.13 seconds at most with 10,000 open workflows, and it grows with their number. After that the order is
+the one from before, except among tasks that were added in the same moment.
 
 A start or the loader hands out what a run owed at the version at which it was found, once. A change that comes after
 that hands out its own tasks. So each task goes out once, whichever of the two comes first.
 
 Overdue deadlines are carried out side by side, up to 32 at once, through the CHASM engine's timer sweeper. Each is a
-change, so many of them share an append.
+change, so many of them share an append. A run has one job for what is due in it, however often it changes while that
+job waits.
 
 **When memory is smaller than before.** The bound on running workflows is half the memory. A server that comes back with
 much less stops loading ahead when three quarters of its memory is used, and says how much memory the running workflows
@@ -753,10 +766,18 @@ sender can't repeat the call any more. Every running or owing run is in memory o
 on that is so for each sender that isn't there. While the loader isn't through, or has stopped because memory is short,
 the note stays. The list is empty for a run that nobody has called, and a start reads nothing more for it.
 
+The notes of a sender that is open stay until it closes, also those of calls whose answer it has recorded. Senders on
+the fast path are short-lived, so the list stays short. If one workflow asks another to cancel and that changes nothing,
+because the target has closed or somebody has asked before, it leaves no note. Nobody has seen anything of it until the
+sender records the answer, so its repetition is the same as a call that comes later, and v1.32.0 treats it so too. The
+request of a parent's close policy leaves a note in any case, because the child can go on in another run that doesn't
+show it.
+
 `SignalWithStartWorkflowExecution` uses the same resolution. A running workflow gets the signal as a change. Otherwise
 the kernel's `SignalWithStart` command writes start and signal as one `Create`. A repeated signal is recognised in the
-state of the running workflow. Once that workflow has finished, v1.32.0 lets the reuse policy alone decide, so the
-last-run row holds no signal's ID (`signal_with_start_workflow.go:33-130 @ v1.32.0`).
+state of the running workflow, which knows the request IDs of clients' signals only. That of another workflow's signal
+is in its event, and its repetition is recognised by the note. Once that workflow has finished, v1.32.0 lets the reuse
+policy alone decide, so the last-run row holds no signal's ID (`signal_with_start_workflow.go:33-130 @ v1.32.0`).
 
 Only when a client's call is about to create a run does it ask `StartLimit::admit`, as in `runtime/lifecycle.rs`. A
 signal-with-start that signals a running workflow doesn't ask, and children and next runs never do.
@@ -786,6 +807,14 @@ event's task ID from its time and its event ID (`event_task_id` in `history_seri
 IDs begin at 1 again. Dated exactly at the close, its first task IDs would be lower than that of the close, and
 `TestWorkflowContinueAsNewTaskID` (`tests/continue_as_new_test.go @ v1.32.0`) wants them to grow along the chain. If the
 next run turns out too large for the growth limits, the close is refused as v1.32.0 refuses it.
+
+A run closes only once its history says how its calls to other runs went: the signals, the requests to cancel and the
+starts of children that are on their way at that moment. Only the change itself shows whether it closes the run, because
+a command over a size limit does that too. So the change is decided first. If it closes the run while a call is on its
+way, what was decided is dropped, the lock on the workflow ID is free until the call is over, and then the change is
+decided again. Other changes of the run go on meanwhile. The wait ends with the call, with the server, or when the other
+run's log refuses changes, which is after 5 seconds. In the last two cases nothing of the close happens. The client or
+the worker gets `UNAVAILABLE`, and a deadline comes again by itself.
 
 ### Refusals
 
@@ -1136,8 +1165,8 @@ before takes 1.8 to 2.6 ms in both. The rest is mostly two other things:
   each task at each change whether it still counts, and decodes the component for every one of them.
 - **The bytes are copied five times** on their way through CHASM, for 1.2 to 1.6 ms each.
 
-A start with 10,000 open workflows answered calls after 25 ms, and the last of their tasks was back after 0.4 to 0.7
-seconds, on the same thread and the same store.
+A start with 10,000 open workflows answered calls after 21 to 25 ms, and the last of their tasks was back after 0.12 to
+0.13 seconds, on the same thread and the same store.
 
 The tail's bounds are starting values, and the measured start decides them before the release. In the prototype a start
 took 15 to 17 µs for each record on one core, DSQL's reads included. Four tails of 32 MiB, all at twice their bound,
@@ -1160,6 +1189,14 @@ ms. How fast DSQL reads tens of MiB of segments hasn't been measured yet.
 - **Transient and speculative workflow tasks:** The attempt count of a transient task is state, so it survives. A
   speculative task lives in memory only, as in v1.32.0. A restart forgets it and writes nothing, and the update's caller
   tries again. A run with one is running and is never dropped from memory. Storing it leaves the speculative task out.
+  Each change of the run that goes into the log makes the task a normal one first, also one that has started, and that
+  one survives.
+- **Workflow tasks that fail:** When a task fails, or the completion of a speculative one is refused in a run with a
+  sticky queue, v1.32.0 throws its copy of the run away (`respondworkflowtaskcompleted/api.go @ v1.32.0`). What it had
+  only in memory goes with that, and so it does here: the queries that wait, the updates that aren't accepted yet, and
+  the speculative task. Whoever waits for the end of an accepted update hears that it is accepted, and asks again. From
+  its fourth attempt on, a task gets more time, less a random part of up to a fifth. That part follows from the run and
+  the task, so the worker, the history and the deadline agree, also after a restart.
 - **Buffered events:** They are part of the state. A run can be stored while a workflow task is started, and has its
   buffered events when it is loaded.
 - **Reset:** `ResetWorkflowExecution` is refused, and so is a batch that resets.

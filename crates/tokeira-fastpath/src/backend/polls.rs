@@ -310,7 +310,8 @@ impl FastPath {
         // Everything that isn't a status is a defect or damage.
         let status = error.downcast_ref::<tonic::Status>();
         match status.map_or(tonic::Code::Internal, tonic::Status::code) {
-            tonic::Code::Unavailable => {
+            // The worker of a cancelled one has gone before the start was on its way.
+            tonic::Code::Unavailable | tonic::Code::Cancelled => {
                 self.matching.unpop(&queue_id(queue), queued);
                 return Err(error);
             }

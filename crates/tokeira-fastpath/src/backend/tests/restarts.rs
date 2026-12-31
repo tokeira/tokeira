@@ -445,6 +445,35 @@ async fn a_start_counts_also_if_its_client_has_gone() {
     assert_eq!(server.task().await.run_key, run);
 }
 
+// The client goes away while its signal still waits for an append of its log. So the signal isn't
+// made, and the workflow is free for the next one.
+#[tokio::test(start_paused = true)]
+async fn a_signal_whose_client_has_gone_before_it_was_sent_is_not_made() {
+    let server = Server::new();
+    let ids = ids_in(0, 2);
+    for id in &ids {
+        let start = start_request(id, RUN, server.now());
+        server.send(start).await.unwrap();
+    }
+    let send = |id: &str, request: &str| {
+        let (fast, run) = (server.fast.clone(), run_key(id, RUN));
+        let signal = signal_request(request, server.now());
+        tokio::spawn(async move { fast.signal(run, signal).await })
+    };
+    server.down.store(true, Ordering::Relaxed);
+    let first = send(&ids[0], "first");
+    turns().await;
+    let gone = send(&ids[1], "gone");
+    turns().await;
+    gone.abort();
+    assert!(gone.await.unwrap_err().is_cancelled());
+    server.down.store(false, Ordering::Relaxed);
+    first.await.unwrap().unwrap();
+    let last = send(&ids[1], "last");
+    last.await.unwrap().unwrap();
+    assert_eq!(server.state_of(run_key(&ids[1], RUN)).await.signal_count, 1);
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_server_that_stops_says_so_to_everybody_who_waits() {
     let server = Server::new();

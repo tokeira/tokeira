@@ -17,7 +17,12 @@
 //! workflow's run and for the callback deliveries of one. The log goes by that ID, so everything
 //! about a workflow is in one log ([`place`]).
 
-use std::{borrow::Cow, cell::RefCell, future::Future, sync::Arc};
+use std::{
+    borrow::Cow,
+    cell::RefCell,
+    future::Future,
+    sync::{Arc, Weak},
+};
 
 use anyhow::{Context as _, Result, bail};
 use async_trait::async_trait;
@@ -67,6 +72,10 @@ tokio::task_local! {
     /// The engine has no argument for either, and turns the errors of its store into text. A
     /// caller has to tell them apart: a log that takes nothing at the moment is asked again.
     static COMMIT: RefCell<Commit>;
+
+    /// Whoever wants what this task does, if that isn't the one who waits for it
+    /// ([`Entry::for_caller`]). The engine has no argument for this either.
+    pub(crate) static CALLER: Weak<()>;
 }
 
 /// Carry out `change`, which makes one commit at most. `guard` has the workflow ID of its
@@ -113,7 +122,8 @@ impl LogNodes {
             .context("a change of the fast path came without the lock of its workflow ID")?;
         let written = match frame {
             Ok(frame) => {
-                let entry = Entry::change(frame, Some(guard));
+                let caller = CALLER.try_with(Weak::clone).ok();
+                let entry = Entry::change(frame, Some(guard)).for_caller(caller);
                 self.logs.write(log, entry).await
             }
             Err(error) => Err(WriteError::ChangeRefused(error.to_string())),

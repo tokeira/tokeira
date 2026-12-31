@@ -27,7 +27,10 @@
 //! other workflows (`cross_run`) and children (`children`), about calls over Nexus (`nexus`), and
 //! about those who hear of its end (`callbacks`).
 
-use std::{fmt, sync::Arc};
+use std::{
+    fmt,
+    sync::{Arc, Weak},
+};
 
 use anyhow::{Context as _, Result, anyhow, ensure};
 use prost::Message as _;
@@ -53,7 +56,7 @@ use tracing::Instrument as _;
 
 use crate::{
     matching::Matching,
-    nodes::{LogNodes, committing, place},
+    nodes::{CALLER, LogNodes, committing, place},
     record::{ROOT, log_for},
     residents::{IdGuard, Resident, Stage, Table, id_hash},
     serving::{Logs, StopReason},
@@ -634,11 +637,18 @@ impl FastPath {
     }
 }
 
-/// Carry `work` to its end, also if the caller stops waiting for it.
+/// Carry `work` to its end, also if the caller stops waiting for it. But a change that no append
+/// has had by then isn't made any more ([`WriteError::Abandoned`]).
 async fn carried_through<T: Send + 'static>(
     work: impl Future<Output = Result<T>> + Send + 'static,
 ) -> Result<T> {
-    match tokio::spawn(work.in_current_span()).await {
+    let waits = Arc::new(());
+    // What is part of other such work has the caller of that one.
+    let caller = CALLER.try_with(Weak::clone);
+    let caller = caller.unwrap_or_else(|_| Arc::downgrade(&waits));
+    let ended = tokio::spawn(CALLER.scope(caller, work).in_current_span()).await;
+    drop(waits);
+    match ended {
         Ok(result) => result,
         Err(ended) => match ended.try_into_panic() {
             Ok(panic) => std::panic::resume_unwind(panic),
@@ -763,6 +773,7 @@ fn refusal(error: WriteError) -> anyhow::Error {
     let message = error.to_string();
     let status = match error {
         WriteError::ChangeRefused(_) => tonic::Status::invalid_argument(message),
+        WriteError::Abandoned => tonic::Status::cancelled(message),
         WriteError::Stopped(StopReason::UnknownFormat { .. }) => {
             tonic::Status::failed_precondition(message)
         }

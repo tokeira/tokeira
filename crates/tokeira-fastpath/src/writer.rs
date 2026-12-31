@@ -54,7 +54,13 @@
 //! Once an append has been tried for five seconds, everybody who isn't in it is refused at once,
 //! until one works. Those who are in it wait, because nobody knows yet what to tell them.
 
-use std::{collections::VecDeque, mem, pin::pin, sync::Arc, time::Duration};
+use std::{
+    collections::VecDeque,
+    mem,
+    pin::pin,
+    sync::{Arc, Weak},
+    time::Duration,
+};
 
 use bytes::Bytes;
 use metrics::{counter, gauge, histogram};
@@ -129,9 +135,20 @@ pub struct Entry {
     /// The workflow IDs that nobody else may have until the record is applied. The writer lets
     /// them go then, whether or not the caller is still there.
     _guard: Option<IdGuard>,
+    /// Whoever wants the change, if that isn't the one who waits for the answer
+    /// ([`Self::for_caller`]).
+    caller: Option<Weak<()>>,
 }
 
 impl Entry {
+    /// The same for a caller that somebody else sends it for, and waits for the answer as well.
+    /// The caller is there as long as anybody has a share of what `caller` points to. Once it has
+    /// gone, the change is one that nobody waits for ([`Queue::write`]).
+    #[must_use]
+    pub(crate) fn for_caller(self, caller: Option<Weak<()>>) -> Self {
+        Self { caller, ..self }
+    }
+
     /// A run that changes, begins, or ends and is followed by the next one. `guard` has the
     /// workflow IDs that nobody else may have until that is applied.
     ///
@@ -149,6 +166,7 @@ impl Entry {
             deletes: frame.deletes().map(by_key),
             frame,
             _guard: guard,
+            caller: None,
         }
     }
 
@@ -201,6 +219,7 @@ impl Entry {
             frame: record.frame().expect("the key of a run is small"),
             deletes: Some(read),
             _guard: guard,
+            caller: None,
         }
     }
 }
@@ -223,6 +242,9 @@ pub enum WriteError {
     /// The store takes other changes, but not this one, whenever it is sent.
     #[error("the store refuses this change: {0}")]
     ChangeRefused(String),
+    /// The caller has gone before any append had the change. It isn't in the log.
+    #[error("the change isn't made, because nobody waits for it any more")]
+    Abandoned,
     /// A deletion has only the run's key, and memory doesn't have all of the run. Nothing of it
     /// is deleted. It works with what the store has of the run ([`Entry::workflow_deletion`]).
     #[error(
@@ -305,6 +327,11 @@ impl Waiting {
         drop(self.entry);
         // The caller may be gone. What it asked for is done all the same.
         let _ = self.answer.send(answer);
+    }
+
+    fn is_abandoned(&self) -> bool {
+        let caller = self.entry.caller.as_ref();
+        self.answer.is_closed() || caller.is_some_and(|caller| caller.strong_count() == 0)
     }
 }
 
@@ -460,11 +487,18 @@ impl Task {
     /// Those that go one by one stay. An append has had them, and from then on the caller counts
     /// on it that the change is made or refused, whether or not it is still there.
     fn drop_abandoned(&mut self) {
-        let mut places = 0..;
-        self.waiting.retain(|waiting| {
-            let was_sent = places.next().is_some_and(|place| place < self.one_by_one);
-            was_sent || !waiting.answer.is_closed()
-        });
+        let sent = self.one_by_one.min(self.waiting.len());
+        if !self.waiting.iter().skip(sent).any(Waiting::is_abandoned) {
+            return;
+        }
+        for waiting in self.waiting.split_off(sent) {
+            if waiting.is_abandoned() {
+                // Somebody can still wait for the answer, although not for the change.
+                waiting.answer(Err(WriteError::Abandoned));
+            } else {
+                self.waiting.push_back(waiting);
+            }
+        }
     }
 
     /// What goes together: changes that wait, and copies of runs beside them.

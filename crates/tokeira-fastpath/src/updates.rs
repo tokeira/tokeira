@@ -68,8 +68,9 @@ pub(crate) enum UpdateResolution {
     /// (`AbortReasonWorkflowTaskFailed`, `abort_reason.go:86-103`, `errors_failures.go:14` @
     /// v1.32.0).
     AbortedByWorkflowTaskFailure,
-    /// The server failed a workflow task before a worker saw it. The client can send it again
-    /// (`registryClearedErr`, `abort_reason.go:86-92`, `update.go:234-240` @ v1.32.0).
+    /// The server forgot it before a worker accepted it ([`UpdateRegistry::clear`]). The client
+    /// can send it again (`registryClearedErr`, `abort_reason.go:36-44, 86-92`,
+    /// `update.go:234-240` @ v1.32.0).
     AbortedByServer,
 }
 
@@ -297,16 +298,23 @@ impl UpdateRegistry {
         );
     }
 
-    /// The server has failed the workflow task of `run`. It repeats the task and not the updates,
-    /// so those that no worker has accepted are forgotten. Whoever waits for one is told, and who
-    /// waits for one that no worker has seen can ask again. Accepted ones are in history, and
-    /// nothing changes for them (`abort_reason.go:86-103` @ v1.32.0).
-    pub(crate) fn abort_unaccepted(&self, run: RunKey) {
-        let seen = |entry: &Entry| Some(entry.unanswered.as_ref()?.sent_on.is_some());
-        let resolution = UpdateResolution::AbortedByWorkflowTaskFailure;
-        self.end(run, |_, entry| seen(entry) == Some(true), &resolution);
-        let resolution = UpdateResolution::AbortedByServer;
-        self.end(run, |_, entry| seen(entry) == Some(false), &resolution);
+    /// Forget all updates of `run`, because v1.32.0 throws its copy of the run away here and reads
+    /// it again. Everybody who waits is told.
+    ///
+    /// The run has only the accepted ones. Who waits for the end of one gets to hear that it is
+    /// accepted, and whoever asks again gets its end. An update that no worker has seen can be
+    /// sent again. `seen` is what becomes of one that a worker has and hasn't accepted
+    /// (`context.Clear`, `workflow/context.go:145-157`, `abort_reason.go:36-44, 86-103`,
+    /// `WaitLifecycleStage`, `update.go:173-240` @ v1.32.0).
+    pub(crate) fn clear(&self, run: RunKey, seen: &UpdateResolution) {
+        let has_seen = |entry: &Entry| Some(entry.unanswered.as_ref()?.sent_on.is_some());
+        for (which, resolution) in [
+            (Some(true), seen),
+            (Some(false), &UpdateResolution::AbortedByServer),
+            (None, &UpdateResolution::Accepted),
+        ] {
+            self.end(run, |_, entry| has_seen(entry) == which, resolution);
+        }
     }
 
     /// Reject the updates on workflow task `logical_seq` that the worker has ignored

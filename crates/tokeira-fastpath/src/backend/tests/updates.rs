@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use metrics_util::debugging::{DebugValue, DebuggingRecorder};
 use tokeira_kernel::{WorkflowTaskFailedCause, WorkflowTaskHeartbeat, WorkflowTaskType};
 use tokeira_runtime::{
-    InvalidWorkflowCommand, SPECULATIVE_START_TO_CLOSE_TIMEOUT_TOTAL,
+    BufferedQueryCleared, InvalidWorkflowCommand, SPECULATIVE_START_TO_CLOSE_TIMEOUT_TOTAL,
     SPECULATIVE_TIMER_TASK_REQUESTS_TOTAL, SPECULATIVE_WFT_COMMITS_TOTAL,
     SPECULATIVE_WFT_ROLLBACKS_TOTAL, UPDATE_WORKFLOW_TASK_FAILED, UPDATE_WORKFLOW_TASK_FAILING,
     UpdateAbortedByClosingWorkflow, UpdateAbortedByServer, UpdateLifecycleError,
@@ -104,7 +104,7 @@ impl Server {
     }
 
     /// The worker needs more time for its task.
-    async fn more_time(&self) -> WorkflowTaskCompletedRequest {
+    pub(super) async fn more_time(&self) -> WorkflowTaskCompletedRequest {
         WorkflowTaskCompletedRequest {
             force_new_workflow_task: true,
             heartbeat: WorkflowTaskHeartbeat {
@@ -393,11 +393,37 @@ async fn a_task_that_the_server_fails_takes_the_updates_with_it() {
         let update = update.await.unwrap().unwrap();
         assert!(is_done(&update, "done"), "{update:?}");
     }
-    // The run knows the accepted one, and its client still waits.
-    server.nudge("nudge").await;
-    server.task().await;
-    server.complete(vec![respond("accepted", "done")]).await;
     let update = accepted.await.unwrap().unwrap();
+    assert_eq!(update.stage, UpdateLifecycleStage::Accepted);
+}
+
+// The run knows an accepted update whatever fails after it. But v1.32.0 throws its copy of the run
+// away then, and whoever waits with it. They hear how far the update is, and ask again
+// (`respondworkflowtaskcompleted/api.go:511-516, 1114-1124`, `workflow/context.go:145-157`,
+// `abort_reason.go:36-44`, `update.go:173-219 @ v1.32.0`).
+#[tokio::test(start_paused = true)]
+async fn who_waits_for_an_accepted_update_asks_again_after_a_failure() {
+    let server = Server::new();
+    server.begin_and_wait().await;
+    let mut waits = server.updates("u1").await;
+    assert_eq!(server.next_updates().await, ["u1"]);
+    let accept = server.accept("u1").await;
+    server.complete(vec![accept]).await;
+    server.nudge("nudge").await;
+    // The second failure isn't in history. The worker keeps its task until that times out.
+    for attempt in [1, 2] {
+        assert_eq!(server.task().await.token.attempt, attempt);
+        let error = server.try_complete(vec![cancel_a_timer_that_never_was()]);
+        error.await.unwrap_err();
+        turns().await;
+        assert!(waits.is_finished(), "{attempt}");
+        let update = waits.await.unwrap().unwrap();
+        assert_eq!(update.stage, UpdateLifecycleStage::Accepted, "{attempt}");
+        waits = server.asks_for("u1", UpdateWaitPolicy::Completed).await;
+    }
+    server.task_after_its_timeout().await;
+    server.complete(vec![respond("u1", "done")]).await;
+    let update = waits.await.unwrap().unwrap();
     assert!(is_done(&update, "done"), "{update:?}");
 }
 
@@ -735,26 +761,65 @@ async fn what_is_known_of_an_update_is_answered_while_the_store_is_away() {
     assert!(is_done(&update, "done"), "{update:?}");
 }
 
-// The worker that hears the refusal drops the run from its cache
-// (`respondworkflowtaskcompleted/api.go:163-197 @ v1.32.0`).
+// The worker that hears the refusal drops the run from its cache. v1.32.0 reads the run again to end
+// its stickiness, and so loses what it has only in memory
+// (`respondworkflowtaskcompleted/api.go:163-197, 1159-1177`, `workflow/context.go:145-157 @
+// v1.32.0`).
 #[tokio::test(start_paused = true)]
 async fn a_refused_completion_of_a_speculative_task_ends_the_stickiness() {
-    let server = Server::new();
-    server.begin().await;
-    server.task().await;
-    let _update = server.updates("u1").await;
-    let completion = WorkflowTaskCompletedRequest {
-        sticky: Some(sticky(Duration::from_secs(10))),
-        ..wants_the_next(server.completion(Vec::new()).await)
-    };
-    server.answer(completion).await.unwrap();
-    let speculative = Some(WorkflowTaskType::Speculative);
-    assert_eq!(server.task_type().await, speculative);
-    assert!(server.is_sticky().await);
-    let mut late = server.completion(Vec::new()).await;
-    late.token.attempt += 1;
-    server.answer(late).await.unwrap_err();
-    assert!(!server.is_sticky().await);
+    for only_looks in [false, true] {
+        let server = Server::new();
+        server.begin().await;
+        server.task().await;
+        let sticky_and_goes_on = async |commands| WorkflowTaskCompletedRequest {
+            sticky: Some(sticky(Duration::from_secs(10))),
+            ..wants_the_next(server.completion(commands).await)
+        };
+        let accepted = server.updates("accepted").await;
+        let completion = sticky_and_goes_on(Vec::new()).await;
+        server.answer(completion).await.unwrap();
+        let sent = server.updates("u1").await;
+        let accept = server.accept("accepted").await;
+        let completion = sticky_and_goes_on(vec![accept]).await;
+        server.answer(completion).await.unwrap();
+        assert_eq!(server.updates_of_the_task().await, ["u1"]);
+        let speculative = Some(WorkflowTaskType::Speculative);
+        assert_eq!(server.task_type().await, speculative);
+        assert!(server.is_sticky().await);
+        let new = server.updates("u2").await;
+        let asked = server.ask().await;
+
+        let mut late = server.completion(Vec::new()).await;
+        late.token.attempt += 1;
+        if only_looks {
+            let deployment = CompletionDeployment::None;
+            server
+                .reject_paginated_workflow_task(late, "fast", deployment)
+                .await;
+        } else {
+            server.answer(late).await.unwrap_err();
+        }
+        assert!(!server.is_sticky().await);
+        turns().await;
+        assert!(accepted.is_finished() && sent.is_finished() && new.is_finished());
+        let update = accepted.await.unwrap().unwrap();
+        assert_eq!(update.stage, UpdateLifecycleStage::Accepted);
+        for update in [sent, new] {
+            let error = update.await.unwrap().unwrap_err();
+            assert!(error.is::<UpdateAbortedByServer>(), "{error:?}");
+        }
+        assert!(asked.is_finished());
+        let error = asked.await.unwrap().unwrap_err();
+        assert!(error.is::<BufferedQueryCleared>(), "{error:?}");
+
+        // So whoever sends an update again needn't wait until the old task has timed out.
+        assert_eq!(server.task_type().await, None);
+        let again = server.updates("u1").await;
+        assert_eq!(server.next_updates().await, ["u1"]);
+        server.does(&["u1"]).await;
+        let update = again.await.unwrap().unwrap();
+        assert!(is_done(&update, "done"), "{update:?}");
+    }
 }
 
 // `tests/update_workflow_test.go`, `workflow_task_state_machine.go:687-760 @ v1.32.0`.

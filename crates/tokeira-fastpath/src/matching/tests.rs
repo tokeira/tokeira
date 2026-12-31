@@ -407,6 +407,8 @@ fn a_run_knows_where_its_tasks_are_whatever_comes_at_once() {
     let run = RunKey(Uuid::from_u128(1));
     let runs = || {
         tokio::runtime::Builder::new_current_thread()
+            // A poll that finds nothing waits, if only until now.
+            .enable_time()
             .build()
             .unwrap()
     };

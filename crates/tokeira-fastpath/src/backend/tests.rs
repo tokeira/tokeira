@@ -119,6 +119,18 @@ impl NexusNamespaceResolver for LostNames {
     }
 }
 
+/// Ask [`WORKFLOW`] something, and wait ten seconds for the answer.
+async fn query(fast: Arc<FastPath>) -> Result<QueryResult> {
+    fast.query(
+        run_key(WORKFLOW, RUN),
+        "state".into(),
+        payloads("args"),
+        QueryRejectCondition::None,
+        Duration::from_secs(10),
+    )
+    .await
+}
+
 /// A server with the fast path, and what the edge shares with it.
 struct Server {
     fast: Arc<FastPath>,
@@ -446,17 +458,7 @@ impl Server {
 
     /// Ask [`WORKFLOW`] something, and let the query go as far as it can without a worker.
     async fn ask(&self) -> JoinHandle<Result<QueryResult>> {
-        let fast = self.fast.clone();
-        let asked = tokio::spawn(async move {
-            fast.query(
-                run_key(WORKFLOW, RUN),
-                "state".into(),
-                payloads("args"),
-                QueryRejectCondition::None,
-                Duration::from_secs(10),
-            )
-            .await
-        });
+        let asked = tokio::spawn(query(self.fast.clone()));
         turns().await;
         asked
     }

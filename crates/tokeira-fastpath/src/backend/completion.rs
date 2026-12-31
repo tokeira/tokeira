@@ -24,7 +24,7 @@ use tokeira_runtime::{
     },
 };
 use tokeira_types::{
-    BuildId, DeploymentId, LogicalTaskSeq, NamespaceId, Payload, QueueKey, RequestContext,
+    BuildId, DeploymentId, LogicalTaskSeq, NamespaceId, Payload, QueueKey, RequestContext, RunKey,
     TaskKind, Uuid, WorkerIdentity, WorkflowTaskToken,
 };
 
@@ -36,7 +36,7 @@ use super::{
     polls::{Schedule, started_activity_task, started_workflow_task, sticky_of},
     rejection, state_of,
 };
-use crate::updates::answered_after_close;
+use crate::updates::{UpdateResolution, answered_after_close};
 
 /// What the completion of a workflow task has left, and what it has started for its worker.
 #[derive(Debug)]
@@ -58,11 +58,13 @@ struct Settling {
     end: End,
 }
 
+/// What has come of a completion.
 enum End {
     Completed(Completed),
     /// The server has failed the task.
     Failed(CompletionFailure),
-    /// The completion has done nothing, but the run had to change for that.
+    /// The completion has done nothing, but the run has changed for that
+    /// ([`FastPath::unstick`]).
     Refused(anyhow::Error),
 }
 
@@ -218,6 +220,7 @@ impl FastPath {
         // `respondworkflowtaskcompleted/api.go:1114-1127 @ v1.32.0`). Those who wait for one are
         // told when this is durable.
         run.forget_updates()?;
+        self.drop_queries(token.run_key);
         match decided(
             run,
             failure.command(&token, identity, request, self.now()),
@@ -231,13 +234,8 @@ impl FastPath {
         }
     }
 
-    /// Refuse the completion of the task `token` with `error`. Usually that changes nothing.
-    ///
-    /// But if the run is sticky and the task a speculative one, it stops being sticky. The worker
-    /// that hears the error drops the run from its cache. A sticky task would bring it only the
-    /// newest events, and the history that it then reads doesn't have those of a speculative task.
-    /// The next task goes to the normal queue with all of them
-    /// (`respondworkflowtaskcompleted/api.go:169-193 @ v1.32.0`).
+    /// Refuse the completion of the task `token` with `error`. Usually that changes nothing
+    /// ([`Self::unstick`]).
     fn refuse(
         &self,
         run: &mut WorkflowRun,
@@ -255,7 +253,17 @@ impl FastPath {
         }
     }
 
-    /// The change that [`Self::refuse`] makes, if it makes one.
+    /// What the refusal of a completion of the task `token` changes, if it changes anything.
+    ///
+    /// The worker that hears the error drops the run from its cache. If the run is sticky, its
+    /// next task would bring that worker only the newest events, and the history that it then
+    /// reads doesn't have those of a speculative task. So if the task is a speculative one, the
+    /// run stops being sticky, and the next task goes to the normal queue with the whole history.
+    ///
+    /// v1.32.0 reads the run again for that. The task is lost with it, and so are the updates that
+    /// no worker has accepted and the queries. Their clients ask again, and that makes a new task
+    /// (`respondworkflowtaskcompleted/api.go:163-197, 1159-1177`,
+    /// `workflow/context.go:145-157 @ v1.32.0`).
     fn unstick(
         &self,
         run: &mut WorkflowRun,
@@ -269,12 +277,27 @@ impl FastPath {
         if !speculative || !state.is_open() || sticky_of(state).is_none() {
             return Ok(None);
         }
+        run.forget_volatile()?;
+        self.drop_queries(token.run_key);
         let reset = Command::ResetSticky(ResetStickyRequest { now: self.now() });
         let reset = decided(run, reset, ctx);
         if let Err(error) = &reset {
             tracing::warn!(%error, run_key = ?token.run_key, "could not end a stickiness");
         }
         Ok(reset.ok())
+    }
+
+    /// Drop the queries that wait for the workflow task of `run`, because v1.32.0 throws its copy
+    /// of the run away here. Their clients ask again.
+    ///
+    /// Nobody has the lock of the ID when a query comes. So this is done while the change is
+    /// decided. A query that comes once anybody can see the change belongs to the next task, and
+    /// has to find the buffer empty. Nothing is lost if the change comes to nothing after all.
+    /// v1.32.0 clears the run before it writes the change too
+    /// (`respondworkflowtaskcompleted/api.go:515, 1123-1131, 1159-1173`,
+    /// `queryworkflow/api.go:185-204 @ v1.32.0`).
+    fn drop_queries(&self, run: RunKey) {
+        self.queries.drain_all(run);
     }
 
     /// [`Self::refuse`] for a call that has only looked at the run. Gives the error for the
@@ -292,7 +315,11 @@ impl FastPath {
                     let reset = self.unstick(run, ctx, &token)?;
                     Ok(reset.map_or(Step::Keep(()), Step::Commit))
                 },
-                |fast, transition| async move { fast.tell(&transition).await },
+                |fast, transition: Box<Transition>| async move {
+                    let run = transition.next_state.run_key;
+                    fast.updates.clear(run, &UpdateResolution::AbortedByServer);
+                    fast.tell(&transition).await;
+                },
             )
             .await
         };
@@ -325,15 +352,17 @@ impl FastPath {
                 }
                 counts = Some(&answers);
             }
-            // v1.32.0 has thrown away its copy of the run by now, and with it the updates that no
-            // worker has accepted and the queries. So nobody gets an answer of this worker, and
-            // the clients ask again (`respondworkflowtaskcompleted/api.go:487-515, 1123`,
-            // `workflow/context.go:145-157 @ v1.32.0`).
+            // v1.32.0 has thrown away its copy of the run by now. So nobody gets an answer of this
+            // worker. An update that it has seen isn't sent again, because it would fail each
+            // task (`respondworkflowtaskcompleted/api.go:487-515, 1123 @ v1.32.0`).
             End::Failed(_) => {
-                self.updates.abort_unaccepted(run);
-                self.queries.drain_all(run);
+                let seen = UpdateResolution::AbortedByWorkflowTaskFailure;
+                self.updates.clear(run, &seen);
             }
-            End::Refused(_) => {}
+            End::Refused(_) => {
+                let seen = UpdateResolution::AbortedByServer;
+                self.updates.clear(run, &seen);
+            }
         }
         self.tell_events(state, &transition.history_events, counts)
             .await;
@@ -346,8 +375,12 @@ impl FastPath {
                 self.updates.reject_unprocessed(run, task);
             }
             // The same worker goes on, so a task that has started with this change brings it only
-            // what it hasn't had (`respondworkflowtaskcompleted/api.go:784-792 @ v1.32.0`).
-            if let Some(next) = started_after(state, token.logical_seq) {
+            // what it hasn't had (`respondworkflowtaskcompleted/api.go:784-792 @ v1.32.0`). After
+            // one heartbeat too many it gets an error instead of the task, and nobody has what
+            // that would have brought.
+            if !transition.workflow_task_heartbeat_timed_out
+                && let Some(next) = started_after(state, token.logical_seq)
+            {
                 self.updates.send(run, next.logical_seq.0, false);
             }
         }

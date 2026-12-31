@@ -343,8 +343,9 @@ impl FastPath {
     /// **A change that closes the run** waits until the run's calls to others have come to their
     /// end ([`Residents::closing`]). Nobody has to say that before, because often only `decide`
     /// finds it out. If it has to wait, what it has decided is dropped, and `decide` is asked again
-    /// about the run as it is after that. So `decide` does nothing but to change the run. The wait
-    /// ends like the one for the lock ([`Logs::closing`]), and then nothing has happened.
+    /// about the run as it is after that. So `decide` does nothing but to change the run, or what
+    /// is right as well if nothing comes of the change. The wait ends like the one for the lock
+    /// ([`Logs::closing`]), and then nothing has happened.
     ///
     /// [`Residents::closing`]: crate::residents::Residents::closing
     async fn change<C, A, F>(

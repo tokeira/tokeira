@@ -10,7 +10,7 @@ use tokeira_kernel::{
 use tokeira_proto::{conversions::common::payload_to_failure, enums::EventType};
 use tokeira_runtime::{
     CompletionDeliveryOutcome, NexusCompletion, NexusCompletionClient,
-    UpdateCallbacksWithoutRequestId, UpdateWaitPolicy,
+    UpdateCallbacksWithoutRequestId, UpdateWaitPolicy, WorkflowTaskHeartbeatTimedOut,
 };
 use tokeira_types::Uuid;
 
@@ -135,6 +135,31 @@ impl Server {
         };
         self.send(start).await.unwrap();
         self.task().await;
+    }
+
+    /// A request for the update `u1` that brings a callback of its own.
+    fn brings_a_callback(&self, request_id: &str) -> UpdateCall {
+        let mut call = self.update_call("u1");
+        call.policy = UpdateWaitPolicy::Admitted;
+        call.request = request(request_id, self.now());
+        call.update.request_id = request_id.into();
+        // The run keeps them as they came, and nobody reads them here.
+        call.update.completion_callbacks = vec![b"a callback".to_vec()];
+        call
+    }
+
+    /// The requests whose callbacks are in the history, apart from that of the first one for an
+    /// update.
+    async fn attached(&self) -> Vec<String> {
+        let history = self.history(run_key(WORKFLOW, RUN), 0, usize::MAX).await;
+        let requests = history.unwrap().into_iter();
+        let requests = requests.filter_map(|(event, _)| match event.kind {
+            HistoryEventKind::WorkflowUpdateCallbacksAttached {
+                workflow_update_options,
+            } => Some(workflow_update_options[0].attached_request_id.clone()),
+            _ => None,
+        });
+        requests.collect()
     }
 
     /// The callbacks of [`WORKFLOW`], once everything has gone as far as it can now.
@@ -559,31 +584,13 @@ async fn the_callbacks_of_an_update_need_a_request_id_and_count_once() {
     let server = Server::new();
     server.begin_and_wait().await;
     let run = run_key(WORKFLOW, RUN);
-    let brings = |request_id: &str| {
-        let mut call = server.update_call("u1");
-        call.policy = UpdateWaitPolicy::Admitted;
-        call.request = request(request_id, server.now());
-        call.update.request_id = request_id.into();
-        // The run keeps them as they came, and nobody reads them here.
-        call.update.completion_callbacks = vec![b"a callback".to_vec()];
-        call
-    };
+    let brings = |request_id: &str| server.brings_a_callback(request_id);
+    let attached = async || server.attached().await;
     let nameless = async || {
         let mut call = brings("");
         call.callbacks_without_request_id = true;
         let error = server.update(run, call).await.unwrap_err();
         assert!(error.is::<UpdateCallbacksWithoutRequestId>(), "{error:?}");
-    };
-    // The requests whose callbacks are in the history, apart from the first one's.
-    let attached = async || {
-        let events = server.history(run, 0, 100).await.unwrap().into_iter();
-        let requests = events.filter_map(|(event, _)| match event.kind {
-            HistoryEventKind::WorkflowUpdateCallbacksAttached {
-                workflow_update_options,
-            } => Some(workflow_update_options[0].attached_request_id.clone()),
-            _ => None,
-        });
-        Vec::from_iter(requests)
     };
     nameless().await;
     assert!(server.run().await.admitted_updates.is_empty());
@@ -620,4 +627,34 @@ async fn the_callbacks_of_an_update_need_a_request_id_and_count_once() {
     }
     assert_eq!(attached().await, ["waits", "late"]);
     nameless().await;
+}
+
+// One heartbeat too many starts a task as well, but its worker gets an error and hears nothing of
+// that. So nobody has the update that would have gone with it, and a repeated request comes too
+// early (`respondworkflowtaskcompleted/api.go:768-792`, `recordworkflowtaskstarted/api.go:452-457
+// @ v1.32.0`).
+#[tokio::test(start_paused = true)]
+async fn an_update_goes_with_no_task_that_its_worker_does_not_hear_of() {
+    let server = Server::new();
+    server.begin().await;
+    server.task().await;
+    let began = Instant::now();
+    while began.elapsed() <= Duration::from_secs(30 * 60) {
+        let more = wants_the_next(server.more_time().await);
+        server.answer(more).await.unwrap();
+        tokio::time::advance(Duration::from_secs(5)).await;
+    }
+    let run = run_key(WORKFLOW, RUN);
+    let first = server.brings_a_callback("first");
+    server.update(run, first).await.unwrap();
+    let more = wants_the_next(server.more_time().await);
+    let error = server.answer(more).await.unwrap_err();
+    assert!(error.is::<WorkflowTaskHeartbeatTimedOut>(), "{error:?}");
+    let again = server.brings_a_callback("too early");
+    server.update(run, again).await.unwrap();
+
+    server.task_after_its_timeout().await;
+    assert_eq!(server.updates_of_the_task().await, ["u1"]);
+    server.complete(vec![server.accept("u1").await]).await;
+    assert_eq!(server.attached().await, [""; 0]);
 }

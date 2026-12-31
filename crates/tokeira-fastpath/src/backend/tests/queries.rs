@@ -1,6 +1,8 @@
 //! Queries. They live only in memory and write nothing, so they are answered during an outage as
 //! well.
 
+use std::task::Poll;
+
 use tokeira_runtime::{
     BufferedQueryCleared, NoRecentQueryPoller, QueryTask, QueryTimedOut, WorkflowNotReady,
 };
@@ -79,6 +81,76 @@ async fn a_worker_answers_a_query_together_with_its_task_unless_that_fails() {
         }
         assert!(!server.waits_in_the_buffer());
     }
+}
+
+/// Let the others go on, and come again before whatever they wake.
+async fn step() {
+    let mut has_been = false;
+    let come_again = std::future::poll_fn(|cx| {
+        if std::mem::replace(&mut has_been, true) {
+            return Poll::Ready(());
+        }
+        cx.waker().wake_by_ref();
+        Poll::Pending
+    });
+    come_again.await;
+}
+
+// Everybody can read the failure as soon as it is durable. Who asks after that asks about the next
+// attempt, because v1.32.0 has begun a new buffer by then (`queryworkflow/api.go:185-204`,
+// `respondworkflowtaskcompleted/api.go:1114-1131 @ v1.32.0`).
+#[tokio::test(start_paused = true)]
+async fn a_query_that_comes_after_a_failure_waits_for_the_next_attempt() {
+    for older_waits in [false, true] {
+        a_query_after_a_failure(older_waits).await;
+    }
+}
+
+/// `older_waits`: another query has the only place in the buffer until the task fails.
+async fn a_query_after_a_failure(older_waits: bool) {
+    let server = Server::new();
+    server.begin().await;
+    server.task().await;
+    let mut older = None;
+    if older_waits {
+        older = Some(server.ask().await);
+    }
+    let _update = server.updates("u1").await;
+    let timer_id = "never-started".into();
+    let commands = vec![WorkflowCommand::CancelTimer { timer_id }];
+    let completion = server.completion(commands).await;
+    let fast = server.fast.clone();
+    let newer = tokio::spawn(async move {
+        let run = run_key(WORKFLOW, RUN);
+        while fast.load_run(run).await?.unwrap().0.workflow_task_attempt == 1 {
+            step().await;
+        }
+        // The call that has failed the task hasn't gone on yet.
+        assert!(fast.updates.info(run, "u1").is_some());
+        query(fast).await
+    });
+    server.answer(completion).await.unwrap_err();
+    if let Some(older) = older {
+        let error = older.await.unwrap().unwrap_err();
+        assert!(error.is::<BufferedQueryCleared>(), "{error:?}");
+    }
+    turns().await;
+    assert!(!newer.is_finished(), "{older_waits}");
+
+    server.task().await;
+    let run = run_key(WORKFLOW, RUN);
+    let [waiting] = &server.queries.snapshot(run)[..] else {
+        panic!("one waits");
+    };
+    let result = payloads("with the next task");
+    let answer = QueryResult::Completed { result };
+    let answers = QueryAnswers::from_iter([(waiting.query_id.clone(), answer.clone())]);
+    let completion = server.completion(Vec::new()).await;
+    server
+        .complete_workflow_task(completion, CompletionDeployment::None, None, answers)
+        .await
+        .unwrap();
+    assert_eq!(newer.await.unwrap().unwrap(), answer);
 }
 
 #[tokio::test(start_paused = true)]

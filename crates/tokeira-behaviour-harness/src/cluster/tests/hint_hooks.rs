@@ -303,7 +303,7 @@ fn dropped_discovery_demand_is_found_by_the_periodic_pass() {
 }
 
 #[test]
-fn examples_record_discovery_offer_and_outbound_hints() {
+fn examples_record_discovery_and_offer_hints() {
     run_paused(async || {
         let mut kinds = BTreeSet::new();
         for case in examples() {
@@ -329,7 +329,6 @@ fn examples_record_discovery_offer_and_outbound_hints() {
             "activity_discovery_demand",
             "activity_discovery_retirement",
             "activity_offer_release",
-            "outbound_publication",
         ] {
             assert!(kinds.contains(kind), "{kind}: {kinds:?}");
         }

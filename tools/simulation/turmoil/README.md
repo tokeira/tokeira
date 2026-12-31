@@ -28,7 +28,8 @@ A scenario has four parts, each in its own module:
   It brings its own worker and its own checks.
 - **Workload** ([`src/workload.rs`](src/workload.rs)): what the `worker` host does, through
   the public gRPC API. Each workload is a scripted worker for one kind of workflow: one
-  activity, a timer, an activity whose completion arrives late, a parent and a child. Like
+  activity, a timer, an activity whose completion arrives late, a parent and a child, or
+  several of them with long breaks between them. Like
   a client behind a load balancer, the worker offers each call to one node and, if that
   node refuses, to the other. On a cluster it begins once the store says that every bundle
   has the owner that the controller's routes name. The routes alone don't say that: they
@@ -40,7 +41,9 @@ A scenario has four parts, each in its own module:
     also with an address that leads to another controller; it is told to end; or an operator
     drains it;
   - calls that a host makes to the store: one call fails, all calls of one kind fail for a
-    while, or a node's lease renewals stall.
+    while, or a node's lease renewals stall;
+  - the hints that wake the loops of a node that rest: each is lost or comes late
+    ([`src/wakes.rs`](src/wakes.rs)). This one isn't part of a schedule.
 
   A fault is applied at a simulated time, or after a given line has been recorded. The
   second kind keeps landing at the right moment when the code's timing changes. A failed
@@ -177,6 +180,103 @@ down between `node-a` and `node-b` just before a node commits one step and stays
   partitioned from just before the child's home commits the child's completion, so the
   delivery of the result to the parent hits the partition. The child completes meanwhile.
   The parent records the result a few seconds after the repair.
+
+### `resting`: loops that look seldom while there is nothing to do
+
+Property: a loop that rests finds no piece of work later than one that never rests; a new
+owner of a bundle looks at everything before a loop rests; and a wake-up that is lost costs
+time only, because the loop's next look finds the work. The model of the outbound driver's
+order is [`42_outbound_discovery`](../../../spec/tla/42_outbound_discovery.tla).
+
+Three loops rest in every node: the timer scanner, the outbound driver and the sticky sweep.
+While they find nothing they look after 1, 3, 7, 15 and 31 seconds, and once a minute from
+then on. The seed draws seven errands ([`src/workload/errands.rs`](src/workload/errands.rs)):
+a timer, a child and its result, or a task in a sticky queue, with breaks of up to about a
+minute before them. The last three are one of each kind after a long break, whatever the
+seed. The answer to the commit that makes the work is lost for these three, for every sticky
+task and for about half of the others, so that only the loop can find it.
+
+Each piece of work is judged twice. First, its loop has to look by a certain time and meet
+it then. The store in memory records every page that these loops read, with the workflows
+that were on it ([`src/looks.rs`](src/looks.rs)). Second, the work has to be done as soon as
+the messages that are still to come allow it, by the times in the histories. So a row that is
+found in time and then left alone shows as well. Each kind of work has its own bounds:
+
+| Work | Could be found | Has to be found | Then, from one node to the other |
+|---|---|---|---|
+| Timer | When it is due | At once | Nothing, history has the time of the look |
+| Start of a child, its first task, its result | When it is in the store | Within a turn, 100 to 300 ms | Up to 300 ms |
+| Sticky task | When it is a second old | Within a second | Up to 600 ms, and 200 ms for the next poll |
+
+What stays on its node may take no time after the look. Only a sticky task may. In one run of a
+seed such a task was taken 24 ms after its look, and we infer that it was offered just as the
+worker's poll had ended and the next one was on its way. No run has shown that. The bounds are
+the same whether loops rest or not. A sweep that rests mostly looks just when the task is a
+second old. But two looks are a second apart, and one that comes shortly before finds the task
+too young. A turn takes as many rounds as the node needs for all streams of the bundles that
+it has at that time. The driver gets two of them if the record shows that a scan of the stream
+was under way, because the first turn may then only end that scan.
+
+- **Nothing is later than with loops that never rest.** The same errands are carried out
+  twice, once by loops that never rest and once by loops that do. In each of the two runs
+  every piece of work has to keep to its bounds. On one node, and on two.
+- **A late answer makes nothing later.** A timer, a child's result and a sticky task, each
+  after a long break, judged in the same way. The work is in the store up to 300
+  milliseconds after its commit was sent, and the answer comes two to three and a half
+  seconds after that, or the connection breaks then. On one node, a loop that hears of its
+  work only with the answer is always too late. The timer runs for half a second. The sticky
+  queue keeps its task for three seconds, the shortest that a loop that never rests can
+  always meet. On one node, and on two.
+- **A new owner looks at everything before it rests.** In every errand a node crashes, is told
+  to end or is drained within twenty seconds after the errand has asked for its work, and it
+  starts again before the next errand. In the last three every node ends within a tenth of a
+  second after the commit that makes the work. All wake-ups are lost, so nothing but the first
+  look of the next owner can find the work in time. That look has to come within half a
+  second after the bundle was taken, or after the only node started again, and it has to
+  meet the work. The look after it is a second later. After the look there are 1.5 seconds
+  more for calls to a node that has just ended. While the bundle that a child goes to has no
+  owner, the calls fail, and each waits twice as long as the last. So the start may then take as
+  long again as that lasted, and two seconds more. If the bundle has kept its owner, the owner's
+  next planned look has to meet the work. On two nodes, and on one.
+- **A lost wake-up costs time only.** Of the wake-ups of these loops one in three is lost, and
+  one in three comes up to half a minute late. All work is done, and each piece of it is met
+  by the next look that its loop had planned, if not sooner. The scenario works out when that
+  is from the two looks before the work came, because each rest is twice as long as the last,
+  up to a minute. So one look that is left out fails the run. On one node, and on two.
+- **There is no wake-up that the gate doesn't see.** Every wake-up is lost, and the errands
+  come just after a look. If a loop finds its work before its next planned look, something else
+  has woken it. The gate must also have been asked for each kind of wake-up that the errands
+  need. On one node, and on two. There, the announcement of a child to its own node isn't
+  asked for, because the child can be on the other node.
+- **Loops that never rest need no wake-up.** The switch that the first scenario uses holds
+  them at their pace even with every wake-up lost.
+
+`RUST_LOG=turmoil_sim::waits=debug` prints how long each piece of work waited.
+
+These scenarios can't see everything:
+
+- **The loops that never rest are those of this build**, with a switch. An earlier release
+  also began a round of the outbound driver after each commit that handed out a task. That
+  isn't in the comparison.
+- **A look that is a little late.** The bounds leave the time of a turn, or half a second for
+  a new owner. When each look has to come is checked to the millisecond by the tests of the
+  loops in `crates/tokeira-runtime/src`: `scanner/rest_tests.rs`,
+  `outbound/driver_rest_tests.rs` and `workflow_delivery/sweep_rest_tests.rs`.
+- **How early the start of a child is found while its commit isn't answered.** The driver
+  first commits the child's run id to the parent, and that waits for the answer to the commit
+  before it. So the child starts with the answer, whether loops rest or not.
+  `outbound/driver_rest_tests.rs` checks when the driver finds such a row.
+- **A delay that is within the bound**, such as a sticky task that a home at rest offers half a
+  second late. The tests of the loops see that too.
+- **A sticky queue that keeps its task for two seconds.** A loop that never rests can miss
+  that by itself, so there is nothing to compare with. `workflow_delivery/sweep_rest_tests.rs`
+  has such a queue.
+- **Each wake-up by itself, and those for Nexus calls.** A child is announced in two ways, and
+  either is enough. No errand calls a Nexus endpoint. `outbound/gate_tests.rs` there lets one
+  wake-up through at a time, and has such a call.
+- **Many rows at once.** A few errands never fill the places for attempts, nor the 16 visits
+  of a round. The tests of the driver do that.
+- **On two nodes, a delay that is shorter than the messages may take.**
 
 ### `store_faults`: one failed store call never leaves a bundle without an owner
 
@@ -410,7 +510,7 @@ same apart from a 500 ms backoff after a refusal.
 
 ## Seams in production code
 
-The simulator reaches the engine through three sets of seams in production code, and two
+The simulator reaches the engine through three sets of seams in production code, and three
 that aren't in production builds. None of them changes production behaviour:
 
 - **The node's connections.** `TokeiradHandle::start_in_memory_with_transport` in
@@ -445,6 +545,9 @@ that aren't in production builds. None of them changes production behaviour:
   `own_data_version`, which is a constant in a production build. With the feature
   `test-support` of `tokeira-types` the simulator answers for each host
   ([`src/releases.rs`](src/releases.rs)).
+- **Loops that rest, and what wakes them.** With the feature `test-support` a store can say
+  that no loop of its nodes ever rests, and it can carry a `HintGate`, which every node on it
+  sends its hints through. A node without `test-support` has neither.
 
 ## Why the cluster forms as a rolling replacement
 
@@ -524,7 +627,9 @@ cargo run -- 42 timer
   network, so no partition reaches it. A fault can stall one node's lease renewals, or fail
   the calls listed under [`store_faults`](#store_faults-one-failed-store-call-never-leaves-a-bundle-without-an-owner).
   Of the calls that read and write runs, tasks and history, only the first read of a recovery
-  can fail. A store that is down isn't simulated.
+  and the commit of a transition can fail. Of a commit the scenarios lose or hold back only
+  the answer, and only of the one that makes an errand's work. A store that is down isn't
+  simulated.
 - **The controller's loop is a copy.** `run_placement_loop` is private to the controller's
   binary, so `placement_loop` in [`src/topology.rs`](src/topology.rs) repeats it, and has to
   be changed with it.

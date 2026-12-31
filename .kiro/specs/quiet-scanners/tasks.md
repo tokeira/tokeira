@@ -59,37 +59,37 @@ The order follows the risk:
 
 - [ ] 3. Checkpoint: the bar passes, and no loop behaves differently yet.
 
-- [ ] 4. The loops that rest everywhere
-  - [ ] 4.1 Timer scanner: a `LookTimes` for each shard in place of the common full pass
+- [x] 4. The loops that rest everywhere
+  - [x] 4.1 Timer scanner: a `LookTimes` for each shard in place of the common full pass
     (`crates/tokeira-runtime/src/scanner.rs`, `deadline_wake.rs`).
     - _Requirements: 1.1, 1.2, 1.3, 2.2, 3.1, 3.2_
-  - [ ] 4.2 Outbound driver: a `LookTimes` for each stream, rounds only over the streams that are due, and wake-ups by
+  - [x] 4.2 Outbound driver: a `LookTimes` for each stream, rounds only over the streams that are due, and wake-ups by
     stream (`crates/tokeira-runtime/src/outbound/driver.rs`).
     - _Requirements: 1.1, 1.2, 1.3, 1.4, 2.1, 3.1, 3.2_
-  - [ ] 4.3 Add resting streams and wake-ups to `spec/tla/42_outbound_discovery.tla`. It shows that a row in a resting
+  - [x] 4.3 Add resting streams and wake-ups to `spec/tla/42_outbound_discovery.tla`. It shows that a row in a resting
     stream always has a wake-up under way, and that the longest wait of a busy stream is today's. Add a negative
     configuration in which a wake-up during a look is forgotten.
     - _Requirements: 2.1, 2.3_
-  - [ ] 4.4 Sticky sweep: a `LookTimes` for each shard, woken for one second after the commit
+  - [x] 4.4 Sticky sweep: a `LookTimes` for each shard, woken for one second after the commit
     (`crates/tokeira-runtime/src/workflow_delivery/sweep.rs`).
     - _Requirements: 1.1, 1.2, 1.3, 2.1, 3.1, 3.2_
-  - [ ] 4.5 Count the looks and the resting parts of these three.
+  - [x] 4.5 Count the looks and the resting parts of these three.
     - _Requirements: 5.1_
-  - [ ] 4.6 Write the property test for Property 4, for these three loops
+  - [x] 4.6 Write the property test for Property 4, for these three loops
     - **Property 4: Trouble keeps the pace**
     - **Validates: Requirements 1.4, 3.1**
-  - [ ] 4.7 Write the simulation test for Property 3 in `tools/simulation`, for these three loops: the same workload
+  - [x] 4.7 Write the simulation test for Property 3 in `tools/simulation`, for these three loops: the same workload
     with loops that rest and with loops that never do, and commits whose answers are lost
     - **Property 3: Nothing is later than today**
     - **Validates: Requirements 2.1, 2.2, 2.4, 2.5**
-  - [ ] 4.8 Write the simulation test for Property 5: processes stopped at any point, and shards that change hands
+  - [x] 4.8 Write the simulation test for Property 5: processes stopped at any point, and shards that change hands
     - **Property 5: A new owner looks at everything first**
     - **Validates: Requirements 3.2, 3.4**
-  - [ ] 4.9 Write the simulation test for Property 6: wake-ups dropped and delayed at random, on one server and in a
+  - [x] 4.9 Write the simulation test for Property 6: wake-ups dropped and delayed at random, on one server and in a
     fleet. It fails if a wake-up exists that the gate doesn't see
     - **Property 6: Lost wake-ups cost time only**
     - **Validates: Requirements 3.3, 5.3**
-  - [ ] 4.10 Add the example of a timer that is due in the 59th second of a rest.
+  - [x] 4.10 Add the example of a timer that is due in the 59th second of a rest.
     - _Requirements: 2.2_
 
 - [ ] 5. The loops that rest in a process running alone

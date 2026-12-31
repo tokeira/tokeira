@@ -3472,6 +3472,15 @@ where
             break;
         }
         let mut timer_due = effects.timer_due;
+        // The scanner hears of the commit's timers while the commit waits for its answer. The
+        // new run of a pair can have another lane, where its timer fires meanwhile. A timer of
+        // this run is queued behind the commit, but at its own time: it keeps its place before
+        // what is queued later, and history says when it was due.
+        let timers = shard_owner
+            .read()
+            .expect("shard owner lock poisoned")
+            .timer_wake
+            .clone();
         let commit_result = if replacement.is_some() || successor_start.is_some() {
             // Temporal rejects a completion whose new run cannot be set up:
             // workflow_task_completed_handler.go:1137-1146, 1466-1481 @ v1.32.0.
@@ -3497,6 +3506,7 @@ where
             // result owns two inline states; separate await branches would
             // retain extra large result temporaries on the polling stack.
             let pair = pair_commit(repo, run_key, &transition, successor, outbound, &fence);
+            let pair = timers.until_answered(execution_home_bundle, timer_due, clock, pair);
             match pair.await {
                 Err(error) => Err(error),
                 Ok(PairCommitResult::Applied {
@@ -3522,7 +3532,7 @@ where
                 Ok(PairCommitResult::SizeRefused) => {
                     // The refused pair wrote nothing, so the new run has no timer yet.
                     timer_due = effects.timer_due;
-                    if replacement.is_some() {
+                    let alone = if replacement.is_some() {
                         // This is the sole replacement fallback: commit the terminate
                         // here, then let the facade start after the old run's close
                         // effects.
@@ -3537,7 +3547,6 @@ where
                             outbound,
                             fence,
                         )
-                        .await
                     } else {
                         // The store keeps the new run's start with the close. That takes
                         // room, so the children's rows may no longer fit beside it.
@@ -3550,12 +3559,24 @@ where
                             execution_home_bundle,
                             shard_owner,
                         );
-                        successor_fallback(repo, run_key, transition, start, fence).await
-                    }
+                        successor_fallback(repo, run_key, transition, start, fence)
+                    };
+                    timers
+                        .until_answered(execution_home_bundle, timer_due, clock, alone)
+                        .await
                 }
             }
-        } else if outbound.is_some() {
-            single_commit(
+        } else {
+            let span = if outbound.is_some() {
+                tracing::Span::none()
+            } else {
+                storage_commit_span(
+                    execution_home_bundle,
+                    "commit_transition_for_bundle",
+                    attempts,
+                )
+            };
+            let commit = single_commit(
                 repo,
                 run_key,
                 execution_home_bundle,
@@ -3563,22 +3584,10 @@ where
                 outbound,
                 fence,
             )
-            .await
-        } else {
-            single_commit(
-                repo,
-                run_key,
-                execution_home_bundle,
-                transition,
-                None,
-                fence,
-            )
-            .instrument(storage_commit_span(
-                execution_home_bundle,
-                "commit_transition_for_bundle",
-                attempts,
-            ))
-            .await
+            .instrument(span);
+            timers
+                .until_answered(execution_home_bundle, timer_due, clock, commit)
+                .await
         };
         let may_be_written = crate::errors::may_be_written(&commit_result);
         // Nobody else tells the scanner of these timers. An error can hide a commit that was
@@ -3590,11 +3599,7 @@ where
                 Ok(CommitResult::Conflict { .. } | CommitResult::CurrentExecutionConflict { .. })
             )
         {
-            shard_owner
-                .read()
-                .expect("shard owner lock poisoned")
-                .timer_wake
-                .changed(execution_home_bundle, due);
+            timers.changed(execution_home_bundle, due);
         }
         if commit_result.is_err() && may_be_written {
             // The cached image may be behind the store now. The kernel would refuse the
@@ -4625,6 +4630,8 @@ mod tests {
         Error,
         FenceLost,
         SizeRefused,
+        /// The store may have applied it, and never says.
+        Unanswered,
     }
 
     fn fence_lost() -> anyhow::Error {
@@ -4734,6 +4741,11 @@ mod tests {
 
     #[async_trait]
     impl RunRepository for MockRepo {
+        // No loop runs beside a lane under test, so nobody waits for these.
+        fn wakes(&self) -> Arc<tokeira_storage::StoreWakes> {
+            Arc::default()
+        }
+
         async fn expand_close_batch(
             &self,
             _key: tokeira_storage::IntentKey,
@@ -4795,6 +4807,7 @@ mod tests {
                 PairBehavior::Error => Err(anyhow!("injected pair rejection")),
                 PairBehavior::FenceLost => Err(fence_lost()),
                 PairBehavior::SizeRefused => Ok(PairCommitResult::SizeRefused),
+                PairBehavior::Unanswered => std::future::pending().await,
             }
         }
 

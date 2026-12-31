@@ -217,7 +217,8 @@ impl<R: RunRepository + 'static> Driver for RuntimePass<R> {
 /// Pass handles for workflow/activity execution, discovery and read projections.
 #[derive(Debug)]
 pub struct ManualPasses {
-    /// Timers: 200 ms fallback, cut short by publications and timer deadlines.
+    /// Timers: every 200 ms at a shard with due timers, else 1 s to 60 s apart, cut short by
+    /// publications and timer deadlines. A pass looks only at the shards that a look is due for.
     pub timers: ManualPass,
     /// Workflow timeouts: 1 s fallback, cut short by tracking changes/deadlines.
     pub workflow_timeouts: ManualPass,
@@ -227,11 +228,13 @@ pub struct ManualPasses {
     pub activity_timeouts: ManualPass,
     /// Workflow/activity discovery: 1 s fallback plus demand/capacity/completions.
     pub discovery: ManualPass,
-    /// Outbound: 100 ms fallback plus hints, completions, row and retry deadlines.
-    /// Attempts have a 60 s deadline; retry gates back off through 64 s.
+    /// Outbound: rounds 100 ms apart plus commits, completions, row and retry deadlines. A
+    /// round reads the streams that are due: one with a row in its turn, else 1 s to 60 s
+    /// apart. Attempts have a 60 s deadline; retry gates back off through 64 s.
     pub outbound: ManualPass,
-    /// Sticky recovery: 1 s completion pacing, with failure backoff through 32 s.
-    /// Each storage read has a 1 s deadline; a full page is not timed out.
+    /// Sticky recovery: 1 s completion pacing at a shard with a sticky task, else 1 s to 60 s,
+    /// cut short 1 s after such a task is written. Failure backoff goes through 32 s. Each
+    /// storage read has a 1 s deadline; a full page is not timed out. A pass reads every shard.
     pub sticky: ManualPass,
     /// Projection: immediate while productive, 1 s idle, 100 ms–1 s failure backoff.
     /// Production's supervisor checks ownership every second.

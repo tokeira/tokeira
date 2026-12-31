@@ -72,13 +72,16 @@ use hyper_util::{
     rt::{TokioExecutor, TokioIo},
     service::TowerToHyperService,
 };
+use time::OffsetDateTime;
 use tokeira_auth::peer::PeerMaterial;
 use tokeira_config::peer::{PeerConfig, create_protected_file};
 use tokeira_controller::{ConnectPlacementController, ControllerConfig, PlacementControllerState};
 use tokeira_edge::PeerConnector;
 use tokeira_engine::{NodeTransport, TokeiraConfig, TokeiradHandle};
 use tokeira_proto::connect::tokeira::internal::controller::v1::PlacementControllerExt as _;
-use tokeira_storage::{ControlRepository, InMemoryStore, LeaseOutcome, LeaseRepository};
+use tokeira_storage::{
+    ControlRepository, InMemoryStore, LeaseOutcome, LeaseRepository, test_hooks::HintGate,
+};
 use tokeira_types::{IncarnationId, PlacementConfig, ShardEpoch, ShardId};
 use tokio::{
     io::DuplexStream,
@@ -96,6 +99,7 @@ pub use self::upgrade::upgrade;
 use crate::{
     PORT, SimClock, StoreFault, Trace, WORKER, epoch,
     faults::{Fault, Hosts, Schedule},
+    looks::Look,
     observe, record, turmoil_channel, turmoil_connection, turmoil_connector,
 };
 
@@ -123,8 +127,8 @@ pub(crate) const PARTITIONS: u32 = 16;
 /// Simulated time a run may take. Each tick is turmoil's default 1 ms unless
 /// the topology says otherwise, and computation takes no simulated time, so
 /// this bounds waiting, not work.
-const SINGLE_NODE_DURATION: Duration = Duration::from_secs(300);
-const CLUSTER_DURATION: Duration = Duration::from_secs(600);
+const SINGLE_NODE_DURATION: Duration = Duration::from_secs(900);
+const CLUSTER_DURATION: Duration = Duration::from_secs(900);
 /// Bytes buffered in each direction of a node's in-memory pipe.
 const PIPE_BUFFER: usize = 64 * 1024;
 const PLACEMENT_INTERVAL: Duration = Duration::from_secs(1);
@@ -186,6 +190,44 @@ impl Run {
         self.store.clone().with_clock(Arc::new(SimClock))
     }
 
+    /// What the run has recorded so far, for a part of it that is built before
+    /// the run and records too.
+    pub fn trace_handle(&self) -> Arc<Mutex<Trace>> {
+        Arc::clone(&self.trace)
+    }
+
+    /// Keep every background loop of every node at the pace that it has while
+    /// there is work, to compare a run with one whose loops rest.
+    pub fn never_rest(&self) {
+        self.store.wakes().never_rest();
+    }
+
+    /// Record in the trace when the loops that rest look for work, and what they
+    /// meet. A run with loops that never rest has hundreds of looks in a second.
+    pub fn record_looks(&self) {
+        self.store.record_looks();
+    }
+
+    fn looks(&self) -> Vec<Look> {
+        let looks = self.store.looks().into_iter();
+        looks
+            .map(|look| Look {
+                at: (look.at - OffsetDateTime::from(epoch()))
+                    .try_into()
+                    .expect("no host looks before the run begins"),
+                shard: look.shard,
+                what: look.what,
+                found: look.found.into_iter().map(|workflow| workflow.0).collect(),
+            })
+            .collect()
+    }
+
+    /// Let `gate` decide what becomes of every hint that a part of a node sends
+    /// to another.
+    pub fn gate_wakes(&self, gate: Arc<dyn HintGate>) {
+        self.store.wakes().set_hint_gate(Some(gate));
+    }
+
     /// Run `check` on an observer host with [`Run::store`]. An error from it
     /// fails the run.
     pub fn observe<F, Fut>(&mut self, check: F)
@@ -223,6 +265,7 @@ impl Run {
         }
         let mut trace = self.trace();
         trace.store_calls = self.hosts.store_calls();
+        trace.looks = self.looks();
         if let Some(fault) = schedule.never_hit() {
             bail!("no store call met this fault: {fault}\ntrace:\n{trace}");
         }

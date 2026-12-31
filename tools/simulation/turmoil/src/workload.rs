@@ -15,8 +15,10 @@
 //!
 //! The workload of an upgrade is in `workload/upgrade.rs`. It checks the
 //! histories itself and returns an error, because a run of it has one right end
-//! only.
+//! only. So has one of [`errands`], which gives the loops that rest something to
+//! do now and then.
 
+pub mod errands;
 pub(crate) mod upgrade;
 
 use std::{
@@ -771,7 +773,7 @@ fn task_queue(name: &str) -> Option<TaskQueue> {
 fn proto_duration(duration: Duration) -> prost_types::Duration {
     prost_types::Duration {
         seconds: i64::try_from(duration.as_secs()).expect("a scenario's duration fits an i64"),
-        nanos: 0,
+        nanos: i32::try_from(duration.subsec_nanos()).expect("less than a second fits an i32"),
     }
 }
 

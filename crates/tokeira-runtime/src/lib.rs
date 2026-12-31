@@ -47,6 +47,8 @@ pub mod fairness;
 pub mod go_quote;
 pub mod heartbeat;
 pub mod lane;
+#[cfg(test)]
+mod loop_counts;
 pub mod membership;
 pub mod metrics;
 pub mod nexus;
@@ -101,6 +103,8 @@ pub use runtime::manual;
 pub mod test_clock;
 pub mod timeout;
 pub mod update;
+#[cfg(test)]
+mod wake_gate;
 pub mod wft_timeout;
 pub mod worker_compute;
 pub mod worker_registry;

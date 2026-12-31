@@ -18,7 +18,7 @@ use tokeira_kernel::{
     BasicKernel, Command, Kernel, ResetStickyRequest, WorkflowTaskTimedOutRequest,
     WorkflowTaskTimeoutType,
 };
-use tokeira_storage::{InMemoryStore, WriteFence};
+use tokeira_storage::{CommitResult, InMemoryStore, WriteFence};
 use tokeira_types::{ShardEpoch, StickyAffinity, WorkerIdentity};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -49,7 +49,7 @@ fn counter(recorder: &DebuggingRecorder, name: &str, reason: Option<&str>) -> u6
         .sum()
 }
 
-async fn stop<R: RunRepository + 'static>(node: &WorkflowDelivery<R>) {
+pub(super) async fn stop<R: RunRepository + 'static>(node: &WorkflowDelivery<R>) {
     node.shutdown.begin_shutdown();
     node.shutdown
         .wait(std::time::Instant::now() + Duration::from_secs(2))
@@ -57,7 +57,26 @@ async fn stop<R: RunRepository + 'static>(node: &WorkflowDelivery<R>) {
         .unwrap();
 }
 
-async fn seed(repo: &InMemoryStore, key: u128, clock: &dyn Clock, age: Duration) -> WorkflowOffer {
+pub(super) async fn seed(
+    repo: &InMemoryStore,
+    key: u128,
+    clock: &dyn Clock,
+    age: Duration,
+) -> WorkflowOffer {
+    let window = time::Duration::seconds(30);
+    let (offer, committed) = seed_for(repo, key, clock, age, window).await;
+    committed.unwrap();
+    offer
+}
+
+/// Commit a task that its worker's queue takes for `window` after it was scheduled.
+pub(super) async fn seed_for(
+    repo: &InMemoryStore,
+    key: u128,
+    clock: &dyn Clock,
+    age: Duration,
+    window: time::Duration,
+) -> (WorkflowOffer, Result<CommitResult>) {
     let normal = queue(0);
     let mut item = crate::discovery::tests::transition(&normal, key as usize);
     let state = &mut item.next_state;
@@ -65,18 +84,16 @@ async fn seed(repo: &InMemoryStore, key: u128, clock: &dyn Clock, age: Duration)
     state.sticky = Some(StickyAffinity {
         sticky_queue: queue(100).task_queue,
         worker_identity: WorkerIdentity("worker".into()),
-        schedule_to_start_timeout: time::Duration::seconds(30),
+        schedule_to_start_timeout: window,
     });
     let pending = state.pending_workflow_task.as_mut().unwrap();
     pending.scheduled_at = clock.now() - time::Duration::try_from(age).unwrap();
-    pending.schedule_to_start_deadline = Some(pending.scheduled_at + time::Duration::seconds(30));
+    pending.schedule_to_start_deadline = Some(pending.scheduled_at + window);
     let offer = WorkflowOffer::from_state(state, ShardId(0))
         .unwrap()
         .unwrap();
-    repo.commit_transition(state.run_key, item, WriteFence::Unfenced)
-        .await
-        .unwrap();
-    offer
+    let committed = repo.commit_transition(state.run_key, item, WriteFence::Unfenced);
+    (offer, committed.await)
 }
 
 async fn read_page<R: RunRepository + 'static>(
@@ -732,11 +749,12 @@ async fn manual_sticky_iteration_keeps_the_next_page_cursor() {
         },
     );
     let before = repo.snapshot().await.unwrap();
-    let mut pass = HomeSweep::default();
-    assert_eq!(pass.run_once(&delivery, &acquisition).await, Some(PERIOD));
-    assert_eq!(pass.cursor, Some(RunKey(uuid::Uuid::from_u128(163))));
-    assert_eq!(pass.run_once(&delivery, &acquisition).await, Some(PERIOD));
-    assert_eq!(pass.cursor, None);
+    let mut pass = HomeSweep::new(Instant::now());
+    for cursor in [Some(RunKey(uuid::Uuid::from_u128(163))), None] {
+        assert!(pass.run_once(&delivery, &acquisition).await);
+        assert_eq!(pass.cursor, cursor);
+        assert_eq!(pass.next(), Instant::now() + PERIOD);
+    }
     assert_eq!(repo.snapshot().await.unwrap(), before);
     stop(&delivery).await;
 }

@@ -10,6 +10,10 @@
 //! [`RunRepository`](crate::RunRepository) with which a node begins to recover a
 //! shard: the node has the lease by then, and nobody is served until it is done.
 //!
+//! In a build for tests a commit can fail as well: a node that never hears of its
+//! commit can hand nothing on, and only its background loops find what the commit
+//! has written. No other build has that fault, and its commits don't look for one.
+//!
 //! Clones of a handle share its table. [`InMemoryStore::with_own_lease_faults`]
 //! gives a handle a table of its own, so a harness can fail the calls of one
 //! node, or of the controller, and nobody else's.
@@ -31,13 +35,16 @@ use std::{
 
 use anyhow::{Result, anyhow};
 use tokeira_types::ShardId;
+#[cfg(any(test, feature = "test-support"))]
+use tokeira_types::WorkflowId;
 use tokio::sync::watch;
 
 use super::InMemoryStore;
 
 /// A call that a fault can be planned for: every one that takes, keeps, gives
 /// back or reads a lease, every one that controllers share their state through,
-/// and the first read of a recovery.
+/// and the first read of a recovery. In a build for tests also the commit of a
+/// transition.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum LeaseCall {
     /// `prepare_to_take`: the release records its migrations.
@@ -68,6 +75,10 @@ pub enum LeaseCall {
     /// `list_recovery_candidates_for_shard`: a node that took a shard reads what
     /// it has to recover before it serves it.
     ReadRecovery,
+    /// `commit_transition`: a run takes its next step. It names its workflow and
+    /// no shard.
+    #[cfg(any(test, feature = "test-support"))]
+    Commit,
 }
 
 /// The call as what its caller was doing, for a sentence such as "node-a's take
@@ -88,13 +99,15 @@ impl fmt::Display for LeaseCall {
             Self::ReadGeneration => "reading of the generation",
             Self::AdvanceGeneration => "advance of the generation",
             Self::ReadRecovery => "recovery",
+            #[cfg(any(test, feature = "test-support"))]
+            Self::Commit => "commit",
         })
     }
 }
 
 impl LeaseCall {
     /// Every call there is.
-    pub const ALL: [Self; 13] = [
+    pub const ALL: &[Self] = &[
         Self::PrepareToTake,
         Self::Take,
         Self::Renew,
@@ -108,12 +121,16 @@ impl LeaseCall {
         Self::ReadGeneration,
         Self::AdvanceGeneration,
         Self::ReadRecovery,
+        #[cfg(any(test, feature = "test-support"))]
+        Self::Commit,
     ];
 
     /// What the DSQL store says when this call has lost every try of its own
-    /// against another transaction (SQLSTATE 40001). `None` for the one whose
-    /// conflict that store keeps to itself, because a later pass does the work
-    /// again.
+    /// against another transaction (SQLSTATE 40001). `None` where it has no such
+    /// error: the store keeps a conflict in the removal of old reports to
+    /// itself, because a later pass does the work again, and the conflict of a
+    /// commit is an answer
+    /// ([`CommitResult::Conflict`](crate::CommitResult::Conflict)).
     fn conflict(self) -> Option<&'static str> {
         Some(match self {
             Self::PrepareToTake => "failed to record this release's migrations",
@@ -126,6 +143,8 @@ impl LeaseCall {
             Self::RecordSighting => "failed to record a node's report",
             Self::ClearFailures => "failed to clear the failed takes of a shard",
             Self::ForgetSightings => return None,
+            #[cfg(any(test, feature = "test-support"))]
+            Self::Commit => return None,
             Self::ReadGeneration => "failed to read routing generation",
             Self::AdvanceGeneration => "failed to advance routing generation",
             Self::ReadRecovery => "failed to read the runs to recover",
@@ -153,6 +172,16 @@ pub enum CallFault {
     /// from what the store holds by that time. That is no failure, but another
     /// caller may have come first.
     Late(Duration),
+    /// The call takes effect, and its answer is held back.
+    #[cfg(any(test, feature = "test-support"))]
+    HeldBack {
+        /// How long after it was sent the call takes effect.
+        applied: Duration,
+        /// How long after it was sent the answer comes, or the connection breaks.
+        answered: Duration,
+        /// Whether the connection breaks then.
+        lost: bool,
+    },
 }
 
 /// The fault as the rest of a sentence that begins with a call.
@@ -164,7 +193,73 @@ impl fmt::Display for CallFault {
             Self::Hang { applied: true } => "is applied and never answers",
             Self::LostAnswer => "is applied, its answer is lost",
             Self::Late(by) => return write!(f, "reaches the store {by:?} late"),
+            #[cfg(any(test, feature = "test-support"))]
+            Self::HeldBack {
+                applied,
+                answered,
+                lost,
+            } => {
+                let ends = if *lost { "is lost" } else { "comes" };
+                return write!(
+                    f,
+                    "is applied after {applied:?}, its answer {ends} after {answered:?}"
+                );
+            }
         })
+    }
+}
+
+/// What a call names, or what it has to name to meet a fault.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct Target {
+    shard: Option<ShardId>,
+    /// The workflow whose run a commit is for.
+    #[cfg(any(test, feature = "test-support"))]
+    workflow: Option<WorkflowId>,
+}
+
+impl Target {
+    /// Whether a fault for this target is for a call that names `named`.
+    fn takes(&self, named: &Self) -> bool {
+        #[cfg(any(test, feature = "test-support"))]
+        if self.workflow.is_some() && self.workflow != named.workflow {
+            return false;
+        }
+        self.shard.is_none() || self.shard == named.shard
+    }
+}
+
+impl From<Option<ShardId>> for Target {
+    fn from(shard: Option<ShardId>) -> Self {
+        Self {
+            shard,
+            #[cfg(any(test, feature = "test-support"))]
+            workflow: None,
+        }
+    }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+impl From<&WorkflowId> for Target {
+    fn from(workflow: &WorkflowId) -> Self {
+        Self {
+            shard: None,
+            workflow: Some(workflow.clone()),
+        }
+    }
+}
+
+/// The target as the end of a call's name in a sentence.
+impl fmt::Display for Target {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if let Some(shard) = self.shard {
+            write!(f, " of shard {}", shard.0)?;
+        }
+        #[cfg(any(test, feature = "test-support"))]
+        if let Some(workflow) = &self.workflow {
+            write!(f, " of workflow {}", workflow.0)?;
+        }
+        Ok(())
     }
 }
 
@@ -176,8 +271,8 @@ impl fmt::Display for CallFault {
 pub struct PlannedFault {
     call: LeaseCall,
     fault: CallFault,
-    /// Only a call for this shard, if set.
-    shard: Option<ShardId>,
+    /// Only a call that names this.
+    target: Target,
     /// Whether it hits every matching call until it is lifted.
     lasts: bool,
     progress: Arc<Mutex<Progress>>,
@@ -197,17 +292,17 @@ impl PlannedFault {
     ///
     /// # Panics
     ///
-    /// For a conflict of `forget_old_sightings`: the DSQL store doesn't tell
-    /// its caller about one.
+    /// For a conflict of `forget_old_sightings` or of a commit: the DSQL store
+    /// returns no error for one.
     pub fn next(call: LeaseCall, fault: CallFault) -> Self {
         assert!(
             fault != CallFault::Conflict || call.conflict().is_some(),
-            "no caller learns of a conflict of {call:?}"
+            "no caller gets an error for a conflict of {call:?}"
         );
         Self {
             call,
             fault,
-            shard: None,
+            target: Target::default(),
             lasts: false,
             progress: Arc::default(),
         }
@@ -215,7 +310,14 @@ impl PlannedFault {
 
     /// Only for a call that names `shard`.
     pub fn for_shard(mut self, shard: ShardId) -> Self {
-        self.shard = Some(shard);
+        self.target.shard = Some(shard);
+        self
+    }
+
+    /// Only for a commit for a run of `workflow`. No other call names one.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn for_workflow(mut self, workflow: WorkflowId) -> Self {
+        self.target.workflow = Some(workflow);
         self
     }
 
@@ -251,12 +353,12 @@ impl PlannedFault {
         self.has_hit()
             && !news.given_up
             && (self.call, self.fault) == (news.call, news.fault)
-            && (self.shard.is_none() || self.shard == news.shard)
+            && self.target.takes(&news.target())
     }
 
     /// Whether this call meets the fault. Counts the call if it doesn't.
-    fn meets(&self, call: LeaseCall, shard: Option<ShardId>) -> bool {
-        if self.call != call || (self.shard.is_some() && self.shard != shard) {
+    fn meets(&self, call: LeaseCall, named: &Target) -> bool {
+        if self.call != call || !self.target.takes(named) {
             return false;
         }
         let mut progress = lock(&self.progress);
@@ -284,10 +386,7 @@ impl fmt::Display for PlannedFault {
                 write!(f, "a {} after {spared} others", self.call)?;
             }
         }
-        if let Some(shard) = self.shard {
-            write!(f, " of shard {}", shard.0)?;
-        }
-        write!(f, " {}", self.fault)
+        write!(f, "{} {}", self.target, self.fault)
     }
 }
 
@@ -298,6 +397,9 @@ pub struct LeaseFaultNews {
     pub call: LeaseCall,
     /// The shard it named, if it named one.
     pub shard: Option<ShardId>,
+    /// The workflow whose run a commit was for.
+    #[cfg(any(test, feature = "test-support"))]
+    pub workflow: Option<WorkflowId>,
     /// The fault that it met.
     pub fault: CallFault,
     /// `false` when the call meets the fault. `true` when the caller of a call
@@ -306,14 +408,21 @@ pub struct LeaseFaultNews {
     pub given_up: bool,
 }
 
+impl LeaseFaultNews {
+    fn target(&self) -> Target {
+        Target {
+            shard: self.shard,
+            #[cfg(any(test, feature = "test-support"))]
+            workflow: self.workflow.clone(),
+        }
+    }
+}
+
 /// The news as the rest of a sentence that begins with whose call it was:
 /// "node-a's take of shard 2 is applied, its answer is lost".
 impl fmt::Display for LeaseFaultNews {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}", self.call)?;
-        if let Some(shard) = self.shard {
-            write!(f, " of shard {}", shard.0)?;
-        }
+        write!(f, "{}{}", self.call, self.target())?;
         if self.given_up {
             f.write_str(" is given up by its caller")
         } else {
@@ -367,11 +476,12 @@ impl LeaseFaults {
     pub(super) fn meet(
         self: &Arc<Self>,
         call: LeaseCall,
-        shard: Option<ShardId>,
+        named: impl Into<Target>,
     ) -> Option<MetFault> {
         if TAKING_EFFECT.try_with(|()| ()).is_ok() {
             return None;
         }
+        let target = named.into();
         *lock(&self.calls).entry(call).or_default() += 1;
         // One fault at most. The plans behind it neither meet nor count a call
         // that has failed already.
@@ -381,7 +491,7 @@ impl LeaseFaults {
                 .iter()
                 .filter(|plan| !plan.lasts)
                 .chain(planned.iter().rev().filter(|plan| plan.lasts))
-                .find(|plan| plan.meets(call, shard))?
+                .find(|plan| plan.meets(call, &target))?
                 .fault;
             planned.retain(|plan| !lock(&plan.progress).over);
             fault
@@ -389,7 +499,7 @@ impl LeaseFaults {
         let met = MetFault {
             faults: Arc::clone(self),
             call,
-            shard,
+            target,
             fault,
         };
         met.tell(false);
@@ -402,7 +512,7 @@ impl LeaseFaults {
 pub(super) struct MetFault {
     faults: Arc<LeaseFaults>,
     call: LeaseCall,
-    shard: Option<ShardId>,
+    target: Target,
     fault: CallFault,
 }
 
@@ -433,11 +543,23 @@ impl MetFault {
             }
             CallFault::LostAnswer => {
                 TAKING_EFFECT.scope((), effect).await?;
-                Err(std::io::Error::new(
-                    std::io::ErrorKind::ConnectionReset,
-                    "error communicating with database: connection reset by peer",
-                )
-                .into())
+                Err(connection_reset())
+            }
+            #[cfg(any(test, feature = "test-support"))]
+            CallFault::HeldBack {
+                applied,
+                answered,
+                lost,
+            } => {
+                let sent = tokio::time::Instant::now();
+                tokio::time::sleep_until(sent + applied).await;
+                let answer = TAKING_EFFECT.scope((), effect).await;
+                tokio::time::sleep_until(sent + answered).await;
+                if lost {
+                    answer?;
+                    return Err(connection_reset());
+                }
+                answer
             }
         }
     }
@@ -445,7 +567,9 @@ impl MetFault {
     fn tell(&self, given_up: bool) {
         lock(&self.faults.news).push(LeaseFaultNews {
             call: self.call,
-            shard: self.shard,
+            shard: self.target.shard,
+            #[cfg(any(test, feature = "test-support"))]
+            workflow: self.target.workflow.clone(),
             fault: self.fault,
             given_up,
         });
@@ -458,6 +582,13 @@ impl Drop for TellWhenDropped {
     fn drop(&mut self) {
         self.0.tell(true);
     }
+}
+
+/// What a caller gets whose connection broke before the answer.
+fn connection_reset() -> anyhow::Error {
+    let kind = std::io::ErrorKind::ConnectionReset;
+    let message = "error communicating with database: connection reset by peer";
+    std::io::Error::new(kind, message).into()
 }
 
 /// Every critical section is a few lines that leave nothing half done.
@@ -490,16 +621,18 @@ impl InMemoryStore {
 
 #[cfg(test)]
 mod tests {
-    use tokeira_types::{GenerationCounter, IncarnationId, ShardEpoch};
+    use tokeira_types::{GenerationCounter, IncarnationId, RunKey, ShardEpoch};
     use uuid::Uuid;
 
-    use super::*;
+    use super::{super::tests::start_transition, *};
     use crate::{
-        ControlRepository, FailedTake, LeaseRepository, RunRepository,
+        ControlRepository, FailedTake, LeaseRepository, RunRepository, WriteFence,
         contract_tests::upgrade::report,
     };
 
     const SHARD: ShardId = ShardId(1);
+    /// The run that a commit starts.
+    const RUN: RunKey = RunKey(Uuid::from_u128(9));
 
     /// A node that holds shard 1 at epoch 1 and was once reported to have
     /// failed to take it, on a store that no migration is recorded on unless
@@ -558,6 +691,10 @@ mod tests {
                 .list_recovery_candidates_for_shard(SHARD, None, 10)
                 .await
                 .map(drop),
+            LeaseCall::Commit => store
+                .commit_transition(RUN, start_transition(RUN), WriteFence::Unfenced)
+                .await
+                .map(drop),
         }
     }
 
@@ -573,7 +710,7 @@ mod tests {
             })
             .collect();
         format!(
-            "{leases:?} {:?} {} {} {} {:?}",
+            "{leases:?} {:?} {} {} {} {:?} {}",
             rows.sightings
                 .iter()
                 .map(|row| (row.node_id, row.stream))
@@ -581,7 +718,8 @@ mod tests {
             rows.failures.len(),
             rows.recorded,
             rows.finished,
-            store.current_generation().await.unwrap()
+            store.current_generation().await.unwrap(),
+            store.load_run_identity(RUN).await.unwrap().is_some()
         )
     }
 
@@ -589,7 +727,12 @@ mod tests {
     // planned, lets it take effect or not as planned, and touches nobody else.
     #[tokio::test(start_paused = true)]
     async fn every_call_fails_as_planned_and_once() {
-        for call in LeaseCall::ALL {
+        let held_back = |lost| CallFault::HeldBack {
+            applied: Duration::from_secs(1),
+            answered: Duration::from_secs(3),
+            lost,
+        };
+        for &call in LeaseCall::ALL {
             let (untouched, _) = store(call).await;
             let before = state(&untouched).await;
             let (done, node) = store(call).await;
@@ -602,8 +745,10 @@ mod tests {
                 CallFault::Hang { applied: true },
                 CallFault::LostAnswer,
                 CallFault::Late(Duration::from_secs(3)),
+                held_back(false),
+                held_back(true),
             ] {
-                if (call, fault) == (LeaseCall::ForgetSightings, CallFault::Conflict) {
+                if fault == CallFault::Conflict && call.conflict().is_none() {
                     continue;
                 }
                 let (shared, node) = store(call).await;
@@ -612,11 +757,22 @@ mod tests {
                 handle.plan_lease_fault(planned.clone());
 
                 let began = tokio::time::Instant::now();
-                let answer = tokio::time::timeout(
+                let caller = handle.clone();
+                let mut answer = Box::pin(tokio::time::timeout(
                     Duration::from_secs(3_600),
-                    make(&handle.clone(), node, call),
-                )
-                .await;
+                    make(&caller, node, call),
+                ));
+                if let CallFault::HeldBack { applied, .. } = fault {
+                    // It is there long before the caller hears of it.
+                    for (after, expected) in
+                        [(applied / 2, &before), (applied + applied / 2, &after)]
+                    {
+                        let early = tokio::time::timeout_at(began + after, answer.as_mut()).await;
+                        assert!(early.is_err(), "{call:?} {fault:?}");
+                        assert_eq!(&state(&shared).await, expected, "{call:?} {fault:?}");
+                    }
+                }
+                let answer = answer.await;
                 assert!(planned.has_hit(), "{call:?} {fault:?}");
                 let applied = match fault {
                     CallFault::Conflict => {
@@ -636,6 +792,11 @@ mod tests {
                     CallFault::Late(by) => {
                         answer.unwrap().unwrap();
                         assert_eq!(began.elapsed(), by, "{call:?}");
+                        true
+                    }
+                    CallFault::HeldBack { answered, lost, .. } => {
+                        assert_eq!(answer.unwrap().is_err(), lost, "{call:?}");
+                        assert_eq!(began.elapsed(), answered, "{call:?}");
                         true
                     }
                 };
@@ -694,6 +855,32 @@ mod tests {
         let news: Vec<_> = news.iter().map(ToString::to_string).collect();
         assert_eq!(news, ["take of shard 1 is applied, its answer is lost"]);
         assert_eq!(nodes[1].lease_calls(LeaseCall::Take), 3);
+    }
+
+    // A plan for one workflow lets the commits of every other one through.
+    #[tokio::test(start_paused = true)]
+    async fn a_plan_for_a_workflow_hits_its_commit_alone() {
+        let store = InMemoryStore::with_shard_count(4);
+        let start = |name: &str| {
+            let run = RunKey::new();
+            let mut start = start_transition(run);
+            start.next_state.workflow_id = WorkflowId(name.into());
+            store.commit_transition(run, start, WriteFence::Unfenced)
+        };
+        let planned = PlannedFault::next(LeaseCall::Commit, CallFault::LostAnswer)
+            .for_workflow(WorkflowId("mine".into()));
+        store.plan_lease_fault(planned.clone());
+
+        start("another").await.unwrap();
+        assert!(!planned.has_hit());
+        start("mine").await.unwrap_err();
+        let news = store.take_lease_fault_news();
+        assert!(planned.was_hit_by(&news[0]));
+        let news: Vec<_> = news.iter().map(ToString::to_string).collect();
+        assert_eq!(
+            news,
+            ["commit of workflow mine is applied, its answer is lost"]
+        );
     }
 
     // A lasting plan hits each matching call on every handle that has it, behind

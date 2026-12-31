@@ -314,9 +314,6 @@ async fn missed_outbound_hint_still_publishes_workflow_and_activity_tasks() {
         .unwrap();
     assert!(runnable(&brokers, &routed(workflow)).await);
     assert!(runnable(&brokers, &routed(activity)).await);
-    tokio::time::timeout(StdDuration::ZERO, publisher.outbound_wake.notified())
-        .await
-        .unwrap();
 }
 
 #[tokio::test]

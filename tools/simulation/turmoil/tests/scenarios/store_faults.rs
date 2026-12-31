@@ -1156,7 +1156,8 @@ fn streams_each(trace: &Trace, nodes: &[&'static str], streams: usize) {
 
 // One run in which every kind of call with a row is made. Without this, a call
 // that somebody adds could fail in every way without a test noticing, and so
-// could one that nobody made before.
+// could one that nobody made before. The commit of a transition is no call about
+// a shard's lease and has none: the scenarios of `resting` lose its answer.
 #[test]
 fn every_call_that_a_host_makes_has_rows() {
     let trace = run(
@@ -1168,7 +1169,7 @@ fn every_call_that_a_host_makes_has_rows() {
     let made: BTreeSet<_> = trace
         .store_calls
         .iter()
-        .filter(|(_, count)| **count > 0)
+        .filter(|((_, call), count)| **count > 0 && *call != LeaseCall::Commit)
         .map(|((host, call), _)| (*host, *call))
         .collect();
     let rows = rows();

@@ -5459,6 +5459,13 @@ async fn build_in_memory_stack_with_construction(
     store
         .wakes()
         .set_hint_gate(construction.hint_gate().cloned());
+    // A test that starts a whole node reaches only the store that it hands over. A gate on
+    // that is for the node's own hints as well as for the store's.
+    #[cfg(feature = "test-support")]
+    let construction = match store.wakes().hint_gate() {
+        Some(gate) if construction.hint_gate().is_none() => construction.with_hint_gate(Some(gate)),
+        _ => construction,
+    };
     let visibility_store = InMemoryVisibilityStore::default();
     let chasm_node_repo: Arc<dyn tokeira_storage::ChasmNodeRepository> =
         Arc::new(tokeira_storage::InMemoryChasmNodeStore::new());

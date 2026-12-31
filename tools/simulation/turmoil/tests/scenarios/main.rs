@@ -13,6 +13,7 @@ mod dispatch;
 mod harness;
 mod leases;
 mod outbound;
+mod resting;
 mod routing;
 mod store_faults;
 mod upgrade;

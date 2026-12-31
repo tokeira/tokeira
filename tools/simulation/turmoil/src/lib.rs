@@ -15,9 +15,11 @@
 //!   simulation steps, triggered by a simulated time or by something the
 //!   worker has seen. One can also hit a single call to the store, or all calls
 //!   of a kind for a while. A schedule is written out, or drawn from the seed.
+//!   [`wakes`] loses and delays what wakes the loops that rest.
 //! - [`oracle`]: what must hold. Some checks run on every tick against the
 //!   shared store, or on each message between a controller and a node; others run
-//!   on the histories after the run.
+//!   on the histories after the run. [`looks`] says when a loop has looked for
+//!   work, and when it had to.
 //!
 //! The scenarios themselves are the tests in `tests/scenarios/`, one module
 //! per area of the engine.
@@ -28,10 +30,12 @@
 
 pub mod faults;
 mod fleet;
+pub mod looks;
 pub mod oracle;
 pub mod probe;
 mod releases;
 pub mod topology;
+pub mod wakes;
 pub mod workload;
 
 use std::{
@@ -143,6 +147,9 @@ pub struct Trace {
     pub membership_streams: BTreeMap<String, usize>,
     /// How many lease and control calls of each kind each host made.
     pub store_calls: BTreeMap<(&'static str, LeaseCall), usize>,
+    /// Every page that a loop that rests has read. Empty unless the run was asked to record
+    /// them.
+    pub looks: Vec<looks::Look>,
 }
 
 /// A shard's owner from `at` on, as the store has it.

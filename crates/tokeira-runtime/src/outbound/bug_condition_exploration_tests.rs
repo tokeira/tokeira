@@ -87,12 +87,36 @@ struct Fixture {
 }
 
 #[derive(Debug, Default)]
-struct NexusClient {
+pub(super) struct NexusClient {
     starts: AtomicUsize,
     cancels: AtomicUsize,
 }
 
-struct CallerNamespace;
+pub(super) struct CallerNamespace;
+
+/// Where the operations of this client's endpoints report to.
+pub(super) fn callbacks() -> NexusCompletionDeps {
+    NexusCompletionDeps {
+        config: NexusCompletionRuntimeConfig {
+            callback_url_template: Some(
+                "https://frontend.example/namespaces/{{.NamespaceName}}/nexus/callback".into(),
+            ),
+            ..Default::default()
+        },
+        ..Default::default()
+    }
+}
+
+pub(super) async fn endpoint(name: &str, target: NexusEndpointSpecTarget) -> NexusEndpointRegistry {
+    let endpoints = NexusEndpointRegistry::default();
+    let endpoint = NexusEndpointSpec {
+        name: name.into(),
+        description: Vec::new(),
+        target,
+    };
+    endpoints.create(endpoint, 0).await.unwrap();
+    endpoints
+}
 
 #[async_trait]
 impl NexusNamespaceResolver for CallerNamespace {
@@ -381,18 +405,7 @@ impl Fixture {
         target: NexusEndpointSpecTarget,
         clock: Arc<dyn tokeira_clock::Clock>,
     ) -> TokeiraRuntime<Repository> {
-        let endpoints = NexusEndpointRegistry::default();
-        endpoints
-            .create(
-                NexusEndpointSpec {
-                    name: "exploration".into(),
-                    description: Vec::new(),
-                    target,
-                },
-                0,
-            )
-            .await
-            .unwrap();
+        let endpoints = endpoint("exploration", target).await;
         let config = RuntimeConfig::default();
         TokeiraRuntime::new_with_nexus_and_shards_and_endpoint(
             self.repo.clone(),
@@ -404,16 +417,7 @@ impl Fixture {
             config.nexus_timeout_scanner,
             endpoints,
             client,
-            NexusCompletionDeps {
-                config: NexusCompletionRuntimeConfig {
-                    callback_url_template: Some(
-                        "https://frontend.example/namespaces/{{.NamespaceName}}/nexus/callback"
-                            .into(),
-                    ),
-                    ..Default::default()
-                },
-                ..Default::default()
-            },
+            callbacks(),
             1,
             "restart".into(),
             "127.0.0.1:0".into(),

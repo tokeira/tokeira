@@ -351,7 +351,8 @@ fn node(
 ) -> Node {
     let repo = TestRepository {
         older_reader: Mutex::new(reader),
-        ..TestRepository::held(store.clone())
+        // A process hears of its own commits only.
+        ..TestRepository::held(store.clone().with_own_wakes())
     };
     repo.hold_discovery.store(false, Ordering::SeqCst);
     let mut construction = RuntimeConstruction::default();

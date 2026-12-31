@@ -12,6 +12,7 @@ use std::{
 };
 use time::OffsetDateTime;
 use tokeira_kernel::{HistoryEvent, HistoryEventKind, LoadedRun, Transition};
+use tokeira_observability::BackgroundLoopLabel;
 use tokeira_storage::{
     ActivityDispatchIdentity, BacklogEntry, BacklogPersistError, CommitResult, DeleteRunRequest,
     DeleteRunResult, DispatchableActivityTask, DispatchableWorkflowTask, DueActivityDispatch,
@@ -25,6 +26,7 @@ use tokeira_types::{
     ExecutionRef, NamespaceId, QueueKey, RequestId, RunId, RunKey, ShardId, TransitionSeq,
     WorkflowId,
 };
+use tokio::sync::mpsc;
 
 /// What becomes of one commit that carries a request ID.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -87,6 +89,9 @@ pub(crate) struct TestRepository<R> {
     pub(crate) requests: Mutex<Vec<(RequestId, tokio::time::Instant)>>,
     /// How many of the next lookups of a run get no answer.
     pub(crate) silent_lookups: AtomicUsize,
+    /// Gets the loop and the home of each look for timers and for outgoing work, once it has
+    /// read.
+    pub(super) looks: Mutex<Option<mpsc::UnboundedSender<(BackgroundLoopLabel, ShardId)>>>,
 }
 
 /// How a node of 0.9.1 meets what this release has written.
@@ -266,6 +271,15 @@ impl<R> TestRepository<R> {
             request_faults: Default::default(),
             requests: Default::default(),
             silent_lookups: Default::default(),
+            looks: Default::default(),
+        }
+    }
+
+    /// Tell the test that a look has read.
+    fn looked(&self, background_loop: BackgroundLoopLabel, home: ShardId) {
+        if let Some(looks) = &*self.looks.lock().unwrap() {
+            // The test that listens may be over.
+            let _ = looks.send((background_loop, home));
         }
     }
 }
@@ -279,6 +293,10 @@ impl<R> Deref for TestRepository<R> {
 
 #[async_trait]
 impl<R: RunRepository + 'static> RunRepository for TestRepository<R> {
+    fn wakes(&self) -> std::sync::Arc<tokeira_storage::StoreWakes> {
+        self.inner.wakes()
+    }
+
     async fn read_published_preparations(
         &self,
         home: tokeira_types::ShardId,
@@ -287,9 +305,12 @@ impl<R: RunRepository + 'static> RunRepository for TestRepository<R> {
         limit: usize,
     ) -> anyhow::Result<tokeira_storage::OutboundPage<uuid::Uuid, tokeira_storage::PreparationToken>>
     {
-        self.inner
-            .read_published_preparations(home, bound, after, limit)
-            .await
+        let page = self
+            .inner
+            .read_published_preparations(home, bound, after, limit);
+        let page = page.await;
+        self.looked(BackgroundLoopLabel::Outgoing, home);
+        page
     }
 
     async fn complete_run_preparation(
@@ -363,9 +384,12 @@ impl<R: RunRepository + 'static> RunRepository for TestRepository<R> {
         if self.hold_discovery.load(Ordering::SeqCst) {
             bail!("discovery held by test");
         }
-        self.inner
-            .read_operation_page(home, kind, bound, after, limit)
-            .await
+        let page = self
+            .inner
+            .read_operation_page(home, kind, bound, after, limit);
+        let page = page.await;
+        self.looked(BackgroundLoopLabel::Outgoing, home);
+        page
     }
     async fn read_intent_page(
         &self,
@@ -382,7 +406,9 @@ impl<R: RunRepository + 'static> RunRepository for TestRepository<R> {
         if self.hold_discovery.load(Ordering::SeqCst) {
             bail!("discovery held by test");
         }
-        self.inner.read_intent_page(home, bound, after, limit).await
+        let page = self.inner.read_intent_page(home, bound, after, limit).await;
+        self.looked(BackgroundLoopLabel::Outgoing, home);
+        page
     }
     async fn load_intent(
         &self,
@@ -1026,9 +1052,12 @@ impl<R: RunRepository + 'static> RunRepository for TestRepository<R> {
         after: Option<&DueTimer>,
         limit: usize,
     ) -> Result<tokeira_storage::DueTimers> {
-        self.inner
-            .list_due_timers_for_shard(shard_id, now, after, limit)
-            .await
+        let timers = self
+            .inner
+            .list_due_timers_for_shard(shard_id, now, after, limit);
+        let timers = timers.await;
+        self.looked(BackgroundLoopLabel::Timers, shard_id);
+        timers
     }
 
     async fn delete_due_timer_if_matches(

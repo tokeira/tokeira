@@ -79,12 +79,11 @@ use tokio::{
     task::{JoinHandle, JoinSet},
 };
 
-use crate::metrics;
+use crate::{metrics, wakes::telling_until};
 
 use super::{
     DSQL_MAX_CONNECTION_DURATION, DSQL_MAX_TRANSACTION, MIN_TARGET, PhysicalConnectionFactory,
     ReservoirConfig,
-    commit_wakes::telling_until,
     connection::{ClassPermit, WindowMax},
     connection_factory::create_within_timeout,
     ledger::{Ledger, LedgerView, NodeUse, PROBE_TIMEOUT, Priority, Refusal, Withheld},

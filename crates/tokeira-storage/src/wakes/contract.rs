@@ -124,8 +124,8 @@ impl Ears {
             }
         }
         for home in (0..self.homes).map(ShardId) {
-            if now(self.wakes.sticky(home)).is_some() {
-                told.insert(sticky(home), at_once);
+            if let Some(scheduled_at) = now(self.wakes.sticky(home)) {
+                told.insert(sticky(home), scheduled_at);
             }
         }
         if now(self.wakes.schedule()).is_some() {
@@ -161,7 +161,8 @@ pub(crate) fn now<F: Future>(wait: F) -> Option<F::Output> {
 struct Row {
     part: Part,
     key: String,
-    /// The first moment at which a look returns it.
+    /// The first moment at which a look returns it. A look at a shard's sticky tasks returns
+    /// all of them, and there it is when the task was scheduled.
     from: OffsetDateTime,
     content: String,
     /// The run of a waiting workflow task. A commit or a repair of that run writes the row
@@ -467,6 +468,7 @@ impl<'a, B: Backend> World<'a, B> {
             for row in page.await?.candidates {
                 let run = row.incarnation.run_key;
                 rows.push(Row {
+                    from: row.scheduled_at,
                     rewritten_with: Some(run),
                     ..Row::new(sticky(home), run, &row)
                 });
@@ -552,8 +554,8 @@ impl<'a, B: Backend> World<'a, B> {
             });
             let first = written.map(|row| row.from).min();
             assert!(first.is_some(), "{case}: nothing was written into {part}");
-            // Only a queue is told with a time.
-            if part.starts_with("workflow/") || part.starts_with("activity/") {
+            // The others are told without a time.
+            if ["workflow", "activity", "sticky"].contains(&kind(part)) {
                 assert_eq!(first, Some(*from), "{case}: {part}");
             }
         }

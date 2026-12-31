@@ -450,7 +450,7 @@ async fn a_stored_time_and_a_nexus_gate_stay() {
     unmoved.set(set([A]));
     pass.moves = Moves::new(Some(&unmoved));
 
-    pass.discover(DiscoveryPass::Tick).await;
+    pass.discover().await;
     let delivery = rx.recv().await.unwrap();
     assert!(rx.try_recv().is_err(), "the store holds the other one back");
     assert_eq!(Work::Operation(delivery.row.clone()).key(), gated);
@@ -486,7 +486,7 @@ async fn a_stored_time_and_a_nexus_gate_stay() {
     assert_eq!(pass.deadline(), Some((now, DeadlineSource::Retry(stored))));
 
     pass.read_deadline(DeadlineSource::Retry(stored)).await;
-    pass.discover(DiscoveryPass::Tick).await;
+    pass.discover().await;
     assert!(pass.tasks.is_empty() && rx.try_recv().is_err());
     pass.refresh_timers();
     assert_eq!(

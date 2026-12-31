@@ -15,10 +15,13 @@
 //! # What it promises
 //!
 //! - A row is told once its transaction is over, so a loop that is woken can read it. If the
-//!   answer to the commit takes longer than a second, or the caller goes away before it, nobody
-//!   knows when that is. Then the row is told once a second until the answer is there or the
-//!   store is done with the connection. Only a commit whose connection broke or was closed can
-//!   land after its last wake-up. The looks that follow it find that.
+//!   answer to the commit takes longer than a tenth of a second, or the caller goes away before
+//!   it, nobody knows when that is. Then the row is told ten times a second until the answer is
+//!   there or the store is done with the connection, and once more then. Only a commit whose
+//!   connection broke or was closed can land after its last wake-up. The looks that follow it
+//!   find that.
+//! - The rounds over the outgoing work can also ask which commits wait long for their answer
+//!   ([`StoreWakes::late_outgoing`]). That is no wake-up, and asking changes nothing.
 //! - Nothing is noted for a part before a loop has waited for it. In a fleet most loops never
 //!   rest and so never wait, and what was noted for them would only grow. A loop therefore
 //!   looks once more after it has begun to wait, before it rests for longer.
@@ -31,14 +34,20 @@
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, RwLock},
+    time::Duration,
 };
+
+#[cfg(any(test, feature = "dsql", feature = "test-support"))]
+use std::pin::pin;
+#[cfg(any(test, feature = "test-support"))]
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use time::OffsetDateTime;
 use tokeira_kernel::OperationKind;
 #[cfg(any(test, feature = "test-support"))]
 use tokeira_types::TaskKind;
 use tokeira_types::{QueueKey, ShardId};
-use tokio::sync::Notify;
+use tokio::{sync::Notify, time::Instant};
 
 use crate::{
     ActivityDiscoveryRange, IntentRow, OperationRow, WorkflowDiscoveryRange, WorkflowDispatchRow,
@@ -57,6 +66,12 @@ mod tests;
 /// What finds the work of a wake-up that is lost.
 #[cfg(any(test, feature = "test-support"))]
 const SAFETY_LOOK: &str = "the loop's next look";
+
+#[cfg(any(test, feature = "test-support"))]
+tokio::task_local! {
+    /// Set within [`StoreWakes::unanswered`]: what was written there and isn't told yet.
+    static HELD_BACK: Arc<Mutex<Vec<Written>>>;
+}
 
 /// One of the streams of a shard's outgoing work, each of which is read by itself.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -83,6 +98,48 @@ type Streams = BTreeSet<(ShardId, OutgoingStream)>;
 /// Queues, each with the time from which the first task that was written can be found.
 type Queues = HashMap<DiscoveryRange, OffsetDateTime>;
 
+/// How often the loops are told of a commit that isn't over. The server may have applied it at
+/// any moment, and a loop that didn't rest would find its rows at its next look. So this is as
+/// short as the shortest pace of a loop that can rest, which is that of the outgoing work. A
+/// commit is nearly always answered sooner, and then the loops are told once.
+#[cfg(any(test, feature = "dsql", feature = "test-support"))]
+const TOLD_EVERY: Duration = Duration::from_millis(100);
+
+/// Wait for `over`, which ends a commit, and call `tell` every tenth of a second until then.
+#[cfg(any(test, feature = "dsql", feature = "test-support"))]
+pub(crate) async fn telling_until<F: Future>(over: F, tell: impl Fn()) -> F::Output {
+    let mut over = pin!(over);
+    loop {
+        tokio::select! {
+            // An answer that is there makes one more wake-up needless.
+            biased;
+            ended = &mut over => return ended,
+            () = tokio::time::sleep(TOLD_EVERY) => tell(),
+        }
+    }
+}
+
+/// How long a commit has waited for its answer before the rounds over the outgoing work read
+/// its streams. DSQL answers within 10 to 40 ms as a rule. Such a commit names them itself once
+/// it is over, and a read before that would only be one more.
+const LATE: Duration = Duration::from_millis(50);
+
+/// The commits that wrote outgoing work and aren't over, each with the time at which it was sent.
+type Commits = Mutex<BTreeMap<u64, (Instant, Streams)>>;
+
+/// One of them. It is over when this is dropped.
+#[cfg(any(test, feature = "dsql", feature = "test-support"))]
+#[derive(Debug)]
+pub(crate) struct Sent(Arc<Commits>, u64);
+
+#[cfg(any(test, feature = "dsql", feature = "test-support"))]
+impl Drop for Sent {
+    fn drop(&mut self) {
+        let mut commits = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        commits.remove(&self.1);
+    }
+}
+
 /// The parts that one transaction has written rows into.
 ///
 /// Each attempt of a write has its own. One for all of them would also name what an attempt
@@ -90,7 +147,8 @@ type Queues = HashMap<DiscoveryRange, OffsetDateTime>;
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Written {
     images: BTreeSet<u32>,
-    sticky: BTreeSet<ShardId>,
+    /// Shards, each with the time at which the first of its sticky tasks was scheduled.
+    sticky: BTreeMap<ShardId, OffsetDateTime>,
     schedules: bool,
     outgoing: Streams,
     queues: Queues,
@@ -108,10 +166,15 @@ impl Written {
             // No look asks when a workflow task was scheduled, so each can be found at once.
             // Its own time could be later than now, if a node whose clock was ahead set it.
             Some(range) => self.task(DiscoveryRange::Workflow(range), OffsetDateTime::UNIX_EPOCH),
-            None => {
-                self.sticky.insert(row.execution_home);
-            }
+            None => self.sticky_task(row.execution_home, row.scheduled_at),
         }
+    }
+
+    fn sticky_task(&mut self, home: ShardId, scheduled_at: OffsetDateTime) {
+        self.sticky
+            .entry(home)
+            .and_modify(|first| *first = scheduled_at.min(*first))
+            .or_insert(scheduled_at);
     }
 
     /// An activity task was written into `queue`. No look returns it before `dispatch_at`.
@@ -196,24 +259,29 @@ impl<T: Default + PartialEq> Names<T> {
 pub struct StoreWakes {
     /// The partitions that a loop has waited for.
     images: RwLock<BTreeMap<u32, Arc<Notify>>>,
-    /// The shards whose sticky tasks a loop has waited for.
-    sticky: RwLock<BTreeMap<ShardId, Arc<Notify>>>,
+    /// The shards whose sticky tasks a loop has waited for. Each has the time at which the
+    /// first of the tasks was scheduled that were written since the loop's last wait.
+    sticky: RwLock<BTreeMap<ShardId, Arc<Names<Option<OffsetDateTime>>>>>,
     // Each of these is there once a loop has waited for it.
     schedules: OnceLock<Arc<Notify>>,
     outgoing: OnceLock<Arc<Names<Streams>>>,
     queues: OnceLock<Arc<Names<Queues>>>,
+    /// Those that a loop asks for in each round, whether it was told or not.
+    commits: Arc<Commits>,
     #[cfg(any(test, feature = "test-support"))]
     gate: OnceLock<Arc<dyn HintGate>>,
+    #[cfg(any(test, feature = "test-support"))]
+    never_rest: AtomicBool,
 }
 
-/// The notifier of a part that a loop has waited for.
-fn listener<K: Ord>(parts: &RwLock<BTreeMap<K, Arc<Notify>>>, part: K) -> Option<Arc<Notify>> {
+/// What notifies the loop that has waited for a part.
+fn listener<K: Ord, N>(parts: &RwLock<BTreeMap<K, Arc<N>>>, part: K) -> Option<Arc<N>> {
     let parts = parts.read().unwrap_or_else(PoisonError::into_inner);
     parts.get(&part).cloned()
 }
 
-/// The notifier of a part that a loop waits for from now on.
-fn listen<K: Ord + Copy>(parts: &RwLock<BTreeMap<K, Arc<Notify>>>, part: K) -> Arc<Notify> {
+/// What notifies the loop that waits for a part from now on.
+fn listen<K: Ord + Copy, N: Default>(parts: &RwLock<BTreeMap<K, Arc<N>>>, part: K) -> Arc<N> {
     listener(parts, part).unwrap_or_else(|| {
         let mut parts = parts.write().unwrap_or_else(PoisonError::into_inner);
         Arc::clone(parts.entry(part).or_default())
@@ -230,10 +298,104 @@ impl StoreWakes {
         }
     }
 
+    /// The gate that a test has attached, if any. The process's other hints go through it too.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn hint_gate(&self) -> Option<Arc<dyn HintGate>> {
+        self.gate.get().cloned()
+    }
+
+    /// Keep every loop of this process at the pace that it has while there is work, so that a
+    /// test can compare it with one whose loops rest. It has to be said before they start.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn never_rest(&self) {
+        self.never_rest.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether a part without work may rest. It always may, except where a test has said
+    /// otherwise.
+    pub fn may_rest(&self) -> bool {
+        #[cfg(any(test, feature = "test-support"))]
+        let never = self.never_rest.load(Ordering::Relaxed);
+        #[cfg(not(any(test, feature = "test-support")))]
+        let never = false;
+        !never
+    }
+
+    /// What tells the loops of another process on the same store. What a test has attached
+    /// goes with it, because the test only reaches the store that it hands to the process.
+    pub(crate) fn for_another_process(&self) -> Self {
+        Self {
+            #[cfg(any(test, feature = "test-support"))]
+            gate: self.gate.clone(),
+            #[cfg(any(test, feature = "test-support"))]
+            never_rest: AtomicBool::new(!self.may_rest()),
+            ..Self::default()
+        }
+    }
+
+    /// Take note that a commit of `written` is sent now, for as long as the caller keeps this.
+    #[cfg(any(test, feature = "dsql", feature = "test-support"))]
+    pub(crate) fn sent(&self, written: &Written) -> Option<Sent> {
+        // As with the wake-ups, nothing is noted before a loop has waited for it.
+        if written.outgoing.is_empty() || self.outgoing.get().is_none() {
+            return None;
+        }
+        let mut commits = self.commits.lock().unwrap_or_else(PoisonError::into_inner);
+        let id = commits.last_key_value().map_or(0, |(last, _)| last + 1);
+        commits.insert(id, (Instant::now(), written.outgoing.clone()));
+        Some(Sent(Arc::clone(&self.commits), id))
+    }
+
+    /// The streams of the commits that have waited for their answer for longer than usual, which
+    /// is 50 ms. The store may have applied each of them at any moment since, and only the next
+    /// wake-up would tell of it. To ask changes nothing, so a read that finds no row yet uses
+    /// nothing up.
+    pub fn late_outgoing(&self) -> BTreeSet<(ShardId, OutgoingStream)> {
+        let commits = self.commits.lock().unwrap_or_else(PoisonError::into_inner);
+        let late = commits.values().filter(|(sent, _)| sent.elapsed() >= LATE);
+        late.flat_map(|(_, streams)| streams.iter().copied())
+            .collect()
+    }
+
+    /// Make `call`, whose answer is slow or lost, as a commit on DSQL is made: what it writes is
+    /// told every tenth of a second while the caller waits, and once more when that is over.
+    /// The in-memory store would otherwise tell it at the very moment at which it is there.
+    ///
+    /// DSQL's rows are written before the commit is sent, so they are told from then on, also
+    /// if nobody can read them yet. `ahead` are those of which the caller knows it before.
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) async fn unanswered<F: Future>(&self, ahead: Written, call: F) -> F::Output {
+        struct Held<'a>(&'a StoreWakes, Arc<Mutex<Vec<Written>>>);
+
+        impl Held<'_> {
+            fn tell(&self) {
+                let written = self.1.lock().unwrap_or_else(PoisonError::into_inner);
+                for written in written.clone() {
+                    self.0.tell(written);
+                }
+            }
+        }
+
+        impl Drop for Held<'_> {
+            fn drop(&mut self) {
+                self.tell();
+            }
+        }
+
+        let _sent = self.sent(&ahead);
+        let held = Held(self, Arc::new(Mutex::new(vec![ahead])));
+        telling_until(HELD_BACK.scope(held.1.clone(), call), || held.tell()).await
+    }
+
     /// Wake the loops whose work `written` names. Called once the transaction is over, unless
     /// it certainly wrote nothing. It is called earlier too if the answer to the commit takes
-    /// longer than a second or the caller goes away before it.
+    /// longer than a tenth of a second or the caller goes away before it.
     pub(crate) fn tell(&self, written: Written) {
+        #[cfg(any(test, feature = "test-support"))]
+        if let Ok(held) = HELD_BACK.try_with(Arc::clone) {
+            let mut held = held.lock().unwrap_or_else(PoisonError::into_inner);
+            return held.push(written);
+        }
         let Written {
             images,
             sticky,
@@ -254,16 +416,25 @@ impl StoreWakes {
                 );
             }
         }
-        for home in sticky {
+        for (home, scheduled_at) in sticky {
             if let Some(waiting) = listener(&self.sticky, home) {
-                crate::notify_hint!(
+                let merge = move |first: &mut Option<OffsetDateTime>| {
+                    *first = Some(first.map_or(scheduled_at, |first| first.min(scheduled_at)));
+                };
+                // The time goes with the wake-up, so that a gate that drops it drops it too.
+                crate::send_hint!(
                     self.gate.get(),
-                    waiting,
-                    notify_one,
-                    "stored_sticky_task",
-                    ResourceKey::Shard(home),
-                    vec![ResourceKey::Shard(home)],
-                    Rediscovery::Pass(SAFETY_LOOK.into()),
+                    crate::test_hooks::Hint::new(
+                        "stored_sticky_task",
+                        ResourceKey::Shard(home),
+                        vec![ResourceKey::Shard(home)],
+                        Rediscovery::Pass(SAFETY_LOOK.into()),
+                    ),
+                    {
+                        let waiting = Arc::clone(&waiting);
+                        move || waiting.add(merge)
+                    },
+                    waiting.add(merge)
                 );
             }
         }
@@ -330,9 +501,12 @@ impl StoreWakes {
         listen(&self.images, partition).notified().await;
     }
 
-    /// Wait until a sticky task was written for a run of `home`.
-    pub async fn sticky(&self, home: ShardId) {
-        listen(&self.sticky, home).notified().await;
+    /// Wait until sticky tasks were written for runs of `home`. Returns when the first of them
+    /// was scheduled, on the clock of the runs. That can be long ago, because a commit writes
+    /// the task that its run is waiting with once more.
+    pub async fn sticky(&self, home: ShardId) -> OffsetDateTime {
+        let first = listen(&self.sticky, home).take().await;
+        first.expect("a wait ends with a time")
     }
 
     /// Wait until a schedule was written.

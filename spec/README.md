@@ -38,6 +38,8 @@ spec/
     42_outbound_discovery.tla
     42_outbound_discovery.cfg
     42_outbound_discovery_one_home.cfg
+    42_outbound_discovery_rests.cfg
+    42_outbound_discovery_rests_one_home.cfg
     43_activity_timeouts.tla
     43_activity_timeouts.cfg
     43_activity_timeouts_no_replays.cfg
@@ -60,8 +62,10 @@ spec/
       41_dispatch_repair_retained_retry.cfg
       41_dispatch_repair_skips_deletes.cfg
       42_outbound_discovery_continue.cfg
+      42_outbound_discovery_forgotten_wake.cfg
       42_outbound_discovery_full_sweeps.cfg
       42_outbound_discovery_reset.cfg
+      42_outbound_discovery_woken_first.cfg
       43_activity_timeouts_*.cfg
       50_connection_turns_*.cfg
       51_connection_allocation_*.cfg
@@ -338,8 +342,8 @@ This models the outbound driver's discovery rounds over a fixed set of active
 home/kind streams, bounded by pages per round, global admission and admission per
 home. Rows arrive without fairness; admitted attempts weakly fairly retire or fail
 back to pending, and completions can interleave with visits. A full home is visited
-without reading a page. Payloads, row cursors, backoff, wakes and ownership changes
-are outside this scheduling model.
+without reading a page. Payloads, row cursors, backoff and ownership changes are
+outside this scheduling model.
 
 Four rules choose the next stream:
 
@@ -351,26 +355,65 @@ Four rules choose the next stream:
   offset, wrapping within the home, then advance that offset by one. Carry a
   partial home visit into the next round.
 
+`Rests` says whether a stream rests once a read has found no row in it:
+
+- `never`: no stream rests. Every place of the order is a read.
+- `yes`: the driver's rule. An arrival wakes its stream, and the wake ends as the
+  stream's next read begins. The order goes on by the same number of places in each
+  round, and passes over a stream that rests and isn't woken. After the last place,
+  the round reads streams out of turn, up to the pages of a round in all, and none
+  that it has read already. The driver reads one with work out of turn only until two
+  scans after a commit into it are over. The model has no scans and allows it always.
+- `forgets`: like `yes`, but the wake ends only as the read ends. An arrival during a
+  read that finds nothing is forgotten.
+- `first`: like `yes`, but woken streams get the places of the order.
+
+The look that a resting stream gets for safety after a while is left out, so nothing
+here depends on it.
+
 `TypeOK` checks the state domains. `AdmissionBounded` checks both admission caps.
-`BoundedWait` checks the maximum number of other stream visits between reads:
-N + K − 2 visits, or 2N − 2 when a round can visit every stream. With one home,
-the two bounds are equal. `FirstPickRotates` requires every kind to lead its home
-infinitely often under weakly fair rounds and attempt completion. The Rust property
-also checks the stronger bound: every kind leads once in every K home visits.
+`BoundedWait` checks the maximum number of the order's places between two turns of a
+stream: N + K − 2 places, or 2N − 2 when a round can visit every stream. With one home,
+the two bounds are equal. Rounds have as many places with rests as without, so resting
+streams don't put off the turn of another. A read out of turn doesn't count as a turn, so
+it doesn't put one off either. This is about turns only. It says nothing
+about how long a round takes, nor whether a stream finds room for an attempt when its turn
+comes: a visit to a full home counts, too. So that a read out of turn doesn't take all of
+that room, it leaves two of the eight places in a home that has a stream with work. And
+once such a stream has lacked places, the driver reads none of that home out of turn until
+the stream has had enough at its turn. The model leaves this out, and the Rust tests
+`rows_that_wake_a_stream_take_no_place_from_a_stream_with_work` and
+`a_read_out_of_turn_leaves_places_for_the_streams_in_the_order` check it.
+
+`ReadOnce` checks that no round visits a stream twice. A round that begins within a home
+has one place less than there are streams, because a full circle would come to one of them
+again.
+
+`RestingRowIsWoken` says that a row in a resting stream always has a wake under way, and
+`WokenIsVisited` that every woken stream gets a visit and no longer rests. That is no
+promise that its row is read. The visit reads nothing if the home is full, and then the
+stream waits for a turn at which there is a place. How long that takes isn't modelled.
+`FirstPickRotates` requires every kind to lead its home infinitely often under weakly fair
+rounds and attempt completion. The Rust property also checks the stronger bound: every kind
+leads once in every K home visits.
 
 `EventuallyOffered` fails under every rule. A home's kinds share its admission,
 and nothing is reserved: another kind can take the available slots before a
 pending row is offered. Fair stream visits and rotating first picks do not imply
 fair delivery of every row. This property is retained in the module as a limit,
-not enabled in the five configurations.
+not enabled in the nine configurations.
 
 | Configuration | What it exercises | Expected |
 |---|---|---|
 | `42_outbound_discovery.cfg` | `home`, two homes, two kinds, two visits per round | pass |
 | `42_outbound_discovery_one_home.cfg` | `home`, one home, three kinds, up to a full sweep per round | pass |
+| `42_outbound_discovery_rests.cfg` | The first one with streams that rest | pass |
+| `42_outbound_discovery_rests_one_home.cfg` | The second one with streams that rest, and one read more than places | pass |
 | `negative/42_outbound_discovery_continue.cfg` | `continue`, one home and full sweeps | `FirstPickRotates` fails |
+| `negative/42_outbound_discovery_forgotten_wake.cfg` | An arrival during a read that finds nothing is forgotten | `RestingRowIsWoken` fails |
 | `negative/42_outbound_discovery_full_sweeps.cfg` | `full`, two homes and partial rounds | `FirstPickRotates` fails |
 | `negative/42_outbound_discovery_reset.cfg` | `reset`, two homes and partial rounds | `BoundedWait` fails |
+| `negative/42_outbound_discovery_woken_first.cfg` | Woken streams take the places of the order | `BoundedWait` fails |
 
 Code anchors below are in `crates/tokeira-runtime/src/outbound/` unless stated otherwise.
 
@@ -378,13 +421,17 @@ Code anchors below are in `crates/tokeira-runtime/src/outbound/` unless stated o
 |---|---|
 | `Init` | `driver.rs::Discovery::default`; empty admission and attempt maps in `run` |
 | `Arrive` | `RunRepository::commit_transition`; `driver_tests.rs::many_homes_discover_new_row_within_one_cycle` commits after discovery has started |
-| `Tick`, `EndKeep` | `driver.rs::run`, tick/wake selection and bounded round; partial visits survive the round |
+| `Tick`, `EndKeep` | `driver.rs::run` and `visit_streams`: a round every 100 ms, or at once after a commit if every stream rests; partial visits survive the round |
+| `PlacesNow`, `ReadOnce` | `driver.rs::Discovery::visit_budget`, and the set `read` in `visit_streams` for the reads out of turn |
+| `Read`, `EndRead` | `driver.rs::visit`; the wake ends in `LookTimes::begin`, before the page is read. `driver_rest_tests.rs::a_row_that_is_committed_during_a_look_leads_to_another` |
+| `PassOver`, `VisitEarly` | `driver.rs::Discovery::next_due`, `StreamScan::waits_out_of_turn` and `take_written`; `driver_rest_tests.rs::no_commit_moves_the_turn_of_a_busy_stream`, `a_row_that_is_committed_during_a_round_belongs_to_it` |
 | `VisitHomeWithin`, `VisitHomeLast` | `driver.rs::Discovery::next`; `driver_tests.rs::discovery_rotates_each_homes_starting_kind` checks order, wrap and offset advancement |
 | `VisitKeyOrder`, `EndFirst` | Comparison rules with no current code: `reset` is the driver's rule before per-home rotation; `continue` and `full` are alternatives the model rejects |
 | `VisitStream`, `AdmissionBounded` | `driver.rs::run`, `MAX_IN_FLIGHT` and `MAX_PER_HOME`; `admission_is_bounded_and_shutdown_drops_blocked_attempts`, `blocked_home_cannot_take_another_homes_admission` |
 | `Retire`, `Fail` | `driver.rs::run`, joined attempts and retry backoff; `finite_rounds_find_lower_insertions_and_pass_failing_first_rows` |
 | `TypeOK` | `driver.rs::Discovery`, `StreamKind`, typed work keys and counters |
-| `BoundedWait` | `discovery_rotates_each_homes_starting_kind`, `many_homes_discover_new_row_within_one_cycle` |
+| `BoundedWait` | `discovery_rotates_each_homes_starting_kind`, `many_homes_discover_new_row_within_one_cycle`; with rests `no_commit_moves_the_turn_of_a_busy_stream` |
+| `RestingRowIsWoken`, `WokenIsVisited` | `StoreWakes::outgoing` tells of each committed row; `driver_rest_tests.rs::a_commit_has_only_its_own_stream_read_and_at_once` |
 | `FirstPickRotates` | `discovery_rotates_each_homes_starting_kind`, `backlogged_first_kind_cannot_starve_another_kind`: 32 homes, 128 first-kind rows and one cancellation, delivered within four home visits |
 | `EventuallyOffered` (not guaranteed) | Shared home admission in `driver.rs::run`; the starvation regression checks immediate completions, not all possible interleavings |
 
@@ -394,10 +441,14 @@ Each liveness negative lists only its target in `PROPERTIES`, and TLC names it.
 | Configuration | Both checkers |
 |---|---|
 | `42_outbound_discovery.cfg` | Pass; 2,088 distinct states |
-| `42_outbound_discovery_one_home.cfg` | Pass; 640 distinct states |
+| `42_outbound_discovery_one_home.cfg` | Pass; 568 distinct states |
+| `42_outbound_discovery_rests.cfg` | Pass; 78,088 distinct states |
+| `42_outbound_discovery_rests_one_home.cfg` | Pass; 14,743 distinct states |
 | `negative/42_outbound_discovery_continue.cfg` | `FirstPickRotates` fails |
+| `negative/42_outbound_discovery_forgotten_wake.cfg` | `RestingRowIsWoken` fails |
 | `negative/42_outbound_discovery_full_sweeps.cfg` | `FirstPickRotates` fails |
 | `negative/42_outbound_discovery_reset.cfg` | `BoundedWait` fails |
+| `negative/42_outbound_discovery_woken_first.cfg` | `BoundedWait` fails |
 
 ### `tla/43_activity_timeouts.tla`
 

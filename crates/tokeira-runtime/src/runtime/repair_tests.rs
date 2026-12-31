@@ -6,7 +6,7 @@ mod discovery_scheduler_tests;
 use super::*;
 use async_trait::async_trait;
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     sync::atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 use tokeira_kernel::*;
@@ -19,6 +19,10 @@ pub(crate) enum Point {
     StickyPage,
     StickyRead,
     TimerPage,
+    /// After a page of timers was read.
+    TimerPageRead,
+    /// After a page of outgoing work was read.
+    OutgoingPageRead,
     Load,
     Loaded,
     Lookup,
@@ -66,6 +70,46 @@ pub(crate) enum OutboundRead {
     Publication,
 }
 
+/// A page of outgoing work that was read, or that couldn't be.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct OutgoingPage {
+    pub(crate) at: tokio::time::Instant,
+    pub(crate) stream: (ShardId, OutgoingStream),
+    /// Whether it asks for the stream's present end, as a new scan does.
+    pub(crate) new_bound: bool,
+    /// Whether it begins behind some key, and not with the first row.
+    pub(crate) behind: bool,
+    /// The number of its rows, if it was read.
+    pub(crate) rows: Option<usize>,
+}
+
+impl OutgoingPage {
+    fn new<K>(
+        home: ShardId,
+        stream: OutgoingStream,
+        bound: &ScanBound<K>,
+        after: Option<&K>,
+    ) -> Self {
+        Self {
+            at: tokio::time::Instant::now(),
+            stream: (home, stream),
+            new_bound: matches!(bound, ScanBound::Capture),
+            behind: after.is_some(),
+            rows: None,
+        }
+    }
+
+    /// Whether it belongs to a scan. The other pages are for a single row that is due.
+    pub(crate) fn of_scan(&self) -> bool {
+        !(self.new_bound && self.behind)
+    }
+
+    /// Whether it says that the stream has no row.
+    pub(crate) fn empty_stream(&self) -> bool {
+        self.new_bound && !self.behind && self.rows == Some(0)
+    }
+}
+
 #[derive(Debug, Default)]
 pub(crate) struct Repo {
     pub(crate) refuse_pair: AtomicBool,
@@ -90,6 +134,10 @@ pub(crate) struct Repo {
     /// Gets the number of timers that each listing of a shard found, once it is read.
     pub(crate) timers_found: Mutex<Option<tokio::sync::mpsc::UnboundedSender<usize>>>,
     pub(crate) timer_fixture: Mutex<Option<BTreeMap<ShardId, Vec<DueTimer>>>>,
+    /// The shards whose timers, outgoing work and sticky tasks can't be listed.
+    pub(crate) unlisted: Mutex<BTreeSet<ShardId>>,
+    /// Gets each page of outgoing work, once it is read.
+    pub(crate) outgoing_pages: Mutex<Option<tokio::sync::mpsc::UnboundedSender<OutgoingPage>>>,
     pub(crate) timer_deletes: Mutex<Vec<DueTimer>>,
     pub(crate) outbound_read: tokio::sync::Notify,
     pub(crate) history_reads: AtomicUsize,
@@ -117,9 +165,9 @@ pub(crate) struct Repo {
     connections: Option<(TestConnections, std::time::Duration)>,
     /// The longest that a repair has waited for its connection.
     pub(super) longest_wait: Mutex<std::time::Duration>,
-    /// How long, on tokio's clock, each page of waiting tasks and each run's load
-    /// takes.
-    pub(super) reads_take: Mutex<std::time::Duration>,
+    /// How long, on tokio's clock, each page of waiting tasks or of outgoing work and
+    /// each run's load takes.
+    pub(crate) reads_take: Mutex<std::time::Duration>,
     /// How long, on tokio's clock, each start's commit takes.
     pub(super) commits_take: Mutex<std::time::Duration>,
     /// How much longer each start's commit takes than the one before it, over 256 of
@@ -183,6 +231,27 @@ impl Repo {
         }
         tokio::time::sleep(*hold).await;
         Ok(Some(permit))
+    }
+
+    /// Read a page of outgoing work, unless its shard can't be listed, and tell the test.
+    async fn outgoing_page<K, V>(
+        &self,
+        asked: OutgoingPage,
+        read: impl Future<Output = Result<OutboundPage<K, V>>>,
+    ) -> Result<OutboundPage<K, V>> {
+        let unlisted = self.unlisted.lock().unwrap().contains(&asked.stream.0);
+        let page = if unlisted {
+            Err(anyhow!("injected failure to list the outgoing work"))
+        } else {
+            read.await
+        };
+        Self::take(&self.reads_take).await;
+        if let Some(pages) = &*self.outgoing_pages.lock().unwrap() {
+            let rows = page.as_ref().ok().map(|page| page.rows.len());
+            let _ = pages.send(OutgoingPage { rows, ..asked });
+        }
+        self.hit(Point::OutgoingPageRead).await?;
+        page
     }
 
     async fn discovery_query(
@@ -707,6 +776,10 @@ impl RunRepository for Repo {
         self.inner.commit_concurrency_ceiling()
     }
 
+    fn wakes(&self) -> Arc<tokeira_storage::StoreWakes> {
+        self.inner.wakes()
+    }
+
     async fn read_published_preparations(
         &self,
         home: tokeira_types::ShardId,
@@ -724,9 +797,11 @@ impl RunRepository for Repo {
             !self.hold_recovery.load(Ordering::SeqCst),
             "injected failure to list the published runs"
         );
-        self.inner
-            .read_published_preparations(home, bound, after, limit)
-            .await
+        let asked = OutgoingPage::new(home, OutgoingStream::Publication, &bound, after.as_ref());
+        let read = self
+            .inner
+            .read_published_preparations(home, bound, after, limit);
+        self.outgoing_page(asked, read).await
     }
 
     async fn complete_run_preparation(
@@ -822,9 +897,12 @@ impl RunRepository for Repo {
             !self.fail_outbound_reads.load(Ordering::SeqCst),
             "injected page read failure"
         );
-        self.inner
-            .read_operation_page(home, kind, bound, after, limit)
-            .await
+        let stream = OutgoingStream::Operation(kind);
+        let asked = OutgoingPage::new(home, stream, &bound, after.as_ref());
+        let read = self
+            .inner
+            .read_operation_page(home, kind, bound, after, limit);
+        self.outgoing_page(asked, read).await
     }
     async fn read_intent_page(
         &self,
@@ -843,7 +921,9 @@ impl RunRepository for Repo {
             .unwrap()
             .push(OutboundRead::Intent);
         self.outbound_read.notify_one();
-        self.inner.read_intent_page(home, bound, after, limit).await
+        let asked = OutgoingPage::new(home, OutgoingStream::Intent, &bound, after.as_ref());
+        let read = self.inner.read_intent_page(home, bound, after, limit);
+        self.outgoing_page(asked, read).await
     }
     async fn load_intent(
         &self,
@@ -1294,6 +1374,10 @@ impl RunRepository for Repo {
             None => None,
         };
         self.hit(Point::StickyPage).await?;
+        anyhow::ensure!(
+            !self.unlisted.lock().unwrap().contains(&home),
+            "injected failure to list the sticky tasks of a shard"
+        );
         let page = self
             .inner
             .list_sticky_workflow_dispatch(home, after, limit)
@@ -1434,7 +1518,12 @@ impl RunRepository for Repo {
     ) -> Result<tokeira_storage::DueTimers> {
         self.timer_reads.lock().unwrap().push(shard_id);
         self.hit(Point::TimerPage).await?;
-        if let Some(fixture) = self.timer_fixture.lock().unwrap().as_ref() {
+        anyhow::ensure!(
+            !self.unlisted.lock().unwrap().contains(&shard_id),
+            "injected failure to list the timers of a shard"
+        );
+        let fixture = self.timer_fixture.lock().unwrap().clone();
+        if let Some(fixture) = fixture {
             let mut rows = fixture.get(&shard_id).cloned().unwrap_or_default();
             rows.sort_by_key(|row| (row.fire_at, row.run_key, row.timer_id.clone()));
             let mut times = rows.iter().map(|row| row.fire_at);
@@ -1447,6 +1536,7 @@ impl RunRepository for Repo {
                     })
             });
             rows.truncate(limit);
+            self.hit(Point::TimerPageRead).await?;
             return Ok(tokeira_storage::DueTimers { found: rows, next });
         }
         let look = self

@@ -18,7 +18,7 @@ use tokeira_kernel::{HistoryEvent, LoadedRun, Transition};
 use tokeira_storage::{
     AttributedHistoryEvent, BacklogEntry, BundleLease, CommitResult, DeleteRunRequest,
     DeleteRunResult, DispatchableActivityTask, DispatchableWorkflowTask, DueTimer, LeaseOutcome,
-    LeaseRepository, PairCommitResult, RequestRecord, RunHistoryStats, RunRepository,
+    LeaseRepository, PairCommitResult, RequestRecord, RunHistoryStats, RunRepository, StoreWakes,
     TransitionAuditRecord, WorkerDeploymentVersionKey, WorkflowRuleCreateResult,
     WorkflowRuleDeleteResult, WriteFence,
 };
@@ -235,6 +235,10 @@ where
 
     fn commit_concurrency_ceiling(&self) -> Option<usize> {
         self.inner.commit_concurrency_ceiling()
+    }
+
+    fn wakes(&self) -> Arc<StoreWakes> {
+        self.inner.wakes()
     }
 
     async fn read_published_preparations(

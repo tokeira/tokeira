@@ -609,8 +609,17 @@ impl HintDelivery {
 pub trait HintGate: Send + Sync + fmt::Debug {
     /// Deliver inline, retain for later release, or drop `delivery`. Never wait
     /// for another task: only storage entry points may park their callers.
-    /// An unkeyed hint has already been sent inline; its delivery is inert.
+    /// An unkeyed hint has already been sent inline, and its delivery is inert,
+    /// unless the gate takes those too.
     fn send(&self, hint: Hint, delivery: HintDelivery);
+
+    /// Whether the gate decides about unkeyed hints too. Only a stack that is
+    /// built by hand gives its tasks keys. A gate for any other one, which has
+    /// to delay or drop hints there, answers `true`. It can't tell two hints of
+    /// one kind apart by who sent them.
+    fn takes_unkeyed(&self) -> bool {
+        false
+    }
 }
 
 #[cfg(test)]
@@ -703,6 +712,43 @@ mod tests {
         })
         .await;
         assert_eq!(sent.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn a_gate_that_takes_unkeyed_hints_decides_about_them() {
+        #[derive(Debug, Default)]
+        struct TakesAll(RetainingGate);
+
+        impl HintGate for TakesAll {
+            fn send(&self, hint: Hint, delivery: HintDelivery) {
+                self.0.send(hint, delivery);
+            }
+
+            fn takes_unkeyed(&self) -> bool {
+                true
+            }
+        }
+
+        let gate = TakesAll::default();
+        let sent = Arc::new(AtomicU64::new(0));
+        let deliver = {
+            let sent = Arc::clone(&sent);
+            move || {
+                sent.fetch_add(1, Ordering::Relaxed);
+            }
+        };
+        let unkeyed = Hint {
+            task: None,
+            occurrence: None,
+            ..hint()
+        };
+        crate::send_hint!(Some(&gate), unkeyed, deliver, {
+            sent.fetch_add(1, Ordering::Relaxed);
+        });
+        assert_eq!(sent.load(Ordering::Relaxed), 0);
+        let (_, delivery) = gate.0.0.lock().unwrap().pop().unwrap();
+        delivery.deliver();
+        assert_eq!(sent.load(Ordering::Relaxed), 1);
     }
 
     #[test]

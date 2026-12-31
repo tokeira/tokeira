@@ -6,20 +6,23 @@
 
 use std::{
     collections::BTreeSet,
+    future::poll_fn,
     pin::Pin,
     sync::{Arc, atomic::Ordering},
+    task::Poll,
     time::Duration,
 };
 
 use tokeira_clock::Clock;
 use tokeira_kernel::{
     Command, CompletionWorkflowTaskStart, HistoryEventKind, ParentClosePolicy, ResetRequest,
-    StartRequest, StartWorkflowTaskRequest, TerminateRequest, WorkflowCommand,
+    SignalRequest, StartRequest, StartWorkflowTaskRequest, TerminateRequest, WorkflowCommand,
     WorkflowIdReusePolicy, WorkflowState, WorkflowTaskCompletedRequest,
 };
+use tokeira_observability::BackgroundLoopLabel;
 use tokeira_storage::{
-    CommitResult, InMemoryStore, IntentKey, IntentKind, OUTBOUND_PAGE_LIMIT, RunRepository,
-    ScanBound, tokio_store_clock,
+    CallFault, CommitResult, InMemoryStore, IntentKey, IntentKind, LeaseCall, OUTBOUND_PAGE_LIMIT,
+    OutgoingStream, PlannedFault, RunRepository, ScanBound, StoreWakes, tokio_store_clock,
 };
 use tokeira_types::{
     ExecutionRef, Memo, NamespaceId, Payload, Payloads, RequestContext, RequestId, RunId, RunKey,
@@ -27,20 +30,28 @@ use tokeira_types::{
     execution_home_bundle,
 };
 use tokio::{
-    sync::{Notify, futures::Notified},
+    sync::mpsc,
     time::{Instant, sleep},
 };
 
-use super::{driver::Work, test_repository::TestRepository};
+use super::{
+    bug_condition_exploration_tests::{CallerNamespace, NexusClient, callbacks, endpoint},
+    driver::Work,
+    test_repository::TestRepository,
+};
 use crate::{
-    LaneConfig, NoopNexusHttpClient, TokeiraRuntime,
+    LaneConfig, TokeiraRuntime,
     construction::RuntimeConstruction,
-    nexus::{NexusCompletionDeps, NexusEndpointRegistry},
+    loop_counts::at_rest,
+    nexus::NexusEndpointSpecTarget,
     runtime::{RuntimeConfig, tests::sample_start_request},
     successor::SuccessorPlan,
 };
 
 const SHARDS: u32 = 32;
+
+/// A Nexus endpoint that answers each call at once with the operation's result.
+const ENDPOINT: &str = "elsewhere";
 
 /// How often a test looks. What is there after the first look took no time.
 const LOOK: Duration = Duration::from_millis(1);
@@ -62,8 +73,26 @@ struct Server {
 
 impl Server {
     async fn start() -> Self {
+        Self::start_with(RuntimeConstruction::default()).await
+    }
+
+    async fn start_with(construction: RuntimeConstruction) -> Self {
+        Self::build(construction, true).await
+    }
+
+    /// Its loops rest if `rests`. Otherwise they keep the pace that they have with work.
+    async fn build(construction: RuntimeConstruction, rests: bool) -> Self {
         let clock = tokio_store_clock();
         let store = InMemoryStore::with_shard_count(SHARDS).with_clock(clock.clone());
+        if !rests {
+            store.wakes().never_rest();
+        }
+        #[cfg(feature = "test-support")]
+        store
+            .wakes()
+            .set_hint_gate(construction.hint_gate().cloned());
+        let url = "https://nexus.example.test".into();
+        let target = NexusEndpointSpecTarget::External { url };
         let repo = Arc::new(TestRepository::held(store.clone()));
         repo.hold_discovery.store(false, Ordering::SeqCst);
         let config = RuntimeConfig::default();
@@ -78,16 +107,16 @@ impl Server {
             config.workflow_timeout_scanner,
             config.activity_timeout_scanner,
             config.nexus_timeout_scanner,
-            NexusEndpointRegistry::default(),
-            Arc::new(NoopNexusHttpClient),
-            NexusCompletionDeps::default(),
+            endpoint(ENDPOINT, target).await,
+            Arc::new(NexusClient::default()),
+            callbacks(),
             SHARDS,
             "alone".into(),
             "node:1".into(),
             false,
-            None,
+            Some(Arc::new(CallerNamespace)),
             clock.clone(),
-            RuntimeConstruction::default(),
+            construction,
         );
         for shard in (0..SHARDS).map(ShardId) {
             let shards = runtime.shard_ownership();
@@ -271,7 +300,7 @@ macro_rules! took {
                 break;
             }
             assert!(
-                began.elapsed() < Duration::from_secs(60),
+                began.elapsed() < Duration::from_secs(180),
                 "{} never happens",
                 $what
             );
@@ -279,6 +308,11 @@ macro_rules! took {
         began.elapsed()
     }};
 }
+
+// Below the macro, because it uses it.
+#[cfg(feature = "test-support")]
+#[path = "gate_tests.rs"]
+mod gate;
 
 impl Server {
     /// Let `parent` ask for `child` while its next workflow task runs already, and wait
@@ -365,24 +399,33 @@ impl Server {
 
 /// Takes the wakes that commits send to the driver. A notification goes to whoever has
 /// waited longest, so these places have to stand in front of the driver's own.
-struct TakenWakes<'a>(Vec<Pin<Box<Notified<'a>>>>);
+struct TakenWakes<'a>(Vec<Pin<Box<dyn Future<Output = Streams> + 'a>>>);
+
+type Streams = BTreeSet<(ShardId, OutgoingStream)>;
 
 impl<'a> TakenWakes<'a> {
-    async fn new(wake: &'a Notify) -> Self {
-        let mut places: Vec<_> = (0..100).map(|_| Box::pin(wake.notified())).collect();
-        for place in &mut places {
-            place.as_mut().enable();
+    async fn new(wakes: &'a StoreWakes) -> Self {
+        let mut taken = Self(Vec::new());
+        for _ in 0..100 {
+            taken.0.push(Box::pin(wakes.outgoing()));
+        }
+        for place in 0..taken.0.len() {
+            assert!(!taken.has_one(place).await);
         }
         // With its next tick the driver begins to wait anew, behind them.
         sleep(Duration::from_millis(200)).await;
-        Self(places)
+        taken
+    }
+
+    async fn has_one(&mut self, place: usize) -> bool {
+        let place = &mut self.0[place];
+        poll_fn(|context| Poll::Ready(place.as_mut().poll(context).is_ready())).await
     }
 
     /// There were wakes, and places are left, so none has reached the driver.
-    fn has_every_wake(&mut self) {
-        let used = |place: &mut Pin<Box<Notified<'a>>>| place.as_mut().enable();
-        assert!(self.0.first_mut().is_some_and(used));
-        assert!(!self.0.last_mut().is_some_and(used));
+    async fn has_every_wake(&mut self) {
+        assert!(self.has_one(0).await);
+        assert!(!self.has_one(self.0.len() - 1).await);
     }
 }
 
@@ -661,6 +704,109 @@ fn a_reset_of_an_older_run_ends_the_children_of_the_current_one_without_a_tick()
 /// The place where a home begins moves, which can cost one tick more.
 const TURN: Duration = Duration::from_millis(1_700);
 
+/// How long an empty stream goes unread at most.
+const REST: Duration = Duration::from_secs(60);
+
+impl Server {
+    /// Wait until every part of the loop rests for a minute at a time, and has been looked at
+    /// for the last time just now.
+    async fn rests_for_long(&self, background_loop: BackgroundLoopLabel) {
+        let parts = match background_loop {
+            BackgroundLoopLabel::Timers => SHARDS,
+            // Six kinds of operations, the intents and the publications.
+            BackgroundLoopLabel::Outgoing => SHARDS * 8,
+            other => panic!("the repository doesn't tell of {other:?}"),
+        };
+        let (looks, mut looked) = mpsc::unbounded_channel();
+        *self.repo.looks.lock().unwrap() = Some(looks);
+        for _ in 0..parts as usize * at_rest(REST * 2).len() {
+            while looked.recv().await.unwrap().0 != background_loop {}
+        }
+        *self.repo.looks.lock().unwrap() = None;
+    }
+
+    /// How long it takes until the child of a parent can run, and until the parent has the
+    /// child's result. The start and the release are two steps, the result is one.
+    async fn child_and_result(&self) -> (Duration, Duration) {
+        let parent = self.opens("parent", 3).await;
+        let child = self.request("child", 20);
+        let command = child_of(&child, ParentClosePolicy::Abandon);
+        self.does(parent.run_key, vec![command]).await;
+        let started = took!(
+            "a child can run after its parent asks",
+            runs(self.state(&child).await.as_ref())
+        );
+        let run = self.state(&child).await.unwrap().run_key;
+        self.does(run, vec![completes()]).await;
+        let returned = took!(
+            "the parent has the result after the child's end",
+            self.has(parent.run_key, |event| matches!(
+                event,
+                HistoryEventKind::ChildWorkflowExecutionCompleted { .. }
+            ))
+            .await
+        );
+        (started, returned)
+    }
+}
+
+/// The streams have been empty for long, so nobody reads them. The commit says which one to
+/// read, also if the row itself isn't handed over.
+#[test]
+fn a_child_and_its_result_come_from_rest_when_they_are_not_announced() {
+    paused().block_on(async {
+        let server = Server::start().await;
+        server.runtime.lose_announced_work();
+        server.rests_for_long(BackgroundLoopLabel::Outgoing).await;
+        let (started, returned) = server.child_and_result().await;
+        // The start is read at once. The stream that had it isn't found empty before its next
+        // turn, but it has all the places it needs. So the release in the same home is read
+        // with the next round, and so is the result.
+        let round = Duration::from_millis(100);
+        assert!(started <= round + LOOK, "{started:?}");
+        assert!(returned <= round + LOOK, "{returned:?}");
+
+        // A server whose streams never rest reads all three at their turns.
+        let server = Server::build(RuntimeConstruction::default(), false).await;
+        server.runtime.lose_announced_work();
+        let never = server.child_and_result().await;
+        assert!(started < never.0 && returned < never.1, "{never:?}");
+        assert!(TURN / 2 < never.0 && never.0 <= TURN * 2, "{never:?}");
+        assert!(never.1 <= TURN, "{never:?}");
+    });
+}
+
+/// The parent's home has places for eight starts at a time, so its stream takes many turns. On
+/// the ticks alone those would take longer than this.
+#[test]
+fn many_children_that_are_not_announced_dont_wait_for_the_ticks() {
+    const CHILDREN: u32 = 100;
+    paused().block_on(async {
+        let server = Server::start().await;
+        server.runtime.lose_announced_work();
+        server.rests_for_long(BackgroundLoopLabel::Outgoing).await;
+        let parent = server.opens("parent", 3).await;
+        let children =
+            (0..CHILDREN).map(|nth| server.request(&format!("child-{nth}"), nth % SHARDS));
+        let children: Vec<_> = children.collect();
+        let commands = children
+            .iter()
+            .map(|it| child_of(it, ParentClosePolicy::Abandon));
+        server.does(parent.run_key, commands.collect()).await;
+        let mut left = children.iter();
+        let mut next = left.next();
+        let took = took!("the last child can run", {
+            while let Some(child) = next
+                && runs(server.state(child).await.as_ref())
+            {
+                next = left.next();
+            }
+            next.is_none()
+        });
+        assert!(took < TURN * (CHILDREN / 8), "{took:?}");
+    });
+}
+
 /// What commits name, and what wakes the round, are hints. Without a single one the ticks
 /// do the same work, later.
 #[test]
@@ -668,31 +814,16 @@ fn a_child_and_its_result_also_come_when_every_hint_is_lost() {
     paused().block_on(async {
         let server = Server::start().await;
         server.runtime.lose_announced_work();
-        let wake = server.runtime.outbound_wake();
-        let mut taken = TakenWakes::new(&wake).await;
-        let parent = server.opens("parent", 3).await;
-        let child = server.request("child", 20);
-        let command = child_of(&child, ParentClosePolicy::Abandon);
-        server.does(parent.run_key, vec![command]).await;
-        let started = took!(
-            "a child can run after its parent asks",
-            runs(server.state(&child).await.as_ref())
+        let wakes = server.store.wakes();
+        let mut taken = TakenWakes::new(&wakes).await;
+        server.rests_for_long(BackgroundLoopLabel::Outgoing).await;
+        let (started, returned) = server.child_and_result().await;
+        // Many streams can be due at once, and then the order comes to each within a turn.
+        assert!(
+            TURN < started && started <= (REST + TURN) * 2,
+            "{started:?}"
         );
-        let run = server.state(&child).await.unwrap().run_key;
-        server.does(run, vec![completes()]).await;
-        let returned = took!(
-            "the parent has the result after the child's end",
-            server
-                .has(parent.run_key, |event| matches!(
-                    event,
-                    HistoryEventKind::ChildWorkflowExecutionCompleted { .. }
-                ))
-                .await
-        );
-        // The start and the release are two steps, the result is one. The streams were
-        // empty before, so each step takes one turn.
-        assert!(LOOK < started && started <= TURN * 2, "{started:?}");
-        assert!(LOOK < returned && returned <= TURN, "{returned:?}");
+        assert!(LOOK < returned && returned <= REST + TURN, "{returned:?}");
 
         // A visit that found a row leaves the sweep on that row. The next visit only finds
         // the sweep's end, so the same row needs a second turn.
@@ -705,7 +836,74 @@ fn a_child_and_its_result_also_come_when_every_hint_is_lost() {
             runs(server.state(&child).await.as_ref())
         );
         assert!(TURN < released && released <= TURN * 2, "{released:?}");
-        taken.has_every_wake();
+        taken.has_every_wake().await;
+    });
+}
+
+/// The timer is there long before the server hears of it. What came after its time comes after
+/// it in the history, too. The second one is due before the store tells of a commit that isn't
+/// answered.
+#[test]
+fn a_timer_fires_in_time_while_its_commit_isnt_answered() {
+    for (due, signaled) in [(1_000, 1_200), (50, 70)] {
+        a_signal_comes_after_the_timer(due, signaled);
+    }
+}
+
+/// How many milliseconds after its commit was sent the timer is due, and the signal comes.
+fn a_signal_comes_after_the_timer(due: i64, signaled: u64) {
+    paused().block_on(async {
+        let server = Server::start().await;
+        let run = server.opens("timed", 9).await;
+        server.starts_task(run.run_key).await;
+        server.rests_for_long(BackgroundLoopLabel::Timers).await;
+
+        let held = CallFault::HeldBack {
+            applied: Duration::from_millis(20),
+            answered: Duration::from_millis(1_500),
+            lost: false,
+        };
+        let held = PlannedFault::next(LeaseCall::Commit, held);
+        let planned = held.clone().for_workflow(run.workflow_id.clone());
+        server.store.plan_lease_fault(planned);
+        let late = i64::try_from(signaled).unwrap() - due;
+        let due = server.clock.now() + time::Duration::milliseconds(due);
+        let timer = WorkflowCommand::StartTimer {
+            timer_id: "due".into(),
+            fire_at: due,
+        };
+        let signal = async {
+            sleep(Duration::from_millis(signaled)).await;
+            let now = server.clock.now();
+            let signal = SignalRequest {
+                signal_name: "later".into(),
+                input: Payloads::default(),
+                header: None,
+                links: Vec::new(),
+                request: RequestContext::unattributed(now),
+                now,
+            };
+            server.submit(run.run_key, Command::Signal(signal)).await;
+        };
+        tokio::join!(server.answers_task(run.run_key, vec![timer], false), signal);
+        assert!(held.has_hit());
+
+        let history = server.store.read_history(run.run_key, 0, 100).await;
+        let events = history.unwrap().into_iter();
+        let events: Vec<_> = events
+            .filter_map(|event| match event.kind {
+                HistoryEventKind::TimerFired { .. } => Some(("timer", event.happened_at - due)),
+                HistoryEventKind::WorkflowExecutionSignaled { .. } => {
+                    Some(("signal", event.happened_at - due))
+                }
+                _ => None,
+            })
+            .collect();
+        let expected = [("timer", 0), ("signal", late)];
+        assert_eq!(
+            events,
+            expected.map(|(name, late)| (name, time::Duration::milliseconds(late)))
+        );
     });
 }
 

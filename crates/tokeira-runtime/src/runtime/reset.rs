@@ -399,6 +399,7 @@ impl<R: RunRepository + 'static> TokeiraRuntime<R> {
         let repo = self.repo.clone();
         let owner = self.shard_owner.clone();
         let publisher = self.outbound_publisher.clone();
+        let clock = self.clock.clone();
         let workflow = self
             .workflow_timeout_tracking
             .for_acquisition(attempt.acquisition.clone());
@@ -410,12 +411,14 @@ impl<R: RunRepository + 'static> TokeiraRuntime<R> {
             .spawn(async move {
                 let exclusive = exclusive;
                 attempt.validate(&owner)?;
-                owner
-                    .write()
-                    .expect("shard owner lock poisoned")
-                    .invalidate_published_states();
-                let result = repo
-                    .publish_prepared_run(token.clone(), attempt.fence.clone())
+                let timers = {
+                    let mut owner = owner.write().expect("shard owner lock poisoned");
+                    owner.invalidate_published_states();
+                    owner.timer_wake.clone()
+                };
+                let publication = repo.publish_prepared_run(token.clone(), attempt.fence.clone());
+                let result = timers
+                    .until_answered(token.home, timer_due, clock.as_ref(), publication)
                     .await;
                 let timer_due = crate::scanner::published_timer(timer_due, &result);
                 {

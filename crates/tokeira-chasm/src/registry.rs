@@ -1,7 +1,8 @@
 //! The immutable component, typed-handler and search-attribute registry.
 //!
 //! Task codecs belong to the task's defining library. Registration builds typed
-//! decode/call/encode closures, so dispatch needs no reflection. Task FQNs and ids
+//! decode/call/encode closures, so dispatch needs no reflection. A change with several
+//! tasks shares what they decode ([`OpenComponent`]). Task FQNs and ids
 //! are globally unique; ids below 1024 are explicit built-in identities because
 //! existing durable activity outboxes already use them. Sealing ends the built-in
 //! registration phase permanently, protecting both those ids and library names.
@@ -37,18 +38,19 @@
 use std::{
     any::TypeId,
     collections::{BTreeSet, HashMap},
-    sync::Arc,
 };
 
-use prost::Message;
 use serde::{Deserialize, Serialize};
 
 use crate::{
     Context, EngineComponent, LifecycleState, MutableContext, PureTaskHandler,
     RESERVED_SYSTEM_FIELDS, RESERVED_TASK_ID_LIMIT, RootComponent, ScheduledTask,
     SearchAttributeProvider, SearchAttributes, SideEffectTaskHandler, Task, TaskKind, TaskOutcome,
-    TaskValidity, VisibilityContributor, VisibilitySnapshot, component::Component,
-    error::ChasmError, task_type_id_for_fqn,
+    TaskValidity, VisibilityContributor, VisibilitySnapshot,
+    component::Component,
+    error::ChasmError,
+    open::{ErasedTaskHandler, OpenComponent, decode_component, erase_pure, erase_side_effect},
+    task_type_id_for_fqn,
 };
 
 /// The archetype id reserved for the legacy Workflow engine. CHASM never assigns
@@ -122,6 +124,8 @@ impl Eq for ComponentEntry {}
 type SnapshotFn = fn(&[u8]) -> Result<Option<VisibilitySnapshot>, ChasmError>;
 type SearchFn = fn(&[u8]) -> Result<SearchAttributes, ChasmError>;
 type LifecycleFn = fn(&[u8], &dyn Context) -> Result<LifecycleState, ChasmError>;
+type DerivedFn =
+    fn(&[u8], &dyn Context) -> Result<(LifecycleState, Option<VisibilitySnapshot>), ChasmError>;
 
 #[derive(Debug, Clone, Copy)]
 struct RootFunctions {
@@ -129,6 +133,7 @@ struct RootFunctions {
     search: SearchFn,
     lifecycle: LifecycleFn,
     lifecycle_for_start: LifecycleFn,
+    derived: DerivedFn,
 }
 
 /// A typed handler's immutable dispatch entry. Identity is global across tasks;
@@ -146,34 +151,6 @@ pub struct TaskEntry {
     /// Library that registered the handler.
     pub library: &'static str,
     pub(crate) erased: ErasedTaskHandler,
-}
-
-type ValidateFn =
-    dyn Fn(&[u8], &[u8], &dyn Context) -> Result<TaskValidity, ChasmError> + Send + Sync;
-type ExecuteFn =
-    dyn Fn(&[u8], &[u8], &mut dyn MutableContext) -> Result<Vec<u8>, ChasmError> + Send + Sync;
-type OutcomeFn = dyn Fn(&[u8], &[u8], &TaskOutcome, &mut dyn MutableContext) -> Result<Vec<u8>, ChasmError>
-    + Send
-    + Sync;
-
-pub(crate) enum ErasedTaskHandler {
-    Pure {
-        validate: Box<ValidateFn>,
-        execute: Box<ExecuteFn>,
-    },
-    SideEffect {
-        validate: Box<ValidateFn>,
-        on_outcome: Box<OutcomeFn>,
-    },
-}
-
-impl std::fmt::Debug for ErasedTaskHandler {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self {
-            Self::Pure { .. } => "Pure",
-            Self::SideEffect { .. } => "SideEffect",
-        })
-    }
 }
 
 /// Projection-independent search-attribute type. These variants mirror the
@@ -204,50 +181,6 @@ pub struct SearchAttributeDef {
     pub name: &'static str,
     /// Required projection value type.
     pub kind: SearchAttrKind,
-}
-
-fn decode_component<C: EngineComponent>(bytes: &[u8]) -> Result<C, ChasmError> {
-    C::Data::decode(bytes)
-        .map(C::from_data)
-        .map_err(|e| ChasmError::Validation(format!("decode component {}: {e}", C::FQN)))
-}
-
-fn erase_pure<H: PureTaskHandler>(handler: H) -> ErasedTaskHandler {
-    let handler = Arc::new(handler);
-    let validator = handler.clone();
-    ErasedTaskHandler::Pure {
-        validate: Box::new(move |data, task, ctx| {
-            Ok(validator.validate(
-                &decode_component::<H::Component>(data)?,
-                &H::Task::decode(task)?,
-                ctx,
-            ))
-        }),
-        execute: Box::new(move |data, task, ctx| {
-            let mut component = decode_component::<H::Component>(data)?;
-            handler.execute(&mut component, &H::Task::decode(task)?, ctx)?;
-            Ok(component.into_data().encode_to_vec())
-        }),
-    }
-}
-
-fn erase_side_effect<H: SideEffectTaskHandler>(handler: H) -> ErasedTaskHandler {
-    let handler = Arc::new(handler);
-    let validator = handler.clone();
-    ErasedTaskHandler::SideEffect {
-        validate: Box::new(move |data, task, ctx| {
-            Ok(validator.validate(
-                &decode_component::<H::Component>(data)?,
-                &H::Task::decode(task)?,
-                ctx,
-            ))
-        }),
-        on_outcome: Box::new(move |data, task, outcome, ctx| {
-            let mut component = decode_component::<H::Component>(data)?;
-            handler.on_outcome(&mut component, &H::Task::decode(task)?, outcome, ctx)?;
-            Ok(component.into_data().encode_to_vec())
-        }),
-    }
 }
 
 /// A group of components a domain registers into the [`Registry`].
@@ -388,13 +321,10 @@ impl RegistryBuilder {
                     "component `{component}` must be registered before task `{fqn}`"
                 ))
             })?;
-        let expected_kind = match &erased {
-            ErasedTaskHandler::Pure { .. } => TaskKind::Pure,
-            ErasedTaskHandler::SideEffect { .. } => TaskKind::SideEffect,
-        };
-        if expected_kind != kind {
+        if erased.kind != kind {
             return Err(ChasmError::Validation(format!(
-                "task `{fqn}` is {kind:?}, but its handler is {expected_kind:?}"
+                "task `{fqn}` is {kind:?}, but its handler is {:?}",
+                erased.kind
             )));
         }
         let id = if let Some(id) = reserved_id {
@@ -531,6 +461,13 @@ impl RegistryBuilder {
                 lifecycle_for_start: |bytes, ctx| {
                     Ok(decode_component::<C>(bytes)?.lifecycle_for_start(ctx))
                 },
+                derived: |bytes, ctx| {
+                    let component = decode_component::<C>(bytes)?;
+                    Ok((
+                        component.lifecycle_state(ctx),
+                        component.visibility_snapshot(),
+                    ))
+                },
             });
         }
         Ok(self)
@@ -640,7 +577,7 @@ impl Registry {
             .map(|&i| &self.tasks[i])
     }
 
-    fn checked_task(
+    pub(crate) fn checked_task(
         &self,
         component_type_id: u32,
         task: &ScheduledTask,
@@ -653,6 +590,12 @@ impl Registry {
             })
     }
 
+    /// The component in `data` for all the tasks of one change. A caller that has more
+    /// than one task takes this, so that it isn't decoded again for each.
+    pub fn open<'a>(&'a self, component_type_id: u32, data: &'a [u8]) -> OpenComponent<'a> {
+        OpenComponent::new(self, component_type_id, data)
+    }
+
     /// Decode and validate against the live root. Unknown or wrong-kind tasks and
     /// malformed component/task bytes return an error so transition close aborts.
     pub fn validate_task(
@@ -662,10 +605,7 @@ impl Registry {
         task: &ScheduledTask,
         ctx: &dyn Context,
     ) -> Result<TaskValidity, ChasmError> {
-        match &self.checked_task(component_type_id, task)?.erased {
-            ErasedTaskHandler::Pure { validate, .. }
-            | ErasedTaskHandler::SideEffect { validate, .. } => validate(data, &task.payload, ctx),
-        }
+        self.open(component_type_id, data).validate_task(task, ctx)
     }
 
     /// Execute a pure handler and encode the changed root. The caller owns
@@ -677,13 +617,9 @@ impl Registry {
         task: &ScheduledTask,
         ctx: &mut dyn MutableContext,
     ) -> Result<Vec<u8>, ChasmError> {
-        match &self.checked_task(component_type_id, task)?.erased {
-            ErasedTaskHandler::Pure { execute, .. } => execute(data, &task.payload, ctx),
-            _ => Err(ChasmError::UnknownTaskType {
-                component_type_id,
-                task_type_id: task.task_type_id,
-            }),
-        }
+        let mut component = self.open(component_type_id, data);
+        component.execute_pure(task, ctx)?;
+        Ok(component.into_data().into_owned())
     }
 
     /// Apply an external outcome through its pure transition handler. Calling a
@@ -696,15 +632,9 @@ impl Registry {
         outcome: &TaskOutcome,
         ctx: &mut dyn MutableContext,
     ) -> Result<Vec<u8>, ChasmError> {
-        match &self.checked_task(component_type_id, task)?.erased {
-            ErasedTaskHandler::SideEffect { on_outcome, .. } => {
-                on_outcome(data, &task.payload, outcome, ctx)
-            }
-            _ => Err(ChasmError::UnknownTaskType {
-                component_type_id,
-                task_type_id: task.task_type_id,
-            }),
-        }
+        let mut component = self.open(component_type_id, data);
+        component.apply_outcome(task, outcome, ctx)?;
+        Ok(component.into_data().into_owned())
     }
 
     /// Read authoritative lifecycle from a registered root, independently of its
@@ -716,15 +646,29 @@ impl Registry {
         data: &[u8],
         ctx: &dyn Context,
     ) -> Result<LifecycleState, ChasmError> {
-        let root = self
-            .component_for_archetype(component_type_id)
+        (self.root_functions(component_type_id)?.lifecycle)(data, ctx)
+    }
+
+    /// [`lifecycle_state`](Self::lifecycle_state) and
+    /// [`visibility_snapshot`](Self::visibility_snapshot) of a registered root, both from
+    /// one decoded component. A change needs the two of them.
+    pub fn derive_root(
+        &self,
+        component_type_id: u32,
+        data: &[u8],
+        ctx: &dyn Context,
+    ) -> Result<(LifecycleState, Option<VisibilitySnapshot>), ChasmError> {
+        (self.root_functions(component_type_id)?.derived)(data, ctx)
+    }
+
+    fn root_functions(&self, component_type_id: u32) -> Result<RootFunctions, ChasmError> {
+        self.component_for_archetype(component_type_id)
             .and_then(|entry| entry.root)
             .ok_or_else(|| {
                 ChasmError::Validation(format!(
                     "root adapters not registered for component {component_type_id}"
                 ))
-            })?;
-        (root.lifecycle)(data, ctx)
+            })
     }
 
     /// What a start with the same business id takes a stored root for
@@ -835,6 +779,7 @@ mod tests {
         test_support::{Data, OutcomeHandler, Root, TestContext, Tick, TickHandler, scheduled},
     };
     use proptest::prelude::*;
+    use prost::Message;
     use std::sync::OnceLock;
 
     use super::*;

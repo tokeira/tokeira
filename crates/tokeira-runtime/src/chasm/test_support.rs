@@ -1,8 +1,12 @@
 //! Independent root and task handlers for runtime fencing and restart properties.
 
-use std::sync::{
-    Arc, Mutex,
-    atomic::{AtomicI64, AtomicUsize, Ordering},
+use std::{
+    cell::Cell,
+    collections::BTreeSet,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicI64, AtomicUsize, Ordering},
+    },
 };
 
 use async_trait::async_trait;
@@ -26,6 +30,15 @@ use super::{
     SideEffectExecutor, TypedEngine,
 };
 
+thread_local! {
+    static DECODES: Cell<usize> = const { Cell::new(0) };
+}
+
+/// How often a [`Root`] has been made from data on this thread.
+pub(super) fn decodes() -> usize {
+    DECODES.get()
+}
+
 #[derive(Clone, PartialEq, Message)]
 pub(super) struct Data {
     #[prost(uint32, repeated, tag = "1")]
@@ -40,6 +53,8 @@ pub(super) struct Data {
 
 pub(super) struct Root {
     pub data: Data,
+    /// What `data.pure` had when this was made from it. It isn't stored.
+    pub seen: BTreeSet<u32>,
     meta: ContextMetadata,
 }
 impl Component for Root {
@@ -73,7 +88,9 @@ impl RootComponent for Root {
 }
 impl EngineComponent for Root {
     fn from_data(data: Data) -> Self {
+        DECODES.set(DECODES.get() + 1);
         Self {
+            seen: data.pure.iter().copied().collect(),
             data,
             meta: ContextMetadata::default(),
         }

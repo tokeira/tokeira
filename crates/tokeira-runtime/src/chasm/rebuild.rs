@@ -6,7 +6,9 @@
 
 use std::sync::Arc;
 
-use tokeira_chasm::{ChasmNode, DispatchableTask, ExecutionKey, LifecycleState, TaskValidity};
+use tokeira_chasm::{
+    ChasmError, ChasmNode, DispatchableTask, ExecutionKey, LifecycleState, TaskOutbox, TaskValidity,
+};
 use tokeira_storage::ChasmNodeRepository;
 
 use super::{ChasmEngine, DispatchSink, ROOT_PATH, engine::TransitionContext};
@@ -214,57 +216,18 @@ impl ChasmEngine {
             return;
         };
         let ctx = TransitionContext::new(key.clone(), version, now);
-        let mut tasks = Vec::new();
-        let mut failure = None;
-        // Validate future and pure tasks too: startup must not silently
-        // admit storage whose missing handler is hidden by a later deadline.
-        // Publish no derived work from an execution until every task checks.
-        for task in root
-            .metadata
-            .outbox
-            .pure_tasks
-            .iter()
-            .chain(&root.metadata.outbox.side_effect_tasks)
-        {
-            match self
-                .registry()
-                .validate_task(archetype_id, data, task, &ctx)
-            {
-                // As at commit, enqueue future effects with their original deadline.
-                // Waiting for the next scan can miss the entire pickup window
-                // (chasm/lib/activity/statemachine.go:76-83,108-128 @ v1.32.0).
-                Ok(TaskValidity::Valid) if task.kind == tokeira_chasm::TaskKind::SideEffect => {
-                    tasks.push(DispatchableTask {
-                        node_path: ROOT_PATH.to_vec(),
-                        task: task.clone(),
-                    });
-                }
-                Ok(_) => {}
-                Err(error) => {
-                    let cause = match error {
-                        tokeira_chasm::ChasmError::UnknownTaskType { .. } => {
-                            RebuildFailure::UnknownTaskType {
-                                task_type_id: task.task_type_id,
-                            }
-                        }
-                        _ => RebuildFailure::UndecodablePayload {
-                            task_type_id: task.task_type_id,
-                        },
-                    };
-                    failure = Some((cause, error));
-                    break;
-                }
+        let tasks = match self.held_effects(archetype_id, data, &root.metadata.outbox, &ctx) {
+            Ok(tasks) => tasks,
+            Err((cause, error)) => {
+                self.arm_timer(key, version, None);
+                stats.unserviceable += 1;
+                stats
+                    .first_unserviceable
+                    .get_or_insert((archetype_id, cause));
+                tracing::error!(?key, archetype_id, %cause, ?error, "CHASM rebuild cannot serve execution; continuing pass");
+                return;
             }
-        }
-        if let Some((cause, error)) = failure {
-            self.arm_timer(key, version, None);
-            stats.unserviceable += 1;
-            stats
-                .first_unserviceable
-                .get_or_insert((archetype_id, cause));
-            tracing::error!(?key, archetype_id, %cause, ?error, "CHASM rebuild cannot serve execution; continuing pass");
-            return;
-        }
+        };
         let deadline = root.metadata.outbox.earliest_pure_deadline();
         let armed = self.arm_timer(key, version, deadline);
         stats.timers_armed += usize::from(armed && deadline.is_some());
@@ -278,6 +241,46 @@ impl ChasmEngine {
                 "CHASM rebuild dispatch failed; tasks remain pending"
             );
         }
+    }
+
+    /// The side effects in `outbox` that still count, or the first task that this node can't
+    /// judge, and why.
+    ///
+    /// It isn't part of its async caller, because a component needn't be `Send`.
+    fn held_effects(
+        &self,
+        archetype_id: u32,
+        data: &[u8],
+        outbox: &TaskOutbox,
+        ctx: &TransitionContext,
+    ) -> Result<Vec<DispatchableTask>, (RebuildFailure, ChasmError)> {
+        let mut component = self.registry().open(archetype_id, data);
+        let mut tasks = Vec::new();
+        // Validate future and pure tasks too: startup must not silently
+        // admit storage whose missing handler is hidden by a later deadline.
+        // Publish no derived work from an execution until every task checks.
+        for task in outbox.iter() {
+            let validity = component.validate_task(task, ctx).map_err(|error| {
+                let task_type_id = task.task_type_id;
+                let cause = match error {
+                    ChasmError::UnknownTaskType { .. } => {
+                        RebuildFailure::UnknownTaskType { task_type_id }
+                    }
+                    _ => RebuildFailure::UndecodablePayload { task_type_id },
+                };
+                (cause, error)
+            })?;
+            // As at commit, enqueue future effects with their original deadline.
+            // Waiting for the next scan can miss the entire pickup window
+            // (chasm/lib/activity/statemachine.go:76-83,108-128 @ v1.32.0).
+            if validity == TaskValidity::Valid && task.is_side_effect() {
+                tasks.push(DispatchableTask {
+                    node_path: ROOT_PATH.to_vec(),
+                    task: task.clone(),
+                });
+            }
+        }
+        Ok(tasks)
     }
 }
 

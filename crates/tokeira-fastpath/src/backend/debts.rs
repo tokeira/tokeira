@@ -55,6 +55,11 @@ pub(super) trait Work: Send + 'static {
     /// What it is, for a log.
     fn name(&self) -> String;
 
+    /// Wait until something ends the pause before the next attempt early.
+    async fn moves_on(&mut self) {
+        std::future::pending().await
+    }
+
     /// The fast path has stopped, and there is no further attempt.
     async fn stop(&mut self) {}
 }
@@ -95,6 +100,7 @@ async fn work_off(fast: Weak<FastPath>, mut work: impl Work) {
         tokio::select! {
             _ = logs.until_stopped() => break,
             () = sleep(pause) => {}
+            () = work.moves_on() => {}
         }
     }
     work.stop().await;

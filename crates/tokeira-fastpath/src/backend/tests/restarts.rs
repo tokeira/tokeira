@@ -3,7 +3,10 @@
 use tokeira_kernel::WORKFLOW_START_DELAY_TIMER_ID;
 use tokeira_runtime::{UpdateWaitPolicy, WorkflowClosing};
 use tokeira_types::Uuid;
-use tokio::task::{JoinSet, yield_now};
+use tokio::{
+    runtime::Handle,
+    task::{JoinSet, yield_now},
+};
 
 use super::*;
 use crate::testing::workflows::{complete_workflow, schedule_activity, signal, start_request};
@@ -380,6 +383,54 @@ async fn a_run_that_can_not_end_yet_holds_up_no_deadline_of_its_own_log() {
     assert_eq!(status, ExecutionStatus::Running);
     server.log_down.store(LOGS, Ordering::Relaxed);
     server.times_out(&callers[0]).await;
+}
+
+// As above, and the activity of the run goes on. Each of its heartbeats is a change of a run whose
+// end is overdue.
+#[tokio::test(start_paused = true)]
+async fn a_run_that_can_not_end_yet_waits_for_its_end_only_once() {
+    let server = Server::new();
+    let (target, callers) = (ids_in(0, 1), ids_in(1, 2));
+    let [caller, other] = [0, 1].map(|n| run_key(&callers[n], RUN));
+    let start = start_request(&target[0], RUN, server.now());
+    server.send(start).await.unwrap();
+    server.task().await;
+    server.log_down.store(0, Ordering::Relaxed);
+    server.begin_with_a_second(&callers[0]).await;
+    let calls = vec![signal(&target[0], None, false), schedule_activity()];
+    server.complete_run(caller, calls).await;
+    let activity = server.activity_task().await.unwrap();
+    // The end is overdue, and has its job.
+    time_passes(Duration::from_millis(1_500)).await;
+    let tasks = || Handle::current().metrics().num_alive_tasks();
+    let goes_on = async || {
+        let before = tasks();
+        for _ in 0..20 {
+            let attempt = Attempt::Token(activity.token.clone());
+            let progress = Some(payloads("progress"));
+            let heard = server.record_heartbeat(attempt, progress, None).await;
+            heard.unwrap();
+            turns().await;
+        }
+        assert_eq!(tasks(), before);
+        assert!(server.state_of(caller).await.is_open());
+        before
+    };
+    let waiting = goes_on().await;
+    // Now the end is refused, and tried again after a while.
+    time_passes(Duration::from_secs(9)).await;
+    goes_on().await;
+
+    server.begin_with_a_second(&callers[1]).await;
+    server.times_out(&callers[1]).await;
+    assert!(server.state_of(caller).await.is_open());
+    server.log_down.store(LOGS, Ordering::Relaxed);
+    server.times_out(&callers[0]).await;
+    nothing_follows().await;
+    for run in [caller, other] {
+        assert_eq!(server.count_of(run, "WorkflowExecutionTimedOut").await, 1);
+    }
+    assert!(tasks() < waiting);
 }
 
 // The store has the change, and its answer gets lost. The writer reads the log, finds what it has

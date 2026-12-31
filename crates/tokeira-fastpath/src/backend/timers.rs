@@ -8,7 +8,11 @@
 //! **A log that takes nothing holds up no other one.** A deadline whose append is in doubt waits,
 //! and those of the other logs go on.
 
-use std::{sync::Weak, time::Duration};
+use std::{
+    collections::hash_map::{self, HashMap},
+    sync::{Mutex, Weak},
+    time::Duration,
+};
 
 use anyhow::{Context as _, Result};
 use async_trait::async_trait;
@@ -24,7 +28,7 @@ use tokeira_runtime::{
 };
 use tokeira_storage::fast_path::LOGS;
 use tokeira_types::{NamespaceId, RunKey, TaskKind, Uuid};
-use tokio::sync::{Semaphore, SemaphorePermit};
+use tokio::sync::{Semaphore, SemaphorePermit, watch};
 use tokio_util::sync::CancellationToken;
 
 use super::{
@@ -82,6 +86,46 @@ impl Turns {
     }
 }
 
+/// The runs that something is due in. Each has one job, which hears of the versions of its run in
+/// which something is due.
+///
+/// A run whose end is overdue can wait a long time for it, as long as one of its calls to others
+/// is under way. Until then every change of the run comes with the same deadline once more.
+#[derive(Default)]
+pub(super) struct Jobs(Mutex<HashMap<RunKey, watch::Sender<VersionedTransition>>>);
+
+impl Jobs {
+    /// Something is due in `version` of `run`. If that has a job, it hears of it. If not, this
+    /// gives what a new one hears.
+    fn is_due(
+        &self,
+        run: RunKey,
+        version: VersionedTransition,
+    ) -> Option<watch::Receiver<VersionedTransition>> {
+        match self.0.lock().expect("jobs lock poisoned").entry(run) {
+            hash_map::Entry::Occupied(job) => {
+                job.get().send_replace(version);
+                None
+            }
+            hash_map::Entry::Vacant(none) => {
+                Some(none.insert(watch::Sender::new(version)).subscribe())
+            }
+        }
+    }
+
+    /// Whether the job of `run`, which hears `versions`, is done. It isn't if something has come
+    /// since it has looked at them.
+    fn is_done(&self, run: RunKey, versions: &watch::Receiver<VersionedTransition>) -> bool {
+        let mut jobs = self.0.lock().expect("jobs lock poisoned");
+        // Compared under the lock. What comes after this finds no job, and begins one.
+        let done = !versions.has_changed().is_ok_and(|changed| changed);
+        if done {
+            jobs.remove(&run);
+        }
+        done
+    }
+}
+
 /// Has done what is due in a run. The sweeper calls it, and looks for the next deadlines only when
 /// everything that was due is done. But an append can be in doubt for as long as its log is away,
 /// and then no deadline of the other logs would come. So this begins the work and waits for none
@@ -102,13 +146,15 @@ impl TimeoutEvaluator for Deadlines {
         let Some((version, _)) = fast.next_deadline(log, run) else {
             return Ok(None);
         };
-        let due = Due {
-            key: key.clone(),
-            log,
-            run,
-            version,
-        };
-        spawn(self.0.clone(), due);
+        if let Some(versions) = fast.jobs.is_due(run, version) {
+            let due = Due {
+                key: key.clone(),
+                log,
+                run,
+                versions,
+            };
+            spawn(self.0.clone(), due);
+        }
         // This version of the run needs no other timer. The change that is to come sets one for
         // the next version.
         Ok(Some((version, None)))
@@ -121,12 +167,14 @@ struct Due {
     log: u8,
     run: RunKey,
     /// The version of the run that has the deadline.
-    version: VersionedTransition,
+    versions: watch::Receiver<VersionedTransition>,
 }
 
 #[async_trait]
 impl Work for Due {
     async fn attempt(&mut self, fast: &Arc<FastPath>) -> Result<Next> {
+        // The attempt goes by what the run is then. So this covers all that has come until now.
+        let version = *self.versions.borrow_and_update();
         if let Err(error) = fast.do_what_is_due(&self.key, self.log, self.run).await {
             if !passes(&error) {
                 tracing::warn!(key = ?self.key, %error, "a deadline of a workflow has failed. It is tried again");
@@ -139,9 +187,15 @@ impl Work for Due {
         }
         Ok(match fast.next_deadline(self.log, self.run) {
             // Nothing has changed the run, so nothing has set a timer either.
-            Some((version, Some(next))) if version == self.version => fast.at(at(next)),
-            _ => Next::Done,
+            Some((now, Some(next))) if now == version => fast.at(at(next)),
+            _ if fast.jobs.is_done(self.run, &self.versions) => Next::Done,
+            _ => Next::After(Duration::ZERO),
         })
+    }
+
+    async fn moves_on(&mut self) {
+        // It ends with an error only if the fast path has gone, and the job with it.
+        let _ = self.versions.changed().await;
     }
 
     fn name(&self) -> String {
@@ -310,4 +364,26 @@ pub(super) fn namespace_of(key: &ExecutionKey) -> Result<NamespaceId> {
     Ok(NamespaceId(namespace.with_context(|| {
         format!("the namespace of an execution is {:?}", key.namespace_id)
     })?))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_run_has_one_job_that_hears_of_every_version() {
+        let (jobs, run) = (Jobs::default(), RunKey(Uuid::from_u128(1)));
+        let version = |count| VersionedTransition::new(1, count);
+        let mut versions = jobs.is_due(run, version(1)).unwrap();
+        // This one comes before the job has looked, so that covers it.
+        assert!(jobs.is_due(run, version(2)).is_none());
+        assert_eq!(*versions.borrow_and_update(), version(2));
+        // And this one comes while the job is at work.
+        assert!(jobs.is_due(run, version(3)).is_none());
+        assert!(!jobs.is_done(run, &versions));
+        assert_eq!(*versions.borrow_and_update(), version(3));
+        assert!(jobs.is_done(run, &versions));
+        assert!(jobs.0.lock().unwrap().is_empty());
+        assert!(jobs.is_due(run, version(4)).is_some());
+    }
 }

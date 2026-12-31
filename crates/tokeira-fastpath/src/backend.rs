@@ -175,6 +175,7 @@ pub struct FastPath {
     eager_activities: bool,
     nexus: NexusDeps,
     turns: timers::Turns,
+    jobs: timers::Jobs,
     _stops_timers: DropGuard,
 }
 
@@ -270,6 +271,7 @@ impl FastPath {
             eager_activities: config.eager_activities,
             nexus: config.nexus,
             turns: timers::Turns::default(),
+            jobs: timers::Jobs::default(),
             _stops_timers: stop_timers.clone().drop_guard(),
         });
         fast.dispatch

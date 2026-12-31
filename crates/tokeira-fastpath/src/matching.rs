@@ -6,6 +6,10 @@
 //! that nobody needs any more. Its start is a change of the run, which the kernel refuses then,
 //! and the poll goes on to the next one.
 //!
+//! **A restart changes no order.** A queue hands its tasks out in the order in which they were
+//! added, and a run knows when each of its tasks was. So those that an earlier server had come
+//! back to their old places, in whatever order somebody finds them ([`Matching::push`]).
+//!
 //! **Nothing waits for a worker in vain.** A task that its run doesn't need any more leaves its
 //! queue with the change that has made it so ([`Matching::keep`]), and a query leaves with the
 //! client that has asked it ([`QueryOffer`]). A queue that no worker polls would keep them.
@@ -99,10 +103,18 @@ impl Entry {
     }
 }
 
-/// Where an entry is in its queue: when dispatch queued it, and a number that no
-/// other entry has. An entry put back after a failed start keeps both, as v1.32.0
-/// keeps a respooled task's `CreateTime`.
-type Place = (tokio::time::Instant, u64);
+/// Where an entry is in its queue. An entry put back after a failed start keeps it, as
+/// v1.32.0 keeps a respooled task's `CreateTime`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+struct Place {
+    /// Whether this server has queued it first. What an earlier one has comes before all of
+    /// that, whatever the clocks of the two say.
+    own: bool,
+    /// When it was queued first.
+    added: tokio::time::Instant,
+    /// No other entry has the same.
+    number: u64,
+}
 
 /// Where the tasks of a run are, and in which queue each of them is.
 type Offers = HashMap<Place, Weak<Queue>>;
@@ -134,7 +146,7 @@ pub(crate) struct Queued {
 /// backlog, which it holds until its start ends.
 #[derive(Debug)]
 pub(crate) enum Popped {
-    Task(Queued, Option<Starting>),
+    Task(Box<Queued>, Option<Starting>),
     Query(Box<QueryTask>),
 }
 
@@ -250,7 +262,7 @@ impl Entries {
             .queued
             .values()
             .find(|queued| queued.spooled)
-            .map(|queued| queued.place.0);
+            .map(|queued| queued.place.added);
         (self.spooled, oldest)
     }
 
@@ -429,15 +441,29 @@ impl Matching {
     /// ([`Queued::spooled`]). It counts as added, as every task history hands
     /// v1.32.0's matching does (`TrySyncMatch`,
     /// `physical_task_queue_manager.go:722` @ v1.32.0).
-    pub(crate) fn push(&self, id: &QueueId, run: RunKey, entry: Entry) {
+    ///
+    /// If an earlier server has queued it already, `before` says when. Then it gets its place back,
+    /// before everything that this server has queued. It is backlog, as what v1.32.0 reads from
+    /// its store when it loads a queue again, and it has counted as added when it was.
+    pub(crate) fn push(
+        &self,
+        id: &QueueId,
+        run: RunKey,
+        entry: Entry,
+        before: Option<tokio::time::Instant>,
+    ) {
         let queue = self.queue(id);
         {
             // Stamped under the lock, so whoever comes later is behind this one.
             let mut entries = queue.entries.lock().expect("queue lock poisoned");
-            let number = self.made.fetch_add(1, Ordering::Relaxed);
-            let place = (tokio::time::Instant::now(), number);
-            let spooled =
-                entries.spooled > 0 || queue.waiting.load(Ordering::Relaxed) <= entries.offered;
+            let place = Place {
+                own: before.is_none(),
+                added: before.unwrap_or_else(tokio::time::Instant::now),
+                number: self.made.fetch_add(1, Ordering::Relaxed),
+            };
+            let spooled = before.is_some()
+                || entries.spooled > 0
+                || queue.waiting.load(Ordering::Relaxed) <= entries.offered;
             self.is_offered(run, &queue, place);
             entries.insert(Queued {
                 entry,
@@ -447,11 +473,13 @@ impl Matching {
                 pauses: Pauses::default(),
             });
         }
-        queue
-            .scaling
-            .lock()
-            .expect("scaling lock poisoned")
-            .added(tokio::time::Instant::now());
+        if before.is_none() {
+            queue
+                .scaling
+                .lock()
+                .expect("scaling lock poisoned")
+                .added(tokio::time::Instant::now());
+        }
         queue.ready.notify_one();
     }
 
@@ -624,7 +652,7 @@ impl Matching {
     /// Count `queued`, whose start has ended, as backlog of queue `id` for as long as the answer
     /// lives. It waits aside meanwhile, and doesn't keep the polls from the others in the queue.
     pub(crate) fn aside(&self, id: &QueueId, queued: &Queued) -> Starting {
-        let (queue, added) = (self.queue(id), queued.place.0);
+        let (queue, added) = (self.queue(id), queued.place.added);
         let mut scaling = queue.scaling.lock().expect("scaling lock poisoned");
         scaling.starting.push(added);
         drop(scaling);
@@ -743,6 +771,10 @@ impl Matching {
                         }
                     }
                 }
+                // This poll was perhaps to take a newer one, which is left without a poll then.
+                if task.as_ref().is_some_and(|queued| queued.spooled) {
+                    entries.withdraw(queue.waiting.load(Ordering::Relaxed));
+                }
                 let more = !entries.queued.is_empty() || !queries.is_empty();
                 if task.is_none() && query.is_none() {
                     None
@@ -757,7 +789,7 @@ impl Matching {
                     scaling.dispatched(now);
                     let spooled = task.as_ref().filter(|queued| queued.spooled);
                     let starting = spooled.map(|queued| {
-                        let added = queued.place.0;
+                        let added = queued.place.added;
                         scaling.starting.push(added);
                         Starting {
                             queue: Arc::clone(&queue),
@@ -778,7 +810,7 @@ impl Matching {
                 return match (task, query) {
                     (Some(queued), _) => {
                         self.have_left(queued.run, &[queued.place]);
-                        Some(Popped::Task(queued, starting))
+                        Some(Popped::Task(Box::new(queued), starting))
                     }
                     (None, query) => query.map(Popped::Query),
                 };

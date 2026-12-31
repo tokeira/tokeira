@@ -13,7 +13,7 @@ use super::*;
 impl Matching {
     /// Queue a task of a run that never changes.
     fn add(&self, id: &QueueId, entry: Entry) {
-        self.push(id, RunKey(Uuid::nil()), entry);
+        self.push(id, RunKey(Uuid::nil()), entry, None);
     }
 
     /// How many tasks and queries all queues together have in memory, also those that no poll
@@ -281,7 +281,7 @@ async fn a_failed_start_puts_the_task_back_as_backlog() {
             other => panic!("expected a task handed over, got {other:?}"),
         };
         tokio::time::advance(Duration::from_millis(300)).await;
-        m.unpop(&i, queued);
+        m.unpop(&i, *queued);
     });
     polls_waiting(&matching, &id, 1).await;
     matching.add(&id, entry(1));
@@ -374,6 +374,45 @@ async fn a_poll_takes_nothing_that_comes_after_its_time() {
     }
 }
 
+// An older one comes back just as the poll is to take the newer one. So nobody takes that, and it
+// waits in the backlog from then on.
+#[tokio::test(start_paused = true)]
+async fn what_an_earlier_server_had_comes_first_and_the_rest_is_backlog() {
+    let matching = Arc::new(Matching::default());
+    let id = queue_id();
+    let (m, i) = (Arc::clone(&matching), id.clone());
+    let poll = tokio::spawn(async move { m.pop(&i, far()).await });
+    polls_waiting(&matching, &id, 1).await;
+    let second = Duration::from_secs(1);
+    let now = tokio::time::Instant::now();
+    matching.add(&id, entry(1));
+    assert_eq!(backlog(&matching, &id).0, 0);
+    // The clock of that server was ahead, so the later one of the two has a time to come.
+    for (n, added) in [(3, now + 2 * second), (2, now - second)] {
+        matching.push(&id, RunKey(Uuid::nil()), entry(n), Some(added));
+    }
+    assert_eq!(backlog(&matching, &id), (2, second));
+    let mut order = vec![poll.await.unwrap()];
+    assert_eq!(backlog(&matching, &id).0, 3);
+    order.push(matching.pop(&id, far()).await);
+    order.push(matching.pop(&id, far()).await);
+    let order = order.iter().map(|popped| match popped {
+        Some(Popped::Task(queued, starting)) => {
+            assert!(starting.is_some());
+            match queued.entry {
+                Entry::Workflow { logical_seq, .. } => logical_seq,
+                Entry::Activity { .. } => unreachable!(),
+            }
+        }
+        other => panic!("expected a task, got {other:?}"),
+    });
+    assert_eq!(Vec::from_iter(order), [2, 3, 1]);
+    // Of the three only one was added here.
+    tokio::time::advance(Duration::from_millis(100)).await;
+    let band = &matching.stats(&id, true)[&DEFAULT_PRIORITY_KEY];
+    assert!(0.0 < band.add_rate && band.add_rate < band.dispatch_rate);
+}
+
 // Each change of a run takes out the tasks that it doesn't need any more, and all polls and all
 // other runs wait for that.
 #[tokio::test]
@@ -382,9 +421,9 @@ async fn the_tasks_of_a_run_leave_without_a_look_at_each_for_each() {
     let [id, others] = [queue_id(), queue_id()];
     let run = RunKey(Uuid::from_u128(1));
     for n in 0..50_000 {
-        matching.push(&id, run, entry(n));
+        matching.push(&id, run, entry(n), None);
     }
-    matching.push(&others, run, entry(1));
+    matching.push(&others, run, entry(1), None);
     let began = std::time::Instant::now();
     matching.keep(
         run,
@@ -415,7 +454,7 @@ fn a_run_knows_where_its_tasks_are_whatever_comes_at_once() {
     std::thread::scope(|threads| {
         threads.spawn(|| {
             for n in 0..20_000 {
-                matching.push(&id, run, entry(n));
+                matching.push(&id, run, entry(n), None);
             }
         });
         threads.spawn(|| {
@@ -426,7 +465,7 @@ fn a_run_knows_where_its_tasks_are_whatever_comes_at_once() {
                     if let Some(Popped::Task(queued, _)) = taken
                         && n % 2 == 0
                     {
-                        matching.unpop(&id, queued);
+                        matching.unpop(&id, *queued);
                     }
                 }
             });

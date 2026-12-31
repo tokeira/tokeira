@@ -203,7 +203,7 @@ impl FastPath {
     /// (`includeAlreadySent`, `recordworkflowtaskstarted/api.go:452-457 @ v1.32.0`).
     async fn start_workflow_task(
         self: &Arc<Self>,
-        queued: Queued,
+        queued: Box<Queued>,
         queue: &QueueKey,
         sticky: bool,
         identity: WorkerIdentity,
@@ -271,7 +271,7 @@ impl FastPath {
     /// more, or if it can't be done ([`Self::or_back`]).
     async fn start_activity_task(
         self: &Arc<Self>,
-        queued: Queued,
+        queued: Box<Queued>,
         queue: &QueueKey,
         identity: WorkerIdentity,
         worker_version: Option<WorkerVersionStamp>,
@@ -338,7 +338,7 @@ impl FastPath {
     fn or_back<T>(
         self: &Arc<Self>,
         queue: &QueueKey,
-        queued: Queued,
+        queued: Box<Queued>,
         started: Result<Option<T>>,
     ) -> Result<Option<T>> {
         let error = match started {
@@ -352,7 +352,7 @@ impl FastPath {
         match status.map_or(tonic::Code::Internal, tonic::Status::code) {
             // The worker has gone before the start was on its way.
             tonic::Code::Cancelled => {
-                self.back(&queue_id(queue), queued);
+                self.back(&queue_id(queue), *queued);
                 return Err(error);
             }
             tonic::Code::Internal | tonic::Code::DataLoss => {
@@ -382,7 +382,7 @@ impl FastPath {
 
     /// [`Self::back`] for a task whose next start is likely to be refused as well. That waits
     /// longer each time, but if the log of its run takes nothing, at most until it does again.
-    fn back_later(self: &Arc<Self>, id: QueueId, mut queued: Queued) {
+    fn back_later(self: &Arc<Self>, id: QueueId, mut queued: Box<Queued>) {
         let Ok((log, _)) = place(queued.entry.key()) else {
             return;
         };
@@ -395,7 +395,7 @@ impl FastPath {
             if logs.pause(log, pause).await.is_ok()
                 && let Some(fast) = fast.upgrade()
             {
-                fast.back(&id, queued);
+                fast.back(&id, *queued);
             }
             drop(counts);
         });

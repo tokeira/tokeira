@@ -28,7 +28,11 @@ use tokeira_runtime::{
 };
 use tokeira_storage::fast_path::LOGS;
 use tokeira_types::{NamespaceId, RunKey, TaskKind, Uuid};
-use tokio::sync::{Semaphore, SemaphorePermit, watch};
+use tokio::{
+    sync::{Semaphore, SemaphorePermit, watch},
+    task::yield_now,
+    time::Instant,
+};
 use tokio_util::sync::CancellationToken;
 
 use super::{
@@ -139,6 +143,10 @@ impl TimeoutEvaluator for Deadlines {
         key: &ExecutionKey,
         _: i64,
     ) -> Result<Option<(VersionedTransition, Option<i64>)>> {
+        // The sweeper calls this for up to 32 runs, and for the next ones as soon as these are
+        // through. Thousands can be due. Without this nobody else would have a turn until each of
+        // them has its job.
+        yield_now().await;
         let Some(fast) = self.0.upgrade() else {
             return Ok(None);
         };
@@ -305,7 +313,19 @@ impl SideEffectExecutor for WorkflowTasks {
     }
 
     async fn execute(&self, key: &ExecutionKey, task: &ScheduledTask) -> Result<()> {
-        let dispatch = WorkflowTaskDispatch::decode(&task.payload)?;
+        self.queue(key, WorkflowTaskDispatch::decode(&task.payload)?, None)
+    }
+}
+
+impl WorkflowTasks {
+    /// Queue the task of the run `key` that `dispatch` names. `before` is when an earlier server has
+    /// done that, if one has.
+    pub(super) fn queue(
+        &self,
+        key: &ExecutionKey,
+        dispatch: WorkflowTaskDispatch,
+        before: Option<Instant>,
+    ) -> Result<()> {
         let namespace_id = namespace_of(key)?;
         if let Some(start_to_close) = dispatch.speculative_timeout {
             counted(self.names.as_ref(), namespace_id, move |name| {
@@ -328,7 +348,7 @@ impl SideEffectExecutor for WorkflowTasks {
             logical_seq: dispatch.logical_seq,
             sticky,
         };
-        self.matching.push(&queue, place(key)?.1, entry);
+        self.matching.push(&queue, place(key)?.1, entry, before);
         Ok(())
     }
 }
@@ -345,7 +365,19 @@ impl SideEffectExecutor for ActivityTasks {
     }
 
     async fn execute(&self, key: &ExecutionKey, task: &ScheduledTask) -> Result<()> {
-        let dispatch = ActivityDispatch::decode(&task.payload)?;
+        self.queue(key, ActivityDispatch::decode(&task.payload)?, None)
+    }
+}
+
+impl ActivityTasks {
+    /// Queue the task of the run `key` that `dispatch` names. `before` is when an earlier server has
+    /// done that, if one has.
+    pub(super) fn queue(
+        &self,
+        key: &ExecutionKey,
+        dispatch: ActivityDispatch,
+        before: Option<Instant>,
+    ) -> Result<()> {
         let queue = (namespace_of(key)?, dispatch.task_queue, TaskKind::Activity);
         let entry = Entry::Activity {
             key: key.clone(),
@@ -354,7 +386,7 @@ impl SideEffectExecutor for ActivityTasks {
             attempt: dispatch.attempt,
             stamp: dispatch.stamp,
         };
-        self.matching.push(&queue, place(key)?.1, entry);
+        self.matching.push(&queue, place(key)?.1, entry, before);
         Ok(())
     }
 }

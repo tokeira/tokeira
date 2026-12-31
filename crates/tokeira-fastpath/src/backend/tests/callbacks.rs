@@ -11,6 +11,7 @@ use tokeira_proto::{conversions::common::payload_to_failure, enums::EventType};
 use tokeira_runtime::{
     CompletionDeliveryOutcome, NexusCompletion, NexusCompletionClient,
     UpdateCallbacksWithoutRequestId, UpdateWaitPolicy, WorkflowTaskHeartbeatTimedOut,
+    chasm::RebuildStats,
 };
 use tokeira_types::Uuid;
 
@@ -20,6 +21,7 @@ use super::{
 };
 use crate::{
     callback::delivery_key,
+    record::ROOT,
     testing::workflows::{
         NEXT, attempts, callback, complete_workflow, continue_as_new, fail_workflow, start_request,
     },
@@ -327,6 +329,38 @@ async fn a_restart_goes_on_with_the_callbacks_where_they_were() {
     server.gets_to(&done).await;
     nothing_follows().await;
     assert_eq!(next.urls(), [SILENT, BUSY]);
+}
+
+// A finished run has its callbacks for as long as it is in memory, and there can be many. The
+// engine goes through its timers for each deadline of a running one.
+#[tokio::test(start_paused = true)]
+async fn a_restart_gives_the_engine_no_timer_for_a_run_that_has_finished() {
+    let receiver = Receiver::answers([]);
+    let server = Server::told(&receiver);
+    server.begins_with(&[URL]).await;
+    let (log, run) = (log_of(WORKFLOW), run_key(WORKFLOW, RUN));
+    let (key, open) = {
+        let table = server.logs().residents().table(log);
+        let resident = table.get(run).unwrap();
+        let root = resident.nodes()[ROOT].clone();
+        (resident.key().unwrap().clone(), root)
+    };
+    server.complete(vec![complete_workflow()]).await;
+    server.gets_to(&[(CallbackState::Succeeded, 1)]).await;
+    let server = server.restarted_with(receiver.hears()).await;
+    server.ready().await.unwrap();
+    turns().await;
+    let is_left = server.logs().residents().table(log).hand_out(run);
+    assert_eq!(is_left, None, "the start hasn't got to it");
+    // If the engine had anything of the finished run, it would refuse the timer of an older
+    // version, which is the timeout of the workflow task here.
+    let mut stats = RebuildStats::default();
+    let (engine, now) = (&server.engine, server.engine.now());
+    engine
+        .rebuild_execution(&key, &open, now, &*server.dispatch, &mut stats)
+        .await;
+    assert_eq!(stats.timers_armed, 1);
+    assert_eq!(receiver.urls(), [URL]);
 }
 
 // The start still has others to see to when the workflow closes. The close calls back itself, and the

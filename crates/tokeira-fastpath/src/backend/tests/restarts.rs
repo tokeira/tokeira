@@ -1,7 +1,9 @@
 //! What becomes of the workflows if the server ends, and if the store can't be reached for a while.
 
+use std::cmp::Reverse;
+
 use tokeira_kernel::WORKFLOW_START_DELAY_TIMER_ID;
-use tokeira_runtime::{UpdateWaitPolicy, WorkflowClosing};
+use tokeira_runtime::{UpdateWaitPolicy, WorkflowClosing, retry::ActivityFailure};
 use tokeira_types::Uuid;
 use tokio::{
     runtime::Handle,
@@ -9,7 +11,9 @@ use tokio::{
 };
 
 use super::*;
-use crate::testing::workflows::{complete_workflow, schedule_activity, signal, start_request};
+use crate::testing::workflows::{
+    complete_workflow, payload, schedule_activity, signal, start_request,
+};
 
 /// The queue of a workflow whose tasks don't stand behind those of others.
 const OWN_QUEUE: &str = "own-queue";
@@ -97,22 +101,95 @@ async fn a_timer_can_have_the_name_of_the_start_delay() {
     assert_eq!(server.kinds().await[5..], fired);
 }
 
-// Many tasks can wait at a start, and the oldest ones of a log have waited the longest.
+// Many tasks can wait at a start. Some of the runs have a deadline as well, the last one the
+// earliest, and some of the tasks have come with one append.
 #[tokio::test(start_paused = true)]
 async fn the_tasks_that_have_waited_the_longest_come_first_after_a_restart() {
     let server = Server::new();
-    let ids = ids_in(log_of(WORKFLOW), 20);
-    for id in &ids {
-        let start = start_request(id, RUN, server.now());
-        server.send(start).await.unwrap();
+    let mut ids = ids_in(log_of(WORKFLOW), 21);
+    let live = ids.pop().unwrap();
+    let (alone, together) = ids.split_at_mut(10);
+    // So the order of the runs is another one than that of their tasks.
+    together.sort_by_key(|id| Reverse(run_key(id, RUN)));
+    let start = |id: &str, minutes: Option<i64>| StartRequest {
+        workflow_run_timeout: minutes.map(time::Duration::minutes),
+        ..start_request(id, RUN, server.now())
+    };
+    for (n, id) in (0..).zip(&*alone) {
+        let ends = (n % 3 == 2).then_some(60 - n);
+        server.send(start(id, ends)).await.unwrap();
         time_passes(Duration::from_millis(100)).await;
     }
+    server.takes_time.store(true, Ordering::Relaxed);
+    let mut sent = JoinSet::new();
+    for id in &*together {
+        let (fast, start) = (server.fast.clone(), start(id, None));
+        sent.spawn(async move { fast.start(start, None, None).await.unwrap() });
+        time_passes(Duration::from_millis(1)).await;
+    }
+    assert_eq!(sent.join_all().await.len(), together.len());
     // Its task is still the oldest.
     let signal = signal_request("late", server.now());
     server.signal(run_key(&ids[0], RUN), signal).await.unwrap();
     let server = server.restarted().await;
+    server.ready().await.unwrap();
+    // This one comes while the others are still on their way back.
+    let start = start_request(&live, RUN, server.now());
+    server.send(start).await.unwrap();
+    ids.push(live);
+    server.hands_out(QUEUE, TaskKind::Workflow, ids.len()).await;
     for id in &ids {
         assert_eq!(server.task().await.workflow_id.0, *id);
+    }
+}
+
+// A run can have several tasks, and other runs can have added theirs between them.
+#[tokio::test(start_paused = true)]
+async fn the_activities_of_all_runs_come_back_in_the_order_in_which_they_were_added() {
+    let server = Server::new();
+    let schedules = async |id: &str, activity: &str| {
+        let mut command = schedule_activity();
+        if let WorkflowCommand::ScheduleActivity { activity_id, .. } = &mut command {
+            *activity_id = activity.into();
+        }
+        server.complete_run(run_key(id, RUN), vec![command]).await;
+        time_passes(Duration::from_millis(100)).await;
+    };
+    let ids = ids_in(log_of(WORKFLOW), 3);
+    for (id, activity) in ids.iter().zip(["again", "first", "second"]) {
+        let start = start_request(id, RUN, server.now());
+        server.send(start).await.unwrap();
+        schedules(id, activity).await;
+        if activity == "again" {
+            let started = server.activity_task().await.unwrap();
+            let failed = server.fail_activity(
+                Attempt::Token(started.token),
+                payload("boom"),
+                ActivityFailure::default(),
+                None,
+                Some(worker()),
+                request("fail", server.now()),
+            );
+            failed.await.unwrap();
+        }
+    }
+    let signal = signal_request("nudge", server.now());
+    server.signal(run_key(&ids[1], RUN), signal).await.unwrap();
+    schedules(&ids[1], "third").await;
+    // The second attempt is due after a second.
+    server.hands_out(QUEUE, TaskKind::Activity, 3).await;
+    time_passes(Duration::from_secs(1)).await;
+    server.hands_out(QUEUE, TaskKind::Activity, 4).await;
+
+    let server = server.restarted().await;
+    server.ready().await.unwrap();
+    server.hands_out(QUEUE, TaskKind::Activity, 4).await;
+    let ages = server.task_queue_stats(&queue_of(QUEUE, TaskKind::Activity), false);
+    let oldest = ages.values().map(|band| band.oldest_age).max();
+    assert!(oldest > Some(Duration::from_secs(1)), "{oldest:?}");
+    for activity in ["first", "second", "third", "again"] {
+        let started = server.activity_task().await.unwrap();
+        assert_eq!(started.activity_id, activity);
     }
 }
 
@@ -169,6 +246,35 @@ async fn the_first_deadline_and_the_first_task_wait_for_no_other_workflow() {
             assert!(through < others * usize::from(LOGS));
         }
     }
+}
+
+// Each of them gets a job of its own, and everybody else has a turn while they begin.
+#[tokio::test(start_paused = true)]
+async fn deadlines_that_are_due_together_begin_a_few_at_a_time() {
+    let server = Server::new();
+    let mut runs = Vec::new();
+    for log in 0..LOGS {
+        let soon = time::Duration::seconds(5);
+        runs.extend(server.begin_others(log, 50, soon).await);
+    }
+    turns().await;
+    let tasks = || Handle::current().metrics().num_alive_tasks();
+    let (mut before, mut most) = (tasks(), 0);
+    tokio::time::advance(Duration::from_secs(5)).await;
+    for run in runs {
+        for turn in 0.. {
+            most = most.max(tasks().saturating_sub(before));
+            before = tasks();
+            let status = server.state_of(run).await.status;
+            if status == ExecutionStatus::TimedOut {
+                break;
+            }
+            assert!(turn < 10_000, "a deadline is never done");
+            yield_now().await;
+        }
+    }
+    // Those that have their turn begin a task for their change as well.
+    assert!((1..=64).contains(&most), "{most} began at once");
 }
 
 // A start doesn't wait until all runs have their deadlines and tasks back, so a call can come

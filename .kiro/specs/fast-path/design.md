@@ -815,9 +815,11 @@ A run closes only once its history says how its calls to other runs went: the si
 starts of children that are on their way at that moment. Only the change itself shows whether it closes the run, because
 a command over a size limit does that too. So the change is decided first. If it closes the run while a call is on its
 way, what was decided is dropped, the lock on the workflow ID is free until the call is over, and then the change is
-decided again. Other changes of the run go on meanwhile. The wait ends with the call, with the server, or when the other
-run's log refuses changes, which is after 5 seconds. In the last two cases nothing of the close happens. The client or
-the worker gets `UNAVAILABLE`, and a deadline comes again by itself.
+decided again. Other changes of the run go on meanwhile. The wait ends with the call or with the server, or once the
+store has taken too long: the other run's log refuses changes, which is after 5 seconds, or the call has been over for 5
+seconds and the store still hasn't taken the record of how it went. In all cases but the first nothing of the close
+happens. The client or the worker gets `UNAVAILABLE`, and a deadline comes again by itself. The record is tried again
+until the store takes it.
 
 ### Refusals
 

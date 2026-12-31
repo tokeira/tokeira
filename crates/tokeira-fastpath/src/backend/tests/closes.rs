@@ -198,6 +198,54 @@ async fn a_call_that_has_arrived_is_recorded_before_the_run_closes() {
     }
 }
 
+// The target has the call, and the log is well, but the store refuses the one record that says so.
+// Nobody can say when that ends. So a close doesn't wait for it either.
+#[tokio::test(start_paused = true)]
+async fn a_close_is_refused_while_the_store_refuses_how_a_call_went() {
+    for (command, arrives, recorded) in calls() {
+        let (server, target) = Server::with_a_target().await;
+        let limited = StartRequest {
+            workflow_run_timeout: Some(time::Duration::seconds(15)),
+            request: request("limited", server.now()),
+            ..start_request("limited", RUN, server.now())
+        };
+        server.send(limited).await.unwrap();
+        let run = run_key("limited", RUN);
+        server.takes_time.store(true, Ordering::Relaxed);
+        server.complete_run(run, vec![command]).await;
+        *server.refused_run.lock().unwrap() = Some(run);
+        server.has(target, arrives).await;
+        let closes = || {
+            let (fast, request) = (server.fast.clone(), server.terminate_request("terminate"));
+            tokio::spawn(async move { fast.terminate(run, request).await })
+        };
+        time_passes(Duration::from_secs(3)).await;
+        let before = closes();
+        time_passes(Duration::from_secs(1)).await;
+        assert!(!before.is_finished(), "it can still be over soon");
+        for closes in [before, closes()] {
+            let refused = timeout(Duration::from_secs(2), closes).await;
+            asks_to_try_again(refused.expect("it waits no longer").unwrap());
+        }
+        let neighbour = id_that(|id| log(id) == log("limited"));
+        let neighbour = start_request(&neighbour, RUN, server.now());
+        server.send(neighbour).await.unwrap();
+        time_passes(Duration::from_secs(30)).await;
+        assert!(server.state_of(run).await.is_open());
+        *server.refused_run.lock().unwrap() = None;
+        server.has(run, "WorkflowExecutionTimedOut").await;
+        nothing_follows().await;
+        assert_eq!(server.count_of(target, arrives).await, 1);
+        assert_eq!(server.count_of(run, recorded).await, 1);
+        let last = [
+            recorded,
+            "WorkflowTaskScheduled",
+            "WorkflowExecutionTimedOut",
+        ];
+        server.ends_with(run, &last).await;
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_run_times_out_only_once_its_history_says_how_its_calls_went() {
     let (server, target) = Server::with_a_target().await;

@@ -13,8 +13,9 @@
 //! lock of the other workflow, and then that of its own one.
 //!
 //! **A close waits only while there is hope.** The log of the other workflow can be away, and then
-//! nobody knows how long the call will take. The call says so ([`Hold::stuck`]), and all closes
-//! that wait for it are refused, as a change of that log is.
+//! nobody knows how long the call will take. Or the call is over, and the store refuses the record
+//! of how it went. The call says so ([`Hold::stuck`]), and all closes that wait for it are refused,
+//! as a change is that the store doesn't take.
 
 use std::{
     collections::{HashMap, hash_map::Entry},

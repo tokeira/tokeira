@@ -76,7 +76,7 @@ impl FastPath {
                 now,
             })
         };
-        self.record_a_call(parent, outcome).await
+        self.record_a_call(&stays_open, parent, outcome).await
     }
 
     /// Begin the child that `parent` has asked for with `event`, unless an earlier attempt has

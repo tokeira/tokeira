@@ -2,7 +2,10 @@
 
 use std::{
     ops::Deref,
-    sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering},
+    sync::{
+        Mutex,
+        atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering},
+    },
     time::Duration,
 };
 
@@ -25,11 +28,14 @@ use tokio::{
 };
 
 use super::*;
-use crate::testing::{
-    NoCopies, Script, Turn, turns,
-    workflows::{
-        self, NAMESPACE_ID, QUEUE, completion, kinds_of, payloads, request, run_key,
-        signal_request, worker,
+use crate::{
+    record::Record,
+    testing::{
+        NoCopies, Script, Turn, frames_of, turns,
+        workflows::{
+            self, NAMESPACE_ID, QUEUE, completion, kinds_of, payloads, request, run_key,
+            signal_request, worker,
+        },
     },
 };
 
@@ -157,6 +163,13 @@ async fn query(fast: Arc<FastPath>) -> Result<QueryResult> {
     .await
 }
 
+/// Whether `append` has a change of `run`.
+fn changes(append: &Append<'_>, run: RunKey) -> bool {
+    let frames = frames_of(append.segments);
+    let of_run = |frame| matches!(Record::read(frame), Ok(Record::Change(it)) if it.run == run);
+    frames.iter().any(|frame| of_run(frame))
+}
+
 /// A server with the fast path, and what the edge shares with it.
 struct Server {
     fast: Arc<FastPath>,
@@ -173,6 +186,8 @@ struct Server {
     takes_time: Arc<AtomicBool>,
     /// How many of the next appends the store refuses.
     refuses: Arc<AtomicUsize>,
+    /// The one run whose changes the store refuses at the moment, if there is one.
+    refused_run: Arc<Mutex<Option<RunKey>>>,
     /// Whether this server has the claim of the node. If not, another one can have its logs.
     holds: Arc<AtomicBool>,
     /// How often this server has called it.
@@ -218,6 +233,8 @@ impl Server {
         let slow = takes_time.clone();
         let refuses = Arc::<AtomicUsize>::default();
         let to_refuse = refuses.clone();
+        let refused_run = Arc::<Mutex<Option<RunKey>>>::default();
+        let not_of = refused_run.clone();
         let holds = Arc::new(AtomicBool::new(true));
         let claim = holds.clone();
         let log_down = Arc::new(AtomicU8::new(LOGS));
@@ -239,10 +256,13 @@ impl Server {
             let on_its_way = step == At::Sent && matches!(call, Call::Append(_));
             let takes = on_its_way && slow.load(Ordering::Relaxed);
             let one_less = |left: usize| left.checked_sub(1);
-            let refused = on_its_way
+            let mut refused = on_its_way
                 && to_refuse
                     .try_update(Ordering::Relaxed, Ordering::Relaxed, one_less)
                     .is_ok();
+            if let (Call::Append(append), Some(run)) = (&call, *not_of.lock().unwrap()) {
+                refused |= step == At::Sent && changes(append, run);
+            }
             let is_down = is_down.clone();
             Box::pin(async move {
                 if takes {
@@ -278,6 +298,7 @@ impl Server {
             loses_only_an_answer,
             takes_time,
             refuses,
+            refused_run,
             holds,
             calls,
             steps,

@@ -16,7 +16,7 @@
 //! ([`Residents::calling`](crate::residents::Residents::calling)). What can take long and needs
 //! nothing of the run comes before that.
 
-use std::time::Duration;
+use std::{pin::pin, time::Duration};
 
 use anyhow::{Context as _, Result};
 use time::OffsetDateTime;
@@ -43,6 +43,7 @@ use crate::{
     pauses::Pauses,
     residents::{Hold, Resident, Stage},
     workflow::{CrossRunEffect, Taken, WorkflowData},
+    writer::{PATIENCE, WriteError},
 };
 
 /// How long a look for a name may take. v1.32.0 gives a whole task as long (`taskTimeout`,
@@ -81,7 +82,7 @@ impl FastPath {
             let accepted = accepted.clone();
             accepted.resolved(refused, name.clone(), now)
         };
-        self.record_a_call(source, outcome).await
+        self.record_a_call(&stays_open, source, outcome).await
     }
 
     /// Give the target of `event` its signal or cancel request, and say why if it never gets it.
@@ -221,26 +222,35 @@ impl FastPath {
     }
 
     /// Record on the run `source` how a call went that has arrived, or that never will. `outcome`
-    /// says that at a time.
+    /// says that at a time, and the call has `share` in `source`.
     ///
-    /// The caller has a share in `source` meanwhile. So this tries until the run has the record.
-    /// If the share were let go in between, the run could close and would never say what it has
-    /// done.
+    /// This tries until the run has the record. If the share were let go in between, the run could
+    /// close and would never say what it has done. But no close waits for that longer than for
+    /// anything else that the store doesn't take.
     pub(super) async fn record_a_call(
         self: &Arc<Self>,
+        share: &Hold,
         source: &ExecutionKey,
         outcome: impl Fn(OffsetDateTime) -> Command,
     ) -> Result<()> {
         let (log, _) = place(source)?;
-        let mut pauses = Pauses::default();
-        while let Err(error) = self.record(source, outcome(self.now())).await {
-            if !passes(&error) {
-                tracing::warn!(run = ?source, %error, "a workflow can't record how one of its calls went. That is tried again");
+        let mut recorded = pin!(async {
+            let mut pauses = Pauses::default();
+            while let Err(error) = self.record(source, outcome(self.now())).await {
+                if !passes(&error) {
+                    tracing::warn!(run = ?source, %error, "a workflow can't record how one of its calls went. That is tried again");
+                }
+                let pause = self.logs.pause(log, pauses.next());
+                pause.await.map_err(refusal)?;
             }
-            let pause = self.logs.pause(log, pauses.next());
-            pause.await.map_err(refusal)?;
+            Ok(())
+        });
+        if let Ok(recorded) = timeout(PATIENCE, &mut recorded).await {
+            return recorded;
         }
-        Ok(())
+        let why = "it refuses to record how a call of the workflow went";
+        let _until_recorded = share.stuck(WriteError::AppendsFailing(why.into()));
+        recorded.await
     }
 
     /// Record on the run `source` how work on another run went. If it has closed, or has recorded

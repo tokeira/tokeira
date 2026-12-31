@@ -1,6 +1,6 @@
 use tokeira_kernel::{
-    CommandPayloadSizes, ParentClosePolicy, VersioningOverride, WorkflowIdReusePolicy,
-    WorkflowTaskFailedCause, WorkflowTaskHeartbeat,
+    CommandPayloadSizes, HistoryEventKind, ParentClosePolicy, VersioningOverride,
+    WorkflowIdReusePolicy, WorkflowTaskFailedCause, WorkflowTaskHeartbeat,
     limits::{BLOB_SIZE_LIMIT_ERROR, SYSTEM_NEXUS_ENDPOINT},
 };
 use tokeira_runtime::{
@@ -282,6 +282,78 @@ async fn the_failure_of_another_attempt_changes_nothing() {
     let is_known = |by: &Reject| matches!(by, Reject::WorkflowTaskTokenMismatch);
     assert!(is_rejected(&error, is_known), "{error:?}");
     assert_eq!(server.kinds().await, events);
+}
+
+/// A run whose worker has failed the first three attempts of its first workflow task.
+async fn after_three_failed_attempts() -> Server {
+    let server = Server::new();
+    server.begin().await;
+    for attempt in 1..=3 {
+        let task = next_attempt(&server).await;
+        assert_eq!(task.token.attempt, attempt);
+        assert_eq!(task.workflow_task_timeout, time::Duration::seconds(10));
+        let failed = server.fail_workflow_task(
+            task.token,
+            WorkflowTaskFailedCause::NonDeterminismError,
+            None,
+            worker(),
+            request("fail", server.now()),
+        );
+        failed.await.unwrap();
+    }
+    server
+}
+
+/// The task that a worker gets, who waits as long as the pauses between attempts are.
+async fn next_attempt(server: &Server) -> StartedWorkflowTask {
+    task_of(server.poll_at(QUEUE, Duration::from_secs(60)).await)
+}
+
+/// The timeouts that history has for workflow tasks.
+async fn recorded_timeouts(server: &Server) -> Vec<i64> {
+    let history = server.history(run_key(WORKFLOW, RUN), 0, usize::MAX).await;
+    let events = history.unwrap().into_iter();
+    let timeouts = events.filter_map(|(event, _)| match event.kind {
+        HistoryEventKind::WorkflowTaskScheduled {
+            workflow_task_timeout,
+            ..
+        } => Some(workflow_task_timeout.whole_seconds()),
+        _ => None,
+    });
+    timeouts.collect()
+}
+
+// `getStartToCloseTimeout`, `workflow_task_state_machine.go:1465-1488`,
+// `history.workflowTaskRetryMaxInterval`, `common/dynamicconfig/constants.go:2708-2712 @ v1.32.0`.
+#[tokio::test(start_paused = true)]
+async fn a_task_gets_more_time_from_its_fourth_attempt_on() {
+    let server = after_three_failed_attempts().await;
+    let task = next_attempt(&server).await;
+    assert_eq!(task.token.attempt, 4);
+    assert_eq!(task.workflow_task_timeout, time::Duration::seconds(15));
+    // The deadline is the same after a restart.
+    tokio::time::advance(Duration::from_secs(9)).await;
+    let server = server.restarted().await;
+    let waits = server.poll_at(QUEUE, Duration::from_secs(5)).await;
+    assert!(waits.is_none(), "{waits:?}");
+    server.complete(Vec::new()).await;
+    assert_eq!(recorded_timeouts(&server).await, [10, 15]);
+}
+
+// An attempt that has to be written after all, because something has come before its start, counts
+// as a first one from then on and keeps its time (`workflow_task_state_machine.go:571-590 @
+// v1.32.0`).
+#[tokio::test(start_paused = true)]
+async fn a_task_keeps_its_time_if_it_becomes_a_first_attempt() {
+    let server = after_three_failed_attempts().await;
+    server.nudge("signal").await;
+    let task = next_attempt(&server).await;
+    assert_eq!(task.token.attempt, 1);
+    assert_eq!(task.workflow_task_timeout, time::Duration::seconds(15));
+    assert_eq!(recorded_timeouts(&server).await, [10, 15]);
+    let began = Instant::now();
+    assert_eq!(next_attempt(&server).await.token.attempt, 2);
+    assert_eq!(began.elapsed().as_secs(), 15);
 }
 
 // `common/dynamicconfig/constants.go:2698-2702`,

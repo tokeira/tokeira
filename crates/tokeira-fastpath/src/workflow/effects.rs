@@ -4,8 +4,9 @@
 use time::{Duration, OffsetDateTime};
 use tokeira_chasm::{ChasmError, MutableContext};
 use tokeira_kernel::{
-    ActivityState, Command, DispatchOp, HistoryEventKind, ParentClosePolicy, RetryState, TimerOp,
-    Transition, WorkflowState, WorkflowTaskFailedCause, WorkflowTaskTimeoutType, deadline_after,
+    ActivityState, Command, DispatchOp, HistoryEvent, HistoryEventKind, ParentClosePolicy,
+    PendingWorkflowTask, RetryState, TimerOp, Transition, WorkflowState, WorkflowTaskFailedCause,
+    WorkflowTaskTimeoutType, deadline_after,
 };
 use tokeira_runtime::{
     ActivityTrackingEntry, TimeoutViolation,
@@ -298,18 +299,21 @@ impl WorkflowRun {
     pub(super) fn stage_workflow_task_timeout(
         &self,
         state: &WorkflowState,
+        before: &Before,
         ctx: &mut dyn MutableContext,
     ) -> Result<(), ChasmError> {
         if let Some(task) = &state.pending_workflow_task
             && let (Some(started_event_id), Some(started_at)) =
                 (task.started_event_id, task.started_at)
         {
+            let attempt = before.attempt_of(task.logical_seq).unwrap_or(task.attempt);
+            let timeout = time_for_attempt(state.workflow_task_timeout, attempt);
             stage(
                 ctx,
                 &WorkflowTaskTimeout {
                     logical_seq: task.logical_seq.0,
                     started_event_id,
-                    fire_at_nanos: nanos(deadline_after(started_at, state.workflow_task_timeout)),
+                    fire_at_nanos: nanos(deadline_after(started_at, timeout)),
                 },
             )?;
         }
@@ -318,18 +322,72 @@ impl WorkflowRun {
 }
 
 /// The run as a transition found it.
-#[derive(Clone, Copy)]
 pub(super) enum Before {
     /// The transition starts the run.
     Absent,
-    /// The run existed, with this started workflow task.
-    Open(Option<(LogicalTaskSeq, i64)>),
+    /// The run existed, with this workflow task.
+    Open(Option<PendingWorkflowTask>),
+}
+
+impl Before {
+    pub(super) fn task(&self) -> Option<&PendingWorkflowTask> {
+        match self {
+            Self::Absent => None,
+            Self::Open(task) => task.as_ref(),
+        }
+    }
+
+    /// Which attempt the workflow task `logical_seq` was, if the run had it.
+    ///
+    /// A repeated attempt has no events until it ends. If something else is written before its
+    /// start, its start is written too, and it counts as a first attempt from then on. But it
+    /// keeps the time that it was scheduled with (`workflow_task_state_machine.go:571-590 @
+    /// v1.32.0`).
+    fn attempt_of(&self, logical_seq: LogicalTaskSeq) -> Option<u32> {
+        let task = self.task().filter(|task| task.logical_seq == logical_seq);
+        task.map(|task| task.attempt)
+    }
+
+    /// Have the workflow tasks that `events` schedule say how long their workers have. The kernel
+    /// gives each attempt the same.
+    pub(super) fn time_tasks(&self, events: &mut [HistoryEvent]) {
+        for event in events {
+            if let HistoryEventKind::WorkflowTaskScheduled {
+                logical_seq,
+                workflow_task_timeout,
+                attempt,
+                ..
+            } = &mut event.kind
+            {
+                let attempt = self.attempt_of(*logical_seq).unwrap_or(*attempt);
+                *workflow_task_timeout = time_for_attempt(*workflow_task_timeout, attempt);
+            }
+        }
+    }
+}
+
+/// How long a worker has for attempt `attempt` of a workflow task, if it has `first` for the first
+/// one.
+///
+/// A worker may be failing because its time is too short. So v1.32.0 adds five seconds to the
+/// fourth attempt and twice as much to each one after it, up to ten minutes
+/// (`getStartToCloseTimeout`, `workflow_task_state_machine.go:1465-1488`,
+/// `common/dynamicconfig/constants.go:2708-2712 @ v1.32.0`). It leaves up to a fifth of that out,
+/// at random. Here it is always the whole, so that it follows from the attempt and nobody has to
+/// store it.
+pub(crate) fn time_for_attempt(first: Duration, attempt: u32) -> Duration {
+    let Some(doubled) = attempt.checked_sub(4) else {
+        return first;
+    };
+    // Seven times doubled it is more than the limit.
+    let more = (5_i64 << doubled.min(7)).min(600);
+    first.saturating_add(Duration::seconds(more))
 }
 
 /// The run's started workflow task, by the incarnation and started event its
 /// timeout is fenced on.
-pub(super) fn started_task(state: &WorkflowState) -> Option<(LogicalTaskSeq, i64)> {
-    let task = state.pending_workflow_task.as_ref()?;
+pub(super) fn started_task(task: Option<&PendingWorkflowTask>) -> Option<(LogicalTaskSeq, i64)> {
+    let task = task?;
     Some((task.logical_seq, task.started_event_id?))
 }
 

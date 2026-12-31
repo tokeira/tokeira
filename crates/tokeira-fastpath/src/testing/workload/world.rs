@@ -689,7 +689,17 @@ fn late_while_open(truth: &Truth, it: &Workflow, now: OffsetDateTime) -> Vec<Str
         due("its first task".into(), Some(begins));
     }
     let started = task.and_then(|task| task.started_at);
-    let limit = state.workflow_task_timeout;
+    // The fourth attempt has five seconds more, and each one after it twice as much more as the one
+    // before. What counts is the attempt that was scheduled, also if its start has made a first
+    // one of it (`workflow_task_state_machine.go:571-590,1465-1488` @ v1.32.0).
+    let tasks = it.versions.iter().rev();
+    let tasks = tasks.map_while(|version| version.state.pending_workflow_task.as_ref());
+    let same = tasks.take_while(|it| task.is_some_and(|task| task.logical_seq == it.logical_seq));
+    let more = match same.last().map_or(1, |task| task.attempt) {
+        ..4 => 0,
+        attempt => 5 * 2_i64.pow(attempt.min(20) - 4),
+    };
+    let limit = state.workflow_task_timeout + time::Duration::seconds(more.min(600));
     due("the task".into(), started.map(|at| at + limit));
     for activity in state.activities.values() {
         let limit = activity.start_to_close_timeout;

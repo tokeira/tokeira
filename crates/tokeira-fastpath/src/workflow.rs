@@ -100,6 +100,7 @@ mod tasks;
 mod tests;
 
 pub use component::WorkflowRun;
+pub(crate) use effects::time_for_attempt;
 use effects::{
     Before, Retry, close_attempt_after, retry_decision, stage_activity, stage_run_timeouts,
     stage_started_activity, started_task,
@@ -513,7 +514,7 @@ impl WorkflowRun {
     ) -> Result<Transition, WorkflowError> {
         let loaded = self.loaded()?;
         let before = match &loaded {
-            LoadedRun::Existing(state) => Before::Open(started_task(state)),
+            LoadedRun::Existing(state) => Before::Open(state.pending_workflow_task.clone()),
             _ => Before::Absent,
         };
         let close_attempt = close_attempt_after(&command);
@@ -522,11 +523,12 @@ impl WorkflowRun {
             Command::SignalWithStart(request) => request.request.request_id.0.clone(),
             _ => String::new(),
         };
-        let transition = BasicKernel
+        let mut transition = BasicKernel
             .apply(loaded, command)
             .map_err(WorkflowError::Rejected)?;
+        before.time_tasks(&mut transition.history_events);
         refuse(&transition)?;
-        self.record(&transition, before, close_attempt, signal_id, ctx)?;
+        self.record(&transition, &before, close_attempt, signal_id, ctx)?;
         Ok(transition)
     }
 
@@ -537,18 +539,15 @@ impl WorkflowRun {
     fn record(
         &mut self,
         transition: &Transition,
-        before: Before,
+        before: &Before,
         close_attempt: Option<bool>,
         signal_id: String,
         ctx: &mut dyn MutableContext,
     ) -> Result<(), ChasmError> {
         let state = &transition.next_state;
         self.commit(transition, signal_id, ctx)?;
-        let started_before = match before {
-            Before::Open(started) => started,
-            Before::Absent => None,
-        };
-        let started = started_task(state);
+        let started_before = started_task(before.task());
+        let started = started_task(state.pending_workflow_task.as_ref());
         if state.closed_at.is_some() {
             self.data_mut()?.close_attempted = false;
         } else if let Some(attempted) = close_attempt
@@ -564,7 +563,7 @@ impl WorkflowRun {
         // generator adds the timer for every `AddWorkflowTaskStartedEvent`, the
         // inline one included).
         if started.is_some() && started != started_before {
-            self.stage_workflow_task_timeout(state, ctx)?;
+            self.stage_workflow_task_timeout(state, before, ctx)?;
         }
         if matches!(before, Before::Absent) {
             let recorded = transition
@@ -600,7 +599,7 @@ impl WorkflowRun {
         let transition = BasicKernel
             .start_successor(start.request, start.expiration)
             .map_err(WorkflowError::Rejected)?;
-        self.record(&transition, Before::Absent, None, String::new(), ctx)?;
+        self.record(&transition, &Before::Absent, None, String::new(), ctx)?;
         Ok(transition)
     }
 

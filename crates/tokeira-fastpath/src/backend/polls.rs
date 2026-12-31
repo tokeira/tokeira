@@ -28,7 +28,10 @@ use super::{
     Arc, EPOCH, FastPath, NotOnFastPath, Step, WorkflowRun, bytes_of_history, carried_through,
     decided, is_missing, open_state, refusal, rejection, state_of,
 };
-use crate::matching::{Entry, Popped, QueueId, Queued, queue_id};
+use crate::{
+    matching::{Entry, Popped, QueueId, Queued, queue_id},
+    workflow::time_for_attempt,
+};
 
 impl FastPath {
     /// Wait for `timeout` at most until there is a workflow task in `queue`, and start it. If
@@ -168,9 +171,13 @@ impl FastPath {
             .change(
                 key,
                 |run, ctx| {
-                    if sticky && sticky_of(state_of(run)?).is_none() {
+                    let state = state_of(run)?;
+                    if sticky && sticky_of(state).is_none() {
                         return Ok(Step::Keep(None));
                     }
+                    // The start can make a first attempt of it, which keeps this one's timeout.
+                    let task = state.pending_workflow_task.as_ref();
+                    let attempt = task.map_or(1, |task| task.attempt);
                     let request = StartWorkflowTaskRequest {
                         advice_policy,
                         worker_version: stamp,
@@ -189,22 +196,26 @@ impl FastPath {
                         now: self.now(),
                     };
                     let command = Command::WorkflowTaskStarted(request);
-                    Ok(needed(decided(run, command, ctx))?.map_or(Step::Keep(None), Step::Commit))
+                    Ok(needed(decided(run, command, ctx))?
+                        .map_or(Step::Keep(None), |started| Step::Commit((started, attempt))))
                 },
-                |fast, transition| async move {
+                |fast, (transition, attempt)| async move {
                     let state = &transition.next_state;
                     if let Some(task) = &state.pending_workflow_task {
                         fast.updates.send(state.run_key, task.logical_seq.0, true);
                     }
                     fast.tell(&transition).await;
-                    Some(transition.next_state)
+                    Some((transition.next_state, attempt))
                 },
             )
             .await;
-        match self.or_back(queue, queued, started)? {
-            Some(state) => started_workflow_task(&state, identity, queue).map(Some),
-            None => Ok(None),
-        }
+        let Some((state, attempt)) = self.or_back(queue, queued, started)? else {
+            return Ok(None);
+        };
+        Ok(Some(StartedWorkflowTask {
+            workflow_task_timeout: time_for_attempt(state.workflow_task_timeout, attempt),
+            ..started_workflow_task(&state, identity, queue)?
+        }))
     }
 
     /// Start the attempt of an activity that `queued` names. `None` if nobody needs that any
@@ -420,7 +431,7 @@ pub(super) fn started_workflow_task(
         is_sticky_match: sticky_of(state).is_some(),
         scheduled_time: pending.scheduled_at,
         started_time,
-        workflow_task_timeout: state.workflow_task_timeout,
+        workflow_task_timeout: time_for_attempt(state.workflow_task_timeout, pending.attempt),
         worker_identity,
         target_worker_deployment_version_changed: pending.target_worker_deployment_version_changed,
         token: WorkflowTaskToken {

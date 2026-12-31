@@ -848,7 +848,7 @@ async fn breaker_overflow_never_blocks_a_healthy_start_found_by_scan() {
         let now = clock.now();
         assert!(pool.before_load(row.incarnation, now).unwrap().is_none());
         assert!(pool.after_load(&row, down.clone(), now).is_err());
-        pass.read_page(stream, PageRead::Discovery { early: false })
+        pass.read_page(stream, PageRead::Discovery(Share::IN_TURN))
             .await;
         assert_eq!(pass.tasks.len(), 1, "discovery pass {cycle}");
         let result = pass.tasks.join_next_with_id().await.unwrap();
@@ -856,7 +856,7 @@ async fn breaker_overflow_never_blocks_a_healthy_start_found_by_scan() {
         assert_eq!(*executor.delivered.lock().unwrap(), vec![healthy; cycle]);
         // The empty page closes this scan. The counting transport leaves
         // the descriptor committed so the next pass has the same order.
-        pass.read_page(stream, PageRead::Discovery { early: false })
+        pass.read_page(stream, PageRead::Discovery(Share::IN_TURN))
             .await;
         assert!(pass.tasks.is_empty());
         tokio::time::advance(Duration::from_secs(61)).await;
@@ -929,7 +929,7 @@ async fn breaker_held_starts_cost_only_the_same_pages_as_future_retries() {
         let recorder = DebuggingRecorder::new();
         let _metrics = metrics::set_default_local_recorder(&recorder);
         for _ in 0..=125 {
-            pass.read_page(stream, PageRead::Discovery { early: false })
+            pass.read_page(stream, PageRead::Discovery(Share::IN_TURN))
                 .await;
             assert!(pass.tasks.is_empty());
         }

@@ -345,9 +345,12 @@ A renewed claim or lease and a change on the fast path write none of these rows,
   way if another stream's turn comes first and takes all eight. Once a stream has left rows behind for want of places,
   no stream of its shard is visited before its turn, itself included, until a turn of that stream leaves none behind.
 - Nor is a stream visited before its turn while one has work and fewer than 16 of the 32 places for all shards are free,
-  so that eight are left for a shard after the visit. And a round makes no more than 16 visits. The order comes first.
-  If every one of its next 16 streams has work, the round has no visit left for others. The wake-up of a stream that
-  isn't visited stays. A later round visits it, at its turn at the latest, which comes within a full circle.
+  so that eight are left for a shard after the visit. The same holds for each second page of such a visit, because the
+  first pages of the round come before it and take places. If too few are free, the scan stays where it is, and the page
+  is left for a later round or for the turn. The places that these visits take count with those of announced work, of
+  which there are 24 in all, also in a shard that was at rest. And a round makes no more than 16 visits. The order comes
+  first. If every one of its next 16 streams has work, the round has no visit left for others. The wake-up of a stream
+  that isn't visited stays. A later round visits it, at its turn at the latest, which comes within a full circle.
 - In a stream with work the new row can lie on any page. As today, a scan ends at what was the last row as it began, so
   the one under way may not have the new row, and only the next one is sure to have it. After a commit the stream is
   therefore visited in each round until a scan that began after the commit has ended. So one commit costs at most the
@@ -357,10 +360,10 @@ A renewed claim or lease and a change on the fast path write none of these rows,
   round and no more. There are ten such visits a second at most, also while the rounds follow each other faster for
   another stream. Of all that wait for a visit before their turn, the one comes first that has waited longest since the
   commit, or since its last visit if that was later. So a long stream keeps no other from its visits.
-- If a visit fails, the stream waits for its turn. If its shard has no place to spare, it waits for a round in which
-  there is one, or for its turn. Neither brings a round forward. What the commit has asked for stays: once the stream
-  can be read, it is visited in each round again until that scan has ended. If the last scan finds no row at all, the
-  stream rests.
+- If a visit fails, on its first page or its second, the stream waits for its turn. If its shard has no place to spare,
+  it waits for a round in which there is one, or for its turn. Neither brings a round forward. What the commit has asked
+  for stays: once the stream can be read, it is visited in each round again until that scan has ended. If the last scan
+  finds no row at all, the stream rests.
 - A failed call to a worker is written back with the time of its next attempt. That is a commit, too, so its stream is
   visited in the next rounds. This costs reads, but nothing is tried sooner.
 - Today each commit that hands out a task is followed at once by a round over the next 16 streams, whatever it wrote. A

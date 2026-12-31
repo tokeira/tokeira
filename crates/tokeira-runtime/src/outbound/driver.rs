@@ -58,13 +58,13 @@ pub(crate) const VISITS_PER_PASS: usize = 16;
 const ROWS_PER_VISIT: usize = MAX_PER_HOME;
 pub(crate) const RETRY_SLOTS: usize = 4096;
 // The places that work may take before its turn: what commits have announced, and what a
-// read out of turn finds in a home where a stream has work, the same or another. The order
-// keeps the rest, in all and in each home. Otherwise steady new work could take every place
-// that becomes free, and a row that only the order comes to, such as one from before a
-// restart, would never go. Both take from the same six of a home. With six for each they
-// could fill it, and a stream whose turn comes would find none. They leave two and not more,
-// because announced work should go out at once. While a stream is short of places, no stream
-// of its home is read before its turn, itself included.
+// read out of turn finds. The order keeps the rest, in all and in each home. Otherwise steady
+// new work could take every place that becomes free, and a row that only the order comes to,
+// such as one from before a restart, would never go. Both take from the same six of a home.
+// With six for each they could fill it, and a stream whose turn comes would find none. They
+// leave two and not more, because announced work should go out at once. While a stream is
+// short of places, no stream of its home is read before its turn, itself included. A home at
+// rest has no stream in the order that could want a place, so a read may take all eight.
 const EARLY_IN_FLIGHT: usize = 24;
 const EARLY_PER_HOME: usize = 6;
 /// How far apart the rounds over the streams begin. Two things bring the next one forward: a
@@ -788,8 +788,8 @@ struct StreamScan {
     /// Whether the scan that began last looks for such a row. Until it has ended, the row can
     /// be on each of its pages.
     searches: bool,
-    /// Whether nothing was read at its last visit, because the store failed or the shard has
-    /// lapsed.
+    /// Whether the last page of its scan couldn't be read, the first of a visit or the second,
+    /// because the store failed or the shard has lapsed.
     unread: bool,
     places: Places,
     part: LoopPart,
@@ -810,9 +810,10 @@ impl StreamScan {
         }
     }
 
-    /// Take note of whether the page had the places it needed. `home_full` says whether its
-    /// home has none left now for such a read.
-    fn note_places(&mut self, page: &Page, home_full: bool) {
+    /// Take note of whether the page was read, and whether it had the places it needed.
+    /// `home_full` says whether its home has none left now for such a read.
+    fn note_page(&mut self, page: &Page, home_full: bool) {
+        self.unread = matches!(page, Page::Unread);
         self.places = match page {
             Page::Left | Page::NoPlace if home_full => Places::HomeFull,
             Page::Left | Page::NoPlace => Places::AllFull,
@@ -1055,18 +1056,42 @@ enum Page {
 enum PageRead {
     /// A row in hand, from the commit that wrote it. This reads nothing.
     Published(Work),
-    /// The next page of the stream's scan. A read that is `early` comes before the stream's
-    /// turn, in a home where a stream has work, and takes only places for such work.
-    Discovery {
-        early: bool,
-    },
-    /// A second page after that one, for up to so many `rows`.
-    FollowOn {
-        rows: usize,
-        early: bool,
-    },
+    /// The next page of the stream's scan.
+    Discovery(Share),
+    /// A second page after that one, for up to so many rows.
+    FollowOn(usize, Share),
     Targeted(Cursor),
     Conversion(Key),
+}
+
+/// The places that a read of a stream's scan may take.
+#[derive(Clone, Copy)]
+struct Share {
+    /// Whether the read comes before the stream's turn. What it finds then counts with the
+    /// announced work, for which there are [`EARLY_IN_FLIGHT`] places in all homes together.
+    early: bool,
+    /// How many places of the home may be taken after it.
+    of_home: usize,
+}
+
+impl Share {
+    const IN_TURN: Self = Self {
+        early: false,
+        of_home: MAX_PER_HOME,
+    };
+
+    /// Before the stream's turn. In a home at rest no other stream waits for a place.
+    fn early(home_at_work: bool) -> Self {
+        let of_home = if home_at_work {
+            EARLY_PER_HOME
+        } else {
+            MAX_PER_HOME
+        };
+        Self {
+            early: true,
+            of_home,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -1966,8 +1991,9 @@ impl<R: RunRepository + 'static, E: Executor> OutboundPass<R, E> {
         // can come soon. One that was short of places needs all that become free in its home.
         // For the others the read leaves the places that announced work leaves too. A home that
         // was at rest when the round began has no such stream. Of the places for all homes as
-        // many stay free as one home can use.
+        // many stay free as one home can use, unless nobody had work.
         let at_work = self.discovery.homes_at_work();
+        let has_room = |taken| at_work.is_empty() || taken + 2 * MAX_PER_HOME <= MAX_IN_FLIGHT;
         let mut read = BTreeSet::new();
         let mut follow_ons = Vec::new();
         for _ in 0..VISITS_PER_PASS {
@@ -1981,19 +2007,15 @@ impl<R: RunRepository + 'static, E: Executor> OutboundPass<R, E> {
             // written into it until now. The first call also begins to listen, before
             // anything is read, so that no read can miss a commit unnoticed.
             self.take_written().await;
-            let room = at_work.is_empty() || self.tasks.len() + 2 * MAX_PER_HOME <= MAX_IN_FLIGHT;
+            let room = has_room(self.tasks.len());
             let short = self.discovery.homes_short_of_places();
             let in_flight = &self.home_in_flight;
+            let early = |home| Share::early(at_work.contains(&home));
             // A home without a free place is left out, too. The visit would read nothing, and
             // the stream would then wait for its turn instead of the next round.
             let spare = |home| {
                 let taken = in_flight.get(&home).copied().unwrap_or(0);
-                let most = if at_work.contains(&home) {
-                    EARLY_PER_HOME
-                } else {
-                    MAX_PER_HOME
-                };
-                room && !short.contains(&home) && taken < most
+                room && !short.contains(&home) && taken < early(home).of_home
             };
             let (round, pace) = (self.last_round, self.interval);
             let waits = |scan: &StreamScan| scan.waits_out_of_turn(round, pace);
@@ -2005,15 +2027,19 @@ impl<R: RunRepository + 'static, E: Executor> OutboundPass<R, E> {
                 break;
             };
             read.insert(stream);
-            let early = out_of_turn && at_work.contains(&stream.0);
-            if let Page::More(rows) = self.visit(stream, early).await {
-                follow_ons.push((stream, PageRead::FollowOn { rows, early }));
+            let share = if out_of_turn {
+                early(stream.0)
+            } else {
+                Share::IN_TURN
+            };
+            if let Page::More(rows) = self.visit(stream, share).await {
+                follow_ons.push((stream, rows, share));
             }
         }
         // Skipped work must not put an extra storage round trip ahead
         // of another stream's first page or an already due deadline.
         let mut goes_on = true;
-        for (stream, read) in follow_ons {
+        for (stream, rows, share) in follow_ons {
             if goes_on {
                 self.deliver_announced().await;
                 self.refresh_timers();
@@ -2021,22 +2047,27 @@ impl<R: RunRepository + 'static, E: Executor> OutboundPass<R, E> {
                     && !self.cancel.is_cancelled()
                     && self.deadline().is_none_or(|(at, _)| at > Instant::now());
             }
-            let early = matches!(read, PageRead::FollowOn { early: true, .. });
+            // The first pages of the round have taken places since this one was put off. As
+            // with a first page that finds no room, the scan stays where it is, and the next
+            // round with room goes on, or the stream's turn.
+            if share.early && !(goes_on && has_room(self.tasks.len())) {
+                continue;
+            }
             let page = if goes_on {
-                self.read_page(stream, read).await
+                self.read_page(stream, PageRead::FollowOn(rows, share))
+                    .await
             } else {
                 // The first page was a small one because of the places that were taken.
                 Page::Left
             };
-            self.note_places(stream, early, &page);
+            self.note_page(stream, share, &page);
         }
     }
 
-    fn note_places(&mut self, stream: Stream, early: bool, page: &Page) {
+    fn note_page(&mut self, stream: Stream, share: Share, page: &Page) {
         let taken = self.home_in_flight.get(&stream.0).copied().unwrap_or(0);
-        let most = if early { EARLY_PER_HOME } else { MAX_PER_HOME };
         let scan = self.discovery.scan(stream);
-        scan.note_places(page, taken >= most);
+        scan.note_page(page, taken >= share.of_home);
     }
 
     /// Read a stream's next page, and decide when the stream is read again.
@@ -2044,7 +2075,7 @@ impl<R: RunRepository + 'static, E: Executor> OutboundPass<R, E> {
     /// The scan goes on where it stopped, whether this is the stream's turn or not. It has no
     /// row from before that place and none from after what was the last one as it began. So
     /// only the next scan is sure to meet what a commit has written meanwhile.
-    async fn visit(&mut self, stream: Stream, early: bool) -> Page {
+    async fn visit(&mut self, stream: Stream, share: Share) -> Page {
         let scan = self.discovery.scan(stream);
         scan.times.begin(Instant::now());
         if scan.named.is_some() && scan.cursor.is_through() {
@@ -2057,11 +2088,10 @@ impl<R: RunRepository + 'static, E: Executor> OutboundPass<R, E> {
             }
         }
         let new_scan = scan.cursor.begins_scan();
-        let page = self.read_page(stream, PageRead::Discovery { early }).await;
-        self.note_places(stream, early, &page);
+        let page = self.read_page(stream, PageRead::Discovery(share)).await;
+        self.note_page(stream, share, &page);
         let may_rest = self.wakes.may_rest();
         let scan = self.discovery.scan(stream);
-        scan.unread = matches!(page, Page::Unread);
         if new_scan && !matches!(page, Page::Unread | Page::NoPlace) {
             scan.searches = scan.named.take().is_some();
         }
@@ -2100,12 +2130,12 @@ impl<R: RunRepository + 'static, E: Executor> OutboundPass<R, E> {
             changed,
             shutdown,
         } = self;
-        let early = matches!(
-            read,
-            PageRead::Discovery { early: true } | PageRead::FollowOn { early: true, .. }
-        );
-        let most = if early { EARLY_PER_HOME } else { MAX_PER_HOME };
-        let remaining = most.saturating_sub(home_in_flight.get(&stream.0).copied().unwrap_or(0));
+        let share = match read {
+            PageRead::Discovery(share) | PageRead::FollowOn(_, share) => share,
+            _ => Share::IN_TURN,
+        };
+        let taken = home_in_flight.get(&stream.0).copied().unwrap_or(0);
+        let remaining = share.of_home.saturating_sub(taken);
         if remaining == 0 {
             return Page::NoPlace;
         }
@@ -2114,11 +2144,11 @@ impl<R: RunRepository + 'static, E: Executor> OutboundPass<R, E> {
         };
         let mut slots = remaining.min(MAX_IN_FLIGHT - tasks.len());
         let from_storage = !matches!(read, PageRead::Published(_));
-        let first_page = matches!(read, PageRead::Discovery { .. });
-        let follow_on = matches!(read, PageRead::FollowOn { .. });
+        let first_page = matches!(read, PageRead::Discovery(_));
+        let follow_on = matches!(read, PageRead::FollowOn(..));
         let scanning = first_page || follow_on;
         let limit = match read {
-            PageRead::FollowOn { rows, .. } => rows,
+            PageRead::FollowOn(rows, _) => rows,
             _ => slots,
         };
         let mut targeted;
@@ -2155,7 +2185,7 @@ impl<R: RunRepository + 'static, E: Executor> OutboundPass<R, E> {
                 targeted = cursor;
                 (&mut targeted, discovery.part(stream))
             }
-            PageRead::Discovery { .. } | PageRead::FollowOn { .. } => {
+            PageRead::Discovery(_) | PageRead::FollowOn(..) => {
                 let StreamScan { cursor, part, .. } = discovery.scan(stream);
                 (cursor, Some(&*part))
             }
@@ -2348,7 +2378,7 @@ impl<R: RunRepository + 'static, E: Executor> OutboundPass<R, E> {
                     waited_for,
                     began: Instant::now(),
                     // Nexus calls come through the breakers, which have no share here.
-                    early: early || (!from_storage && !nexus_stream),
+                    early: share.early || (!from_storage && !nexus_stream),
                 },
             );
             *home_in_flight.entry(stream.0).or_default() += 1;

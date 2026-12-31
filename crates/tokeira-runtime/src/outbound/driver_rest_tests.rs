@@ -64,22 +64,7 @@ struct Peer {
 async fn settle(repo: &Repo, clock: &dyn Clock, run: RunKey, row: Option<OperationKey>) {
     let is_left =
         |kind, event| row.is_some_and(|row| (row.kind, row.initiating_event) != (kind, event));
-    // Several rows of a run can settle at the same time.
-    loop {
-        let loaded = repo.inner.load_run(run).await.unwrap();
-        let now = clock.now();
-        let mut request = RequestContext::unattributed(now);
-        request.request_id = RequestId(format!("settles {row:?}"));
-        let signal = tokeira_kernel::SignalRequest {
-            signal_name: "settled".into(),
-            input: Default::default(),
-            header: None,
-            links: Vec::new(),
-            request,
-            now,
-        };
-        let mut transition = BasicKernel.apply(loaded, Command::Signal(signal)).unwrap();
-        let state = &mut transition.next_state;
+    change(repo, clock, run, format!("settles {row:?}"), |state| {
         let signals = &mut state.pending_external_signals;
         signals.retain(|&event, _| is_left(OperationKind::ExternalSignal, event));
         let cancels = &mut state.pending_external_cancels;
@@ -87,8 +72,36 @@ async fn settle(repo: &Repo, clock: &dyn Clock, run: RunKey, row: Option<Operati
         if row.is_none() {
             state.pending_nexus_operations.clear();
         }
-        let settled = repo.commit_transition(run, transition, WriteFence::Unfenced);
-        match settled.await.unwrap() {
+    })
+    .await;
+}
+
+/// Commit a change of what a run has to send.
+async fn change(
+    repo: &Repo,
+    clock: &dyn Clock,
+    run: RunKey,
+    request_id: String,
+    change: impl Fn(&mut tokeira_kernel::WorkflowState),
+) {
+    // Several rows of a run can settle at the same time.
+    loop {
+        let loaded = repo.inner.load_run(run).await.unwrap();
+        let now = clock.now();
+        let mut request = RequestContext::unattributed(now);
+        request.request_id = RequestId(request_id.clone());
+        let signal = tokeira_kernel::SignalRequest {
+            signal_name: "changed".into(),
+            input: Default::default(),
+            header: None,
+            links: Vec::new(),
+            request,
+            now,
+        };
+        let mut transition = BasicKernel.apply(loaded, Command::Signal(signal)).unwrap();
+        change(&mut transition.next_state);
+        let changed = repo.commit_transition(run, transition, WriteFence::Unfenced);
+        match changed.await.unwrap() {
             CommitResult::Applied { .. } => break,
             CommitResult::Conflict { .. } => {}
             refused => panic!("{refused:?}"),
@@ -983,6 +996,133 @@ async fn a_stream_with_work_takes_only_the_early_places_before_its_turn() {
     driving.stop().await;
 }
 
+/// When the order comes to [`BUSY`] in [`before_an_older_row`], in milliseconds after
+/// [`SETTLED`].
+const ITS_TURN: u64 = 3_200;
+
+impl Driving {
+    /// Go on until so many milliseconds after [`SETTLED`].
+    async fn until(&mut self, millis: u64) {
+        let at = self.start + SETTLED + Duration::from_millis(millis);
+        self.go_on(at - Instant::now()).await;
+    }
+
+    /// Commit four signals that the peer refuses, and later four more of the same run that it
+    /// doesn't answer. The stream then has four rows to pass over before those.
+    async fn write_behind_failed(&self, runs: &mut BTreeMap<ShardId, RunKey>, home: ShardId) {
+        let Some(run) = runs.remove(&home) else {
+            let run = self.write_rows((home, SIGNAL), 4, Duration::ZERO).await;
+            runs.insert(home, run);
+            return;
+        };
+        change(&self.repo, &*self.clock, run, "adds".into(), |state| {
+            (104..108).for_each(|event| insert(state, event));
+            state.pending_external_cancels.clear();
+        })
+        .await;
+    }
+
+    /// When the attempts of each stream began, in milliseconds after [`SETTLED`].
+    fn attempts_after(&mut self, millis: u64) -> Vec<(StreamKind, u64)> {
+        let settled = self.start + SETTLED;
+        let attempts = std::iter::from_fn(|| self.attempts.try_recv().ok());
+        attempts
+            .map(|(at, work)| (work.stream().1, (at - settled).as_millis() as u64))
+            .filter(|(_, at)| *at >= millis)
+            .collect()
+    }
+}
+
+/// A node of 32 homes. Shortly before the turn of [`BUSY`] another process writes a call there,
+/// so that only the order finds it. The peer refuses signals until then, and afterwards it
+/// answers nothing.
+async fn before_an_older_row(failed: &[ShardId]) -> (Driving, BTreeMap<ShardId, RunKey>) {
+    let mut driving = Driving::new(32);
+    // It is due in an hour, so its stream never rests.
+    let hour = Duration::from_secs(3_600);
+    driving.write((BUSY, CALL), hour).await;
+    driving.until(2_250).await;
+    let mut runs = BTreeMap::new();
+    for home in failed {
+        driving.write_behind_failed(&mut runs, *home).await;
+    }
+    driving.until(3_050).await;
+    driving.peer_answers(&[SIGNAL, CANCEL, CALL].map(|kind| (kind, Answer::Hangs)));
+    driving.write_untold((BUSY, CALL)).await;
+    (driving, runs)
+}
+
+// Eight homes are read before their turns, and each has four rows to pass over. Only the first
+// pages of the round fit, and one of the second. What the others leave is read later, and a row
+// that waits for the order finds its place in the next round.
+#[tokio::test(start_paused = true)]
+async fn second_pages_before_their_turn_leave_places_for_the_order() {
+    let homes: Vec<_> = (8..16).map(ShardId).collect();
+    let (mut driving, mut runs) = before_an_older_row(&homes).await;
+    for home in &homes {
+        driving.write_behind_failed(&mut runs, *home).await;
+    }
+    driving.until(ITS_TURN + 50).await;
+    let attempts = driving.attempts_after(3_050);
+    let signals = attempts.iter().filter(|(kind, _)| *kind == SIGNAL.into());
+    assert_eq!(signals.count(), 2 * homes.len() + 2, "{attempts:?}");
+    assert_eq!(attempts.last(), Some(&(CALL.into(), ITS_TURN)));
+
+    driving.peer_answers(&[SIGNAL, CALL].map(|kind| (kind, Answer::Settles)));
+    driving.until(ITS_TURN + 250).await;
+    let attempts = driving.attempts_after(ITS_TURN + 50);
+    assert_eq!(attempts.len(), 4 * homes.len() - (2 * homes.len() + 2));
+    driving.stop().await;
+}
+
+// Three homes at rest wake up, and each has as many rows as places. That is all there is for
+// work before its turn, so announced work waits, and a row that waits for the order doesn't.
+#[tokio::test(start_paused = true)]
+async fn homes_that_wake_up_and_announced_work_leave_places_for_the_order() {
+    let (mut driving, _) = before_an_older_row(&[]).await;
+    for home in [8, 9, 10].map(ShardId) {
+        let rows = MAX_PER_HOME;
+        driving
+            .write_rows((home, SIGNAL), rows, Duration::ZERO)
+            .await;
+    }
+    driving.until(3_150).await;
+    let kind = OperationKind::ExternalCancel;
+    let cancel = |home| announced::operation(ShardId(home), kind, 100, &*driving.clock);
+    driving.announced.add((11..31).map(cancel).collect());
+    driving.until(ITS_TURN + 50).await;
+    let attempts = driving.attempts_after(3_050);
+    let mut expected = vec![(SIGNAL.into(), 3_100); EARLY_IN_FLIGHT];
+    expected.push((CALL.into(), ITS_TURN));
+    assert_eq!(attempts, expected);
+
+    driving.peer_answers(&[(SIGNAL, Answer::Settles), (CANCEL, Answer::Hangs)]);
+    driving.until(ITS_TURN + 60).await;
+    let attempts = driving.attempts_after(ITS_TURN + 50);
+    assert_eq!(attempts, [(CANCEL.into(), ITS_TURN + 50); 20]);
+    driving.stop().await;
+}
+
+// The store answers the first page of a visit and not the second. As after any failure the
+// stream then has its turns only, and the first of them reads the rest.
+#[tokio::test(start_paused = true)]
+async fn after_a_second_page_that_failed_a_stream_waits_for_its_turn() {
+    let home = ShardId(8);
+    let (mut driving, mut runs) = before_an_older_row(&[home]).await;
+    let (read, answer) = driving.repo.pause(Point::OutgoingPageRead);
+    driving.write_behind_failed(&mut runs, home).await;
+    read.await.unwrap();
+    *driving.repo.fail.lock().unwrap() = Some(Point::OutgoingPageRead);
+    answer.send(()).unwrap();
+    let began = Instant::now();
+    // The turn of the home is at 3.6 seconds.
+    driving.until(3_650).await;
+    assert!(driving.repo.fail.lock().unwrap().is_none());
+    let pages = driving.pages_since(began, (home, SIGNAL));
+    assert_eq!(pages, [(0, Some(6)), (0, Some(2)), (500, Some(2))]);
+    driving.stop().await;
+}
+
 // Commits write into more streams than a round can read. The one that was written into first is
 // read first, whether it rests or has work, and however long ago the others were read.
 #[tokio::test(start_paused = true)]
@@ -1524,7 +1664,7 @@ async fn a_look_counts_from_when_its_read_is_sent() {
             );
             assert_eq!(looks.looks, counted + before);
             let page = if of_scan {
-                PageRead::Discovery { early: false }
+                PageRead::Discovery(Share::IN_TURN)
             } else {
                 PageRead::Targeted(PageStart::Operation(None).cursor())
             };

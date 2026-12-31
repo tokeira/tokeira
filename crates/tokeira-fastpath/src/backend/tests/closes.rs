@@ -7,7 +7,9 @@ use tokeira_runtime::InvalidWorkflowCommand;
 
 use super::{
     cross_run::{TARGET, TARGET_RUN, calls},
-    log_of as log, *,
+    log_of as log,
+    updates::asks_to_try_again,
+    *,
 };
 use crate::{
     residents,
@@ -43,7 +45,8 @@ impl Server {
     }
 
     /// [`WORKFLOW`] makes the call `command` to [`TARGET`], whose log can't be reached, so that
-    /// nobody knows whether the call has arrived. A worker has its next task.
+    /// nobody knows whether the call has arrived. A worker has its next task. After five seconds
+    /// the log refuses changes, and after two it can't be back before that.
     async fn with_a_call_in_doubt(command: WorkflowCommand) -> (Self, RunKey) {
         let (server, target) = Self::with_a_target().await;
         assert_ne!(log(WORKFLOW), log(TARGET));
@@ -115,7 +118,7 @@ async fn a_workflow_closes_only_once_its_history_says_how_its_calls_went() {
         for by in [By::Client, By::FailedTask, By::Command] {
             let (server, target) = Server::with_a_call_in_doubt(command.clone()).await;
             let closes = server.is_closed_by(by).await;
-            time_passes(Duration::from_secs(3)).await;
+            time_passes(Duration::from_secs(1)).await;
             assert_eq!(server.status().await, ExecutionStatus::Running);
             server.reaches_all_logs();
             closes.await.unwrap().unwrap();
@@ -123,6 +126,77 @@ async fn a_workflow_closes_only_once_its_history_says_how_its_calls_went() {
             let recorded = server.place_of(recorded).await;
             assert!(recorded < server.place_of("WorkflowExecutionTerminated").await);
         }
+    }
+}
+
+// The log of the call takes nothing, so nobody can say how long the wait would be. The clients come
+// back, as with a change of that log, and what they have given up never happens.
+#[tokio::test(start_paused = true)]
+async fn a_close_is_refused_while_its_calls_can_not_come_to_their_end() {
+    for (command, arrives, recorded) in calls() {
+        for by in [By::Client, By::FailedTask, By::Command] {
+            let (server, target) = Server::with_a_call_in_doubt(command.clone()).await;
+            let run = run_key(WORKFLOW, RUN);
+            time_passes(Duration::from_secs(3)).await;
+            let before = server.is_closed_by(by).await;
+            time_passes(Duration::from_secs(1)).await;
+            assert!(!before.is_finished(), "it can still be over soon");
+            for closes in [before, server.is_closed_by(by).await] {
+                let refused = timeout(Duration::from_secs(2), closes).await;
+                asks_to_try_again(refused.expect("it waits no longer").unwrap());
+            }
+            let at_once = server.is_closed_by(by).await;
+            turns().await;
+            assert!(at_once.is_finished());
+            asks_to_try_again(at_once.await.unwrap());
+            server.reaches_all_logs();
+            server.has(run, recorded).await;
+            nothing_follows().await;
+            assert_eq!(server.status().await, ExecutionStatus::Running);
+            assert_eq!(server.count_of(target, arrives).await, 1);
+            let request = server.terminate_request("terminate-again");
+            server.terminate(run, request).await.unwrap();
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_close_that_waits_ends_with_its_server() {
+    let (server, _) = Server::with_a_call_in_doubt(signal(TARGET, None, false)).await;
+    let closes = server.is_closed_by(By::Client).await;
+    time_passes(Duration::from_secs(1)).await;
+    let logs = server.logs().clone();
+    let stops = tokio::spawn(async move { logs.shut_down().await });
+    turns().await;
+    assert!(closes.is_finished());
+    asks_to_try_again(closes.await.unwrap());
+    stops.await.unwrap();
+}
+
+// The target has the call, and the caller's own log can't take that. When it is back, a close comes
+// before the next attempt to record it.
+#[tokio::test(start_paused = true)]
+async fn a_call_that_has_arrived_is_recorded_before_the_run_closes() {
+    for (command, arrives, recorded) in calls() {
+        let (server, target) = Server::with_a_call_in_doubt(command).await;
+        let other = id_that(|id| log(id) == log(WORKFLOW));
+        let other = server.with_a_worker(&other, RUN).await;
+        server.down.store(true, Ordering::Relaxed);
+        let (fast, request) = (server.fast.clone(), signal_request("doubt", server.now()));
+        let in_doubt = tokio::spawn(async move { fast.signal(other, request).await });
+        time_passes(Duration::from_secs(6)).await;
+        server.log_down.store(log(WORKFLOW), Ordering::Relaxed);
+        server.down.store(false, Ordering::Relaxed);
+        server.has(target, arrives).await;
+        time_passes(Duration::from_secs(1)).await;
+        server.reaches_all_logs();
+        in_doubt.await.unwrap().unwrap();
+        let request = server.terminate_request("terminate");
+        let run = run_key(WORKFLOW, RUN);
+        server.terminate(run, request).await.unwrap();
+        let recorded = server.place_of(recorded).await;
+        assert!(recorded < server.place_of("WorkflowExecutionTerminated").await);
+        assert_eq!(server.count_of(target, arrives).await, 1);
     }
 }
 
@@ -141,7 +215,8 @@ async fn a_run_times_out_only_once_its_history_says_how_its_calls_went() {
     server
         .complete_run(run, vec![signal(TARGET, None, false)])
         .await;
-    time_passes(Duration::from_secs(5)).await;
+    // Long enough for the timeout to be refused as well. It comes again by itself.
+    time_passes(Duration::from_secs(20)).await;
     assert!(server.state_of(run).await.is_open());
     server.reaches_all_logs();
     server.has(run, "WorkflowExecutionTimedOut").await;
@@ -236,7 +311,7 @@ async fn a_worker_hears_how_its_calls_went_before_it_can_close_the_run() {
         fast.complete_workflow_task(done, deployment, None, QueryAnswers::new())
             .await
     });
-    time_passes(Duration::from_secs(3)).await;
+    time_passes(Duration::from_secs(1)).await;
     assert!(!closes.is_finished());
     server.reaches_all_logs();
     closes.await.unwrap().unwrap_err();

@@ -30,7 +30,7 @@ use tokio_util::sync::CancellationToken;
 use super::{
     Arc, FastPath, Step, WorkflowData, WorkflowRun, at, counted,
     debts::{Next, Work, passes, spawn},
-    id_of, take_state, unless_missing, workflow_archetype,
+    take_state, unless_missing, workflow_archetype,
 };
 use crate::{
     matching::{Entry, Matching},
@@ -168,11 +168,10 @@ impl FastPath {
     ) -> Result<()> {
         let mut turn = Some(self.turns.next(log).await);
         let guard = self.lock(key).await?;
-        // The run waits for one of its calls to others, and that one can be in a log that is away.
-        // Meanwhile the others have their turn.
+        // The run waits for one of its calls to others. Meanwhile the others have their turn.
         let in_line = async {
             drop(turn.take());
-            let closing = self.logs.residents().closing(id_of(key)).await;
+            let closing = self.closing(key).await?;
             turn = Some(self.turns.next(log).await);
             Ok((self.lock(key).await?, closing))
         };

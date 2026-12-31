@@ -303,8 +303,13 @@ impl FastPath {
     /// [`Self::lock`] for a change that closes the run. The calls to other runs that are under way
     /// come to their end before that ([`Self::change`]).
     async fn lock_to_close(&self, key: &ExecutionKey) -> Result<(IdGuard, Hold)> {
-        let closing = self.logs.residents().closing(id_of(key)).await;
+        let closing = self.closing(key).await?;
         Ok((self.lock(key).await?, closing))
+    }
+
+    async fn closing(&self, key: &ExecutionKey) -> Result<Hold> {
+        let (log, _) = place(key)?;
+        self.logs.closing(log, id_of(key)).await.map_err(refusal)
     }
 
     /// The run `key` as memory has it.
@@ -331,7 +336,8 @@ impl FastPath {
     /// **A change that closes the run** waits until the run's calls to others have come to their
     /// end ([`Residents::closing`]). Nobody has to say that before, because often only `decide`
     /// finds it out. If it has to wait, what it has decided is dropped, and `decide` is asked again
-    /// about the run as it is after that. So `decide` does nothing but to change the run.
+    /// about the run as it is after that. So `decide` does nothing but to change the run. The wait
+    /// ends like the one for the lock ([`Logs::closing`]), and then nothing has happened.
     ///
     /// [`Residents::closing`]: crate::residents::Residents::closing
     async fn change<C, A, F>(
@@ -650,10 +656,8 @@ impl FastPath {
         workflow_id: &WorkflowId,
     ) -> Result<Option<(ExecutionKey, Loaded)>> {
         let namespace = namespace_id.0.to_string();
-        let table = self
-            .logs
-            .residents()
-            .table(log_for(&namespace, &workflow_id.0));
+        let log = log_of(namespace_id, workflow_id);
+        let table = self.logs.residents().table(log);
         let id = id_hash(&namespace, workflow_archetype(), &workflow_id.0);
         let Some(last) = table.last_run(id) else {
             return Ok(None);
@@ -784,6 +788,11 @@ fn execution_key(
         workflow_id.0.clone(),
         run_id.0.to_string(),
     )
+}
+
+/// The log that all runs of a workflow ID belong to.
+fn log_of(namespace_id: NamespaceId, workflow_id: &WorkflowId) -> u8 {
+    log_for(&namespace_id.0.to_string(), &workflow_id.0)
 }
 
 /// The workflow ID of a run, as memory and the store know it.

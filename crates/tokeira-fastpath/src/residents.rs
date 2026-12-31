@@ -64,8 +64,11 @@ use tokeira_storage::fast_path::{DeleteRun, IdHash, LOGS, PartKey};
 use tokeira_types::{RunKey, spread::dsql_spread_uuid};
 use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
 
-use crate::record::{
-    Change, Create, NodeChange, Nodes, ROOT, Record, RecordError, StoredCopy, Whole, has_ended,
+use crate::{
+    record::{
+        Change, Create, NodeChange, Nodes, ROOT, Record, RecordError, StoredCopy, Whole, has_ended,
+    },
+    writer::WriteError,
 };
 
 mod calls;
@@ -168,7 +171,11 @@ impl Residents {
 
     /// Wait until no call of the workflow `id` to other runs is under way, and hold off further
     /// ones. The lock of the ID comes after this ([`IdGuard::closes_with`]).
-    pub async fn closing(&self, id: IdHash) -> Hold {
+    ///
+    /// # Errors
+    ///
+    /// If one of the calls can't go on, and why.
+    pub async fn closing(&self, id: IdHash) -> Result<Hold, WriteError> {
         self.calls.whole(id).await
     }
 

@@ -31,7 +31,7 @@ use tokeira_types::RunId;
 
 use super::{
     Arc, FastPath, IdGuard, Step, WorkflowRun, clients::cancel_answered,
-    cross_run::policy_of_the_parent, decided, execution_key, id_of, is_missing, state_of,
+    cross_run::policy_of_the_parent, decided, execution_key, id_of, is_missing, log_of, state_of,
     take_state, timers::namespace_of, unless_missing,
 };
 use crate::{
@@ -52,7 +52,7 @@ impl FastPath {
     ) -> Result<()> {
         // A child runs in its parent's namespace. A command for another one is refused.
         let namespace = self.namespace(namespace_of(parent)?).await?;
-        let _stays_open = self.logs.residents().calling(id_of(parent)).await;
+        let stays_open = self.logs.residents().calling(id_of(parent)).await;
         let look = |run: &mut WorkflowRun| Ok((take_state(run)?, run.event(initiated)?));
         let Some((state, event)) = self.owed(parent, effect, look).await? else {
             return Ok(());
@@ -65,14 +65,18 @@ impl FastPath {
             bail!("event {initiated} asks for no child");
         };
         let child_workflow_id = child_workflow_id.clone();
-        let result = self.begin_child(state, &event, namespace).await?;
-        let command = Command::ChildStartConfirmed(ChildStartConfirmedRequest {
-            child_workflow_id,
-            initiated_event_id: initiated,
-            result,
-            now: self.now(),
-        });
-        self.record(parent, command).await
+        let log = log_of(state.namespace_id, &child_workflow_id);
+        let begun = self.begin_child(state, &event, namespace);
+        let result = self.logs.call(&stays_open, log, begun).await?;
+        let outcome = |now| {
+            Command::ChildStartConfirmed(ChildStartConfirmedRequest {
+                child_workflow_id: child_workflow_id.clone(),
+                initiated_event_id: initiated,
+                result: result.clone(),
+                now,
+            })
+        };
+        self.record_a_call(parent, outcome).await
     }
 
     /// Begin the child that `parent` has asked for with `event`, unless an earlier attempt has

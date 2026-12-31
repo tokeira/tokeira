@@ -19,6 +19,7 @@
 use std::time::Duration;
 
 use anyhow::{Context as _, Result};
+use time::OffsetDateTime;
 use tokeira_chasm::ExecutionKey;
 use tokeira_kernel::{
     Command, HistoryEvent, Reject, StartRequest, Transition, WorkflowState,
@@ -34,11 +35,13 @@ use tokio::time::timeout;
 use super::{
     Arc, FastPath, IdGuard, Step, WorkflowRun,
     clients::{cancel_answered, refuse_a_late_signal},
-    decided, execution_key, id_of, state_of, take_state,
+    debts::passes,
+    decided, execution_key, id_of, log_of, place, refusal, state_of, take_state,
     timers::namespace_of,
 };
 use crate::{
-    residents::{Resident, Stage},
+    pauses::Pauses,
+    residents::{Hold, Resident, Stage},
     workflow::{CrossRunEffect, Taken, WorkflowData},
 };
 
@@ -59,7 +62,7 @@ impl FastPath {
     ) -> Result<()> {
         // A workflow calls only others of its own namespace. A command for another one is refused.
         let (name, gone) = self.namespace(namespace_of(source)?).await?;
-        let _stays_open = self.logs.residents().calling(id_of(source)).await;
+        let stays_open = self.logs.residents().calling(id_of(source)).await;
         let look = |run: &mut WorkflowRun| Ok((take_state(run)?, run.event(initiated)?));
         let Some((sender, event)) = self.owed(source, effect, look).await? else {
             return Ok(());
@@ -69,15 +72,23 @@ impl FastPath {
             .with_context(|| format!("event {initiated} calls no other workflow"))?;
         let refused = match gone {
             true => Some(TerminalCause::MissingNamespace),
-            false => self.reach(&sender, &event, accepted.signal).await?,
+            false => {
+                let signal = accepted.signal;
+                self.reach(&stays_open, &sender, &event, signal).await?
+            }
         };
-        self.record(source, accepted.resolved(refused, name, self.now()))
-            .await
+        let outcome = |now| {
+            let accepted = accepted.clone();
+            accepted.resolved(refused, name.clone(), now)
+        };
+        self.record_a_call(source, outcome).await
     }
 
     /// Give the target of `event` its signal or cancel request, and say why if it never gets it.
+    /// `share` keeps the sender open.
     async fn reach(
         self: &Arc<Self>,
+        share: &Hold,
         sender: &WorkflowState,
         event: &HistoryEvent,
         signal: bool,
@@ -125,7 +136,8 @@ impl FastPath {
                 |fast: Arc<Self>, taken: Box<Transition>| async move { fast.tell(&taken).await };
             self.change_locked(guard, &target, take, tell).await
         };
-        let Err(error) = sent.await else {
+        let log = log_of(namespace_id, &workflow_id);
+        let Err(error) = self.logs.call(share, log, sent).await else {
             return Ok(None);
         };
         // v1.32.0 records any signal that the target refuses as invalid with this cause, so also
@@ -209,6 +221,29 @@ impl FastPath {
             .last_run(namespace_id, workflow_id)?
             .ok_or(KernelRejected(Reject::MissingRun))?;
         Ok((guard, last))
+    }
+
+    /// Record on the run `source` how a call went that has arrived, or that never will. `outcome`
+    /// says that at a time.
+    ///
+    /// The caller has a share in `source` meanwhile. So this tries until the run has the record.
+    /// If the share were let go in between, the run could close and would never say what it has
+    /// done.
+    pub(super) async fn record_a_call(
+        self: &Arc<Self>,
+        source: &ExecutionKey,
+        outcome: impl Fn(OffsetDateTime) -> Command,
+    ) -> Result<()> {
+        let (log, _) = place(source)?;
+        let mut pauses = Pauses::default();
+        while let Err(error) = self.record(source, outcome(self.now())).await {
+            if !passes(&error) {
+                tracing::warn!(run = ?source, %error, "a workflow can't record how one of its calls went. That is tried again");
+            }
+            let pause = self.logs.pause(log, pauses.next());
+            pause.await.map_err(refusal)?;
+        }
+        Ok(())
     }
 
     /// Record on the run `source` how work on another run went. If it has closed, or has recorded

@@ -312,6 +312,17 @@ impl Queue {
             }
         }
     }
+
+    /// Wait before something that this log hasn't taken is tried again. That is `pause`, but if
+    /// changes are refused now, it ends once they aren't any more.
+    pub async fn pause(&self, pause: Duration) {
+        let mut trouble = self.trouble.clone();
+        if trouble.borrow().is_none() {
+            return sleep(pause).await;
+        }
+        // If the writer has ended, the stop says so.
+        let _ = timeout(pause, trouble.wait_for(Option::is_none)).await;
+    }
 }
 
 /// An entry with the one who waits for it.

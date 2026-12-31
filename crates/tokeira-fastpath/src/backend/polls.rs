@@ -272,11 +272,14 @@ impl FastPath {
         }
     }
 
-    /// What became of the start of `queued`. If the logs didn't take it for now, the task goes back
-    /// into its queue. A run that is gone needs none.
+    /// What became of the start of `queued`. If the logs don't take anything for now, the task goes
+    /// back into its queue and the worker hears it. If the store has refused what this start
+    /// writes, the run still needs the task, and only the queue can bring it. So it goes back
+    /// after a pause, and the poll goes on to the next one (`matching_engine.go:848-857 @
+    /// v1.32.0`). A run that is gone needs no task.
     ///
-    /// A start that fails for another reason will fail again. In its queue, the task would stand
-    /// in front of all others, so it is dropped (`nonRetryableErrorsDropTask`,
+    /// A start that fails because the run is damaged will always fail. In its queue, the task
+    /// would stand in front of all others, so it is dropped (`nonRetryableErrorsDropTask`,
     /// `matching_engine.go:785-792 @ v1.32.0`). The next start of the server brings it again.
     fn or_back<T>(
         &self,
@@ -289,18 +292,26 @@ impl FastPath {
             Err(error) => error,
             started => return started,
         };
-        let later = error
-            .downcast_ref::<tonic::Status>()
-            .is_some_and(|status| status.code() == tonic::Code::Unavailable);
-        if later {
-            self.matching.unpop(&queue_id(queue), queued);
-            return Err(error);
+        let (task, why) = (&queued.entry, format!("{error:#}"));
+        // Everything that isn't a status is a defect or damage.
+        let status = error.downcast_ref::<tonic::Status>();
+        match status.map_or(tonic::Code::Internal, tonic::Status::code) {
+            tonic::Code::Unavailable => {
+                self.matching.unpop(&queue_id(queue), queued);
+                return Err(error);
+            }
+            tonic::Code::Internal | tonic::Code::DataLoss => {
+                tracing::error!(?task, why, "dropped a task, because it can't be started");
+            }
+            _ => {
+                tracing::warn!(
+                    ?task,
+                    why,
+                    "the start of a task was refused. It is tried again"
+                );
+                self.matching.unpop_later(&queue_id(queue), queued);
+            }
         }
-        tracing::error!(
-            task = ?queued.entry,
-            error = format!("{error:#}"),
-            "dropped a task, because it can't be started"
-        );
         Ok(None)
     }
 

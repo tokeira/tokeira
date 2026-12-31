@@ -26,6 +26,7 @@ mod child;
 mod matching;
 pub mod metrics;
 pub mod nodes;
+mod pauses;
 pub mod record;
 pub mod residents;
 pub mod serving;

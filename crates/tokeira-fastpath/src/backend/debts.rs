@@ -6,8 +6,8 @@
 //! what is still owed in the runs that it reads, and begins it again. So each work can happen
 //! twice, and says itself how it notices that.
 //!
-//! **What can't be done now is tried again.** The pauses get longer and differ at random. So after
-//! an outage of the store its debts don't come back all at once.
+//! **What can't be done now is tried again**, after a pause that gets longer each time
+//! ([`Pauses`]).
 
 use std::{sync::Weak, time::Duration};
 
@@ -16,17 +16,13 @@ use async_trait::async_trait;
 use time::OffsetDateTime;
 use tokeira_chasm::{ExecutionKey, ScheduledTask, Task as _};
 use tokeira_runtime::{WorkflowClosing, chasm::SideEffectExecutor};
-use tokeira_types::Uuid;
 use tokio::time::sleep;
 
 use super::{Arc, FastPath, WorkflowRun, nexus::NexusCall, unless_missing};
-use crate::workflow::{CrossRunEffect, cross_run_type};
-
-/// The first pause before failed work is tried again. Each later one is twice as long.
-const FIRST_PAUSE: Duration = Duration::from_millis(100);
-
-/// A store that works again gets all the debts within this time.
-const LONGEST_PAUSE: Duration = Duration::from_secs(10);
+use crate::{
+    pauses::Pauses,
+    workflow::{CrossRunEffect, cross_run_type},
+};
 
 /// Begins what a durable change of a run has asked for.
 pub(super) struct Debts(pub(super) Weak<FastPath>);
@@ -92,14 +88,14 @@ pub(super) fn spawn(fast: Weak<FastPath>, work: impl Work) {
 }
 
 async fn work_off(fast: Weak<FastPath>, mut work: impl Work) {
-    let mut pauses = Pauses(FIRST_PAUSE);
+    let mut pauses = Pauses::default();
     // Nothing holds the fast path during a pause, so that it can go. Nor does the pause hold what
     // an attempt needs in memory: it can take an hour, and there can be many.
     while let Some(held) = fast.upgrade() {
         let pause = match work.attempt(&held).await {
             Ok(Next::Done) => return,
             Ok(Next::After(pause)) => {
-                pauses = Pauses(FIRST_PAUSE);
+                pauses = Pauses::default();
                 pause
             }
             Err(error) => {
@@ -117,20 +113,6 @@ async fn work_off(fast: Weak<FastPath>, mut work: impl Work) {
         }
     }
     work.stop().await;
-}
-
-/// The pauses before failed work is tried again.
-struct Pauses(Duration);
-
-impl Pauses {
-    /// The next one. At random it is up to half shorter than it could be.
-    fn next(&mut self) -> Duration {
-        let pause = self.0;
-        self.0 = (2 * pause).min(LONGEST_PAUSE);
-        let half = pause / 2;
-        let drawn = Uuid::new_v4().as_u128() % (half.as_millis() + 1);
-        half + Duration::from_millis(drawn as u64)
-    }
 }
 
 /// Whether nobody needs to hear that work has failed with `error`. The writer says itself that the

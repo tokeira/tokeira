@@ -76,6 +76,8 @@ struct Server {
     loses_only_an_answer: Arc<AtomicBool>,
     /// Whether an append is on its way for ten milliseconds, so that others come in between.
     takes_time: Arc<AtomicBool>,
+    /// How many of the next appends the store refuses.
+    refuses: Arc<AtomicUsize>,
     /// How often this server has called it.
     calls: Arc<AtomicUsize>,
     clock: Clock,
@@ -115,6 +117,8 @@ impl Server {
         let loses_only = loses_only_an_answer.clone();
         let takes_time = Arc::<AtomicBool>::default();
         let slow = takes_time.clone();
+        let refuses = Arc::<AtomicUsize>::default();
+        let to_refuse = refuses.clone();
         let faults = Script(move |call: Call<'_>, step| -> Turn {
             if step == At::Sent {
                 count.fetch_add(1, Ordering::Relaxed);
@@ -125,10 +129,18 @@ impl Server {
             let lost = step == At::Written && loses_only.swap(false, Ordering::Relaxed);
             let on_its_way = step == At::Sent && matches!(call, Call::Append(_));
             let takes = on_its_way && slow.load(Ordering::Relaxed);
+            let one_less = |left: usize| left.checked_sub(1);
+            let refused = on_its_way
+                && to_refuse
+                    .try_update(Ordering::Relaxed, Ordering::Relaxed, one_less)
+                    .is_ok();
             let is_down = is_down.clone();
             Box::pin(async move {
                 if takes {
                     sleep(Duration::from_millis(10)).await;
+                }
+                if refused {
+                    return Some(Fault::Refused);
                 }
                 (lost || is_down.load(Ordering::Relaxed)).then_some(Fault::NoAnswer)
             })
@@ -155,6 +167,7 @@ impl Server {
             loses_an_answer,
             loses_only_an_answer,
             takes_time,
+            refuses,
             calls,
             clock,
             queries,

@@ -248,3 +248,30 @@ async fn a_task_that_cant_start_during_an_outage_goes_back_into_its_queue() {
     expected.sort();
     assert_eq!(found, expected);
 }
+
+// The store refuses the start of a task, as it can any content. The run is as it was then, so
+// nothing but this offer would bring the task to a worker (`matching_engine.go:848-857 @ v1.32.0`).
+#[tokio::test(start_paused = true)]
+async fn a_task_whose_start_is_refused_is_tried_again_after_a_pause() {
+    let server = Server::new();
+    let refuse = |appends| server.refuses.store(appends, Ordering::Relaxed);
+    let soon = Duration::from_millis(10);
+    server.begin().await;
+    refuse(1);
+    assert!(server.poll_at(QUEUE, soon).await.is_none());
+    assert_eq!(server.waiting(QUEUE, TaskKind::Workflow), 1);
+    // It holds up no other task meanwhile.
+    let other = start_request("another-workflow", RUN, server.now());
+    server.send(other).await.unwrap();
+    let task = task_of(server.poll_at(QUEUE, soon).await);
+    assert_eq!(task.run_key, run_key("another-workflow", RUN));
+    assert_eq!(server.task().await.run_key, run_key(WORKFLOW, RUN));
+
+    server.complete(vec![schedule_activity()]).await;
+    refuse(3);
+    let began = Instant::now();
+    assert!(server.activity_task().await.is_some());
+    let waited = began.elapsed().as_millis();
+    assert!((350..=710).contains(&waited), "{waited} ms");
+    assert_eq!(server.waiting(QUEUE, TaskKind::Activity), 0);
+}

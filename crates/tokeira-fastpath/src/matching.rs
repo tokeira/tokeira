@@ -37,6 +37,8 @@ use tokeira_runtime::{
 use tokeira_types::{NamespaceId, QueueKey, TaskKind};
 use tokio::sync::Notify;
 
+use crate::pauses::Pauses;
+
 #[cfg(test)]
 mod tests;
 
@@ -102,6 +104,8 @@ pub(crate) struct Queued {
     /// poll, so it marks the entry that poll will take as not backlog, and as
     /// backlog after all if the poll leaves first ([`Entries::withdraw`]).
     spooled: bool,
+    /// How long it waits each time that its start is refused ([`Matching::unpop_later`]).
+    pauses: Pauses,
 }
 
 /// What a poll takes from a queue. A backlog task comes with its place in the
@@ -162,6 +166,8 @@ impl Scaling {
 /// A backlog task a poll took and is starting: it stays in the backlog until
 /// this is dropped, when the start ends however it ends (a failed start puts
 /// the entry back in the queue, where it counts again) or the poll goes away.
+/// A task whose start was refused has one of these until it is back in the
+/// queue.
 #[derive(Debug)]
 pub(crate) struct Starting {
     queue: Arc<Queue>,
@@ -315,6 +321,21 @@ struct Queues {
 }
 
 impl Queue {
+    /// Put back an entry that a poll has taken ([`Matching::unpop`]).
+    fn put_back(&self, mut queued: Queued) {
+        queued.spooled = true;
+        {
+            let mut entries = self.entries.lock().expect("queue lock poisoned");
+            let at = entries
+                .queued
+                .iter()
+                .position(|other| other.added > queued.added)
+                .unwrap_or(entries.queued.len());
+            entries.insert(at, queued);
+        }
+        self.ready.notify_one();
+    }
+
     /// Whether nobody has used the queue for a while and nothing would miss it.
     fn is_idle(&self) -> bool {
         let last_poll = *self.last_poll.lock().expect("queue lock poisoned");
@@ -368,6 +389,7 @@ impl Matching {
                     entry,
                     added,
                     spooled,
+                    pauses: Pauses::default(),
                 },
             );
         }
@@ -478,19 +500,28 @@ impl Matching {
     /// v1.32.0 writes a task whose handed-over start failed to its backlog
     /// (`shouldBacklogSyncMatchTaskOnError`,
     /// `task_queue_partition_manager.go:620,709-717` @ v1.32.0).
-    pub(crate) fn unpop(&self, id: &QueueId, mut queued: Queued) {
+    pub(crate) fn unpop(&self, id: &QueueId, queued: Queued) {
+        self.queue(id).put_back(queued);
+    }
+
+    /// [`Self::unpop`] for an entry whose start was refused and is likely to be refused again. It
+    /// waits longer each time, so that it doesn't keep the polls from the others in the queue. It
+    /// counts as backlog meanwhile.
+    pub(crate) fn unpop_later(&self, id: &QueueId, mut queued: Queued) {
         let queue = self.queue(id);
-        queued.spooled = true;
-        {
-            let mut entries = queue.entries.lock().expect("queue lock poisoned");
-            let at = entries
-                .queued
-                .iter()
-                .position(|other| other.added > queued.added)
-                .unwrap_or(entries.queued.len());
-            entries.insert(at, queued);
-        }
-        queue.ready.notify_one();
+        let pause = queued.pauses.next();
+        let mut scaling = queue.scaling.lock().expect("scaling lock poisoned");
+        scaling.starting.push(queued.added);
+        drop(scaling);
+        let waits = Starting {
+            queue: Arc::clone(&queue),
+            added: queued.added,
+        };
+        tokio::spawn(async move {
+            tokio::time::sleep(pause).await;
+            queue.put_back(queued);
+            drop(waits);
+        });
     }
 
     /// The poller-scaling decision for a poll on queue `id` that matched as

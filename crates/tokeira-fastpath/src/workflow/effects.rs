@@ -17,7 +17,9 @@ use tokeira_runtime::{
     retry::ActivityFailure,
 };
 use tokeira_storage::codec::{encode_history_events, encode_history_principals};
-use tokeira_types::{EventPrincipal, LogicalTaskSeq, RunKey, ShardId, WorkerIdentity};
+use tokeira_types::{
+    EventPrincipal, LogicalTaskSeq, RunKey, ShardId, WorkerIdentity, dsql_spread_uuid,
+};
 
 use super::{
     Batch, WorkflowRun, at,
@@ -101,7 +103,15 @@ fn keep_speculative_task(state: &mut WorkflowState) -> Vec<HistoryEvent> {
             scheduled_event_id: scheduled,
             attempt: task.attempt,
             identity: WorkerIdentity(String::new()),
-            request_id: format!("transient-materialize-{}", task.logical_seq.0),
+            // The start had a random UUID, which nobody has kept and nobody has seen
+            // (`workflow_task_state_machine.go:1556-1572 @ v1.32.0`). A change that is made again
+            // after a crash gives this one again.
+            request_id: dsql_spread_uuid(&[
+                b"fast-path-start",
+                state.run_key.0.as_bytes(),
+                &task.logical_seq.0.to_be_bytes(),
+            ])
+            .to_string(),
             history_size_bytes: advice.history_size_bytes,
             suggest_continue_as_new: advice.suggest_continue_as_new,
             suggest_continue_as_new_reasons: advice.suggest_continue_as_new_reasons,

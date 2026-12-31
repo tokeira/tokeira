@@ -4,7 +4,9 @@
 use std::collections::HashMap;
 
 use metrics_util::debugging::{DebugValue, DebuggingRecorder};
-use tokeira_kernel::{WorkflowTaskFailedCause, WorkflowTaskHeartbeat, WorkflowTaskType};
+use tokeira_kernel::{
+    HistoryEventKind, WorkflowTaskFailedCause, WorkflowTaskHeartbeat, WorkflowTaskType,
+};
 use tokeira_runtime::{
     BufferedQueryCleared, InvalidWorkflowCommand, SPECULATIVE_START_TO_CLOSE_TIMEOUT_TOTAL,
     SPECULATIVE_TIMER_TASK_REQUESTS_TOTAL, SPECULATIVE_WFT_COMMITS_TOTAL,
@@ -13,6 +15,7 @@ use tokeira_runtime::{
     UpdateLifecycleSnapshot, UpdateLifecycleStage, UpdateOutcome, UpdateWaitPolicy,
     WorkflowClosing, WorkflowNotReady, retry::ActivityFailure,
 };
+use tokeira_types::Uuid;
 
 use super::*;
 use crate::{
@@ -635,6 +638,21 @@ async fn fails(server: &Server, attempt: Attempt) {
     assert!(matches!(failed, FailOutcome::Retrying { .. }), "{failed:?}");
 }
 
+impl Server {
+    /// The request ID with which the last workflow task of [`WORKFLOW`] was started.
+    async fn request_of_the_last_start(&self) -> String {
+        let run = run_key(WORKFLOW, RUN);
+        let history = self.history(run, 0, usize::MAX).await.unwrap();
+        let request = history.into_iter().rev().find_map(|(event, _)| {
+            let HistoryEventKind::WorkflowTaskStarted { request_id, .. } = event.kind else {
+                return None;
+            };
+            Some(request_id)
+        });
+        request.unwrap()
+    }
+}
+
 // Of a heartbeat, a retry and a deadline that moves nothing is in history. They are stored all the
 // same, and the task with them (`closeTransactionHandleSpeculativeWorkflowTask`,
 // `mutable_state_impl.go:7832-7844`, `timer_queue_active_task_executor.go:233-278 @ v1.32.0`).
@@ -673,10 +691,13 @@ async fn whatever_is_stored_of_a_run_keeps_its_speculative_task() {
             assert_eq!(server.task_type().await, normal, "{what} {started}");
 
             let before = server.run().await.pending_workflow_task;
+            let request = server.request_of_the_last_start().await;
             let server = server.restarted().await;
             if started {
                 let after = server.run().await.pending_workflow_task;
                 assert_eq!(after, before, "{what}");
+                assert!(Uuid::parse_str(&request).is_ok(), "{what} {request}");
+                assert_eq!(server.request_of_the_last_start().await, request);
             } else {
                 server.task().await;
             }

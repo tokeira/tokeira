@@ -22,7 +22,7 @@ use super::{
 use crate::{
     backend::UpdateCall,
     testing::{
-        truth::{Name, Version, Workflow},
+        truth::{Name, Version, Workflow, gives_a_task_up},
         workflows::{attempts, callback, request, set, signal_request, start_request},
     },
 };
@@ -404,14 +404,7 @@ fn may_be_refused(it: &Workflow, version: &Version, refused: &Error) -> bool {
     if refused.is::<WorkflowNotReady>() {
         // A server that fails the task of a worker forgets the updates that it had
         // (`respondworkflowtaskcompleted/api.go:492`, `update/abort_reason.go:86-103` @ v1.32.0).
-        // Only the first attempt leaves an event, and it can also have run out.
-        return it.has(version, |kind| {
-            matches!(
-                kind,
-                HistoryEventKind::WorkflowTaskFailed { .. }
-                    | HistoryEventKind::WorkflowTaskTimedOut { .. }
-            )
-        });
+        return it.has(version, gives_a_task_up);
     }
     !version.state.is_open() || refused.is::<WorkflowClosing>() && version.closing
 }

@@ -113,6 +113,15 @@ impl Workflow {
     }
 }
 
+/// Whether `kind` says that a workflow task came to nothing. Only its first attempt leaves such an
+/// event.
+pub(crate) fn gives_a_task_up(kind: &HistoryEventKind) -> bool {
+    matches!(
+        kind,
+        HistoryEventKind::WorkflowTaskFailed { .. } | HistoryEventKind::WorkflowTaskTimedOut { .. }
+    )
+}
+
 /// The name of the workflow that `key` belongs to.
 fn name_of(key: &ExecutionKey) -> Result<Name> {
     let namespace = Uuid::parse_str(&key.namespace_id)?;

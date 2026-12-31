@@ -36,7 +36,7 @@ use crate::{
     serving::Logs,
     testing::{
         NoCopies, Script, State, Turn, states_of,
-        truth::{Name, Truth, Version, Workflow},
+        truth::{Name, Truth, Version, Workflow, gives_a_task_up},
     },
     workflow::CrossRunEffect,
     writer::WriteError,
@@ -474,6 +474,13 @@ impl World {
         lock(&self.weather).last.elapsed() <= HANGOVER
     }
 
+    /// Whether some workflow has had a task that came to nothing.
+    fn has_given_a_task_up(&self) -> bool {
+        let truth = lock(&self.truth);
+        let mut workflows = truth.workflows();
+        workflows.any(|(_, it)| it.has(it.now(), gives_a_task_up))
+    }
+
     /// What a server answers. As a client does it, `call` is sent again if the server is gone or
     /// if it can't answer because of an outage.
     pub(super) async fn ask<T, F>(&self, call: impl Fn(Arc<FastPath>) -> F) -> Answer<T>
@@ -490,6 +497,11 @@ impl World {
                 answer = call(server.fast.clone()) => Some(answer),
             };
             match answer {
+                // A server that fails the task of a worker forgets the updates that the worker hasn't
+                // seen, and the client sends its own again (`respondworkflowtaskcompleted/api.go:492`,
+                // `update/abort_reason.go:86-103` @ v1.32.0).
+                Some(Err(error))
+                    if error.is::<UpdateAbortedByServer>() && self.has_given_a_task_up() => {}
                 Some(Err(error)) if is_outage(&error) => {
                     assert!(self.had_trouble(), "{error:?} although all is well");
                 }

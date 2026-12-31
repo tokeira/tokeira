@@ -346,9 +346,10 @@ impl StoreWakes {
         Some(Sent(Arc::clone(&self.commits), id))
     }
 
-    /// The streams of the commits that have waited for their answer for [`LATE`]. The store may
-    /// have applied each of them at any moment since, and only the next wake-up would tell of it.
-    /// To ask changes nothing, so a read that finds no row yet uses nothing up.
+    /// The streams of the commits that have waited for their answer for longer than usual, which
+    /// is 50 ms. The store may have applied each of them at any moment since, and only the next
+    /// wake-up would tell of it. To ask changes nothing, so a read that finds no row yet uses
+    /// nothing up.
     pub fn late_outgoing(&self) -> BTreeSet<(ShardId, OutgoingStream)> {
         let commits = self.commits.lock().unwrap_or_else(PoisonError::into_inner);
         let late = commits.values().filter(|(sent, _)| sent.elapsed() >= LATE);

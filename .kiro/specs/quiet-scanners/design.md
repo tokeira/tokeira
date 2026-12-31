@@ -325,9 +325,9 @@ A renewed claim or lease and a change on the fast path write none of these rows,
   attempt has settled and left a place that the stream can take, the rounds follow each other 10 ms apart until the
   stream has had its turn. The order stays, and the streams at rest that it passes over cost no statement, so the circle
   only turns faster. The turns of other streams with work come sooner then too, up to ten times as often, as they do
-  today in the rounds after commits. The distance keeps quick attempts from starting one round after the other. An attempt that failed brings no
-  round forward, and neither does a stream that couldn't be read. So work whose peer or whose store doesn't answer
-  causes no rounds of its own.
+  today in the rounds after commits. The distance keeps quick attempts from starting one round after the other. An
+  attempt that failed brings no round forward, and neither does a stream that couldn't be read. So work whose peer or
+  whose store doesn't answer causes no rounds of its own.
 - A stream rests after a scan from its start to its end has found no row. The scan begins with a statement that asks for
   the last row. It becomes a plain one, and a transaction is opened only if there is a row. So an empty stream takes one
   statement instead of three. The last row only says how far the scan goes, and later pages are read in transactions of
@@ -616,12 +616,12 @@ commit since then has woken it.
   the store in memory in every test run and for DSQL in the live tests with a few dozen commits. Properties 4 and 7 in
   the crate of each loop, with a clock that the test moves.
 - **Simulation.** Properties 3, 5 and 6 in `tools/simulation`, on one server and in a fleet. For Property 3 each piece
-  of work keeps to the bound of its kind in both runs. The store in memory records when each loop looked and what it met.
-  So a piece of work is judged by when its loop met it and by when it was done after that, and one look that is left out
-  fails the run. Answers are lost, and also held back while the rows are in the store already. Wake-ups go through the
-  hint gate that the tests have (`tokeira_storage::test_hooks::HintGate`), which can drop or delay each of them. The
-  tests fail if a wake-up exists that the gate doesn't see. The tests of the loops in their own crate let one wake-up
-  through at a time.
+  of work keeps to the bound of its kind in both runs. The store in memory records when each loop looked and what it
+  met. So a piece of work is judged by when its loop met it and by when it was done after that, and one look that is
+  left out fails the run. Answers are lost, and also held back while the rows are in the store already. Wake-ups go
+  through the hint gate that the tests have (`tokeira_storage::test_hooks::HintGate`), which can drop or delay each of
+  them. The tests fail if a wake-up exists that the gate doesn't see. The tests of the loops in their own crate let one
+  wake-up through at a time.
 - **Counting.** Property 8 with the store in memory and ten simulated minutes, idle and under the light load, with no
   run stored and with 10,000. The store's test hook sees each call. A table gives the number of statements behind it,
   those that begin and end a transaction included, and a live test compares that table with what DSQL receives. Property

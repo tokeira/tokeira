@@ -435,6 +435,52 @@ async fn a_restart_forgets_the_updates_that_no_worker_has_accepted() {
     assert!(is_done(&update, "done"), "{update:?}");
 }
 
+// The speculative task goes with the update, also if a worker has started it: its start isn't
+// stored, and neither is its timeout (`recordworkflowtaskstarted/api.go:180-191`,
+// `task_generator.go:527-544 @ v1.32.0`). A completion of it finds no task, whatever it says.
+#[tokio::test(start_paused = true)]
+async fn a_restart_forgets_a_speculative_task_that_a_worker_has() {
+    let server = Server::new();
+    server.begin_and_wait().await;
+    let events = server.kinds().await;
+    drop(server.updates("u1").await);
+    assert_eq!(server.next_updates().await, ["u1"]);
+    let late = server.completion(Vec::new()).await;
+    let server = server.restarted().await;
+    let polled = server.poll_at(QUEUE, Duration::from_secs(60)).await;
+    assert!(polled.is_none(), "{polled:?}");
+    assert_eq!(server.kinds().await, events);
+    let error = server.answer(late).await.unwrap_err();
+    let gone = |by: &Reject| matches!(by, Reject::NoPendingWorkflowTask);
+    assert!(is_rejected(&error, gone), "{error:?}");
+    assert_eq!(server.kinds().await, events);
+}
+
+// Any other change of the run makes the speculative task a normal one, which is stored
+// (`closeTransactionHandleSpeculativeWorkflowTask`, `mutable_state_impl.go:7832-7844 @ v1.32.0`).
+#[tokio::test(start_paused = true)]
+async fn a_restart_keeps_a_speculative_task_that_a_signal_has_made_a_normal_one() {
+    let server = Server::new();
+    server.begin_and_wait().await;
+    drop(server.updates("u1").await);
+    assert_eq!(server.next_updates().await, ["u1"]);
+    server.nudge("nudge").await;
+    let late = server.completion(Vec::new()).await;
+    let server = server.restarted().await;
+    server.answer(late).await.unwrap();
+    server.task().await;
+    let events = server.kinds().await;
+    let since = [
+        "WorkflowTaskScheduled",
+        "WorkflowTaskStarted",
+        "WorkflowTaskCompleted",
+        "WorkflowExecutionSignaled",
+        "WorkflowTaskScheduled",
+        "WorkflowTaskStarted",
+    ];
+    assert_eq!(events[events.len() - since.len()..], since);
+}
+
 #[tokio::test(start_paused = true)]
 async fn an_accepted_update_is_waited_for_across_a_restart() {
     let server = Server::new();

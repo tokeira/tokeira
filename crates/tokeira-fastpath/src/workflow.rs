@@ -79,7 +79,7 @@ use tokeira_kernel::{
     ActivityResolution, ActivityResolvedRequest, ActivityStartRequest, ActivityState, BasicKernel,
     Command, HistoryEvent, Kernel as _, LoadedRun, NexusCancellationAttemptedRequest,
     NexusOperationCancellationState, NexusOperationResolvedRequest, NexusResolution, Reject,
-    RetryState, StartRequest, Transition, deadline_after, forget_lost_updates,
+    RetryState, StartRequest, Transition, WorkflowTaskType, deadline_after, forget_lost_updates,
 };
 use tokeira_runtime::{
     ActivityHeartbeatOutcome, retained_activity_failure, retry::ActivityFailure, worker_stamp,
@@ -439,19 +439,31 @@ impl WorkflowRun {
     }
 
     /// Drop what v1.32.0 keeps only in memory, and so loses when it loads the run again: admitted
-    /// updates, whose requests are gone, the speculative workflow task that no worker has started
-    /// and that was to deliver them, and a close attempt (`update/registry.go:189-215 @ v1.32.0`:
-    /// only updates that are in history or in the mutable state come back).
+    /// updates, whose requests are gone, the speculative workflow task that is to deliver them,
+    /// whether or not a worker has started it, and a close attempt (`update/registry.go:189-215 @
+    /// v1.32.0`: only updates that are in history or in the mutable state come back).
+    ///
+    /// v1.32.0 makes a speculative task a normal one when it stores the run for another reason
+    /// (`mutable_state_impl.go:7832-7844 @ v1.32.0`). The kernel does that when the task ends. It
+    /// buffers events while a worker has the task, and those are such a reason, so a task with
+    /// buffered events stays.
     ///
     /// Whoever reads a run that this server hasn't changed yet does this first. So nothing has to
     /// go through all runs at a start, and the first change writes the run without them. It writes
     /// no event, and neither does v1.32.0. The dispatch and the timeouts of a task that is dropped
     /// are still staged, and their validators drop them.
     pub fn forget_volatile(&mut self) -> Result<(), ChasmError> {
-        if self.state()?.is_none() {
+        let Some(state) = self.state()? else {
             return Ok(());
-        }
+        };
+        let task = state.pending_workflow_task.as_ref();
+        let speculative = task.is_some_and(|it| it.task_type == WorkflowTaskType::Speculative);
+        let loses_the_task = speculative && state.buffered_events.is_empty();
         self.forget_updates(|_| true)?;
+        if loses_the_task && let Some(mut state) = self.take_state()? {
+            state.pending_workflow_task = None;
+            self.set_state(&state)?;
+        }
         // Nearly every run has nothing to forget. Then the decoded state stays for the reader.
         if self.data()?.close_attempted {
             self.data_mut()?.close_attempted = false;

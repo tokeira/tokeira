@@ -18,8 +18,8 @@ use tokeira_runtime::{
     chasm::TransitionContext,
     continue_as_new_advice_policy,
     decisions::{
-        CompletionFailure, refuses_the_commands, validate_completion_task,
-        validate_completion_version, workflow_task_completion_limits,
+        CompletionFailure, validate_completion_task, validate_completion_version,
+        workflow_task_completion_limits,
     },
 };
 use tokeira_types::{
@@ -200,28 +200,13 @@ impl FastPath {
             }
             Err(error) => rejection(error),
         };
-        let gone = || KernelRejected(Reject::NoPendingWorkflowTask).into();
         // v1.32.0 looks for the run and its task together and has one answer for both
         // (`respondworkflowtaskcompleted/api.go:201-212 @ v1.32.0`).
         if matches!(
             error.downcast_ref(),
             Some(KernelRejected(Reject::RunClosed(_)))
         ) {
-            return Err(gone());
-        }
-        // A restart forgets the updates that were sent on a speculative task, and v1.32.0 the task
-        // with them, so such a completion finds none there. A speculative task always has an
-        // update. If this process has sent none on it, another one has.
-        if delivered.is_empty() && refuses_the_commands(&error) {
-            let forget = Command::ForgetLostWorkflowTask {
-                token: token.clone(),
-                now: self.now(),
-            };
-            match decided(run, forget, ctx) {
-                Ok(transition) => return Ok(settling(transition, End::Refused(gone()))),
-                Err(kept) if kept.is::<KernelRejected>() => {}
-                Err(failed) => return Err(failed),
-            }
+            return Err(KernelRejected(Reject::NoPendingWorkflowTask).into());
         }
         let Some(failure) = CompletionFailure::of(&error) else {
             return Err(error);

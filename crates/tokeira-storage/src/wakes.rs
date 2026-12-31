@@ -119,7 +119,7 @@ pub(crate) async fn telling_until<F: Future>(over: F, tell: impl Fn()) -> F::Out
     }
 }
 
-/// How long a commit has waited for its answer before each round over the outgoing work reads
+/// How long a commit has waited for its answer before the rounds over the outgoing work read
 /// its streams. DSQL answers within 10 to 40 ms as a rule. Such a commit names them itself once
 /// it is over, and a read before that would only be one more.
 const LATE: Duration = Duration::from_millis(50);

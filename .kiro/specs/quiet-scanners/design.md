@@ -311,6 +311,9 @@ A renewed claim or lease and a change on the fast path write none of these rows,
   rule as above, and also at its own time if that comes before the first of these. A look notes when it found a timer
   due, and history gets that time. So a timer whose commit is answered late still fires at its time, and before a signal
   that comes after it. If the store applies the commit only after the timer is due, the next announcement finds it.
+- That promise has a limit, as it has today. A due timer waits in its run behind the commit without an answer, and the
+  loop takes up nothing else until the timer has gone through. Meanwhile timers of other runs, and a second one of the
+  same commit, can come late, and after a signal that came after their time.
 - A shard with a full page, or with a timer whose command failed, keeps today's pace. Failed timers are tried again
   after 200 ms, as today.
 
@@ -336,24 +339,30 @@ A renewed claim or lease and a change on the fast path write none of these rows,
   3.1 holds without a rule of its own. However many such rows there are, they cause no more rounds than today.
 - What a commit announces is still tried at once and without a read. Retries, circuit breakers and moved shards work as
   today. The next points are about rows that aren't announced, such as those of a commit whose answer was lost.
-- If every stream rests, the streams that a commit names are visited at once, also shortly after the last round. A
-  stream that is found to have work doesn't rest any more, so this can't repeat itself.
+- If every stream rests, the streams that a commit names are visited at once, also shortly after the last round. If the
+  places leave no room for such a visit, they wait until there is some, or for their turn. If there are more of them
+  than one round can visit, the next one follows at once. That ends, because a visit answers what has named its stream,
+  and a stream that is found to have work doesn't rest any more.
 - If a stream has work, those that a commit names are visited with the next round, up to 100 ms later, before their
   turn. That holds for those at rest and for those that have work themselves. Such a visit is one more. The stream's
   turn stays where it was in the order, and the scan goes on where it had stopped.
 - The first wake-up of a commit whose answer is late can come just after a round, and the next round may have no room.
   So a round doesn't wait for it. It also visits the streams of the commits that have waited for their answer for 50 ms,
-  and so does each later round until the commit is over. A visit that comes too soon and finds nothing changes nothing
-  about that. DSQL normally answers within 40 ms, and such a commit costs no visit before its answer. A row whose commit
-  was sent less than 50 ms before a round and isn't answered by then waits for the next round, up to 150 ms in all.
+  and so does each later round until the commit is over. It leaves out a stream whose last visit is less than 100 ms
+  ago. Otherwise the rounds would follow each other without a pause if more such streams rest than one can visit, and
+  those for a backlog would each visit them. A visit that comes too soon and finds nothing puts the next one off by
+  those 100 ms and no longer. DSQL normally answers within 40 ms, and such a commit costs no visit before its answer. A
+  row whose commit was sent less than 50 ms before a round and isn't answered by then waits for the next round, up to
+  150 ms in all.
 - A visit before the turn must not take the places for attempts that a stream with work needs at its turn. The streams
   of a shard share eight. If one of them has work, a visit before its turn leaves two free, as announced work does, and
   both take from the same six. Two can be too few for a stream with more rows, if the attempts in the other six go on
   past its turn. The rest of its rows then wait for the first turn at which places are free. Today they wait in the same
   way if another stream's turn comes first and takes all eight. Once a stream has left rows behind for want of places,
   no stream of its shard is visited before its turn, itself included, until a turn of that stream leaves none behind.
-- Nor is a stream visited before its turn while one has work and fewer than 16 of the 32 places for all shards are free,
-  so that eight are left for a shard after the visit. The same holds for each second page of such a visit, because the
+- Nor is a stream visited before its turn while fewer than 16 of the 32 places for all shards are free, so that eight
+  are left for a shard after the visit. That holds as well if every stream rests as the round begins, because a row that
+  only the order comes to may be there all the same. It also holds for each second page of such a visit, because the
   first pages of the round come before it and take places. If too few are free, the scan stays where it is, and the page
   is left for a later round or for the turn. The places that these visits take count with those of announced work, of
   which there are 24 in all, also in a shard that was at rest. And a round makes no more than 16 visits. The order comes
@@ -365,10 +374,11 @@ A renewed claim or lease and a change on the fast path write none of these rows,
   pages of two scans, spread over as many rounds. If 40 rows wait in the stream, that is 11 visits in 1.1 seconds. With
   its turns alone, 11 visits take 18 seconds on a server with 256 streams.
 - A commit that is answered in time gives one wake-up. One without an answer gives one every 100 ms until it is over,
-  and each round counts it as well. So its streams are visited in every round until then, ten times a second at most,
-  and after that until two more scans have ended. If all rows of a stream fit on one page, each of these visits is a
-  whole scan: an answer that takes 900 ms costs ten of them. A page with rows takes three statements, and the first of
-  a scan one more. A row that nobody can read yet is looked for in the same way.
+  and a round counts it as well if the stream's last visit is 100 ms ago. So each such commit costs its streams ten
+  visits a second until then, however fast the rounds follow each other, and one more before the first wake-up. After
+  that a stream with work is visited until two more scans have ended. If all rows of a stream fit on one page, each of
+  these visits is a whole scan: an answer that takes 900 ms costs ten of them. A page with rows takes three statements,
+  and the first of a scan one more. A row that nobody can read yet is looked for in the same way.
 - If commits write into a stream all the time, each asks for a scan of its own. The stream is then visited once in each
   round and no more. There are ten such visits a second at most, also while the rounds follow each other faster for
   another stream. Of all that wait for a visit before their turn, the one comes first that has waited longest since the

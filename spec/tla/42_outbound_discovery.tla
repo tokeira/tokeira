@@ -35,11 +35,11 @@ is more than the driver does, and it moves no turn either.
 What a read out of turn takes from others is outside this model, too. In a home that
 has a stream with work, the driver leaves it two of the eight places, and it reads
 none out of turn once such a stream has lacked places, until the order has come to
-that one again and it had enough. It also reads none out of turn while a stream has
-work and fewer admission places are free than two homes can use. Here the rows of a
-stream that is read out of turn can fill a home before the turn of another stream
-comes. The Rust tests check that rule. A stream that it holds back has its visit in
-turn, which WokenIsVisited covers.
+that one again and it had enough. It also reads none out of turn while fewer
+admission places are free than two homes can use. Here the rows of a stream that is
+read out of turn can fill a home before the turn of another stream comes. The Rust
+tests check that rule. A stream that it holds back has its visit in turn, which
+WokenIsVisited covers.
 
 The reset, continue and full rules walk streams in home/kind key order. Reset
 hands over after the round's first stream, continue after its last, and full

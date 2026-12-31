@@ -165,9 +165,9 @@ pub(crate) struct Repo {
     connections: Option<(TestConnections, std::time::Duration)>,
     /// The longest that a repair has waited for its connection.
     pub(super) longest_wait: Mutex<std::time::Duration>,
-    /// How long, on tokio's clock, each page of waiting tasks and each run's load
-    /// takes.
-    pub(super) reads_take: Mutex<std::time::Duration>,
+    /// How long, on tokio's clock, each page of waiting tasks or of outgoing work and
+    /// each run's load takes.
+    pub(crate) reads_take: Mutex<std::time::Duration>,
     /// How long, on tokio's clock, each start's commit takes.
     pub(super) commits_take: Mutex<std::time::Duration>,
     /// How much longer each start's commit takes than the one before it, over 256 of
@@ -245,6 +245,7 @@ impl Repo {
         } else {
             read.await
         };
+        Self::take(&self.reads_take).await;
         if let Some(pages) = &*self.outgoing_pages.lock().unwrap() {
             let rows = page.as_ref().ok().map(|page| page.rows.len());
             let _ = pages.send(OutgoingPage { rows, ..asked });

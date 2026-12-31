@@ -1124,6 +1124,78 @@ async fn homes_that_wake_up_and_announced_work_leave_places_for_the_order() {
     driving.stop().await;
 }
 
+// Nobody has work as the round begins, and four homes wake up. Six rows of the first are
+// announced, so its first page has only rows whose attempts are under way. What the others take
+// meanwhile counts for its second page, too. Two places more are taken in another home.
+#[tokio::test(start_paused = true)]
+async fn homes_that_wake_up_together_leave_places_for_the_order() {
+    let mut driving = Driving::new(32);
+    driving.go_on(SETTLED).await;
+    driving.peer_answers(&[(SIGNAL, Answer::Hangs), (CANCEL, Answer::Hangs)]);
+    // The round is still under way while these commits come, so it finds them all.
+    let (read, answer) = driving.repo.pause(Point::OutgoingPageRead);
+    driving.touch((BUSY, CALL)).await;
+    read.await.unwrap();
+    let announced = |home, kind, event, run| {
+        let mut work = announced::operation(home, kind, event, &*driving.clock);
+        if let (Work::Operation(row), Some(run)) = (&mut work, run) {
+            row.incarnation.key.source_run = run;
+        }
+        work
+    };
+    let cancel = |event| announced(ShardId(12), OperationKind::ExternalCancel, event, None);
+    driving.announced.add((0..2).map(cancel).collect());
+    for (home, rows) in [(8, 8), (9, 9), (10, 8), (11, 8)] {
+        let home = ShardId(home);
+        let run = driving
+            .write_rows((home, SIGNAL), rows, Duration::ZERO)
+            .await;
+        if home == ShardId(8) {
+            let kind = OperationKind::ExternalSignal;
+            let signal = |event| announced(home, kind, event, Some(run));
+            driving.announced.add((100..106).map(signal).collect());
+        }
+    }
+    answer.send(()).unwrap();
+    // The turns of the four homes are at 400 and 500 ms.
+    driving.until(350).await;
+    let early = driving.attempts_after(0);
+    assert_eq!(early.len(), EARLY_IN_FLIGHT, "{early:?}");
+    driving.until(550).await;
+    let in_turn = driving.attempts_after(0).into_iter().map(|(_, at)| at);
+    let expected = [[400; 2].as_slice(), &[500; 6]].concat();
+    assert_eq!(in_turn.collect::<Vec<_>>(), expected);
+    driving.stop().await;
+}
+
+// All streams rest, and announced work has the places that are for work before its turn. A
+// round could read nothing out of turn then, so a commit brings none forward. Otherwise one
+// would follow the other until the order has come to the stream. Once there is room, the commit
+// waits no longer.
+#[tokio::test(start_paused = true)]
+async fn a_commit_brings_a_round_forward_only_if_that_has_room() {
+    // When the announced attempts end, and when the row is tried. The turn is at 400 ms.
+    for (end, tried) in [(70, 70), (450, 400)] {
+        let mut driving = Driving::new(32);
+        driving.go_on(SETTLED + Duration::from_millis(50)).await;
+        driving.peer_answers(&[(SIGNAL, Answer::Settles), (CANCEL, Answer::Hangs)]);
+        let kind = OperationKind::ExternalCancel;
+        let cancels = (0..EARLY_IN_FLIGHT as i64).map(|nth| {
+            let home = ShardId(28 + nth as u32 % 4);
+            announced::operation(home, kind, nth, &*driving.clock)
+        });
+        driving.announced.add(cancels.collect());
+        driving.until(60).await;
+        assert_eq!(driving.attempts_after(0).len(), EARLY_IN_FLIGHT);
+        driving.write((ShardId(8), SIGNAL), Duration::ZERO).await;
+        driving.until(end).await;
+        driving.peer_answers(&[(SIGNAL, Answer::Settles)]);
+        driving.until(500).await;
+        assert_eq!(driving.attempts_after(0), [(SIGNAL.into(), tried)]);
+        driving.stop().await;
+    }
+}
+
 // The store answers the first page of a visit and not the second. As after any failure the
 // stream then has its turns only, and the first of them reads the rest.
 #[tokio::test(start_paused = true)]
@@ -1589,7 +1661,8 @@ async fn a_backlog_takes_the_place_that_another_home_leaves() {
     driving.write_rows(last, 9, Duration::ZERO).await;
     answer.send(()).unwrap();
     driving.go_on(Duration::from_millis(250)).await;
-    assert_eq!(driving.pages_since(began, last), [(0, Some(4))]);
+    // Work before its turn leaves eight places, and the turns of the next round take them.
+    assert_eq!(driving.pages_since(began, last), [(100, Some(4))]);
 
     driving.peer_answers(&[(SIGNAL, Answer::Hangs), (CANCEL, Answer::Settles)]);
     let settled = Instant::now();
@@ -1634,16 +1707,95 @@ async fn a_backlog_that_cant_be_read_waits_for_the_tick() {
 }
 
 impl Driving {
-    /// Have the answer to the next commit come 900 ms after it was sent, and its rows so long.
-    fn hold_next_commit(&self, applied: Duration) -> PlannedFault {
+    /// Have the next commit applied and answered only so many milliseconds after it was sent.
+    fn hold_next_commit(&self, applied: u64, answered: u64) -> PlannedFault {
         let held = CallFault::HeldBack {
-            applied,
-            answered: Duration::from_millis(900),
+            applied: Duration::from_millis(applied),
+            answered: Duration::from_millis(answered),
             lost: false,
         };
         let held = PlannedFault::next(LeaseCall::Commit, held);
         self.repo.inner.plan_lease_fault(held.clone());
         held
+    }
+
+    /// Commit a row for each of these streams at the same time, and wait for the answers.
+    async fn write_held(&self, streams: &[Named], applied: u64, answered: u64) {
+        let write = |stream| {
+            self.hold_next_commit(applied, answered);
+            Box::pin(self.write(stream, Duration::ZERO))
+        };
+        let mut writes: Vec<_> = streams.iter().copied().map(write).collect();
+        poll_fn(|cx| {
+            writes.retain_mut(|write| write.as_mut().poll(cx).is_pending());
+            if writes.is_empty() {
+                Poll::Ready(())
+            } else {
+                Poll::Pending
+            }
+        })
+        .await;
+    }
+}
+
+// More commits wait for their answers than a round can read, and nobody has work. A read that
+// finds no row yet leaves its stream at rest. So the round for the last stream follows at once,
+// and then there is a pause. Otherwise the driver would read as fast as the store answers.
+#[tokio::test(start_paused = true)]
+async fn many_commits_without_an_answer_leave_pauses_between_the_rounds() {
+    let mut driving = Driving::new(32);
+    driving.peer_answers(&[(SIGNAL, Answer::Settles)]);
+    driving.go_on(Duration::from_millis(200_030)).await;
+    *driving.repo.reads_take.lock().unwrap() = Duration::from_millis(1);
+    let homes = 0..=VISITS_PER_PASS as u32;
+    let streams: Vec<_> = homes.map(|home| (ShardId(home), SIGNAL)).collect();
+    let sent = Instant::now();
+    driving.write_held(&streams, 400, 800).await;
+    driving.go_on(Duration::from_millis(200)).await;
+    let mut scans = [0; 10];
+    for (at, _) in streams.iter().flat_map(|it| driving.pages_since(sent, *it)) {
+        scans[at as usize / 100] += 1;
+    }
+    assert_eq!(scans[..4], [streams.len(); 4], "{scans:?}");
+    assert!(
+        scans.iter().all(|count| *count <= streams.len()),
+        "{scans:?}"
+    );
+    // Sixteen are found by the first round after 400 ms and the last one by the next.
+    let attempts = std::iter::from_fn(|| driving.attempts.try_recv().ok());
+    let attempts: Vec<_> = attempts.map(|(at, _)| (at - sent).as_millis()).collect();
+    assert_eq!(attempts.len(), streams.len());
+    let in_time = |at: &u128| (400..=400 + TICK.as_millis() + 1).contains(at);
+    assert!(attempts.iter().all(in_time), "{attempts:?}");
+    driving.stop().await;
+}
+
+// A backlog brings a hundred rounds a second. A commit elsewhere has no answer, and its stream
+// rests. The first round that counts the commit reads the stream, and then one after each of
+// its wake-ups, which come every 100 ms.
+#[tokio::test(start_paused = true)]
+async fn the_rounds_for_a_backlog_dont_all_read_the_stream_of_a_late_commit() {
+    // How long before a round the commit is sent.
+    for ahead in [0, 3, 7] {
+        let mut driving = Driving::new(32);
+        driving.peer_answers(&[(SIGNAL, Answer::Settles)]);
+        driving.go_on(SETTLED).await;
+        let backlog = (BUSY, SIGNAL);
+        driving.write_rows(backlog, 80, Duration::ZERO).await;
+        driving.go_on(Duration::from_millis(50 - ahead)).await;
+        let late = (ShardId(20), CANCEL);
+        let sent = Instant::now();
+        driving.write_held(&[late], 450, 460).await;
+        driving.go_on(Duration::from_millis(10)).await;
+        let reads = driving.pages_since(sent, late);
+        let expected = [50, 100, 200, 300, 400].map(|at| (at + ahead, Some(0)));
+        let found = (460 + ahead, Some(1));
+        let expected = expected.into_iter().chain([found]);
+        let expected: Vec<_> = expected.map(|(at, rows)| (u128::from(at), rows)).collect();
+        assert_eq!(reads, expected, "{ahead} ms ahead");
+        // With ten rounds a second its turn would have come once at most.
+        assert_eq!(driving.pages_since(sent, backlog).len(), 3);
+        driving.stop().await;
     }
 }
 
@@ -1666,14 +1818,15 @@ async fn a_row_is_found_in_time_while_its_commit_isnt_answered() {
     ];
     let cases = at_rest.map(|case| (false, case)).into_iter();
     for (busy, case) in cases.chain(busy.map(|case| (true, case))) {
-        let [sent, applied, tried] = [case.0, case.1, case.2].map(Duration::from_millis);
+        let (sent, applied, tried) = case;
+        let [sent, tried] = [sent, tried].map(Duration::from_millis);
         let mut driving = Driving::new(32);
         if busy {
             let hour = Duration::from_secs(3_600);
             driving.write((ShardId(20), CALL), hour).await;
         }
         driving.go_on(Duration::from_secs(200) + sent).await;
-        let held = driving.hold_next_commit(applied);
+        let held = driving.hold_next_commit(applied, 900);
         let sent = Instant::now();
         driving.write((BUSY, SIGNAL), Duration::ZERO).await;
         assert!(held.has_hit() && sent.elapsed() == Duration::from_millis(900));
@@ -1683,9 +1836,9 @@ async fn a_row_is_found_in_time_while_its_commit_isnt_answered() {
     }
 }
 
-// A commit wakes its stream ten times a second until it is answered, and each round until then
-// counts it, too. So the stream is read once in each round, from its first row on because the
-// row can lie anywhere, and twice after the answer at most.
+// A commit wakes its stream ten times a second until it is answered, and the rounds until then
+// count it, too. While they are a tenth of a second apart, each reads the stream, from its first
+// row on because the row can lie anywhere. After the answer there are two more at most.
 #[tokio::test(start_paused = true)]
 async fn a_commit_without_an_answer_costs_one_scan_in_each_round() {
     let mut driving = Driving::new(32);
@@ -1693,7 +1846,7 @@ async fn a_commit_without_an_answer_costs_one_scan_in_each_round() {
     driving.write((BUSY, CALL), hour).await;
     // The turns of the home are at 3.2 and at 4.8 seconds.
     driving.go_on(SETTLED + Duration::from_millis(3_210)).await;
-    driving.hold_next_commit(Duration::from_millis(850));
+    driving.hold_next_commit(850, 900);
     let sent = Instant::now();
     driving.write((BUSY, CALL), hour).await;
     driving.go_on(Duration::from_millis(600)).await;

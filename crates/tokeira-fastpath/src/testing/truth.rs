@@ -349,6 +349,12 @@ impl Truth {
         assert!(self.wrong.is_empty(), "{:#?}", self.wrong);
     }
 
+    /// How many changes the store has. The last one of them has this number as its
+    /// [`Version::order`].
+    pub(crate) fn changes(&self) -> usize {
+        self.changes
+    }
+
     /// What memory should have.
     pub(crate) fn runs(&self) -> BTreeMap<RunKey, State> {
         let runs = self.runs.iter();

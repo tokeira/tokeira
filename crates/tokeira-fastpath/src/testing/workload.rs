@@ -38,6 +38,7 @@ mod answers;
 mod calls;
 mod duties;
 mod history;
+mod tests;
 mod workers;
 mod world;
 

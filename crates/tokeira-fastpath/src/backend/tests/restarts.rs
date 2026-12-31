@@ -511,8 +511,6 @@ async fn a_run_that_can_not_end_yet_waits_for_its_end_only_once() {
     // The end is overdue, and its job waits for the call to the target.
     sleep(Duration::from_millis(1_500)).await;
     server.has_under_way(&callers[0], 2).await;
-    let tasks = || Handle::current().metrics().num_alive_tasks();
-    let waiting = tasks();
     let goes_on = async || {
         for _ in 0..20 {
             let attempt = Attempt::Token(activity.token.clone());
@@ -520,9 +518,8 @@ async fn a_run_that_can_not_end_yet_waits_for_its_end_only_once() {
             let heard = server.record_heartbeat(attempt, progress, None).await;
             heard.unwrap();
             turns().await;
+            assert_eq!(server.jobs.of(caller), (1, 1), "one job, the first one");
         }
-        // The call to the target has a task more while the store has it.
-        soon("a time without other jobs", || tasks() <= waiting + 1).await;
         assert!(server.state_of(caller).await.is_open());
     };
     goes_on().await;
@@ -539,7 +536,7 @@ async fn a_run_that_can_not_end_yet_waits_for_its_end_only_once() {
     for run in [caller, other] {
         assert_eq!(server.count_of(run, "WorkflowExecutionTimedOut").await, 1);
     }
-    soon("the end of that job", || tasks() < waiting).await;
+    assert_eq!(server.jobs.of(caller), (1, 0), "it has ended with the run");
 }
 
 // The store has the change, and its answer gets lost. The writer reads the log, finds what it has

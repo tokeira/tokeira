@@ -30,6 +30,16 @@ pub(super) struct Given {
     pub(super) updates: Vec<String>,
 }
 
+/// The call of a client that waits for an update.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Asked {
+    /// The number of the server that was called.
+    pub(super) of: u64,
+    /// How many changes the store had when the call was sent. What a worker has said before that
+    /// is no reason for its answer, for then the update had to come once more.
+    pub(super) since: usize,
+}
+
 /// All answers.
 #[derive(Debug, Default)]
 pub(super) struct Answers(Vec<Answered>);
@@ -102,62 +112,70 @@ impl Answers {
         self.of(run).any(|it| it.ends(id, &is_so))
     }
 
-    /// Whether the server `by` can say at `version` of `it` that a worker has refused the update
-    /// `id`, and that `is_so`. History never hears of that, so only the server knows it that has
-    /// had the answer.
+    /// Whether the client that has `asked` for the update `id` can hear at `version` of `it` that a
+    /// worker has refused it, and that `is_so`. History never hears of that, so only the server
+    /// knows it that has had the answer.
     pub(super) fn has_refused(
         &self,
         (it, version): (&Workflow, &Version),
-        by: u64,
+        asked: Asked,
         id: &str,
         is_so: impl Fn(&UpdateProtocolBody) -> bool,
     ) -> bool {
-        self.taken((it, version), by, id)
+        self.taken((it, version), asked, id)
             .any(|answer| answer.ends(id, &is_so))
     }
 
-    /// Whether the server `by` can say at `version` of `it` that a worker had the update `id` and
-    /// has said nothing of it.
+    /// Whether the client that has `asked` for the update `id` can hear at `version` of `it` that a
+    /// worker had it and has said nothing of it.
     pub(super) fn has_ignored(
         &self,
         (it, version): (&Workflow, &Version),
-        by: u64,
+        asked: Asked,
         id: &str,
     ) -> bool {
-        self.taken((it, version), by, id)
+        self.taken((it, version), asked, id)
             .any(|answer| answer.ignores(id))
     }
 
-    /// The answers to tasks of `it` that were sent to the server `by`, and that it has taken by
-    /// the time of `version`, if each has ended the wait of the update `id`.
+    /// The answers to tasks of `it` that the server has taken by the time of `version`, if each has
+    /// ended the wait of the update `id` that was `asked` for.
     fn taken<'a>(
         &'a self,
         (it, version): (&'a Workflow, &'a Version),
-        by: u64,
+        asked: Asked,
         id: &'a str,
     ) -> impl Iterator<Item = &'a Answered> {
+        let during = asked.since + 1..=version.order;
         self.of(it.state().run_key).filter(move |answer| {
-            answer.servers.contains(&by)
+            answer.servers.contains(&asked.of)
                 && !runs(&version.state, &answer.token)
                 && has_done(it, version, &answer.token, &answer.commands)
-                && waits_until(it, version, &answer.token, id)
+                && waits_until(it, &during, &answer.token, id)
         })
     }
 
-    /// Whether the server `by` has let go of the update `id` of `it` because it couldn't take a
-    /// worker's answer. `was_given` says whether it had given that worker the update. If it
-    /// hadn't, the update was there while the worker had the task.
+    /// Whether the server has let go of the update `id` of `it`, which was `asked` for, because it
+    /// couldn't take a worker's answer. `was_given` says whether it had given that worker the
+    /// update. If it hadn't, the update was there while the worker had the task.
     ///
     /// v1.32.0 drops both, and only the client of the second one sends it again
     /// (`respondworkflowtaskcompleted/api.go:486-492`, `update/abort_reason.go:86-103` @
     /// v1.32.0). No other end of a task touches its updates.
-    pub(super) fn has_let_go(&self, it: &Workflow, by: u64, id: &str, was_given: bool) -> bool {
+    pub(super) fn has_let_go(
+        &self,
+        it: &Workflow,
+        asked: Asked,
+        id: &str,
+        was_given: bool,
+    ) -> bool {
+        let during = asked.since + 1..=it.now().order;
         let mut answers = self.of(it.state().run_key);
         answers.any(|answer| {
-            answer.servers.contains(&by)
+            answer.servers.contains(&asked.of)
                 && mistake_of(it, &answer.token, &answer.commands).is_some()
-                && (answer.given.by == by && answer.given.has(id)) == was_given
-                && waits_until(it, it.now(), &answer.token, id)
+                && (answer.given.by == asked.of && answer.given.has(id)) == was_given
+                && waits_until(it, &during, &answer.token, id)
         })
     }
 

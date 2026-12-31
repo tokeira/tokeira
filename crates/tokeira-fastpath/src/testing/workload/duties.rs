@@ -4,7 +4,7 @@
 //! each run. What the fast path has noted as its own duties is never asked. If it forgot to note
 //! one, nobody would miss it then.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use time::OffsetDateTime;
 use tokeira_kernel::{CallbackState, HistoryEventKind as Kind, ParentClosePolicy};
@@ -36,6 +36,10 @@ pub(super) struct Heard {
     pub(super) at: i64,
     /// The number of the server that has called.
     pub(super) by: u64,
+    /// The run that has ended.
+    pub(super) run: RunKey,
+    /// How many attempts of that run the store had when this one came.
+    pub(super) after: usize,
 }
 
 /// The state of a callback that has the number `code` in the store. These numbers never change.
@@ -277,18 +281,20 @@ pub(super) fn late_after_close(
     late
 }
 
-/// Whether each of the `calls` to an address is one of the attempts that were `recorded` at these
-/// times, and each of those is a call. Only a server that was replaced during an attempt leaves a
-/// call without a record, and then the next one comes from another server.
-pub(super) fn are_recorded(calls: &[Heard], mut recorded: Vec<i64>) -> bool {
-    let all = calls.iter().enumerate().all(|(nth, call)| {
-        if let Some(record) = recorded.iter().position(|at| *at == call.at) {
-            recorded.swap_remove(record);
-            return true;
-        }
-        calls.get(nth + 1).is_some_and(|next| next.by != call.by)
-    });
-    all && recorded.is_empty()
+/// Whether the `calls` for a run are the attempts that were `recorded` at these times, each made
+/// once. Only a server that was replaced before it could record an attempt leaves it to the next
+/// one, which makes it again. So no server makes the same attempt twice, and the last call of each
+/// is the one that is recorded.
+pub(super) fn are_recorded(calls: &[Heard], recorded: &[i64]) -> bool {
+    let attempts = calls.chunk_by(|call, next| call.after == next.after);
+    let attempts: Vec<_> = attempts.collect();
+    let mut each = attempts.iter().zip(recorded).enumerate();
+    attempts.len() == recorded.len()
+        && each.all(|(nth, (calls, at))| {
+            let servers: HashSet<_> = calls.iter().map(|call| call.by).collect();
+            let last = calls.last().map(|call| (call.after, call.at));
+            servers.len() == calls.len() && last == Some((nth, *at))
+        })
 }
 
 /// Whether `records` say how the callback to `url` went, whose far side has heard `calls`: one

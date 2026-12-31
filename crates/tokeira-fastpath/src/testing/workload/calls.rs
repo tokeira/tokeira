@@ -18,6 +18,7 @@ use tokeira_types::{EventPrincipal, RunId, RunKey, Uuid, WorkflowId};
 
 use super::{
     Start,
+    answers::Asked,
     duties::callback_state,
     history::{is_accepted, outcome_of},
     world::{Answer, Known, World, name},
@@ -144,7 +145,7 @@ impl World {
 
     /// The last run of the workflow `name`, as the server says it. If there is none, nobody may
     /// have heard of one before.
-    async fn finds_the_last(&self, name: &Name) -> Option<RunKey> {
+    pub(super) async fn finds_the_last(&self, name: &Name) -> Option<RunKey> {
         let workflow_id = WorkflowId(name.1.clone());
         let answer = self
             .ask(|fast| {
@@ -270,7 +271,7 @@ impl World {
         }
     }
 
-    fn update_of(&self, id: &str, policy: UpdateWaitPolicy) -> UpdateCall {
+    pub(super) fn update_of(&self, id: &str, policy: UpdateWaitPolicy) -> UpdateCall {
         UpdateCall {
             update: set(id),
             request: request(id, self.now()),
@@ -300,7 +301,7 @@ impl World {
                 Ok(reached) => reached,
                 Err(refused) => {
                     return self.finds(&answer.known, run, refused, |it, version| {
-                        self.may_be_refused(it, version, answer.by, &id, refused)
+                        self.may_be_refused(it, version, answer.asked, &id, refused)
                     });
                 }
             };
@@ -350,10 +351,10 @@ impl World {
                             matches!(body, UpdateProtocolBody::Rejected { failure: is, .. }
                                 if is == failure)
                         };
-                        !accepted && answers.has_refused((it, version), answer.by, id, is_so)
+                        !accepted && answers.has_refused((it, version), answer.asked, id, is_so)
                     }
                     UpdateOutcome::RejectedUnprocessed => {
-                        !accepted && answers.has_ignored((it, version), answer.by, id)
+                        !accepted && answers.has_ignored((it, version), answer.asked, id)
                     }
                     UpdateOutcome::CompletedEmpty { .. } => false,
                 },
@@ -362,13 +363,13 @@ impl World {
         });
     }
 
-    /// Whether `refused` is what the server `by` may have said at `version` of `it` to a client
-    /// that has asked for the update `id`.
+    /// Whether `refused` is what the server may have said at `version` of `it` to a client that has
+    /// `asked` for the update `id`.
     fn may_be_refused(
         &self,
         it: &Workflow,
         version: &Version,
-        by: u64,
+        asked: Asked,
         id: &str,
         refused: &Error,
     ) -> bool {
@@ -377,7 +378,7 @@ impl World {
             return match refused.message {
                 // `updateworkflow/api.go:33-34,132-142` @ v1.32.0.
                 UPDATE_WORKFLOW_TASK_FAILING => state.workflow_task_attempt >= 3,
-                UPDATE_WORKFLOW_TASK_FAILED => self.sent().answers.has_let_go(it, by, id, true),
+                UPDATE_WORKFLOW_TASK_FAILED => self.sent().answers.has_let_go(it, asked, id, true),
                 _ => false,
             };
         }
@@ -444,7 +445,7 @@ impl World {
                 );
                 let fits = |it: &Workflow, version: &Version| match is_deduped {
                     true => own(it) && answer.again && !version.state.is_open(),
-                    false => self.may_be_refused(it, version, answer.by, &id, refused),
+                    false => self.may_be_refused(it, version, answer.asked, &id, refused),
                 };
                 let run = {
                     let truth = self.truth();

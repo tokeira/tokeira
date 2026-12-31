@@ -32,6 +32,8 @@
 mod callback_sender;
 #[cfg(test)]
 mod continuation_tests;
+#[cfg(test)]
+mod decode_tests;
 mod engine;
 mod executor;
 mod rebuild;

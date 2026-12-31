@@ -12,7 +12,7 @@ use tokeira_runtime::{
     KernelRejected, MultiOperationError, NewRunRefusals, StartWorkflowResult,
     UPDATE_WORKFLOW_TASK_FAILED, UPDATE_WORKFLOW_TASK_FAILING, UpdateAbortedByClosingWorkflow,
     UpdateLifecycleSnapshot, UpdateLifecycleStage, UpdateOutcome, UpdateWaitPolicy,
-    WorkflowClosing, WorkflowNotReady,
+    UpdateWithStartRetryExhausted, WorkflowClosing, WorkflowNotReady,
 };
 use tokeira_types::{EventPrincipal, RunId, RunKey, Uuid, WorkflowId};
 
@@ -386,11 +386,11 @@ impl World {
         if refused.is::<WorkflowClosing>() {
             return version.closing || !state.is_open() && !it.ends_for_good();
         }
+        let is_aborted = refused.is::<UpdateAbortedByClosingWorkflow>()
+            || refused.is::<UpdateWithStartRetryExhausted>();
         !state.is_open()
             && (is_closed(refused)
-                || refused.is::<UpdateAbortedByClosingWorkflow>()
-                    && it.ends_for_good()
-                    && !is_accepted(it, version, id))
+                || is_aborted && it.ends_for_good() && !is_accepted(it, version, id))
     }
 
     pub(super) async fn starts_and_updates(self: Arc<Self>, number: usize) {
@@ -448,6 +448,17 @@ impl World {
                 };
                 let run = {
                     let truth = self.truth();
+                    let had_it = |it: &&Workflow| {
+                        let mut versions = it.versions.iter();
+                        versions.any(|version| version.state.admitted_updates.contains(&id))
+                    };
+                    // The server itself tries once more if the first run closes
+                    // (`service/history/api/multioperation/api.go:126-160 @ v1.32.0`).
+                    let twice = truth.all_of(&name).filter(had_it).count() > 1;
+                    assert!(
+                        twice || !refused.is::<UpdateWithStartRetryExhausted>(),
+                        "{id}: {refused:?} after one run"
+                    );
                     let runs = truth.runs_of(&name).iter().copied();
                     let mut runs = runs.skip(known.runs(&name).saturating_sub(1));
                     runs.find(|run| {

@@ -18,6 +18,7 @@ use tokio::time::{Instant, sleep};
 
 use super::{
     Doing, End, IDS, NAMESPACES, Plan, Reply, Want,
+    answers::Given,
     history::{OVERLOOKS, has_done, has_failed, mistake_of, runs},
     world::{Known, World, namespace_id},
 };
@@ -120,8 +121,11 @@ impl World {
                 version.state.admitted_updates.contains(&update.update_id)
             });
         }
-        let given = updates.iter().map(|update| update.update_id.clone());
-        let given: Vec<_> = given.collect();
+        let ids = updates.iter().map(|update| update.update_id.clone());
+        let given = Given {
+            by: answer.by,
+            updates: ids.collect(),
+        };
 
         sleep(plan.thinks).await;
         let mut commands = Vec::new();
@@ -246,7 +250,7 @@ impl World {
     async fn answers(
         &self,
         token: &WorkflowTaskToken,
-        given: &[String],
+        given: &Given,
         done: WorkflowTaskCompletedRequest,
     ) {
         let answer = self

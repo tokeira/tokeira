@@ -8,18 +8,26 @@
 use tokeira_kernel::{ParentClosePolicy, UpdateProtocolBody, WorkflowCommand};
 use tokeira_types::{LogicalTaskSeq, RunKey, WorkflowTaskToken};
 
-use super::history::{has_done, mistake_of, runs, task_of_child};
+use super::history::{has_done, mistake_of, runs, task_of_child, waits_until};
 use crate::testing::truth::{Version, Workflow};
 
 /// A worker's answer to a workflow task: that it has done it.
 #[derive(Debug)]
 pub(super) struct Answered {
     pub(super) token: WorkflowTaskToken,
-    /// The updates that the worker was given with the task.
-    pub(super) given: Vec<String>,
+    given: Given,
     pub(super) commands: Vec<WorkflowCommand>,
     /// The numbers of the servers that it was sent to.
     servers: Vec<u64>,
+}
+
+/// The updates that a worker was given with its task. Another server doesn't know that it has
+/// them.
+#[derive(Clone, Debug)]
+pub(super) struct Given {
+    /// The number of the server that has given them.
+    pub(super) by: u64,
+    pub(super) updates: Vec<String>,
 }
 
 /// All answers.
@@ -48,7 +56,13 @@ impl Answered {
 
     /// Whether the worker was given the update `id` and has nothing to say of it.
     fn ignores(&self, id: &str) -> bool {
-        self.given.iter().any(|given| given == id) && self.of_update(id).next().is_none()
+        self.given.has(id) && self.of_update(id).next().is_none()
+    }
+}
+
+impl Given {
+    fn has(&self, id: &str) -> bool {
+        self.updates.iter().any(|given| given == id)
     }
 }
 
@@ -58,7 +72,7 @@ impl Answers {
         &mut self,
         to: u64,
         token: &WorkflowTaskToken,
-        given: &[String],
+        given: &Given,
         commands: &[WorkflowCommand],
     ) {
         if let Some(again) = self.0.iter_mut().find(|it| it.token == *token) {
@@ -67,7 +81,7 @@ impl Answers {
         }
         self.0.push(Answered {
             token: token.clone(),
-            given: given.to_vec(),
+            given: given.clone(),
             commands: commands.to_vec(),
             servers: vec![to],
         });
@@ -98,7 +112,7 @@ impl Answers {
         id: &str,
         is_so: impl Fn(&UpdateProtocolBody) -> bool,
     ) -> bool {
-        self.taken(it, version, by)
+        self.taken((it, version), by, id)
             .any(|answer| answer.ends(id, &is_so))
     }
 
@@ -110,27 +124,29 @@ impl Answers {
         by: u64,
         id: &str,
     ) -> bool {
-        self.taken(it, version, by).any(|answer| answer.ignores(id))
+        self.taken((it, version), by, id)
+            .any(|answer| answer.ignores(id))
     }
 
-    /// The answers to tasks of `it` that were sent to the server `by`, and that it can have taken
-    /// by the time of `version`.
+    /// The answers to tasks of `it` that were sent to the server `by`, and that it has taken by
+    /// the time of `version`, if each has ended the wait of the update `id`.
     fn taken<'a>(
         &'a self,
-        it: &'a Workflow,
-        version: &'a Version,
+        (it, version): (&'a Workflow, &'a Version),
         by: u64,
+        id: &'a str,
     ) -> impl Iterator<Item = &'a Answered> {
         self.of(it.state().run_key).filter(move |answer| {
             answer.servers.contains(&by)
                 && !runs(&version.state, &answer.token)
                 && has_done(it, version, &answer.token, &answer.commands)
+                && waits_until(it, version, &answer.token, id)
         })
     }
 
     /// Whether the server `by` has let go of the update `id` of `it` because it couldn't take a
-    /// worker's answer. `was_given` says whether that worker has had the update. If it hasn't,
-    /// the update was there while the worker had the task.
+    /// worker's answer. `was_given` says whether it had given that worker the update. If it
+    /// hadn't, the update was there while the worker had the task.
     ///
     /// v1.32.0 drops both, and only the client of the second one sends it again
     /// (`respondworkflowtaskcompleted/api.go:486-492`, `update/abort_reason.go:86-103` @
@@ -138,17 +154,10 @@ impl Answers {
     pub(super) fn has_let_go(&self, it: &Workflow, by: u64, id: &str, was_given: bool) -> bool {
         let mut answers = self.of(it.state().run_key);
         answers.any(|answer| {
-            let was_there = || {
-                let mut versions = it.versions.iter();
-                versions.any(|version| {
-                    let state = &version.state;
-                    runs(state, &answer.token) && state.admitted_updates.contains(id)
-                })
-            };
             answer.servers.contains(&by)
                 && mistake_of(it, &answer.token, &answer.commands).is_some()
-                && answer.given.iter().any(|given| given == id) == was_given
-                && was_there()
+                && (answer.given.by == by && answer.given.has(id)) == was_given
+                && waits_until(it, it.now(), &answer.token, id)
         })
     }
 

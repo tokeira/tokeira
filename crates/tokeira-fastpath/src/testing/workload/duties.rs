@@ -17,7 +17,7 @@ use crate::{
         Truth, Workflow,
         causes::{cancel_of, child_of, signal_of},
     },
-    workflow::{Taken, nanos},
+    workflow::Taken,
 };
 
 /// What clients and workers have sent, as far as others have to hear of it.
@@ -27,6 +27,15 @@ pub(super) struct Sent {
     /// starts it.
     pub(super) to_hear: HashMap<String, String>,
     pub(super) answers: Answers,
+}
+
+/// A call that has reached somebody who wants to hear of the end of a workflow.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Heard {
+    /// In Unix nanoseconds.
+    pub(super) at: i64,
+    /// The number of the server that has called.
+    pub(super) by: u64,
 }
 
 /// The state of a callback that has the number `code` in the store. These numbers never change.
@@ -201,12 +210,12 @@ pub(super) fn unsaid_calls(
     unsaid.collect()
 }
 
-/// What the server should have done for a run that has closed. `heard` says when each address was
-/// called.
+/// What the server should have done for a run that has closed. `heard` has the calls to each
+/// address.
 pub(super) fn late_after_close(
     truth: &Truth,
     sent: &Sent,
-    heard: &BTreeMap<String, Vec<OffsetDateTime>>,
+    heard: &BTreeMap<String, Vec<Heard>>,
     run: RunKey,
     it: &Workflow,
 ) -> Vec<String> {
@@ -268,19 +277,29 @@ pub(super) fn late_after_close(
     late
 }
 
-/// Whether `records` say how the callback to `url` went, whose far side was called at `calls`: one
+/// Whether each of the `calls` to an address is one of the attempts that were `recorded` at these
+/// times, and each of those is a call. Only a server that was replaced during an attempt leaves a
+/// call without a record, and then the next one comes from another server.
+pub(super) fn are_recorded(calls: &[Heard], mut recorded: Vec<i64>) -> bool {
+    let all = calls.iter().enumerate().all(|(nth, call)| {
+        if let Some(record) = recorded.iter().position(|at| *at == call.at) {
+            recorded.swap_remove(record);
+            return true;
+        }
+        calls.get(nth + 1).is_some_and(|next| next.by != call.by)
+    });
+    all && recorded.is_empty()
+}
+
+/// Whether `records` say how the callback to `url` went, whose far side has heard `calls`: one
 /// attempt after the other, each when it was made. Nobody had time for the ones before the last,
 /// and the last one was taken. A client whose request was sent again can have started a second
 /// workflow with it. That one has the same address, and nobody is busy there any more.
-fn are_whole(records: &[&Progress], url: &str, calls: &[OffsetDateTime]) -> bool {
+fn are_whole(records: &[&Progress], url: &str, calls: &[Heard]) -> bool {
     let Some((last, earlier)) = records.split_last() else {
         return false;
     };
-    let was_made = |it: &Progress| {
-        calls
-            .iter()
-            .any(|call| it.attempted_at == Some(nanos(*call)))
-    };
+    let was_made = |it: &Progress| calls.iter().any(|call| it.attempted_at == Some(call.at));
     let mut numbers = records.iter().map(|it| it.attempts).zip(1..);
     numbers.all(|(attempts, nth)| attempts == nth)
         && records.iter().all(|it| was_made(it))

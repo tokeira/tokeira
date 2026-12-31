@@ -271,6 +271,24 @@ pub(super) fn has_failed(it: &Workflow, version: &Version, token: &WorkflowTaskT
     !runs(&version.state, token) && (has_an_event || token.attempt > 1)
 }
 
+/// Whether the update `id` of `it` stopped waiting for a worker with a change that was made while
+/// the task `token` ran, by the time of `version`. If a task times out, its updates go on waiting.
+pub(super) fn waits_until(
+    it: &Workflow,
+    version: &Version,
+    token: &WorkflowTaskToken,
+    id: &str,
+) -> bool {
+    let changes = it.versions.windows(2);
+    let mut changes = changes.take_while(|change| !std::ptr::eq(&raw const change[0], version));
+    changes.any(|change| {
+        let (before, after) = (&change[0].state, &change[1].state);
+        runs(before, token)
+            && before.admitted_updates.contains(id)
+            && !after.admitted_updates.contains(id)
+    })
+}
+
 /// Whether the workflow task of `token` runs in `state`.
 pub(super) fn runs(state: &WorkflowState, token: &WorkflowTaskToken) -> bool {
     let task = state.pending_workflow_task.as_ref();

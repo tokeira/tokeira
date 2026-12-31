@@ -34,13 +34,17 @@ use tokio_util::sync::CancellationToken;
 
 use super::{
     Act, Afterwards, IDS, NAMESPACES, Trouble,
-    duties::{Sent, calls_for, late_after_close, late_while_open, outcome, unsaid_calls},
+    answers::Given,
+    duties::{
+        Heard, Sent, are_recorded, calls_for, late_after_close, late_while_open, outcome,
+        unsaid_calls,
+    },
     history::adds_up,
 };
 use crate::{
     backend::{FastPath, FastPathConfig},
     callback::CallbackData,
-    serving::Logs,
+    serving::{Logs, Serving},
     testing::{
         NoCopies, Script, State, Turn, states_of,
         truth::{Name, Truth, Version, Workflow},
@@ -74,8 +78,8 @@ pub(crate) struct World {
     calls: AtomicU64,
     /// What clients and workers have sent.
     sent: Mutex<Sent>,
-    /// When somebody was called at each address.
-    heard: Mutex<BTreeMap<String, Vec<OffsetDateTime>>>,
+    /// The calls to each address.
+    heard: Mutex<BTreeMap<String, Vec<Heard>>>,
     /// The tasks that workers have got.
     handed_out: Mutex<HashSet<String>>,
     /// What was wrong where nobody hears a panic.
@@ -235,6 +239,7 @@ impl Debug for World {
 impl Server {
     /// One that has begun to open what the store has.
     fn new(world: &World) -> Arc<Self> {
+        let number = world.makes();
         let reach = Arc::<Reach>::default();
         let (of, me, claims) = (world.itself.clone(), reach.clone(), reach.clone());
         let faults = Script(move |call: Call<'_>, step| turn(of.clone(), me.clone(), call, step));
@@ -250,12 +255,13 @@ impl Server {
         };
         config.nexus.completions = Arc::new(Receiver {
             world: world.itself.clone(),
+            by: number,
             reach: reach.clone(),
         });
         let fast = FastPath::new(logs.clone(), config, HistoryWaitRegistry::default());
         logs.open();
         Arc::new(Self {
-            number: world.makes(),
+            number,
             fast: fast.expect("the fast path has its components"),
             reach,
         })
@@ -379,6 +385,8 @@ impl NexusNamespaceResolver for Names {
 /// Whoever wants to hear of the end of a workflow.
 struct Receiver {
     world: Weak<World>,
+    /// The number of the server that calls.
+    by: u64,
     reach: Arc<Reach>,
 }
 
@@ -407,7 +415,10 @@ impl NexusCompletionClient for Receiver {
         }
         let mut heard = lock(&world.heard);
         let calls = heard.entry(url.to_owned()).or_default();
-        calls.push(world.now());
+        calls.push(Heard {
+            at: nanos(world.now()),
+            by: self.by,
+        });
         Ok(match calls.len() < calls_for(url) {
             true => CompletionDeliveryOutcome::RetryableError {
                 detail: "busy".into(),
@@ -545,7 +556,7 @@ impl World {
     pub(super) fn is_answered(
         &self,
         token: &WorkflowTaskToken,
-        given: &[String],
+        given: &Given,
         commands: &[WorkflowCommand],
     ) {
         let server = self.server.borrow();
@@ -587,7 +598,7 @@ impl World {
     }
 
     /// When the attempts at the callback to `url` were made that are recorded, in Unix nanoseconds.
-    fn recorded_calls(&self, url: &str) -> HashSet<i64> {
+    fn recorded_calls(&self, url: &str) -> Vec<i64> {
         let (truth, sent) = (lock(&self.truth), lock(&self.sent));
         let ended = truth.workflows().map(|(_, it)| it);
         let ended = ended.filter(|it| sent.address(&truth, it) == Some(url));
@@ -651,7 +662,8 @@ impl World {
 
     /// [`Self::ask`]. If `call` brings the workflow of this name the update with this ID, the
     /// server can have forgotten that while no worker had seen it, and it is sent again. It only
-    /// does so if it couldn't take what a worker of that workflow has said meanwhile.
+    /// does so if it stops, or if it couldn't take what a worker of that workflow has said
+    /// meanwhile. No outage is a reason.
     pub(super) async fn asks_for_an_update<T, F>(
         &self,
         update: Option<(&Name, &str)>,
@@ -660,12 +672,14 @@ impl World {
     where
         F: Future<Output = Result<T>>,
     {
-        let is_forgotten = |by| {
-            update.is_some_and(|(name, id)| {
-                let truth = lock(&self.truth);
+        let may_forget = |server: &Server| {
+            let lets_go = |(name, id): (&Name, &str)| {
+                let (truth, sent) = (lock(&self.truth), lock(&self.sent));
                 let mut runs = truth.all_of(name);
-                runs.any(|it| self.sent().answers.has_let_go(it, by, id, false))
-            })
+                runs.any(|it| sent.answers.has_let_go(it, server.number, id, false))
+            };
+            matches!(server.fast.logs().serving(), Serving::Stopped(_))
+                || update.is_some_and(lets_go)
         };
         let mut again = false;
         loop {
@@ -678,8 +692,9 @@ impl World {
                 answer = call(server.fast.clone()) => Some(answer),
             };
             match answer {
-                Some(Err(error))
-                    if error.is::<UpdateAbortedByServer>() && is_forgotten(server.number) => {}
+                Some(Err(error)) if error.is::<UpdateAbortedByServer>() => {
+                    assert!(may_forget(&server), "{update:?}: {error:?} for no reason");
+                }
                 Some(Err(error)) if is_outage(&error) => {
                     let now = self.now();
                     assert!(self.had_trouble(now, now), "{error:?} although all is well");
@@ -855,19 +870,13 @@ impl World {
                 }
             }
         }
-        // Somebody who took a call is only called again if the server was replaced before it could
-        // record that.
         let heard = lock(&self.heard).clone();
         for (url, calls) in &heard {
             let recorded = self.recorded_calls(url);
-            for (nth, call) in calls.iter().enumerate() {
-                let next = calls.get(nth + 1).copied().unwrap_or(self.now());
-                assert!(
-                    recorded.contains(&nanos(*call))
-                        || self.had(*call, next, Mishap::ends_a_server),
-                    "nobody has recorded call {nth} of {calls:?} to {url}, only {recorded:?}"
-                );
-            }
+            assert!(
+                are_recorded(calls, recorded.clone()),
+                "{url} has heard {calls:?}, and {recorded:?} are recorded"
+            );
         }
 
         let mut servers = self.server.subscribe();
@@ -914,13 +923,12 @@ fn brief(version: &Version) -> String {
 
 /// Whether a client that gets `error` sends its call again because the server can't answer.
 fn is_outage(error: &anyhow::Error) -> bool {
-    error.is::<UpdateAbortedByServer>()
-        || error
-            .downcast_ref::<tonic::Status>()
-            .is_some_and(|status| match status.code() {
-                tonic::Code::Unavailable => true,
-                // That is what the store says of a [`Fault::Refused`].
-                tonic::Code::InvalidArgument => status.message().contains("was told to refuse"),
-                _ => false,
-            })
+    error
+        .downcast_ref::<tonic::Status>()
+        .is_some_and(|status| match status.code() {
+            tonic::Code::Unavailable => true,
+            // That is what the store says of a [`Fault::Refused`].
+            tonic::Code::InvalidArgument => status.message().contains("was told to refuse"),
+            _ => false,
+        })
 }

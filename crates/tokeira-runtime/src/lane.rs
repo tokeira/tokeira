@@ -746,8 +746,9 @@ impl LaneHandle {
     /// A cold load is installed for the following command only when it cannot
     /// be staler than what the cache would otherwise hold: the cache is at the
     /// generation the load was read under, nothing in the cache changed while
-    /// the load ran, the run has no entry, and no activation for the run is in
-    /// flight. Otherwise the load only answers this lookup.
+    /// the load ran, the run has no entry, no activation for the run is in
+    /// flight, and every commit to the run has had its answer when the load
+    /// begins. Otherwise the load only answers this lookup.
     pub(crate) async fn execution_identity<R: RunRepository + ?Sized>(
         &self,
         run_key: RunKey,
@@ -767,6 +768,7 @@ impl LaneHandle {
             }
             state.cache.revision
         };
+        let unsettled = is_unsettled(&self.shared.shard_owner, run_key);
         let loaded = tokeira_storage::read_probe::scope(
             "execution-owner/admission-cache",
             repo.load_run(run_key),
@@ -777,7 +779,8 @@ impl LaneHandle {
         }
         let identity = loaded_execution_identity(&loaded);
         let mut state = self.shared.lock();
-        if state.cache.generation == generation
+        if !unsettled
+            && state.cache.generation == generation
             && state.cache.revision == revision
             && !state.queues.is_active(run_key)
             && !state.cache.entries.contains_key(&run_key)
@@ -3092,8 +3095,11 @@ fn successor_fallback<'a, R: RunRepository + 'static>(
 /// Read the run into the lane's cache. The registry learns from it, because this is what
 /// follows a commit whose answer was lost, before the kernel or a task's end looks at the
 /// updates again.
+///
+/// The cache doesn't keep what is read while such a commit can still be applied.
 async fn read_from_store<R, C>(
     repo: &R,
+    shard_owner: &Arc<RwLock<ShardOwner>>,
     cache: &mut C,
     update_registry: &UpdateRegistry,
     run_key: RunKey,
@@ -3102,6 +3108,8 @@ where
     R: RunRepository + 'static,
     C: ActivationCache,
 {
+    // Before the read: it can end after the commit was found, with the state before it.
+    let unsettled = is_unsettled(shard_owner, run_key);
     let loaded = tokeira_storage::read_probe::scope(
         "execution-owner/lane-cache-or-retry",
         repo.load_run(run_key),
@@ -3110,8 +3118,18 @@ where
     if let LoadedRun::Existing(state) = &loaded {
         update_registry.learn(state);
     }
+    // In any case the activation has to learn of which generation its image is.
     cache.insert(run_key, loaded.clone());
+    if unsettled {
+        cache.evict(run_key);
+    }
     Ok(loaded)
+}
+
+/// See [`LostAnswers::unsettled`](crate::lost_answers::LostAnswers::unsettled).
+fn is_unsettled(shard_owner: &RwLock<ShardOwner>, run_key: RunKey) -> bool {
+    let owner = shard_owner.read().expect("shard owner lock poisoned");
+    owner.lost_answers.unsettled(run_key)
 }
 
 // Ownership, command guards and derived effects share this fenced write boundary.
@@ -3190,7 +3208,7 @@ where
             }
             _ => {
                 cached = false;
-                read_from_store(repo, cache, update_registry, run_key).await?
+                read_from_store(repo, shard_owner, cache, update_registry, run_key).await?
             }
         };
         // A replacement must re-resolve a displaced or closed incumbent at the
@@ -3267,7 +3285,7 @@ where
         // otherwise return a false no-op or rejection without any OCC check.
         if cache.synchronize_generation(shard_owner) {
             cached = false;
-            loaded = read_from_store(repo, cache, update_registry, run_key).await?;
+            loaded = read_from_store(repo, shard_owner, cache, update_registry, run_key).await?;
         }
         if let Some(observed) = observed {
             observed.attempt.validate(shard_owner)?;
@@ -3299,7 +3317,7 @@ where
             // stored state refuses a response. A check that passes is fenced by
             // the transition sequence; an OCC conflict reloads and rechecks.
             cached = false;
-            loaded = read_from_store(repo, cache, update_registry, run_key).await?;
+            loaded = read_from_store(repo, shard_owner, cache, update_registry, run_key).await?;
             check.validate(&loaded)?;
         }
         // A closed cancel succeeds without advancing even the transition
@@ -3471,16 +3489,17 @@ where
         if nobody_waits() {
             break;
         }
+        let written = transition.next_state.transition_seq;
+        let mut new_run = None;
         let mut timer_due = effects.timer_due;
         // The scanner hears of the commit's timers while the commit waits for its answer. The
         // new run of a pair can have another lane, where its timer fires meanwhile. A timer of
         // this run is queued behind the commit, but at its own time: it keeps its place before
         // what is queued later, and history says when it was due.
-        let timers = shard_owner
-            .read()
-            .expect("shard owner lock poisoned")
-            .timer_wake
-            .clone();
+        let (timers, lost_answers) = {
+            let owner = shard_owner.read().expect("shard owner lock poisoned");
+            (owner.timer_wake.clone(), owner.lost_answers.clone())
+        };
         let commit_result = if replacement.is_some() || successor_start.is_some() {
             // Temporal rejects a completion whose new run cannot be set up:
             // workflow_task_completed_handler.go:1137-1146, 1466-1481 @ v1.32.0.
@@ -3497,6 +3516,8 @@ where
             // A signal-with-start replacement authors its signal in the new run.
             crate::signal_backlinks::record_new_run(&mut successor);
             successor.growth_limits = transition.growth_limits;
+            let started = &successor.next_state;
+            new_run = Some((started.run_key, started.transition_seq));
             let successor_effects = successor_effects(&successor);
             timer_due = timer_due
                 .into_iter()
@@ -3532,6 +3553,7 @@ where
                 Ok(PairCommitResult::SizeRefused) => {
                     // The refused pair wrote nothing, so the new run has no timer yet.
                     timer_due = effects.timer_due;
+                    new_run = None;
                     let alone = if replacement.is_some() {
                         // This is the sole replacement fallback: commit the terminate
                         // here, then let the facade start after the old run's close
@@ -3606,6 +3628,11 @@ where
             // new timer on it as unknown, and a refusal reads nothing again. After a
             // refusal that certainly wrote nothing the image is still right, and the
             // termination of a run over its limit must not depend on another read.
+            //
+            // A loop of its own finds the commit's timeouts. The runs are noted before the
+            // image goes, so that no lookup keeps an older one from here on.
+            let unanswered = [Some((run_key, written)), new_run].into_iter().flatten();
+            lost_answers.note(unanswered, acquisition);
             cache.evict(run_key);
         }
         match commit_result.map_err(|error| crate::errors::lease_loss(error, shard_owner))? {

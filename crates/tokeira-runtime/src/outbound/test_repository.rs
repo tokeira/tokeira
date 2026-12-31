@@ -39,6 +39,16 @@ pub(crate) enum RequestFault {
     NotOwner,
 }
 
+/// What becomes of a commit that gets no answer. The caller sees an error in either case.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Unanswered {
+    /// The store has applied it.
+    Applied,
+    /// The store can still apply it. The test does so with what it finds in
+    /// [`TestRepository::late`], or it never happens.
+    Late,
+}
+
 pub(crate) type Repository = TestRepository<InMemoryStore>;
 
 #[derive(Debug, Default)]
@@ -75,6 +85,11 @@ pub(crate) struct TestRepository<R> {
     pub(crate) missed_load: Mutex<Option<RunKey>>,
     /// These commit right after the next load of this run.
     pub(crate) after_load: Mutex<Option<(RunKey, Vec<Transition>)>>,
+    /// The next commit of a lane to this run gets no answer, alone or with the run that
+    /// follows it.
+    pub(crate) unanswered: Mutex<Option<(RunKey, Unanswered)>>,
+    /// The commit that the store hasn't applied yet.
+    pub(crate) late: Mutex<Option<Transition>>,
     /// The state of this run is damaged, for the reads that outbound work makes.
     pub(super) damaged: Mutex<Option<RunKey>>,
     /// What this node can't read, as one of 0.9.1.
@@ -265,6 +280,8 @@ impl<R> TestRepository<R> {
             transition_before_destination: Default::default(),
             missed_load: Default::default(),
             after_load: Default::default(),
+            unanswered: Default::default(),
+            late: Default::default(),
             damaged: Default::default(),
             older_reader: Default::default(),
             writes: Default::default(),
@@ -273,6 +290,15 @@ impl<R> TestRepository<R> {
             silent_lookups: Default::default(),
             looks: Default::default(),
         }
+    }
+
+    fn takes_unanswered(&self, run: RunKey) -> Option<Unanswered> {
+        let planned = self
+            .unanswered
+            .lock()
+            .unwrap()
+            .take_if(|(key, _)| *key == run);
+        planned.map(|(_, what)| what)
     }
 
     /// Tell the test that a look has read.
@@ -621,9 +647,17 @@ impl<R: RunRepository + 'static> RunRepository for TestRepository<R> {
         if self.refuse_pair.load(Ordering::SeqCst) {
             return Ok(PairCommitResult::SizeRefused);
         }
-        self.inner
+        let unanswered = self.takes_unanswered(run_key);
+        assert_ne!(unanswered, Some(Unanswered::Late), "`late` has one run");
+        let result = self
+            .inner
             .commit_transition_pair(run_key, closing, successor_run_key, successor, fence)
-            .await
+            .await?;
+        if unanswered.is_some() {
+            assert!(matches!(result, PairCommitResult::Applied { .. }));
+            bail!("injected lost pair commit reply");
+        }
+        Ok(result)
     }
 
     async fn commit_transition_for_bundle(
@@ -644,6 +678,11 @@ impl<R: RunRepository + 'static> RunRepository for TestRepository<R> {
             }
             Some(RequestFault::LoseReply) | None => {}
         }
+        let unanswered = self.takes_unanswered(run_key);
+        if unanswered == Some(Unanswered::Late) {
+            *self.late.lock().unwrap() = Some(transition);
+            bail!("injected broken connection before the commit is applied");
+        }
         let result = self
             .inner
             .commit_transition_for_bundle(run_key, home, transition, fence)
@@ -651,7 +690,7 @@ impl<R: RunRepository + 'static> RunRepository for TestRepository<R> {
         if matches!(result, CommitResult::Applied { .. }) {
             self.wrote(run_key, leases);
         }
-        if fault == Some(RequestFault::LoseReply) {
+        if unanswered.is_some() || fault == Some(RequestFault::LoseReply) {
             bail!("injected lost commit reply");
         }
         Ok(result)

@@ -49,6 +49,7 @@ pub mod heartbeat;
 pub mod lane;
 #[cfg(test)]
 mod loop_counts;
+mod lost_answers;
 pub mod membership;
 pub mod metrics;
 pub mod nexus;

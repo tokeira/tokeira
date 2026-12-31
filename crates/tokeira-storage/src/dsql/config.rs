@@ -14,13 +14,11 @@ use serde::{Deserialize, Serialize};
 use time::Duration;
 
 use crate::CurrentExecutionConflictPolicy;
+pub use crate::answer::DSQL_MAX_TRANSACTION;
 
 /// DSQL closes every connection this long after it opened, whatever its IAM
 /// token's expiry: the token is checked only when the connection opens.
 pub const DSQL_MAX_CONNECTION_DURATION: Duration = Duration::minutes(60);
-
-/// DSQL fails a transaction that has run this long.
-pub const DSQL_MAX_TRANSACTION: Duration = Duration::minutes(5);
 
 /// The latest a connection may still be handed out, measured from when it
 /// opened. A transaction begun on a connection just before its guard window

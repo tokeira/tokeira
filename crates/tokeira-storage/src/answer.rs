@@ -25,6 +25,10 @@ use std::{
 
 use tokio::time::{Instant, sleep};
 
+/// DSQL fails a transaction that has run this long. So a commit whose answer was
+/// lost is applied by then or never.
+pub const DSQL_MAX_TRANSACTION: time::Duration = time::Duration::minutes(5);
+
 tokio::task_local! {
     /// The time in line of the call that runs in this task, if it has a limit.
     static IN_LINE: Arc<TimeInLine>;

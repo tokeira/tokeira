@@ -86,6 +86,9 @@ struct Fixture {
     target: StartRequest,
 }
 
+/// The operation whose start gets no answer from [`NexusClient`].
+pub(super) const SILENT: &str = "silent";
+
 #[derive(Debug, Default)]
 pub(super) struct NexusClient {
     starts: AtomicUsize,
@@ -143,7 +146,7 @@ impl NexusHttpClient for NexusClient {
     async fn start_with_callback(
         &self,
         _: &str,
-        _: &tokeira_kernel::PendingNexusOperation,
+        operation: &tokeira_kernel::PendingNexusOperation,
         callback: &NexusStartCallback,
         _timeouts: crate::NexusRequestOptions,
         _: &[KeyValue],
@@ -153,6 +156,9 @@ impl NexusHttpClient for NexusClient {
             "https://frontend.example/namespaces/caller/nexus/callback"
         );
         self.starts.fetch_add(1, Ordering::SeqCst);
+        if operation.operation == SILENT {
+            std::future::pending::<()>().await;
+        }
         Ok(NexusStartResult::SyncCompleted {
             result: Payloads::default(),
             links: Vec::new(),

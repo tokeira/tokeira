@@ -592,7 +592,7 @@ async fn backlogged_first_kind_cannot_starve_another_kind() {
     let mut transition = BasicKernel
         .apply(LoadedRun::Absent, Command::Start(start))
         .unwrap();
-    // Sixteen visits worth of first-kind rows outlast the four-visit deadline.
+    // Sixteen visits worth of first-kind rows are four times what four visits take.
     // A walk that always starts a home at its first kind lets those rows take
     // all eight of the home's slots on every visit.
     for event in 100..100 + i64::try_from(MAX_PER_HOME * 16).unwrap() {
@@ -618,20 +618,22 @@ async fn backlogged_first_kind_cannot_starve_another_kind() {
         cancel.clone(),
         clock.clone(),
     ));
-    // Home zero is visited in rounds 1, 9, 17 and 25. Stop after that fourth
-    // visit, before round 33 could give a broken walk a fifth opportunity.
+    // Home zero is visited in every eighth round. The first kind's attempts end at once, so
+    // its backlog doesn't wait for the tick, and only their number tells of the visits.
     let cycle_rounds = (HOMES * KINDS).div_ceil(u32::try_from(VISITS_PER_PASS).unwrap());
     let delivered = tokio::time::timeout(
         TICK * ((KINDS - 1) * cycle_rounds + 1),
         executor.delivered.notified(),
     )
     .await;
+    let first_kind = executor.first_kind_attempts.load(Ordering::SeqCst);
     cancel.cancel();
     worker.await.unwrap();
-    assert!(executor.first_kind_attempts.load(Ordering::SeqCst) >= MAX_PER_HOME);
+    assert!(delivered.is_ok(), "other kind was not delivered in time");
+    let visits = first_kind.div_ceil(MAX_PER_HOME);
     assert!(
-        delivered.is_ok(),
-        "other kind was not delivered within K home visits"
+        (1..=KINDS as usize).contains(&visits),
+        "other kind was not delivered within K home visits but after {visits}"
     );
 }
 

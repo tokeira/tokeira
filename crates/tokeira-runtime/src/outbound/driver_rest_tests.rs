@@ -1,7 +1,7 @@
 //! When the streams of outgoing work are read again: at rest, in trouble, and after a commit.
 
 use tokeira_storage::{CallFault, LeaseCall, PlannedFault};
-use tokeira_types::RequestContext;
+use tokeira_types::{RequestContext, RequestId};
 use tokio::{
     sync::{mpsc, watch},
     task::JoinHandle,
@@ -34,17 +34,64 @@ const EVERY_KIND: &[OperationKind] = &[
     OperationKind::NexusCancel,
 ];
 
-/// Takes note of every attempt, and lets it fail.
-struct Refuses {
+/// What becomes of the attempts for streams of a kind. Those that nobody speaks of are refused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Answer {
+    /// None comes until the test says something else.
+    Hangs,
+    /// The attempt settles its row.
+    Settles,
+}
+type Answers = BTreeMap<StreamKind, Answer>;
+
+/// Takes note of every attempt, and answers it as the test wants.
+struct Peer {
     kinds: &'static [OperationKind],
     attempts: mpsc::UnboundedSender<(Instant, Work)>,
-    /// The attempts for these streams don't end while they are named here.
-    held: watch::Receiver<Option<StreamKind>>,
+    answers: watch::Receiver<Answers>,
+    repo: Arc<Repo>,
+    clock: Arc<dyn Clock>,
     announced: Arc<Announced>,
 }
 
+/// Commit that the run has sent this row, or that it has nothing to send any more.
+async fn settle(repo: &Repo, clock: &dyn Clock, run: RunKey, row: Option<OperationKey>) {
+    let is_left =
+        |kind, event| row.is_some_and(|row| (row.kind, row.initiating_event) != (kind, event));
+    // Several rows of a run can settle at the same time.
+    loop {
+        let loaded = repo.inner.load_run(run).await.unwrap();
+        let now = clock.now();
+        let mut request = RequestContext::unattributed(now);
+        request.request_id = RequestId(format!("settles {row:?}"));
+        let signal = tokeira_kernel::SignalRequest {
+            signal_name: "settled".into(),
+            input: Default::default(),
+            header: None,
+            links: Vec::new(),
+            request,
+            now,
+        };
+        let mut transition = BasicKernel.apply(loaded, Command::Signal(signal)).unwrap();
+        let state = &mut transition.next_state;
+        let signals = &mut state.pending_external_signals;
+        signals.retain(|&event, _| is_left(OperationKind::ExternalSignal, event));
+        let cancels = &mut state.pending_external_cancels;
+        cancels.retain(|&event, _| is_left(OperationKind::ExternalCancel, event));
+        if row.is_none() {
+            state.pending_nexus_operations.clear();
+        }
+        let settled = repo.commit_transition(run, transition, WriteFence::Unfenced);
+        match settled.await.unwrap() {
+            CommitResult::Applied { .. } => break,
+            CommitResult::Conflict { .. } => {}
+            refused => panic!("{refused:?}"),
+        }
+    }
+}
+
 #[async_trait]
-impl Executor for Refuses {
+impl Executor for Peer {
     fn announced(&self) -> Option<&Arc<Announced>> {
         Some(&self.announced)
     }
@@ -56,11 +103,20 @@ impl Executor for Refuses {
     }
     async fn deliver(&self, work: Work, _: Attempt) -> Result<()> {
         let kind = work.stream().1;
+        let key = work.key();
         // The test may be over.
         let _ = self.attempts.send((Instant::now(), work));
-        let mut held = self.held.clone();
-        held.wait_for(|held| *held != Some(kind)).await?;
-        anyhow::bail!("refused by the test")
+        let mut answers = self.answers.clone();
+        let answers = answers.wait_for(|answers| answers.get(&kind) != Some(&Answer::Hangs));
+        let settles = answers.await?.contains_key(&kind);
+        let Key::Operation(row, ..) = key else {
+            panic!("no test has {key:?}")
+        };
+        if !settles {
+            anyhow::bail!("refused by the test")
+        }
+        settle(&self.repo, &*self.clock, row.source_run, Some(row)).await;
+        Ok(())
     }
 }
 
@@ -72,7 +128,7 @@ struct Driving {
     homes: u32,
     pages: mpsc::UnboundedReceiver<OutgoingPage>,
     attempts: mpsc::UnboundedReceiver<(Instant, Work)>,
-    hold: watch::Sender<Option<StreamKind>>,
+    peer: watch::Sender<Answers>,
     announced: Arc<Announced>,
     cancel: CancellationToken,
     driver: JoinHandle<()>,
@@ -101,7 +157,7 @@ impl Driving {
         let (sender, pages) = mpsc::unbounded_channel();
         *repo.outgoing_pages.lock().unwrap() = Some(sender);
         let (sender, attempts) = mpsc::unbounded_channel();
-        let (hold, held) = watch::channel(None);
+        let (peer, answers) = watch::channel(Answers::new());
         let announced = Arc::<Announced>::default();
         let mut owner = ShardOwner::new(homes);
         for home in (0..homes).map(ShardId) {
@@ -112,10 +168,12 @@ impl Driving {
         let cancel = CancellationToken::new();
         let driver = tokio::spawn(run(
             repo.clone(),
-            Arc::new(Refuses {
+            Arc::new(Peer {
                 kinds,
                 attempts: sender,
-                held,
+                answers,
+                repo: repo.clone(),
+                clock: clock.clone(),
                 announced: announced.clone(),
             }),
             owner.clone(),
@@ -129,7 +187,7 @@ impl Driving {
             homes,
             pages,
             attempts,
-            hold,
+            peer,
             announced,
             cancel,
             driver,
@@ -149,13 +207,23 @@ impl Driving {
         looks
     }
 
+    fn peer_answers(&self, answers: &[(OutgoingStream, Answer)]) {
+        let answers = answers.iter().map(|&(kind, answer)| (kind.into(), answer));
+        self.peer.send_replace(answers.collect());
+    }
+
     /// When the next attempt begins.
     async fn next_attempt(&mut self) -> Instant {
         self.attempts.recv().await.unwrap().0
     }
 
     /// Commit a row for `stream`. A call to a worker waits for `later` until it is due.
-    async fn write(&self, (home, stream): Named, later: Duration) -> RunKey {
+    async fn write(&self, stream: Named, later: Duration) -> RunKey {
+        self.write_rows(stream, 1, later).await
+    }
+
+    /// Commit so many rows for `stream` at once, or one call.
+    async fn write_rows(&self, (home, stream): Named, rows: usize, later: Duration) -> RunKey {
         let mut start = start_on_home(home, self.homes, self.clock.now());
         let state = &mut start.next_state;
         if stream == CALL {
@@ -163,7 +231,9 @@ impl Driving {
             let calls = &mut state.pending_nexus_operations;
             calls.insert(call.operation_id.clone(), call);
         } else {
-            insert(state, 100);
+            for event in (100..).take(rows) {
+                insert(state, event);
+            }
             match stream {
                 SIGNAL => state.pending_external_cancels.clear(),
                 CANCEL => state.pending_external_signals.clear(),
@@ -183,28 +253,7 @@ impl Driving {
 
     /// Commit that the run has nothing to send any more.
     async fn clear(&self, run: RunKey) {
-        let loaded = self.repo.inner.load_run(run).await.unwrap();
-        let now = self.clock.now();
-        let signal = tokeira_kernel::SignalRequest {
-            signal_name: "cleared".into(),
-            input: Default::default(),
-            header: None,
-            links: Vec::new(),
-            request: RequestContext::unattributed(now),
-            now,
-        };
-        let mut transition = BasicKernel.apply(loaded, Command::Signal(signal)).unwrap();
-        let state = &mut transition.next_state;
-        state.pending_external_signals.clear();
-        state.pending_external_cancels.clear();
-        state.pending_nexus_operations.clear();
-        let cleared = self
-            .repo
-            .commit_transition(run, transition, WriteFence::Unfenced);
-        assert!(matches!(
-            cleared.await.unwrap(),
-            CommitResult::Applied { .. }
-        ));
+        settle(&self.repo, &*self.clock, run, None).await;
     }
 
     /// Commit a row for `stream` and take it back at once, so that only the wake remains.
@@ -228,6 +277,15 @@ impl Driving {
         let looks = self.looks.iter().copied();
         looks
             .filter(|look| look.stream == stream && look.of_scan())
+            .collect()
+    }
+
+    /// The same from `began` on: how many milliseconds later, and how many rows they had.
+    fn pages_since(&self, began: Instant, stream: Named) -> Vec<(u128, Option<usize>)> {
+        let pages = self.scans_of(stream).into_iter();
+        pages
+            .filter(|page| page.at >= began)
+            .map(|page| ((page.at - began).as_millis(), page.rows))
             .collect()
     }
 
@@ -584,7 +642,7 @@ async fn first_attempts(
             store.wakes().never_rest();
         }
     });
-    driving.hold.send_replace(Some(SIGNAL.into()));
+    driving.peer_answers(&[(SIGNAL, Answer::Hangs)]);
     for _ in 0..=MAX_PER_HOME {
         driving.write((cancels, CANCEL), Duration::ZERO).await;
     }
@@ -596,7 +654,7 @@ async fn first_attempts(
         }
     }
     driving.go_on(TICK * 2).await;
-    driving.hold.send_replace(None);
+    driving.peer_answers(&[]);
     driving.go_on(Duration::from_secs(1)).await;
 
     let mut seen = BTreeSet::new();
@@ -676,7 +734,7 @@ async fn a_home_with_work(rests: bool, fails: bool) -> AtWork {
     let at = |time| start + Duration::from_millis(time) - Instant::now();
     let first = driving.write((BUSY, SIGNAL), Duration::ZERO).await;
     driving.go_on(at(2_050)).await;
-    driving.hold.send_replace(Some(CANCEL.into()));
+    driving.peer_answers(&[(CANCEL, Answer::Hangs)]);
     for _ in 0..=MAX_PER_HOME {
         driving.write((BUSY, CANCEL), Duration::ZERO).await;
     }
@@ -687,7 +745,7 @@ async fn a_home_with_work(rests: bool, fails: bool) -> AtWork {
         driving.write((BUSY, SIGNAL), Duration::ZERO).await;
     }
     driving.go_on(at(3_250)).await;
-    driving.hold.send_replace(None);
+    driving.peer_answers(&[]);
     driving.go_on(at(3_350)).await;
     let mut wakes = vec![4_850];
     if !fails {
@@ -807,7 +865,7 @@ async fn announced_work_and_a_read_out_of_turn_share_their_places() {
     let mut driving = Driving::new(32);
     let first = driving.write((BUSY, SIGNAL), Duration::ZERO).await;
     driving.go_on(SETTLED + Duration::from_millis(2_050)).await;
-    driving.hold.send_replace(Some(CANCEL.into()));
+    driving.peer_answers(&[(CANCEL, Answer::Hangs)]);
     for _ in 0..4 {
         driving.write((BUSY, CANCEL), Duration::ZERO).await;
     }
@@ -833,6 +891,159 @@ async fn announced_work_and_a_read_out_of_turn_share_their_places() {
     let kinds = [[kind; 6].as_slice(), &[OperationKind::ExternalSignal; 2]].concat();
     let times = [2_100, 2_100, 2_100, 2_100, 2_150, 2_150, 3_200, 3_200];
     assert_eq!(attempts, kinds.into_iter().zip(times).collect::<Vec<_>>());
+    driving.stop().await;
+}
+
+// A stream with more rows than places goes on once the attempts for the last ones have settled.
+// The order comes to it as always, but the rounds don't wait for the tick. They keep a distance,
+// although the attempts end at once, and the tick is back as soon as the rest of the rows fits.
+#[tokio::test(start_paused = true)]
+async fn a_backlog_goes_on_without_the_tick() {
+    // A home begins with another kind in each circle. So with many homes a stream can have its
+    // turn a round sooner or later than after the sixteen that go once over all of them.
+    for (homes, rounds) in [(1, 1..=1), (2, 1..=1), (32, 15..=17)] {
+        let mut driving = Driving::new(homes);
+        driving.peer_answers(&[(SIGNAL, Answer::Settles)]);
+        driving.go_on(SETTLED).await;
+        let began = Instant::now();
+        let stream = (BUSY, SIGNAL);
+        driving.write_rows(stream, 100, Duration::ZERO).await;
+        let last = CLOSEST * 12 * *rounds.end();
+        driving.go_on(last + TICK * (2 * rounds.end() + 5)).await;
+        let pages = driving.pages_since(began, stream);
+        let (times, rows): (Vec<_>, Vec<_>) = pages.into_iter().unzip();
+        let expected = [[Some(8); 12].as_slice(), &[Some(4), Some(0), Some(0)]].concat();
+        assert_eq!(rows, expected, "{homes} homes");
+        let mut turns = times.windows(2).map(|two| two[1] - two[0]);
+        let after = |distance: Duration| {
+            let [first, last] = [rounds.start(), rounds.end()];
+            (distance * *first).as_millis()..=(distance * *last).as_millis()
+        };
+        // The first page was out of turn, so the next can come at any time in a circle.
+        assert!(turns.next().unwrap() <= *after(CLOSEST).end(), "{times:?}");
+        let mut quick = turns.by_ref().take(11);
+        assert!(quick.all(|it| after(CLOSEST).contains(&it)), "{times:?}");
+        assert!(turns.all(|it| after(TICK).contains(&it)), "{times:?}");
+        let mut attempts = BTreeSet::new();
+        while let Ok((_, work)) = driving.attempts.try_recv() {
+            assert!(attempts.insert(work.key()), "{work:?} was sent twice");
+        }
+        assert_eq!(attempts.len(), 100);
+        driving.stop().await;
+    }
+}
+
+// The attempts of a home hold its places and don't end, or they are refused at once. More of
+// its rows are left, but no round comes sooner for them, whatever other homes send meanwhile.
+// Once an attempt has settled, the next page doesn't wait for the tick.
+#[tokio::test(start_paused = true)]
+async fn a_backlog_whose_peer_doesnt_answer_keeps_to_the_tick() {
+    let other = ShardId(1);
+    for hangs in [true, false] {
+        let mut driving = Driving::new(2);
+        // It is due in an hour. Until then each round reads its stream.
+        driving
+            .write((other, CALL), Duration::from_secs(3_600))
+            .await;
+        driving.go_on(SETTLED + Duration::from_millis(50)).await;
+        let settles = (CANCEL, Answer::Settles);
+        let answers: &[_] = if hangs {
+            &[settles, (SIGNAL, Answer::Hangs)]
+        } else {
+            &[settles]
+        };
+        driving.peer_answers(answers);
+        let began = Instant::now();
+        driving.write_rows((BUSY, SIGNAL), 40, Duration::ZERO).await;
+        for _ in 0..20 {
+            driving.write((other, CANCEL), Duration::ZERO).await;
+            driving.go_on(Duration::from_millis(35)).await;
+        }
+        let rounds = driving.pages_since(began, (other, CALL));
+        let rounds: Vec<_> = rounds.into_iter().map(|(at, _)| at).collect();
+        assert_eq!(rounds, [50, 150, 250, 350, 450, 550, 650], "hangs: {hangs}");
+        let pages = driving.pages_since(began, (BUSY, SIGNAL));
+        let expected: &[_] = if hangs {
+            &[50]
+        } else {
+            &[50, 150, 250, 350, 450]
+        };
+        let pages: Vec<_> = pages.into_iter().take(5).map(|(at, _)| at).collect();
+        assert_eq!(pages, expected, "hangs: {hangs}");
+
+        if hangs {
+            let settled = Instant::now();
+            driving.peer_answers(&[settles, (SIGNAL, Answer::Settles)]);
+            driving.go_on(Duration::from_millis(35)).await;
+            let pages = driving.pages_since(settled, (BUSY, SIGNAL));
+            let expected = [(0, Some(8)), (10, Some(8)), (20, Some(8)), (30, Some(8))];
+            assert_eq!(pages, expected);
+        }
+        driving.stop().await;
+    }
+}
+
+// All homes together have no place left, and the last one has some of its own. So it can go on
+// once an attempt of any home has settled.
+#[tokio::test(start_paused = true)]
+async fn a_backlog_takes_the_place_that_another_home_leaves() {
+    let mut driving = Driving::new(5);
+    driving.go_on(SETTLED).await;
+    driving.peer_answers(&[(SIGNAL, Answer::Hangs), (CANCEL, Answer::Hangs)]);
+    // The round is still under way while these commits come, so it finds them all.
+    let (read, answer) = driving.repo.pause(Point::OutgoingPageRead);
+    driving.touch((BUSY, CALL)).await;
+    read.await.unwrap();
+    let began = Instant::now();
+    for (home, rows) in [(0, 8), (1, 8), (2, 8), (3, 4)] {
+        let stream = (ShardId(home), CANCEL);
+        driving.write_rows(stream, rows, Duration::ZERO).await;
+    }
+    let last = (ShardId(4), SIGNAL);
+    driving.write_rows(last, 9, Duration::ZERO).await;
+    answer.send(()).unwrap();
+    driving.go_on(Duration::from_millis(250)).await;
+    assert_eq!(driving.pages_since(began, last), [(0, Some(4))]);
+
+    driving.peer_answers(&[(SIGNAL, Answer::Hangs), (CANCEL, Answer::Settles)]);
+    let settled = Instant::now();
+    driving.go_on(Duration::from_secs(1)).await;
+    let pages = driving.pages_since(settled, last);
+    let [(at, Some(4))] = pages[..] else {
+        panic!("{pages:?}")
+    };
+    // Three rounds go once over the forty streams.
+    assert!(at < (CLOSEST * 3).as_millis(), "{pages:?}");
+    driving.stop().await;
+}
+
+// The store has no answer for the home, so nobody knows whether its rows are still there.
+#[tokio::test(start_paused = true)]
+async fn a_backlog_that_cant_be_read_waits_for_the_tick() {
+    let mut driving = Driving::new(1);
+    driving.peer_answers(&[(SIGNAL, Answer::Settles)]);
+    driving.go_on(SETTLED).await;
+    let began = Instant::now();
+    driving
+        .write_rows((BUSY, SIGNAL), 100, Duration::ZERO)
+        .await;
+    driving.go_on(Duration::from_millis(15)).await;
+    driving.repo.unlisted.lock().unwrap().insert(BUSY);
+    driving.go_on(Duration::from_millis(300)).await;
+    driving.repo.unlisted.lock().unwrap().clear();
+    driving.go_on(Duration::from_millis(120)).await;
+    let pages = driving.pages_since(began, (BUSY, SIGNAL));
+    let read = Some(8);
+    let expected = [
+        (0, read),
+        (10, read),
+        (20, None),
+        (120, None),
+        (220, None),
+        (320, read),
+        (330, read),
+    ];
+    assert_eq!(pages[..7], expected);
     driving.stop().await;
 }
 
@@ -871,11 +1082,13 @@ async fn a_look_counts_from_when_its_read_is_sent() {
             let store = InMemoryStore::default().with_clock(clock.clone());
             let repo = Arc::new(Repo::with_inner(store));
             let (attempts, _) = mpsc::unbounded_channel();
-            let (_, held) = watch::channel(None);
-            let executor = Arc::new(Refuses {
+            let (_, answers) = watch::channel(Answers::new());
+            let executor = Arc::new(Peer {
                 kinds: EVERY_KIND,
                 attempts,
-                held,
+                answers,
+                repo: repo.clone(),
+                clock: clock.clone(),
                 announced: Arc::default(),
             });
             let cancel = CancellationToken::new();

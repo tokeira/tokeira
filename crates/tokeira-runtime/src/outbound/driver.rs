@@ -67,10 +67,19 @@ pub(crate) const RETRY_SLOTS: usize = 4096;
 // of its home from being read before theirs.
 const EARLY_IN_FLIGHT: usize = 24;
 const EARLY_PER_HOME: usize = 6;
-/// How far apart the rounds over the streams begin. Only if every stream rests, a commit
-/// brings the next one forward. In each round the driver also takes note of the shards that
-/// came or went, which asks the store nothing.
+/// How far apart the rounds over the streams begin. Two things bring the next one forward: a
+/// commit if every stream rests, and a free place that a stream was short of ([`CLOSEST`]). In
+/// each round the driver also takes note of the shards that came or went, which asks the store
+/// nothing.
 const TICK: Duration = Duration::from_millis(100);
+/// How close to the last round the next one may begin that takes up a free place for a stream
+/// that was short of places.
+///
+/// Attempts can end at once, so without a distance the driver would do nothing but rounds until
+/// the stream has no row left. With this one they come ten times as fast as the ticks at most.
+/// The order then comes to each of the 256 streams of 32 homes every 160 ms, and a node with
+/// only one home reads a stream with work no more than a hundred times a second.
+const CLOSEST: Duration = Duration::from_millis(10);
 // After a failed read for one row. The driver reads one page at a time, so during an
 // outage many such rows can't flood storage.
 const READ_AGAIN: Duration = Duration::from_secs(1);
@@ -746,6 +755,20 @@ impl Cursor {
     }
 }
 
+/// Whether a stream had the places it needed when it was last visited.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Places {
+    Enough,
+    /// It needed more, and its home had no other for it.
+    HomeFull,
+    /// It needed more, and its home had some, but all homes together had none left.
+    AllFull,
+    /// It needed more, and an attempt has settled since that gave up a place which it can
+    /// take. One that failed isn't enough. The next rows of the stream may well need what this
+    /// one didn't get, such as a peer that answers, so they come no sooner than at its turn.
+    Freed,
+}
+
 /// How far the scan of a stream has come, and when the stream is read again.
 struct StreamScan {
     /// The acquisition of the home that it belongs to.
@@ -756,9 +779,7 @@ struct StreamScan {
     times: LookTimes<Instant>,
     /// Whether a commit has written into it since its last read began.
     named: bool,
-    /// Whether it was short of places when it was last visited, so that it needs some at its
-    /// next turn. A read that failed says nothing about that.
-    short: bool,
+    places: Places,
     part: LoopPart,
 }
 
@@ -770,18 +791,24 @@ impl StreamScan {
             cursor: Cursor::new(kind),
             times: LookTimes::new(TICK, Duration::ZERO, Instant::now()),
             named: false,
-            short: false,
+            places: Places::Enough,
             part: LoopPart::new(BackgroundLoopLabel::Outgoing),
         }
     }
 
-    fn note_places(&mut self, page: &Page) {
-        match page {
+    /// Take note of whether the page had the places it needed. `home_full` says whether its
+    /// home has none left now for such a read.
+    fn note_places(&mut self, page: &Page, home_full: bool) {
+        self.places = match page {
             // A second page can still find room for the rows that this one was too small for.
-            Page::Left | Page::NoPlace | Page::More(_) => self.short = true,
-            Page::Empty | Page::Read => self.short = false,
-            Page::Unread => {}
-        }
+            Page::Left | Page::NoPlace | Page::More(_) if home_full => Places::HomeFull,
+            Page::Left | Page::NoPlace | Page::More(_) => Places::AllFull,
+            Page::Empty | Page::Read => Places::Enough,
+            // This says nothing about the rows. But no round may come sooner for a store that
+            // doesn't answer.
+            Page::Unread if self.places == Places::Freed => Places::HomeFull,
+            Page::Unread => self.places,
+        };
     }
 }
 
@@ -844,8 +871,30 @@ impl Discovery {
 
     /// The homes with a stream that needs more places than it has had.
     fn homes_short_of_places(&self) -> BTreeSet<ShardId> {
-        let short = self.streams.iter().filter(|(_, scan)| scan.short);
+        let all = self.streams.iter();
+        let short = all.filter(|(_, scan)| scan.places != Places::Enough);
         short.map(|((home, _), _)| *home).collect()
+    }
+
+    /// An attempt of `home` has settled and gave up its place.
+    fn place_freed(&mut self, home: ShardId) {
+        for ((of, _), scan) in &mut self.streams {
+            let takes_it = match scan.places {
+                Places::HomeFull => *of == home,
+                Places::AllFull => true,
+                Places::Enough | Places::Freed => false,
+            };
+            if takes_it {
+                scan.places = Places::Freed;
+            }
+        }
+    }
+
+    /// Whether a stream can go on that was short of places. `has_place` says of a home whether
+    /// one is still free there. Other work can have taken it since.
+    fn is_called_by_free_place(&self, has_place: impl Fn(ShardId) -> bool) -> bool {
+        let mut all = self.streams.iter();
+        all.any(|((home, _), scan)| scan.places == Places::Freed && has_place(*home))
     }
 
     /// Whether every stream rests, and a commit has written into one since its last read.
@@ -1247,6 +1296,7 @@ async fn run_with_interval<R: RunRepository + 'static, E: Executor>(
                 }
                 // Announced work can wait for the place that is free now.
                 pass.deliver_announced().await;
+                pass.answer_free_place();
             }
             () = pass.moves.changed(), if turn < 1 => {
                 turn = 1;
@@ -1336,9 +1386,11 @@ pub(crate) struct OutboundPass<R, E> {
     clock: Arc<dyn Clock>,
     wakes: Arc<StoreWakes>,
     discovery: Discovery,
+    /// When the last round began.
+    last_round: Instant,
     /// When the next round is due: `interval` after the last one began, whatever led to that
-    /// one and however long it took. With two clocks, one for the ticks and one for the rounds
-    /// that a commit asks for, the order would go on faster at times and slower at others.
+    /// one and however long it took, unless something brings it forward. There is no second
+    /// clock for the ticks, so none of them follows right after a round that came sooner.
     next_round: Instant,
     /// [`TICK`], unless a test wants something else.
     interval: Duration,
@@ -1368,6 +1420,7 @@ impl<R: RunRepository + 'static, E: Executor> OutboundPass<R, E> {
         shutdown: Option<crate::RuntimeShutdownHandle>,
     ) -> Self {
         let moves = Moves::new(executor.unmoved_shards());
+        let now = Instant::now();
         Self {
             wakes: repo.wakes(),
             repo,
@@ -1376,7 +1429,8 @@ impl<R: RunRepository + 'static, E: Executor> OutboundPass<R, E> {
             cancel,
             clock,
             discovery: Discovery::default(),
-            next_round: Instant::now(),
+            last_round: now,
+            next_round: now,
             interval: TICK,
             moves,
             tasks: JoinSet::new(),
@@ -1532,6 +1586,9 @@ impl<R: RunRepository + 'static, E: Executor> OutboundPass<R, E> {
             *count -= 1;
             if *count == 0 {
                 home_in_flight.remove(&home);
+            }
+            if matches!(outcome, "advanced" | "obsolete") {
+                self.discovery.place_freed(home);
             }
             busy.remove(&key);
             if self.nexus.get(&stream).is_some_and(|state| state.deferred) {
@@ -1696,18 +1753,34 @@ impl<R: RunRepository + 'static, E: Executor> OutboundPass<R, E> {
 
     /// Have the next round begin at once if a commit has written into a stream, and all rest.
     ///
-    /// While a stream has work, a round that comes sooner would bring its turn forward. And
-    /// without a free place a round reads nothing, so it would only be due again.
+    /// While a stream has work, each round reads it when the order comes to it. If commits asked
+    /// for rounds then, it would be read as often as anybody commits. And without a free place a
+    /// round reads nothing, so it would only be due again.
     fn answer_call_from_rest(&mut self) {
         if self.tasks.len() < MAX_IN_FLIGHT && self.discovery.is_called_from_rest() {
             self.next_round = self.next_round.min(Instant::now());
         }
     }
 
+    /// Have the next round begin as soon as it may if a stream was short of places and can have
+    /// one now. Its turn can be some rounds away, and until it comes this holds for each of them.
+    ///
+    /// The order stays as it is, so no stream comes before another one, and the streams at rest
+    /// that it passes over cost nothing. Without this a stream with many rows would get its
+    /// eight places once in a circle, and they would stand empty until the ticks have gone
+    /// round, which takes 1.6 seconds with 32 homes.
+    fn answer_free_place(&mut self) {
+        let has_place = |home| self.home_in_flight.get(&home).copied().unwrap_or(0) < MAX_PER_HOME;
+        if self.tasks.len() < MAX_IN_FLIGHT && self.discovery.is_called_by_free_place(has_place) {
+            self.next_round = self.next_round.min(self.last_round + CLOSEST);
+        }
+    }
+
     /// Take note of the homes that came or went, which asks the store nothing, and go one
     /// round over the streams.
     async fn discover(&mut self) {
-        self.next_round = Instant::now() + self.interval;
+        self.last_round = Instant::now();
+        self.next_round = self.last_round + self.interval;
         let Self {
             owner,
             executor,
@@ -1754,6 +1827,7 @@ impl<R: RunRepository + 'static, E: Executor> OutboundPass<R, E> {
         self.visit_streams().await;
         // A commit may have come after its stream was read.
         self.answer_call_from_rest();
+        self.answer_free_place();
     }
 
     // A live commit has the descriptor in hand. It shares discovery's
@@ -1895,9 +1969,17 @@ impl<R: RunRepository + 'static, E: Executor> OutboundPass<R, E> {
             {
                 break;
             }
+            let early = matches!(read, PageRead::FollowOn { early: true, .. });
             let page = self.read_page(stream, read).await;
-            self.discovery.scan(stream).note_places(&page);
+            self.note_places(stream, early, &page);
         }
+    }
+
+    fn note_places(&mut self, stream: Stream, early: bool, page: &Page) {
+        let taken = self.home_in_flight.get(&stream.0).copied().unwrap_or(0);
+        let most = if early { EARLY_PER_HOME } else { MAX_PER_HOME };
+        let scan = self.discovery.scan(stream);
+        scan.note_places(page, taken >= most);
     }
 
     /// Read a stream's next page in the round that began at `began`, and decide when the
@@ -1907,9 +1989,9 @@ impl<R: RunRepository + 'static, E: Executor> OutboundPass<R, E> {
         scan.times.begin(Instant::now());
         scan.named = false;
         let page = self.read_page(stream, PageRead::Discovery { early }).await;
+        self.note_places(stream, early, &page);
         let may_rest = self.wakes.may_rest();
         let scan = self.discovery.scan(stream);
-        scan.note_places(&page);
         match page {
             Page::Empty if may_rest => scan.times.nothing(Instant::now(), None),
             // There are rows, or nobody knows: the read failed or was given up, or the home
@@ -1930,6 +2012,7 @@ impl<R: RunRepository + 'static, E: Executor> OutboundPass<R, E> {
             clock,
             wakes: _,
             discovery,
+            last_round: _,
             next_round: _,
             interval: _,
             moves: _,

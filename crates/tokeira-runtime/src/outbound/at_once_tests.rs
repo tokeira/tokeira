@@ -776,6 +776,37 @@ fn a_child_and_its_result_come_from_rest_when_they_are_not_announced() {
     });
 }
 
+/// The parent's home has places for eight starts at a time, so its stream takes many turns. On
+/// the ticks alone those would take longer than this.
+#[test]
+fn many_children_that_are_not_announced_dont_wait_for_the_ticks() {
+    const CHILDREN: u32 = 100;
+    paused().block_on(async {
+        let server = Server::start().await;
+        server.runtime.lose_announced_work();
+        server.rests_for_long(BackgroundLoopLabel::Outgoing).await;
+        let parent = server.opens("parent", 3).await;
+        let children =
+            (0..CHILDREN).map(|nth| server.request(&format!("child-{nth}"), nth % SHARDS));
+        let children: Vec<_> = children.collect();
+        let commands = children
+            .iter()
+            .map(|it| child_of(it, ParentClosePolicy::Abandon));
+        server.does(parent.run_key, commands.collect()).await;
+        let mut left = children.iter();
+        let mut next = left.next();
+        let took = took!("the last child can run", {
+            while let Some(child) = next
+                && runs(server.state(child).await.as_ref())
+            {
+                next = left.next();
+            }
+            next.is_none()
+        });
+        assert!(took < TURN * (CHILDREN / 8), "{took:?}");
+    });
+}
+
 /// What commits name, and what wakes the round, are hints. Without a single one the ticks
 /// do the same work, later.
 #[test]

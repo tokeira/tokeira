@@ -3,7 +3,10 @@ EXTENDS Naturals, FiniteSets, TLC
 
 (***************************************************************************
 Outbound discovery visits a fixed set of active home/kind streams on ticks.
-Each round visits at most Min(Pages, Homes * Kinds) streams and stops before a
+Each round has at most Min(Pages, Homes * Kinds) places of the order. Tick counts
+them, and there is one less if the round begins within a home: the home's offset
+moves when its last kind is seen, so a full circle would come to one stream twice.
+ReadOnce checks that no round visits a stream twice. A round stops before a
 visit when global admission is full. A visit fills available admission from
 that stream's pending rows in row order; a full home is visited without a read.
 Rows are reusable slots: arrival has no fairness, and each admitted attempt
@@ -17,10 +20,12 @@ round, and passes over a stream that rests and isn't woken. After the last place
 the round reads streams out of turn, up to Pages reads in all, and none that it has
 read already. Only a read that finds nothing takes two steps, because only then can
 an arrival in between matter: the stream rests at the second. The wake of a stream
-ends as its read begins. The read that a resting stream gets for safety after a
-while is left out, so that nothing here depends on it. Two broken rules are for
-comparison: forgets ends the wake only as the read ends, and first gives woken
-streams the places of the order.
+ends as its visit begins. If its home is full, that visit reads nothing. The stream
+then no longer rests, so the order doesn't pass over it until a visit has found a
+place. Nothing here says when that is, and WokenIsVisited doesn't claim a read. The
+read that a resting stream gets for safety after a while is left out, so that
+nothing here depends on it. Two broken rules are for comparison: forgets ends the
+wake only as the read ends, and first gives woken streams the places of the order.
 
 Out of turn the driver reads a stream that rests only if a commit has woken it, and
 one with work only until two scans after a commit into it are over. Scans are outside
@@ -33,8 +38,8 @@ none out of turn once such a stream has lacked places, until the order has come 
 that one again and it had enough. It also reads none out of turn while a stream has
 work and fewer admission places are free than two homes can use. Here the rows of a
 stream that is read out of turn can fill a home before the turn of another stream
-comes. The Rust tests check that rule. A stream that it holds back is read in turn,
-which WokenIsRead covers.
+comes. The Rust tests check that rule. A stream that it holds back has its visit in
+turn, which WokenIsVisited covers.
 
 The reset, continue and full rules walk streams in home/kind key order. Reset
 hands over after the round's first stream, continue after its last, and full
@@ -58,8 +63,9 @@ arrivals and completions cannot change which stream the walk selects.
 ***************************************************************************)
 CONSTANTS Homes, Kinds, Pages, MaxPerHome, MaxInFlight, MaxRows, Rule, Rests
 VARIABLES rows, active, visits, first, previous, home, offset, within,
-          lastHome, seenKinds, leader, wait, reads, rest, woken, look
-restVars == <<reads, rest, woken, look>>
+          lastHome, seenKinds, leader, wait, places, reads, again, rest, woken,
+          look
+restVars == <<places, reads, again, rest, woken, look>>
 vars == <<rows, active, visits, first, previous, home, offset, within,
           lastHome, seenKinds, leader, wait, restVars>>
 
@@ -69,7 +75,8 @@ Streams == HomeSet \X KindSet
 Rows == HomeSet \X KindSet \X (1..MaxRows)
 N == Homes * Kinds
 Min(a, b) == IF a < b THEN a ELSE b
-RoundLimit == Min(Pages, N)
+\* How many places of the order a round has that begins now.
+PlacesNow == Min(Pages, IF within = 0 THEN N ELSE N - 1)
 WaitBound == IF N <= Pages THEN 2 * N - 2 ELSE N + Kinds - 2
 Unseen == WaitBound + 2
 NextHome(h) == (h % Homes) + 1
@@ -115,8 +122,10 @@ Init ==
     /\ seenKinds = {}
     /\ leader = [h \in HomeSet |-> 0]
     /\ wait = [s \in Streams |-> Unseen]
+    /\ places = 0
     /\ reads = {}
-    /\ rest =[h \in HomeSet |-> [k \in KindSet |-> FALSE]]
+    /\ again = FALSE
+    /\ rest = [h \in HomeSet |-> [k \in KindSet |-> FALSE]]
     /\ woken = [h \in HomeSet |-> [k \in KindSet |-> FALSE]]
     /\ look = NoStream
 
@@ -125,7 +134,8 @@ Arrive(r) ==
     /\ rows' = [rows EXCEPT ![r] = "pending"]
     /\ woken' = [woken EXCEPT ![r[1]][r[2]] = Rests # "never"]
     /\ UNCHANGED <<active, visits, first, previous, home, offset, within,
-                    lastHome, seenKinds, leader, wait, reads, rest, look>>
+                    lastHome, seenKinds, leader, wait, places, reads, again,
+                    rest, look>>
 
 Retire(r) ==
     /\ rows[r] = "flight"
@@ -143,15 +153,19 @@ Tick ==
     /\ ~active
     /\ active' = TRUE
     /\ first' = stream
-    /\ UNCHANGED <<rows, visits, previous, home, offset, within,
-                    lastHome, seenKinds, leader, wait, restVars>>
+    /\ places' = PlacesNow
+    /\ UNCHANGED <<rows, visits, previous, home, offset, within, lastHome,
+                    seenKinds, leader, wait, reads, again, rest, woken, look>>
 
-\* Read the stream. If it has no row, the read is still under way afterwards.
+\* Read the stream, or nothing if its home is full. If the stream has no row, the read is
+\* still under way afterwards.
 Read(s) ==
     /\ look = NoStream
     /\ Cardinality(reads) < Pages
     /\ rows' = [r \in Offered(s) |-> "flight"] @@ rows
     /\ reads' = reads \cup {<<s[1], s[2]>>}
+    /\ again' = (<<s[1], s[2]>> \in reads)
+    /\ UNCHANGED places
     /\ woken' = [woken EXCEPT ![s[1]][s[2]] =
            @ /\ Rests = "forgets" /\ FindsNothing(s)]
     /\ rest' = [rest EXCEPT ![s[1]][s[2]] = @ /\ FindsNothing(s)]
@@ -168,11 +182,11 @@ EndRead ==
     /\ rest' = [rest EXCEPT ![look[1]][look[2]] = TRUE]
     /\ woken' = [woken EXCEPT ![look[1]][look[2]] = @ /\ Rests # "forgets"]
     /\ UNCHANGED <<rows, active, visits, first, previous, home, offset, within,
-                    lastHome, seenKinds, leader, wait, reads>>
+                    lastHome, seenKinds, leader, wait, places, reads, again>>
 
 UsePlace(s) ==
     /\ active
-    /\ visits < RoundLimit
+    /\ visits < places
     /\ Cardinality(InFlight) < MaxInFlight
     /\ visits' = visits + 1
     /\ lastHome' = s[1]
@@ -196,7 +210,7 @@ VisitStream(s) == ReadInTurn(s) \/ PassInTurn(s)
 VisitEarly(s) ==
     /\ active
     /\ Rests # "never" /\ Rests # "first"
-    /\ visits = RoundLimit
+    /\ visits = places
     /\ <<s[1], s[2]>> \notin reads
     /\ Cardinality(InFlight) < MaxInFlight
     /\ ~Rested(s)
@@ -243,10 +257,12 @@ ResetPrevious == visits > 0 /\ (Rule = "reset" \/ (Rule = "full" /\ visits = N))
 EndRound ==
     /\ active
     /\ look = NoStream
-    /\ visits = RoundLimit \/ Cardinality(InFlight) = MaxInFlight
+    /\ visits = places \/ Cardinality(InFlight) = MaxInFlight
     /\ active' = FALSE
     /\ visits' = 0
+    /\ places' = 0
     /\ reads' = {}
+    /\ again' = FALSE
     /\ first' = <<1, 1>>
     /\ UNCHANGED <<rows, home, offset, within, lastHome, seenKinds, leader, wait,
                     rest, woken, look>>
@@ -273,7 +289,8 @@ Spec == Init /\ [][Next]_vars
 TypeOK ==
     /\ rows \in [Rows -> {"absent", "pending", "flight"}]
     /\ active \in BOOLEAN
-    /\ visits \in 0..RoundLimit
+    /\ places \in 0..Min(Pages, N)
+    /\ visits \in 0..places
     /\ first \in Streams /\ previous \in Streams
     /\ home \in HomeSet
     /\ offset \in [HomeSet -> KindSet]
@@ -283,6 +300,7 @@ TypeOK ==
     /\ leader \in [HomeSet -> 0..Kinds]
     /\ wait \in [Streams -> 0..Unseen]
     /\ reads \subseteq Streams /\ Cardinality(reads) <= Pages
+    /\ again \in BOOLEAN
     /\ rest \in [HomeSet -> [KindSet -> BOOLEAN]]
     /\ woken \in [HomeSet -> [KindSet -> BOOLEAN]]
     /\ look[1] \in 0..Homes /\ look[2] \in 0..Kinds
@@ -290,9 +308,10 @@ AdmissionBounded ==
     /\ Cardinality(InFlight) <= MaxInFlight
     /\ \A h \in HomeSet : Cardinality(HomeFlight(h)) <= MaxPerHome
 BoundedWait == \A s \in Streams : wait[s] # WaitBound + 1
+ReadOnce == ~again
 RestingRowIsWoken == \A r \in Rows :
     rows[r] # "absent" /\ rest[r[1]][r[2]] => woken[r[1]][r[2]]
-WokenIsRead == \A s \in Streams :
+WokenIsVisited == \A s \in Streams :
     (rest[s[1]][s[2]] /\ woken[s[1]][s[2]]) ~> ~(rest[s[1]][s[2]] /\ woken[s[1]][s[2]])
 FirstPickRotates == \A h \in HomeSet, k \in KindSet : []<>(leader[h] = k)
 EventuallyOffered == \A r \in Rows :

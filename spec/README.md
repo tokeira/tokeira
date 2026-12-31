@@ -384,10 +384,18 @@ once such a stream has lacked places, the driver reads none of that home out of 
 the stream has had enough at its turn. The model leaves this out, and the Rust tests
 `rows_that_wake_a_stream_take_no_place_from_a_stream_with_work` and
 `a_read_out_of_turn_leaves_places_for_the_streams_in_the_order` check it.
+
+`ReadOnce` checks that no round visits a stream twice. A round that begins within a home
+has one place less than there are streams, because a full circle would come to one of them
+again.
+
 `RestingRowIsWoken` says that a row in a resting stream always has a wake under way, and
-`WokenIsRead` that every woken stream is read. `FirstPickRotates` requires every kind to
-lead its home infinitely often under weakly fair rounds and attempt completion. The Rust
-property also checks the stronger bound: every kind leads once in every K home visits.
+`WokenIsVisited` that every woken stream gets a visit and no longer rests. That is no
+promise that its row is read. The visit reads nothing if the home is full, and then the
+stream waits for a turn at which there is a place. How long that takes isn't modelled.
+`FirstPickRotates` requires every kind to lead its home infinitely often under weakly fair
+rounds and attempt completion. The Rust property also checks the stronger bound: every kind
+leads once in every K home visits.
 
 `EventuallyOffered` fails under every rule. A home's kinds share its admission,
 and nothing is reserved: another kind can take the available slots before a
@@ -414,6 +422,7 @@ Code anchors below are in `crates/tokeira-runtime/src/outbound/` unless stated o
 | `Init` | `driver.rs::Discovery::default`; empty admission and attempt maps in `run` |
 | `Arrive` | `RunRepository::commit_transition`; `driver_tests.rs::many_homes_discover_new_row_within_one_cycle` commits after discovery has started |
 | `Tick`, `EndKeep` | `driver.rs::run` and `visit_streams`: a round every 100 ms, or at once after a commit if every stream rests; partial visits survive the round |
+| `PlacesNow`, `ReadOnce` | `driver.rs::Discovery::visit_budget`, and the set `read` in `visit_streams` for the reads out of turn |
 | `Read`, `EndRead` | `driver.rs::visit`; the wake ends in `LookTimes::begin`, before the page is read. `driver_rest_tests.rs::a_row_that_is_committed_during_a_look_leads_to_another` |
 | `PassOver`, `VisitEarly` | `driver.rs::Discovery::next_due`, `StreamScan::waits_out_of_turn` and `take_written`; `driver_rest_tests.rs::no_commit_moves_the_turn_of_a_busy_stream`, `a_row_that_is_committed_during_a_round_belongs_to_it` |
 | `VisitHomeWithin`, `VisitHomeLast` | `driver.rs::Discovery::next`; `driver_tests.rs::discovery_rotates_each_homes_starting_kind` checks order, wrap and offset advancement |
@@ -422,7 +431,7 @@ Code anchors below are in `crates/tokeira-runtime/src/outbound/` unless stated o
 | `Retire`, `Fail` | `driver.rs::run`, joined attempts and retry backoff; `finite_rounds_find_lower_insertions_and_pass_failing_first_rows` |
 | `TypeOK` | `driver.rs::Discovery`, `StreamKind`, typed work keys and counters |
 | `BoundedWait` | `discovery_rotates_each_homes_starting_kind`, `many_homes_discover_new_row_within_one_cycle`; with rests `no_commit_moves_the_turn_of_a_busy_stream` |
-| `RestingRowIsWoken`, `WokenIsRead` | `StoreWakes::outgoing` tells of each committed row; `driver_rest_tests.rs::a_commit_has_only_its_own_stream_read_and_at_once` |
+| `RestingRowIsWoken`, `WokenIsVisited` | `StoreWakes::outgoing` tells of each committed row; `driver_rest_tests.rs::a_commit_has_only_its_own_stream_read_and_at_once` |
 | `FirstPickRotates` | `discovery_rotates_each_homes_starting_kind`, `backlogged_first_kind_cannot_starve_another_kind`: 32 homes, 128 first-kind rows and one cancellation, delivered within four home visits |
 | `EventuallyOffered` (not guaranteed) | Shared home admission in `driver.rs::run`; the starvation regression checks immediate completions, not all possible interleavings |
 
@@ -432,9 +441,9 @@ Each liveness negative lists only its target in `PROPERTIES`, and TLC names it.
 | Configuration | Both checkers |
 |---|---|
 | `42_outbound_discovery.cfg` | Pass; 2,088 distinct states |
-| `42_outbound_discovery_one_home.cfg` | Pass; 640 distinct states |
+| `42_outbound_discovery_one_home.cfg` | Pass; 568 distinct states |
 | `42_outbound_discovery_rests.cfg` | Pass; 78,088 distinct states |
-| `42_outbound_discovery_rests_one_home.cfg` | Pass; 19,285 distinct states |
+| `42_outbound_discovery_rests_one_home.cfg` | Pass; 14,743 distinct states |
 | `negative/42_outbound_discovery_continue.cfg` | `FirstPickRotates` fails |
 | `negative/42_outbound_discovery_forgotten_wake.cfg` | `RestingRowIsWoken` fails |
 | `negative/42_outbound_discovery_full_sweeps.cfg` | `FirstPickRotates` fails |

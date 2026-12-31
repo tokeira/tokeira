@@ -12,7 +12,7 @@ use async_trait::async_trait;
 use prost::Message as _;
 use tokeira_chasm::{
     EngineComponent as _, ExecutionKey, MutableContext as _, ScheduledTask, Task as _,
-    TaskValidity, VersionedTransition,
+    TaskValidity, VersionedTransition, task_type_id_for_fqn,
 };
 use tokeira_runtime::{
     NexusNamespaceResolver,
@@ -31,7 +31,8 @@ use crate::{
     record::ROOT,
     residents::Stage,
     workflow::{
-        ActivityDispatch, WorkflowTaskDispatch, activity_dispatch_type, workflow_task_dispatch_type,
+        ActivityDispatch, RunTimeout, WorkflowTaskDispatch, activity_dispatch_type,
+        workflow_task_dispatch_type,
     },
 };
 
@@ -114,8 +115,15 @@ impl FastPath {
         log: u8,
         run: RunKey,
     ) -> Result<()> {
-        let guard = self.lock(key).await?;
-        let due = self.due_tasks(log, run);
+        let closes = self.due_tasks(log, run).iter().any(times_the_run_out);
+        let guard = match closes {
+            true => self.lock_to_close(key).await?,
+            false => self.lock(key).await?,
+        };
+        let mut due = self.due_tasks(log, run);
+        // The end of the run can have come during the wait. It stays due, and is the next to be
+        // done.
+        due.retain(|task| closes || !times_the_run_out(task));
         if due.is_empty() {
             return Ok(());
         }
@@ -171,6 +179,11 @@ impl FastPath {
         });
         due
     }
+}
+
+/// Whether the deadline `task` closes its run. No other one does.
+fn times_the_run_out(task: &ScheduledTask) -> bool {
+    task.task_type_id == task_type_id_for_fqn(RunTimeout::FQN)
 }
 
 /// Puts workflow tasks into their queues.

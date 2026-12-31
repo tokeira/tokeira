@@ -29,7 +29,7 @@
 
 use std::{fmt, sync::Arc};
 
-use anyhow::{Context as _, Result, anyhow};
+use anyhow::{Context as _, Result, anyhow, ensure};
 use prost::Message as _;
 use time::OffsetDateTime;
 use tokeira_chasm::{
@@ -46,7 +46,7 @@ use tokeira_runtime::{
     },
     record_speculative_workflow_task_outcome,
 };
-use tokeira_storage::fast_path::LOGS;
+use tokeira_storage::fast_path::{IdHash, LOGS};
 use tokeira_types::{EventPrincipal, NamespaceId, RunId, RunKey, ShardEpoch, WorkflowId};
 use tokio_util::sync::{CancellationToken, DropGuard};
 use tracing::Instrument as _;
@@ -273,8 +273,17 @@ impl FastPath {
 
     async fn lock(&self, key: &ExecutionKey) -> Result<IdGuard> {
         let (log, _) = place(key)?;
-        let id = id_hash(&key.namespace_id, workflow_archetype(), &key.business_id);
+        let id = id_of(key);
         self.logs.lock(log, &[id]).await.map_err(refusal)
+    }
+
+    /// [`Self::lock`] for a change that can close the run. The calls to other runs that are under
+    /// way come to their end before that ([`Residents::closing`]).
+    ///
+    /// [`Residents::closing`]: crate::residents::Residents::closing
+    async fn lock_to_close(&self, key: &ExecutionKey) -> Result<IdGuard> {
+        let closing = self.logs.residents().closing(id_of(key)).await;
+        Ok(self.lock(key).await?.closes_with(closing))
     }
 
     /// The run `key` as memory has it.
@@ -357,6 +366,11 @@ impl FastPath {
         A: Send + 'static,
         F: Future<Output = A> + Send + 'static,
     {
+        // One of its calls to another run could still arrive after the close.
+        ensure!(
+            guard.may_close() || !run.is_closed()?,
+            "a change closes a run, and has only the lock of its ID"
+        );
         let request = UpdateRequest {
             key: ctx.execution_key().clone(),
             expected_execution_vt: version,
@@ -672,6 +686,11 @@ fn execution_key(
         workflow_id.0.clone(),
         run_id.0.to_string(),
     )
+}
+
+/// The workflow ID of a run, as memory and the store know it.
+fn id_of(key: &ExecutionKey) -> IdHash {
+    id_hash(&key.namespace_id, workflow_archetype(), &key.business_id)
 }
 
 fn state_of(run: &WorkflowRun) -> Result<&WorkflowState> {

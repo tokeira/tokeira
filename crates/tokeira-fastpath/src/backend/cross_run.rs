@@ -8,6 +8,12 @@
 //!
 //! **Only one lock at a time.** Two workflows can signal each other. If the work on the other run
 //! waited while it had this one's lock, both could wait for ever.
+//!
+//! **But the caller doesn't close meanwhile.** A run that has closed calls nobody, and one that
+//! has called somebody says so before it closes. So a call holds off the close of its run, from
+//! before it looks whether the run still wants it until the run has recorded how it went
+//! ([`Residents::calling`](crate::residents::Residents::calling)). What can take long and needs
+//! nothing of the run comes before that.
 
 use anyhow::{Context as _, Result};
 use tokeira_chasm::ExecutionKey;
@@ -20,7 +26,8 @@ use tokeira_types::{NamespaceId, RunId, Uuid, WorkflowId};
 use super::{
     Arc, FastPath, IdGuard, WorkflowRun,
     clients::{cancel_answered, signal_answered},
-    execution_key, state_of, take_state,
+    execution_key, id_of, state_of, take_state,
+    timers::namespace_of,
 };
 use crate::workflow::CrossRunEffect;
 
@@ -35,6 +42,9 @@ impl FastPath {
         effect: &CrossRunEffect,
         initiated: i64,
     ) -> Result<()> {
+        // A workflow calls only others of its own namespace. A command for another one is refused.
+        let (name, gone) = self.namespace(namespace_of(source)?).await?;
+        let _stays_open = self.logs.residents().calling(id_of(source)).await;
         let look = |run: &mut WorkflowRun| Ok((take_state(run)?, run.event(initiated)?));
         let Some((sender, event)) = self.owed(source, effect, look).await? else {
             return Ok(());
@@ -42,14 +52,12 @@ impl FastPath {
         let event = event.with_context(|| format!("there is no event {initiated}"))?;
         let accepted = ExternalInitiation::of(&event)
             .with_context(|| format!("event {initiated} calls no other workflow"))?;
-        let (name, gone) = self.namespace(accepted.target.namespace_id).await?;
         let refused = match gone {
             true => Some(TerminalCause::MissingNamespace),
             false => self.reach(&sender, &event, accepted.signal).await?,
         };
         self.record(source, accepted.resolved(refused, name, self.now()))
             .await
-            .map(drop)
     }
 
     /// Give the target of `event` its signal or cancel request, and say why if it never gets it.
@@ -136,26 +144,27 @@ impl FastPath {
         Ok((guard, last))
     }
 
-    /// Record on the run `source` how its work on another run went, and say whether it had closed
-    /// before that. If it had, or has recorded this already, it owes nothing any more.
+    /// Record on the run `source` how work on another run went. If it has closed, or has recorded
+    /// this already, that is fine too.
     pub(super) async fn record(
         self: &Arc<Self>,
         source: &ExecutionKey,
         command: Command,
-    ) -> Result<bool> {
+    ) -> Result<()> {
         let Err(error) = self.apply(source, command).await else {
-            return Ok(false);
+            return Ok(());
         };
         match error.downcast_ref() {
-            Some(KernelRejected(Reject::RunClosed(_) | Reject::MissingRun)) => Ok(true),
             Some(KernelRejected(
-                Reject::UnknownExternalSignal(_)
+                Reject::RunClosed(_)
+                | Reject::MissingRun
+                | Reject::UnknownExternalSignal(_)
                 | Reject::UnknownExternalCancel(_)
                 | Reject::UnknownChild(_)
                 | Reject::StaleChildConfirmation { .. }
                 | Reject::ChildStartAlreadyConfirmed(_)
                 | Reject::StaleChildResult,
-            )) => Ok(false),
+            )) => Ok(()),
             _ => Err(error),
         }
     }

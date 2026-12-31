@@ -10,12 +10,11 @@
 //! 4. **Close policy.** A parent that closes terminates its children, asks them to cancel, or
 //!    lets them go on.
 //!
-//! **A parent can close while its child starts.** v1.32.0 has the parent's lock from before the
-//! start until it is recorded, and so it can't happen there. Here it can, because nobody waits for
-//! one workflow while it has the lock of another. Then the parent never says that the child has
-//! started. But the child gets the close policy like any other: the parent's close has written it
-//! down for each child without a start, and whoever carries the start through sees that the parent
-//! has closed, and has the policy applied after that.
+//! **A crash can come between the start of a child and its record.** Then the next server finds the
+//! child and records it. If the parent closes before that, it never says that the child has
+//! started. But the child gets the close policy like any other, because the parent's close writes
+//! that down for each child without a start as well. Without a crash the parent doesn't close in
+//! between.
 
 use anyhow::{Context as _, Result, bail};
 use time::OffsetDateTime;
@@ -28,10 +27,8 @@ use tokeira_runtime::{StartWorkflowResult, child_result_command, parent_close_co
 use tokeira_types::RunId;
 
 use super::{
-    Arc, FastPath, IdGuard, WorkflowRun,
-    clients::cancel_answered,
-    debts::{Debt, begin},
-    execution_key, is_missing, state_of, take_state, unless_missing,
+    Arc, FastPath, IdGuard, WorkflowRun, clients::cancel_answered, debts::Debt, execution_key,
+    id_of, is_missing, state_of, take_state, timers::namespace_of, unless_missing,
 };
 use crate::{
     child::{child_run, start_request},
@@ -42,13 +39,16 @@ impl FastPath {
     /// Start the child that the run `parent` has asked for with its event `initiated`, and record
     /// there how it went (`processStartChildExecution`,
     /// `transfer_queue_active_task_executor.go:817-1177 @ v1.32.0`). A run that has closed starts
-    /// no child any more.
+    /// no child any more, whatever its close policy.
     pub(super) async fn start_child(
         self: &Arc<Self>,
         parent: &ExecutionKey,
         effect: &CrossRunEffect,
         initiated: i64,
     ) -> Result<()> {
+        // A child runs in its parent's namespace. A command for another one is refused.
+        let namespace = self.namespace(namespace_of(parent)?).await?;
+        let _stays_open = self.logs.residents().calling(id_of(parent)).await;
         let look = |run: &mut WorkflowRun| Ok((take_state(run)?, run.event(initiated)?));
         let Some((state, event)) = self.owed(parent, effect, look).await? else {
             return Ok(());
@@ -60,45 +60,31 @@ impl FastPath {
         else {
             bail!("event {initiated} asks for no child");
         };
-        let child = child_run(state.run_key, initiated);
         let child_workflow_id = child_workflow_id.clone();
-        let result = self.begin_child(state, &event, child).await?;
-        let started = matches!(result, ChildStartResult::Started { .. });
+        let result = self.begin_child(state, &event, namespace).await?;
         let command = Command::ChildStartConfirmed(ChildStartConfirmedRequest {
             child_workflow_id,
             initiated_event_id: initiated,
             result,
             now: self.now(),
         });
-        let had_closed = self.record(parent, command).await?;
-        if !(started && had_closed) {
-            return Ok(());
-        }
-        let owed = self.read(parent, |run| Ok(run.post_close()?)).await;
-        let policy = unless_missing(owed)?.into_iter().flatten().find(|effect| {
-            matches!(effect, CrossRunEffect::ParentClose { child_run_id, .. } if *child_run_id == child)
-        });
-        if let Some(policy) = policy {
-            begin(Arc::downgrade(self), parent.clone(), policy, Debt::New);
-        }
-        Ok(())
+        self.record(parent, command).await
     }
 
-    /// Begin the run `child`, which `parent` has asked for with `event`, unless an earlier attempt
-    /// has done so.
+    /// Begin the child that `parent` has asked for with `event`, unless an earlier attempt has
+    /// done so. The namespace of both has this name, or is `gone`.
     async fn begin_child(
         self: &Arc<Self>,
         parent: WorkflowState,
         event: &HistoryEvent,
-        child: RunId,
+        (namespace, gone): (Option<String>, bool),
     ) -> Result<ChildStartResult> {
+        let child = child_run(parent.run_key, event.event_id);
         let failed = |cause: &str| {
             Ok(ChildStartResult::Failed {
                 cause: cause.to_owned(),
             })
         };
-        // A child runs in its parent's namespace. A command for another one is refused.
-        let (namespace, gone) = self.namespace(parent.namespace_id).await?;
         if gone {
             return failed("NAMESPACE_NOT_FOUND");
         }
@@ -208,7 +194,7 @@ impl FastPath {
             child_final_run: state.run_id,
         };
         let command = child_result_command(&state, identity, &close, self.now())?;
-        self.record(&parent, command).await.map(drop)
+        self.record(&parent, command).await
     }
 
     /// Apply the close policy of the run `parent` to a child (`applyParentClosePolicy`,
@@ -232,11 +218,22 @@ impl FastPath {
         let Some(parent) = self.owed(parent, effect, take_state).await? else {
             return Ok(());
         };
+        // The child can be calling others itself.
+        let closing = match policy {
+            ParentClosePolicy::Terminate => {
+                let child = execution_key(*namespace_id, child_workflow_id, *child_run_id);
+                Some(self.logs.residents().closing(id_of(&child)).await)
+            }
+            _ => None,
+        };
         let locked = self.lock_target(*namespace_id, child_workflow_id, None);
-        let (guard, key) = match locked.await {
+        let (mut guard, key) = match locked.await {
             Err(error) if is_missing(&error) => return Ok(()),
             locked => locked?,
         };
+        if let Some(closing) = closing {
+            guard = guard.closes_with(closing);
+        }
         let child = self.state(&key).await?;
         let is_its_child =
             child.parent_run_key == Some(parent.run_key) && child.first_run() == *child_run_id;

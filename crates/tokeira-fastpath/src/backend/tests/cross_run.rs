@@ -10,8 +10,8 @@ use crate::testing::workflows::{
 };
 
 /// The workflow that [`WORKFLOW`] calls, and its run.
-const TARGET: &str = "target-workflow";
-const TARGET_RUN: u128 = 4;
+pub(super) const TARGET: &str = "target-workflow";
+pub(super) const TARGET_RUN: u128 = 4;
 
 const NOT_FOUND: &str = "EXTERNAL_WORKFLOW_EXECUTION_NOT_FOUND";
 
@@ -27,7 +27,7 @@ impl NexusNamespaceResolver for NoNames {
 
 impl Server {
     /// [`TARGET`] runs and waits, and a worker has a task of [`WORKFLOW`].
-    async fn with_a_target() -> (Self, RunKey) {
+    pub(super) async fn with_a_target() -> (Self, RunKey) {
         let server = Self::new();
         let target = run_key(TARGET, TARGET_RUN);
         let start = start_request(TARGET, TARGET_RUN, server.now());
@@ -60,7 +60,7 @@ impl Server {
     }
 
     /// How often `run` has an event of this kind.
-    async fn count_of(&self, run: RunKey, kind: &str) -> usize {
+    pub(super) async fn count_of(&self, run: RunKey, kind: &str) -> usize {
         let kinds = self.kinds_in(run).await;
         kinds.iter().filter(|it| *it == kind).count()
     }
@@ -278,7 +278,7 @@ async fn two_workflows_can_signal_each_other_at_once() {
 }
 
 /// What another workflow has to show of each call, and what the caller records of it.
-fn calls() -> [(WorkflowCommand, &'static str, &'static str); 2] {
+pub(super) fn calls() -> [(WorkflowCommand, &'static str, &'static str); 2] {
     [
         (
             signal(TARGET, None, false),

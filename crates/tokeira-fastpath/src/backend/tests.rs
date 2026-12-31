@@ -2,10 +2,11 @@
 
 use std::{
     ops::Deref,
-    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+    sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering},
     time::Duration,
 };
 
+use async_trait::async_trait;
 use tokeira_kernel::{
     CompletionWorkflowTaskStart, ContinueAsNewAdvicePolicy, StartRequest, StickySpec,
     TerminateRequest, WorkflowCommand, WorkflowTaskCompletedRequest,
@@ -15,9 +16,10 @@ use tokeira_runtime::{
     CompletionDeployment, QueryResult, StartWorkflowResult, StartedActivityTask,
     StartedWorkflowTask, WorkflowActivation,
 };
-use tokeira_storage::fast_path::{Call, Fault, InMemoryFastPathStore, Step as At};
+use tokeira_storage::fast_path::{Append, Call, Fault, InMemoryFastPathStore, Step as At};
 use tokeira_types::{ExecutionStatus, QueueKey, TaskKind, TaskQueueName};
 use tokio::{
+    sync::watch,
     task::JoinHandle,
     time::{Instant, sleep},
 };
@@ -36,6 +38,7 @@ mod callbacks;
 mod chains;
 mod children;
 mod clients;
+mod closes;
 mod completion;
 mod cross_run;
 mod large;
@@ -64,12 +67,25 @@ fn clock() -> Clock {
     })
 }
 
+/// A registry of namespaces that answers only while it is told to.
+struct SlowNames(watch::Receiver<bool>);
+
+#[async_trait]
+impl NexusNamespaceResolver for SlowNames {
+    async fn name_for_id(&self, _: NamespaceId) -> Result<Option<String>> {
+        self.0.clone().wait_for(|answers| *answers).await?;
+        Ok(Some("fast".into()))
+    }
+}
+
 /// A server with the fast path, and what the edge shares with it.
 struct Server {
     fast: Arc<FastPath>,
     store: InMemoryFastPathStore,
     /// Whether the store can't be reached at the moment.
     down: Arc<AtomicBool>,
+    /// The one log that can't be reached at the moment, or [`LOGS`] if there is none.
+    log_down: Arc<AtomicU8>,
     /// Whether the store can't be reached any more once it has written something.
     loses_an_answer: Arc<AtomicBool>,
     /// Whether the answer to the next write gets lost. The store can be reached all the same.
@@ -119,6 +135,8 @@ impl Server {
         let slow = takes_time.clone();
         let refuses = Arc::<AtomicUsize>::default();
         let to_refuse = refuses.clone();
+        let log_down = Arc::new(AtomicU8::new(LOGS));
+        let down_log = log_down.clone();
         let faults = Script(move |call: Call<'_>, step| -> Turn {
             if step == At::Sent {
                 count.fetch_add(1, Ordering::Relaxed);
@@ -126,7 +144,10 @@ impl Server {
             if step == At::Written && loses.swap(false, Ordering::Relaxed) {
                 is_down.store(true, Ordering::Relaxed);
             }
-            let lost = step == At::Written && loses_only.swap(false, Ordering::Relaxed);
+            let mut lost = step == At::Written && loses_only.swap(false, Ordering::Relaxed);
+            if let Call::Append(Append { log, .. }) | Call::Segments { log, .. } = call {
+                lost |= log == down_log.load(Ordering::Relaxed);
+            }
             let on_its_way = step == At::Sent && matches!(call, Call::Append(_));
             let takes = on_its_way && slow.load(Ordering::Relaxed);
             let one_less = |left: usize| left.checked_sub(1);
@@ -164,6 +185,7 @@ impl Server {
             fast,
             store,
             down,
+            log_down,
             loses_an_answer,
             loses_only_an_answer,
             takes_time,

@@ -56,6 +56,17 @@ pub(super) fn next_run(run: &WorkflowRun, now: i64) -> Result<Option<NewExecutio
     }))
 }
 
+/// Whether a worker closes the run with `command`.
+pub(super) fn closes(command: &WorkflowCommand) -> bool {
+    matches!(
+        command.semantic_command(),
+        WorkflowCommand::CompleteWorkflow { .. }
+            | WorkflowCommand::FailWorkflow { .. }
+            | WorkflowCommand::ContinueAsNew { .. }
+            | WorkflowCommand::CancelWorkflow { .. }
+    )
+}
+
 /// The command for a worker's completion, with how `run` goes on if the completion closes it.
 ///
 /// v1.32.0 acts on the first command that closes the run, and ignores any later one
@@ -69,16 +80,7 @@ pub(super) fn completion_command(
     mut req: WorkflowTaskCompletedRequest,
     fault: Option<ContinueAsNewError>,
 ) -> Result<(Command, Option<SuccessorPlan>)> {
-    let mut commands = req.commands.iter().map(WorkflowCommand::semantic_command);
-    let close = commands.position(|command| {
-        matches!(
-            command,
-            WorkflowCommand::CompleteWorkflow { .. }
-                | WorkflowCommand::FailWorkflow { .. }
-                | WorkflowCommand::ContinueAsNew { .. }
-                | WorkflowCommand::CancelWorkflow { .. }
-        )
-    });
+    let close = req.commands.iter().position(closes);
     let continues_as_new = close.is_some_and(|index| {
         matches!(
             req.commands[index].semantic_command(),

@@ -1,0 +1,293 @@
+//! What a workflow is doing to another one when it closes. v1.32.0 keeps the lock of the caller
+//! until history says how a call went, so it never closes in between, and once it has closed it
+//! calls nobody (`transfer_queue_active_task_executor.go:511-1177 @ v1.32.0`).
+
+use tokeira_kernel::{ParentClosePolicy, WorkflowTaskFailedCause};
+use tokio::time::timeout;
+
+use super::{
+    cross_run::{TARGET, TARGET_RUN, calls},
+    *,
+};
+use crate::{
+    residents,
+    testing::workflows::{complete_workflow, signal, start_child, start_request, token},
+};
+
+/// The log of a workflow ID.
+fn log(id: &str) -> u8 {
+    log_for(&NAMESPACE_ID.0.to_string(), id)
+}
+
+/// A workflow ID that `fits`.
+fn id_that(fits: impl Fn(&str) -> bool) -> String {
+    let mut ids = (0..).map(|n| format!("another-{n}"));
+    ids.find(|id| fits(id)).unwrap()
+}
+
+impl Server {
+    /// `workflow_id` runs, and a worker has a task of it. No other task waits.
+    async fn with_a_worker(&self, workflow_id: &str, run: u128) -> RunKey {
+        let start = start_request(workflow_id, run, self.now());
+        self.send(start).await.unwrap();
+        let run = run_key(workflow_id, run);
+        assert_eq!(self.task().await.run_key, run);
+        run
+    }
+
+    /// The worker of `run` completes its task with `commands`, and gets the next one with that.
+    async fn goes_on_with(&self, run: RunKey, commands: Vec<WorkflowCommand>) {
+        self.signal(run, signal_request("another-task", self.now()))
+            .await
+            .unwrap();
+        let done = completion(&self.state_of(run).await, commands, self.now());
+        let next = self.answer(wants_the_next(done)).await.unwrap();
+        assert!(next.workflow_task.is_some());
+    }
+
+    /// [`WORKFLOW`] makes the call `command` to [`TARGET`], whose log can't be reached, so that
+    /// nobody knows whether the call has arrived. A worker has its next task.
+    async fn with_a_call_in_doubt(command: WorkflowCommand) -> (Self, RunKey) {
+        let (server, target) = Self::with_a_target().await;
+        assert_ne!(log(WORKFLOW), log(TARGET));
+        server.log_down.store(log(TARGET), Ordering::Relaxed);
+        server
+            .goes_on_with(run_key(WORKFLOW, RUN), vec![command])
+            .await;
+        turns().await;
+        (server, target)
+    }
+
+    fn reaches_all_logs(&self) {
+        self.log_down.store(LOGS, Ordering::Relaxed);
+    }
+
+    /// Where the history of [`WORKFLOW`] has its first event of this kind.
+    async fn place_of(&self, kind: &str) -> usize {
+        let kinds = self.kinds().await;
+        let found = kinds.iter().position(|it| it == kind);
+        found.unwrap_or_else(|| panic!("there is no {kind}: {kinds:?}"))
+    }
+}
+
+// Whoever closes the run waits for the call.
+#[tokio::test(start_paused = true)]
+async fn a_workflow_closes_only_once_its_history_says_how_its_calls_went() {
+    for (command, arrives, recorded) in calls() {
+        for by_client in [false, true] {
+            let (server, target) = Server::with_a_call_in_doubt(command.clone()).await;
+            let run = run_key(WORKFLOW, RUN);
+            let (fast, now) = (server.fast.clone(), server.now());
+            let terminate = server.terminate_request("terminate");
+            let token = token(&server.run().await);
+            let closes = tokio::spawn(async move {
+                if by_client {
+                    return fast.terminate(run, terminate).await.map(drop);
+                }
+                let too_large = WorkflowTaskFailedCause::GrpcMessageTooLarge;
+                let request = request("fail", now);
+                fast.fail_workflow_task(token, too_large, None, worker(), request)
+                    .await
+            });
+            sleep(Duration::from_secs(3)).await;
+            assert_eq!(server.status().await, ExecutionStatus::Running);
+            server.reaches_all_logs();
+            closes.await.unwrap().unwrap();
+            assert_eq!(server.count_of(target, arrives).await, 1);
+            let recorded = server.place_of(recorded).await;
+            assert!(recorded < server.place_of("WorkflowExecutionTerminated").await);
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_run_times_out_only_once_its_history_says_how_its_calls_went() {
+    let (server, target) = Server::with_a_target().await;
+    let limited = StartRequest {
+        workflow_run_timeout: Some(time::Duration::seconds(4)),
+        request: request("limited", server.now()),
+        ..start_request("limited", RUN, server.now())
+    };
+    assert_ne!(log("limited"), log(TARGET));
+    server.send(limited).await.unwrap();
+    server.log_down.store(log(TARGET), Ordering::Relaxed);
+    let run = run_key("limited", RUN);
+    server
+        .complete_run(run, vec![signal(TARGET, None, false)])
+        .await;
+    sleep(Duration::from_secs(5)).await;
+    assert!(server.state_of(run).await.is_open());
+    server.reaches_all_logs();
+    sleep(Duration::from_secs(20)).await;
+    assert_eq!(
+        server.count_of(target, "WorkflowExecutionSignaled").await,
+        1
+    );
+    let last = [
+        "ExternalWorkflowExecutionSignaledV2",
+        "WorkflowTaskScheduled",
+        "WorkflowExecutionTimedOut",
+    ];
+    server.ends_with(run, &last).await;
+}
+
+// The child is a caller as well. Its parent's policy closes it.
+#[tokio::test(start_paused = true)]
+async fn a_child_is_terminated_only_once_its_history_says_how_its_calls_went() {
+    let (server, _) = Server::with_a_target().await;
+    let asks = vec![start_child(ParentClosePolicy::Terminate, |_| {})];
+    server.complete(asks).await;
+    let parent = run_key(WORKFLOW, RUN);
+    let tasks = [server.task().await, server.task().await];
+    let child = tasks.iter().find(|task| task.run_key != parent).unwrap();
+    server.log_down.store(log(TARGET), Ordering::Relaxed);
+    let calls = vec![signal(TARGET, None, false)];
+    server.goes_on_with(child.run_key, calls).await;
+    let request = server.terminate_request("terminate");
+    server.terminate(parent, request).await.unwrap();
+    sleep(Duration::from_secs(3)).await;
+    assert!(server.state_of(child.run_key).await.is_open());
+    server.reaches_all_logs();
+    sleep(Duration::from_secs(20)).await;
+    let kinds = server.kinds_in(child.run_key).await;
+    let recorded = kinds
+        .iter()
+        .any(|kind| kind == "ExternalWorkflowExecutionSignaledV2");
+    assert!(recorded, "{kinds:?}");
+    assert_eq!(kinds.last().unwrap(), "WorkflowExecutionTerminated");
+}
+
+// What the worker didn't know when it decided to close comes first
+// (`workflow_task_completed_handler.go:797-831 @ v1.32.0`).
+#[tokio::test(start_paused = true)]
+async fn a_worker_hears_how_its_calls_went_before_it_can_close_the_run() {
+    let (server, target) = Server::with_a_call_in_doubt(signal(TARGET, None, false)).await;
+    let done = server.completion(vec![complete_workflow()]).await;
+    let fast = server.fast.clone();
+    let closes = tokio::spawn(async move {
+        let deployment = CompletionDeployment::default();
+        fast.complete_workflow_task(done, deployment, None, QueryAnswers::new())
+            .await
+    });
+    sleep(Duration::from_secs(3)).await;
+    server.reaches_all_logs();
+    closes.await.unwrap().unwrap_err();
+    assert_eq!(server.status().await, ExecutionStatus::Running);
+    let both = vec![run_key(WORKFLOW, RUN), target];
+    server.tasks_go_to(both).await;
+    server.complete(vec![complete_workflow()]).await;
+    assert_eq!(server.status().await, ExecutionStatus::Completed);
+    let recorded = server.place_of("ExternalWorkflowExecutionSignaledV2").await;
+    assert!(recorded < server.place_of("WorkflowExecutionCompleted").await);
+}
+
+// The caller doesn't wait longer than it wants to, and what it has given up never happens.
+#[tokio::test(start_paused = true)]
+async fn a_client_that_gives_up_waiting_for_a_call_closes_nothing() {
+    for (command, arrives, recorded) in calls() {
+        let (server, target) = Server::with_a_call_in_doubt(command).await;
+        let run = run_key(WORKFLOW, RUN);
+        let request = server.terminate_request("terminate");
+        let gives_up = timeout(Duration::from_secs(3), server.terminate(run, request));
+        assert!(gives_up.await.is_err(), "the call is in doubt");
+        server.reaches_all_logs();
+        sleep(Duration::from_secs(20)).await;
+        assert_eq!(server.status().await, ExecutionStatus::Running);
+        assert_eq!(server.count_of(target, arrives).await, 1);
+        assert_eq!(server.count_of(run, recorded).await, 1);
+        let request = server.terminate_request("terminate-again");
+        server.terminate(run, request).await.unwrap();
+    }
+}
+
+// Otherwise a run that calls others all the time could never close.
+#[tokio::test(start_paused = true)]
+async fn a_close_that_waits_comes_before_later_calls() {
+    let (server, target) = Server::with_a_call_in_doubt(signal(TARGET, None, false)).await;
+    let later = id_that(|id| log(id) == log(WORKFLOW));
+    let run = run_key(WORKFLOW, RUN);
+    let request = server.terminate_request("terminate");
+    let fast = server.fast.clone();
+    let closes = tokio::spawn(async move { fast.terminate(run, request).await });
+    turns().await;
+    let start = start_request(&later, TARGET_RUN, server.now());
+    server.send(start).await.unwrap();
+    server.complete(vec![signal(&later, None, false)]).await;
+    sleep(Duration::from_secs(1)).await;
+    let later = run_key(&later, TARGET_RUN);
+    let before = server.kinds_in(later).await;
+    server.reaches_all_logs();
+    closes.await.unwrap().unwrap();
+    sleep(Duration::from_secs(20)).await;
+    assert_eq!(
+        server.count_of(target, "WorkflowExecutionSignaled").await,
+        1
+    );
+    assert_eq!(server.kinds_in(later).await, before);
+}
+
+// The call was on its way when its caller closed. It never arrives, also not at a workflow that
+// begins after that (`transfer_queue_active_task_executor.go:526-528,664-667 @ v1.32.0`).
+#[tokio::test(start_paused = true)]
+async fn a_call_that_comes_after_the_close_of_its_caller_is_not_made() {
+    for (command, ..) in calls() {
+        let (answers, names) = watch::channel(true);
+        let store = InMemoryFastPathStore::default();
+        let server = Server::with(store, clock(), |config| {
+            config.namespace_names = Some(Arc::new(SlowNames(names)));
+        });
+        server.begin().await;
+        server.task().await;
+        answers.send(false).unwrap();
+        server.complete(vec![command]).await;
+        turns().await;
+        let request = server.terminate_request("terminate");
+        let run = run_key(WORKFLOW, RUN);
+        server.terminate(run, request).await.unwrap();
+        let start = start_request(TARGET, TARGET_RUN, server.now());
+        server.send(start).await.unwrap();
+        answers.send(true).unwrap();
+        sleep(Duration::from_secs(60)).await;
+        let target = run_key(TARGET, TARGET_RUN);
+        let begun = ["WorkflowExecutionStartedV2", "WorkflowTaskScheduled"];
+        assert_eq!(server.kinds_in(target).await, begun);
+    }
+}
+
+// Each needs something of the other one, and a close waits for the calls of its own run. The two
+// can be in one log, and can even have the same lock.
+#[tokio::test(start_paused = true)]
+async fn two_workflows_that_call_each_other_can_close_at_once() {
+    let lock = |it: &str| {
+        let id = id_hash(&NAMESPACE_ID.0.to_string(), workflow_archetype(), it);
+        (log(it), residents::place(id))
+    };
+    let others = [
+        id_that(|it| log(it) != log(WORKFLOW)),
+        id_that(|it| log(it) == log(WORKFLOW)),
+        id_that(|it| lock(it) == lock(WORKFLOW)),
+    ];
+    for other in others {
+        let server = Server::new();
+        let one = server.with_a_worker(WORKFLOW, RUN).await;
+        let two = server.with_a_worker(&other, RUN).await;
+        server.takes_time.store(true, Ordering::Relaxed);
+        let calls = |target: &str| vec![signal(target, None, false); 20];
+        let there = completion(&server.state_of(one).await, calls(&other), server.now());
+        let back = completion(&server.state_of(two).await, calls(WORKFLOW), server.now());
+        let (there, back) = tokio::join!(server.answer(there), server.answer(back));
+        there.unwrap();
+        back.unwrap();
+        let close = |run| server.terminate(run, server.terminate_request("terminate"));
+        let both = async { tokio::join!(close(one), close(two)) };
+        let (first, second) = timeout(Duration::from_secs(5), both)
+            .await
+            .expect("neither waits for the other");
+        first.unwrap();
+        second.unwrap();
+        for run in [one, two] {
+            let asked = "SignalExternalWorkflowExecutionInitiated";
+            assert_eq!(server.count_of(run, asked).await, 20, "{other}");
+        }
+    }
+}

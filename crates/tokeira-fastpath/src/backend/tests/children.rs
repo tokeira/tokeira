@@ -1,8 +1,6 @@
 //! Parents and their children, and what a crash between them does.
 
-use async_trait::async_trait;
 use tokeira_kernel::{ContinueAsNewInitiator, HistoryEventKind, ParentClosePolicy, RetryState};
-use tokio::{sync::watch, time::sleep};
 
 use super::*;
 use crate::{
@@ -222,45 +220,62 @@ async fn a_parent_that_closes_at_once_starts_no_child() {
     }
 }
 
-// The child has begun when its parent closes, and the parent hasn't recorded that. Nothing else
-// would let the child's first task go, or end the child.
 #[tokio::test(start_paused = true)]
-async fn a_parent_that_closes_while_its_child_starts_leaves_no_child_behind() {
+async fn a_parent_that_closes_while_its_child_starts_records_the_start_first() {
     for policy in POLICIES {
-        for crashes in [false, true] {
-            let mut server = Server::new();
-            server.takes_time.store(true, Ordering::Relaxed);
-            server.asks_for_a_child(policy, |_| {}).await;
-            server.terminates(run_key(WORKFLOW, RUN)).await;
-            let begun = server.state_of(child()).await;
-            assert_eq!(begun.status, ExecutionStatus::Running);
-            if crashes {
-                server = server.replaced();
-            }
-            sleep(Duration::from_secs(1)).await;
-            let kinds = server.kinds().await;
-            let recorded = kinds.iter().any(|it| it == "ChildWorkflowExecutionStarted");
-            assert!(!recorded, "the parent has closed too late: {kinds:?}");
-            server.child_follows(policy, false).await;
-        }
+        let server = Server::new();
+        server.takes_time.store(true, Ordering::Relaxed);
+        server.asks_for_a_child(policy, |_| {}).await;
+        let parent = run_key(WORKFLOW, RUN);
+        server.terminates(parent).await;
+        let last = [
+            "ChildWorkflowExecutionStarted",
+            "WorkflowTaskScheduled",
+            "WorkflowExecutionTerminated",
+        ];
+        server.ends_with(parent, &last).await;
+        sleep(Duration::from_secs(1)).await;
+        server.child_follows(policy, false).await;
     }
 }
 
-/// A registry that answers once it is told to.
-struct SlowNames(watch::Receiver<bool>);
-
-#[async_trait]
-impl NexusNamespaceResolver for SlowNames {
-    async fn name_for_id(&self, _: NamespaceId) -> Result<Option<String>> {
-        self.0.clone().wait_for(|answers| *answers).await?;
-        Ok(Some("fast".into()))
-    }
-}
-
-// The start of the child was on its way before the parent closed, and arrives after the close
-// policy has found no child.
+// The child has begun when its parent closes, and a crash has kept the parent from recording that.
+// Nothing else would let the child's first task go, or end the child.
 #[tokio::test(start_paused = true)]
-async fn a_child_that_starts_after_its_parent_has_closed_gets_the_policy() {
+async fn a_parent_that_closes_after_a_crash_leaves_no_child_behind() {
+    for policy in POLICIES {
+        let server = Server::new();
+        server.takes_time.store(true, Ordering::Relaxed);
+        server.asks_for_a_child(policy, |_| {}).await;
+        server.loses_an_answer.store(true, Ordering::Relaxed);
+        sleep(Duration::from_secs(1)).await;
+        server.down.store(true, Ordering::Relaxed);
+        // The next server can't make that good before the parent closes.
+        let (answers, names) = watch::channel(false);
+        let server = Server::with(server.store, server.clock, |config| {
+            config.namespace_names = Some(Arc::new(SlowNames(names)));
+        });
+        server.ready().await.unwrap();
+        sleep(Duration::from_secs(1)).await;
+        let begun = server.state_of(child()).await;
+        assert_eq!(begun.status, ExecutionStatus::Running);
+        server.terminates(run_key(WORKFLOW, RUN)).await;
+        sleep(Duration::from_secs(1)).await;
+        let kinds = server.kinds().await;
+        let recorded = kinds.iter().any(|it| it == "ChildWorkflowExecutionStarted");
+        assert!(!recorded, "the parent has closed too late: {kinds:?}");
+        server.child_follows(policy, false).await;
+        let before = server.kinds_in(child()).await;
+        answers.send(true).unwrap();
+        sleep(Duration::from_secs(60)).await;
+        assert_eq!(server.kinds_in(child()).await, before);
+    }
+}
+
+// The start of the child was on its way when the parent closed. That is too late, whatever is to
+// become of the child then (case 3 in `transfer_queue_active_task_executor.go:864-886 @ v1.32.0`).
+#[tokio::test(start_paused = true)]
+async fn a_parent_that_closes_before_its_child_starts_gets_none() {
     for policy in POLICIES {
         let (answers, names) = watch::channel(true);
         let store = InMemoryFastPathStore::default();
@@ -276,8 +291,8 @@ async fn a_child_that_starts_after_its_parent_has_closed_gets_the_policy() {
         sleep(Duration::from_secs(1)).await;
         assert!(server.load_run(child()).await.unwrap().is_none());
         answers.send(true).unwrap();
-        sleep(Duration::from_secs(1)).await;
-        server.child_follows(policy, false).await;
+        sleep(Duration::from_secs(60)).await;
+        assert!(server.load_run(child()).await.unwrap().is_none());
     }
 }
 

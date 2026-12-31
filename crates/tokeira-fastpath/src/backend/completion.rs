@@ -30,7 +30,7 @@ use tokeira_types::{
 
 use super::{
     Arc, FastPath, NotOnFastPath, Step, WorkflowRun, bytes_of_history,
-    chains::{completion_command, refuse_successor},
+    chains::{closes, completion_command, refuse_successor},
     clients::TERMINATING_START,
     decided,
     polls::{Schedule, started_activity_task, started_workflow_task, sticky_of},
@@ -102,7 +102,12 @@ impl FastPath {
         answers: QueryAnswers,
     ) -> Result<CompletedWorkflowTask> {
         let key = self.key_of(req.token.run_key).await?;
-        self.change(
+        let guard = match req.commands.iter().any(closes) {
+            true => self.lock_to_close(&key).await?,
+            false => self.lock(&key).await?,
+        };
+        self.change_locked(
+            guard,
             &key,
             |run, ctx| {
                 let token = req.token.clone();
@@ -383,8 +388,13 @@ impl FastPath {
         request: RequestContext,
     ) -> Result<()> {
         let key = self.key_of(token.run_key).await?;
+        let too_large = matches!(failure_cause, WorkflowTaskFailedCause::GrpcMessageTooLarge);
+        let guard = match too_large {
+            true => self.lock_to_close(&key).await?,
+            false => self.lock(&key).await?,
+        };
         let now = self.now();
-        let command = if matches!(failure_cause, WorkflowTaskFailedCause::GrpcMessageTooLarge) {
+        let command = if too_large {
             Command::TerminateOnWorkflowTaskFailed(TerminateOnWorkflowTaskFailedRequest {
                 logical_seq: token.logical_seq,
                 started_event_id: token.started_event_id,
@@ -411,7 +421,7 @@ impl FastPath {
         };
         // The kernel compares the task and its start, and nothing else has the attempt
         // (`respondworkflowtaskfailed/api.go:61-69 @ v1.32.0`).
-        self.apply_unless(&key, command, |run| {
+        self.apply_locked(guard, &key, command, |run| {
             let pending = state_of(run)?.pending_workflow_task.as_ref();
             if pending.is_some_and(|task| task.attempt != token.attempt) {
                 return Err(KernelRejected(Reject::WorkflowTaskTokenMismatch).into());

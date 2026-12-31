@@ -33,7 +33,10 @@
 //!
 //! They are always taken in this order:
 //!
-//! 1. **The locks of workflow IDs** ([`Residents::lock`]). A caller has one from before it looks
+//! 1. **A workflow that calls others, or that closes** ([`Residents::calling`],
+//!    [`Residents::closing`]). A run doesn't close while one of its calls to other runs is under
+//!    way. Nobody has two of them, and nobody waits for one with a lock from below.
+//! 2. **The locks of workflow IDs** ([`Residents::lock`]). A caller has one from before it looks
 //!    at a run until its change is durable and applied, and so over many `await`s. What it
 //!    decided by is then still true when the log takes the change. Who needs several takes them
 //!    in one call, which goes by their numbers and takes none twice. So no two callers can wait
@@ -41,7 +44,7 @@
 //!    those of another one meanwhile. They travel with the change to the writer, which lets
 //!    them go once it has applied it. A caller that is gone by then would let them go too
 //!    early.
-//! 2. **The table of one log** ([`Residents::table`]). It is held for a few steps, never over an
+//! 3. **The table of one log** ([`Residents::table`]). It is held for a few steps, never over an
 //!    `await`, and never together with that of another log.
 //!
 //! The writer takes no lock of a workflow ID. So a caller that has one can wait for it. The
@@ -65,10 +68,13 @@ use crate::record::{
     Change, Create, NodeChange, Nodes, ROOT, Record, RecordError, StoredCopy, Whole, has_ended,
 };
 
+mod calls;
 mod last_runs;
 #[cfg(test)]
 mod tests;
 
+use calls::Calls;
+pub use calls::Hold;
 pub use last_runs::{LastRuns, StoreUnavailable};
 
 /// How many locks the workflow IDs of one log share. At high rates some 1,800 are held at any
@@ -81,6 +87,7 @@ pub struct Residents {
     /// Each log has its own. Whoever waits for one hears when that log takes no changes, and
     /// would hear nothing if the change that has the lock were in another log.
     locks: [Box<[Arc<AsyncMutex<()>>]>; LOGS as usize],
+    calls: Calls,
 }
 
 impl fmt::Debug for Residents {
@@ -94,6 +101,7 @@ impl Default for Residents {
         Self {
             tables: Default::default(),
             locks: std::array::from_fn(|_| (0..LOCKS).map(|_| Arc::default()).collect()),
+            calls: Calls::default(),
         }
     }
 }
@@ -104,6 +112,24 @@ impl Default for Residents {
 #[derive(Clone, Debug)]
 pub struct IdGuard {
     _locks: Arc<[OwnedMutexGuard<()>]>,
+    closing: Option<Arc<Hold>>,
+}
+
+impl IdGuard {
+    /// This with the whole of its workflow, for a change that can close its run.
+    #[must_use]
+    pub fn closes_with(self, closing: Hold) -> Self {
+        Self {
+            closing: Some(Arc::new(closing)),
+            ..self
+        }
+    }
+
+    /// Whether a change under this may close its run.
+    #[must_use]
+    pub fn may_close(&self) -> bool {
+        self.closing.is_some()
+    }
 }
 
 impl Residents {
@@ -130,8 +156,23 @@ impl Residents {
             let lock = self.locks[usize::from(log)][place].clone();
             locks.push(lock.lock_owned().await);
         }
-        let _locks = locks.into();
-        IdGuard { _locks }
+        IdGuard {
+            _locks: locks.into(),
+            closing: None,
+        }
+    }
+
+    /// Wait until no close of the workflow `id` is under way, and hold off the next one. A run has
+    /// this from before it decides to do something to another run until it has recorded how that
+    /// went.
+    pub async fn calling(&self, id: IdHash) -> Hold {
+        self.calls.share(id).await
+    }
+
+    /// Wait until no call of the workflow `id` to other runs is under way, and hold off further
+    /// ones. The lock of the ID comes after this ([`IdGuard::closes_with`]).
+    pub async fn closing(&self, id: IdHash) -> Hold {
+        self.calls.whole(id).await
     }
 
     /// Keep a run in memory for as long as the answer lives. `None` if memory doesn't know it.
@@ -143,7 +184,7 @@ impl Residents {
 }
 
 /// The lock that `id` has among those of its log.
-fn place(id: IdHash) -> usize {
+pub(crate) fn place(id: IdHash) -> usize {
     let (_, low) = id.0.as_u64_pair();
     // The remainder is far below what a `usize` holds.
     (low % LOCKS as u64) as usize

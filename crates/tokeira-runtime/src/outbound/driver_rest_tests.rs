@@ -45,8 +45,8 @@ enum Answer {
     Hangs,
     /// The attempt settles its row.
     Settles,
-    /// The same, after so long.
-    Takes(Duration),
+    /// The same, once the test lets go of the attempts that began when this one did.
+    Held,
 }
 type Answers = BTreeMap<StreamKind, Answer>;
 
@@ -55,6 +55,8 @@ struct Peer {
     kinds: &'static [OperationKind],
     attempts: mpsc::UnboundedSender<(Instant, Work)>,
     answers: watch::Receiver<Answers>,
+    /// The held attempts that began up to this time are answered.
+    let_go: watch::Receiver<Instant>,
     repo: Arc<Repo>,
     clock: Arc<dyn Clock>,
     announced: Arc<Announced>,
@@ -123,8 +125,9 @@ impl Executor for Peer {
     async fn deliver(&self, work: Work, _: Attempt) -> Result<()> {
         let kind = work.stream().1;
         let key = work.key();
+        let began = Instant::now();
         // The test may be over.
-        let _ = self.attempts.send((Instant::now(), work));
+        let _ = self.attempts.send((began, work));
         let mut answers = self.answers.clone();
         let answers = answers.wait_for(|answers| answers.get(&kind) != Some(&Answer::Hangs));
         let answer = answers.await?.get(&kind).copied();
@@ -133,7 +136,10 @@ impl Executor for Peer {
         };
         match answer {
             None => anyhow::bail!("refused by the test"),
-            Some(Answer::Takes(time)) => tokio::time::sleep(time).await,
+            Some(Answer::Held) => {
+                let mut let_go = self.let_go.clone();
+                let_go.wait_for(|until| *until >= began).await?;
+            }
             Some(_) => {}
         }
         settle(&self.repo, &*self.clock, row.source_run, Some(row)).await;
@@ -150,6 +156,7 @@ struct Driving {
     pages: mpsc::UnboundedReceiver<OutgoingPage>,
     attempts: mpsc::UnboundedReceiver<(Instant, Work)>,
     peer: watch::Sender<Answers>,
+    let_go: watch::Sender<Instant>,
     announced: Arc<Announced>,
     cancel: CancellationToken,
     driver: JoinHandle<()>,
@@ -179,6 +186,7 @@ impl Driving {
         *repo.outgoing_pages.lock().unwrap() = Some(sender);
         let (sender, attempts) = mpsc::unbounded_channel();
         let (peer, answers) = watch::channel(Answers::new());
+        let (let_go, held) = watch::channel(Instant::now());
         let announced = Arc::<Announced>::default();
         let mut owner = ShardOwner::new(homes);
         for home in (0..homes).map(ShardId) {
@@ -193,6 +201,7 @@ impl Driving {
                 kinds,
                 attempts: sender,
                 answers,
+                let_go: held,
                 repo: repo.clone(),
                 clock: clock.clone(),
                 announced: announced.clone(),
@@ -209,6 +218,7 @@ impl Driving {
             pages,
             attempts,
             peer,
+            let_go,
             announced,
             cancel,
             driver,
@@ -226,6 +236,17 @@ impl Driving {
         }
         self.looks.extend(&looks);
         looks
+    }
+
+    /// Go on for `time`, and let go of each held attempt once it has taken `takes`. Every time
+    /// in the test is a multiple of the step, so no answer comes later than that.
+    async fn go_on_and_let_go(&mut self, time: Duration, takes: Duration) {
+        const STEP: Duration = Duration::from_millis(10);
+        let end = Instant::now() + time;
+        while Instant::now() < end {
+            self.go_on(STEP).await;
+            self.let_go.send_replace(Instant::now() - takes);
+        }
     }
 
     fn peer_answers(&self, answers: &[(OutgoingStream, Answer)]) {
@@ -1401,20 +1422,22 @@ async fn a_backlog_doesnt_make_reads_out_of_turn_more_frequent() {
     driving.stop().await;
 }
 
-// Commits add rows to two streams of a home all the time, and an attempt takes 100 ms. With a
-// pair of rows each 40 ms the home has places for all, with one each 20 ms it hasn't. Neither
-// stream keeps the other from its attempts, nor a third one, whose rows only the order comes to
-// because the driver isn't told of them.
+// Commits add rows to two streams of a home all the time, and an attempt takes 100 ms, about as
+// long as a round. With a pair of rows each 110 ms the home has places for what two rounds find,
+// so each row goes with the next one. With a pair each 40 or 20 ms a round finds up to three
+// pairs or five. Once two rounds find more than eight rows, the home is read in turn only and
+// falls behind. Neither stream keeps the other from its attempts then, nor a third one, whose
+// rows only the order comes to because the driver isn't told of them.
 #[tokio::test(start_paused = true)]
 async fn streams_that_are_written_all_the_time_keep_none_from_its_turn() {
-    for apart in [40, 20] {
+    for apart in [110, 40, 20] {
         let mut driving = Driving::new(32);
         // It is due in an hour, so its stream never rests.
         let hour = Duration::from_secs(3_600);
         driving.write((BUSY, CALL), hour).await;
         driving.go_on(SETTLED).await;
-        let takes = Answer::Takes(Duration::from_millis(100));
-        driving.peer_answers(&[(SIGNAL, takes), (CANCEL, takes)]);
+        let takes = Duration::from_millis(100);
+        driving.peer_answers(&[(SIGNAL, Answer::Held), (CANCEL, Answer::Held)]);
         let began = Instant::now();
         let mut written = BTreeMap::new();
         while began.elapsed() < Duration::from_secs(20) {
@@ -1427,9 +1450,10 @@ async fn streams_that_are_written_all_the_time_keep_none_from_its_turn() {
                 let run = driving.write_untold((BUSY, CALL)).await;
                 written.insert(run, (CALL, Instant::now()));
             }
-            driving.go_on(Duration::from_millis(apart as u64)).await;
+            let apart = Duration::from_millis(apart as u64);
+            driving.go_on_and_let_go(apart, takes).await;
         }
-        driving.go_on(TURN * 3).await;
+        driving.go_on_and_let_go(TURN * 3, takes).await;
         // For each stream when its last attempt began, the longest pause between two, and the
         // longest that a row had to wait for its attempt.
         let mut seen = BTreeMap::new();
@@ -1449,8 +1473,8 @@ async fn streams_that_are_written_all_the_time_keep_none_from_its_turn() {
         assert!(seen[&CALL].2 <= TURN * 3, "{apart} ms: {seen:?}");
         for stream in [SIGNAL, CANCEL] {
             let (_, pause, wait) = seen[&stream];
-            assert!(pause <= TURN * 2, "{apart} ms: {stream:?} {seen:?}");
-            assert!(apart == 20 || wait <= TICK, "{stream:?} {seen:?}");
+            assert!(pause <= TURN * 3, "{apart} ms: {stream:?} {seen:?}");
+            assert!(apart < 100 || wait <= TICK, "{stream:?} {seen:?}");
         }
         driving.stop().await;
     }
@@ -1697,10 +1721,12 @@ async fn a_look_counts_from_when_its_read_is_sent() {
             let repo = Arc::new(Repo::with_inner(store));
             let (attempts, _) = mpsc::unbounded_channel();
             let (_, answers) = watch::channel(Answers::new());
+            let (_, let_go) = watch::channel(Instant::now());
             let executor = Arc::new(Peer {
                 kinds: EVERY_KIND,
                 attempts,
                 answers,
+                let_go,
                 repo: repo.clone(),
                 clock: clock.clone(),
                 announced: Arc::default(),

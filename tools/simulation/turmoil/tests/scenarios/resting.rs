@@ -182,19 +182,20 @@ impl Done {
         }
     }
 
-    /// How long the messages between the nodes take that lie between the look and the time in
-    /// the history, at up to 100 milliseconds each.
+    /// How long the messages take that lie between the look and the time in the history, at up
+    /// to 100 milliseconds each.
     fn messages(&self, wait: &Wait) -> Duration {
         let [from, to] = wait.shards.map(|shard| self.owner(shard, wait.until).0);
+        // One call to the other node, which may have to connect to it first.
+        let call = if from == to { 0 } else { 3 };
         let messages = match wait.work {
             // The scanner notes the time itself.
             Work::Timer => 0,
-            // Nothing leaves the node.
-            _ if from == to => 0,
-            // One call to the other node, which may have to connect to it first.
-            Work::ChildStart | Work::ChildRelease | Work::ChildResult => 3,
-            // The same to the node that has the queue, and once more back to the workflow's.
-            Work::StickyTask => 6,
+            Work::ChildStart | Work::ChildRelease | Work::ChildResult => call,
+            // To the node that has the queue, and once more back to the workflow's. And the
+            // task may be offered just as the worker's polls have ended without one. Then it
+            // waits for the answer to reach the worker, and for the next poll.
+            Work::StickyTask => 2 * call + 2,
         };
         Duration::from_millis(100) * messages
     }

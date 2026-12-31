@@ -206,14 +206,15 @@ found in time and then left alone shows as well. Each kind of work has its own b
 |---|---|---|---|
 | Timer | When it is due | At once | Nothing, history has the time of the look |
 | Start of a child, its first task, its result | When it is in the store | Within a turn, 100 to 300 ms | Up to 300 ms |
-| Sticky task | When it is a second old | Within a second | Up to 600 ms |
+| Sticky task | When it is a second old | Within a second | Up to 600 ms, and 200 ms for the next poll |
 
-What stays on its node may take no time after the look. The bounds are the same whether loops
-rest or not. A sweep that rests mostly looks just when the task is a second old. But two looks
-are a second apart, and one that comes shortly before finds the task too young. A turn takes
-as many rounds as the node needs for all streams of the bundles that it has at that time. The
-driver gets two of them if the record shows that a scan of the stream was under way, because
-the first turn may then only end that scan.
+What stays on its node may take no time after the look. Only a sticky task may, because it can
+be offered just as the worker's poll has ended and the next one is on its way. The bounds are
+the same whether loops rest or not. A sweep that rests mostly looks just when the task is a
+second old. But two looks are a second apart, and one that comes shortly before finds the task
+too young. A turn takes as many rounds as the node needs for all streams of the bundles that
+it has at that time. The driver gets two of them if the record shows that a scan of the stream
+was under way, because the first turn may then only end that scan.
 
 - **Nothing is later than with loops that never rest.** The same errands are carried out
   twice, once by loops that never rest and once by loops that do. In each of the two runs
@@ -232,7 +233,9 @@ the first turn may then only end that scan.
   look of the next owner can find the work in time. That look has to come within half a
   second after the bundle was taken, or after the only node started again, and it has to
   meet the work. The look after it is a second later. After the look there are 1.5 seconds
-  more for calls to a node that has just ended. If the bundle has kept its owner, the owner's
+  more for calls to a node that has just ended. While the bundle that a child goes to has no
+  owner, the calls fail, and each waits twice as long as the last. So the start may then take as
+  long again as that lasted, and two seconds more. If the bundle has kept its owner, the owner's
   next planned look has to meet the work. On two nodes, and on one.
 - **A lost wake-up costs time only.** Of the wake-ups of these loops one in three is lost, and
   one in three comes up to half a minute late. All work is done, and each piece of it is met

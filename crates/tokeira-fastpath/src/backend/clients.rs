@@ -47,12 +47,13 @@ impl FastPath {
         (_, req.run_key) = place(&key)?;
         self.ready().await?;
         let guard = self.lock(&key).await?;
-        if let Some((last, loaded)) = self.last_run(req.namespace_id, &req.workflow_id)? {
+        let last = self.last_run(req.namespace_id, &req.workflow_id)?;
+        if let Some((last, loaded)) = &last {
             let state = state_of(&loaded.run)?;
             match resolve_conflict(state, loaded.run.start_request_id()?, &req)? {
                 None => {}
                 Some(result @ StartWorkflowResult::UsedExisting { .. }) => {
-                    self.attach_on_conflict(guard, &last, &req, callback_limit)
+                    self.attach_on_conflict(guard, last, &req, callback_limit)
                         .await?;
                     return Ok(result);
                 }
@@ -75,7 +76,7 @@ impl FastPath {
             return Err(NewRunRefused { message }.into());
         }
         let eager = req.reserved_poller_identity.clone();
-        let data = WorkflowRun::initial(&req);
+        let data = self.initial(&req, last.as_ref().map(|(_, last)| &last.run))?;
         let (state, ()) = self
             .begin(guard, key, data, Command::Start(req), |_, _| ())
             .await?;
@@ -202,14 +203,19 @@ pub(super) fn signal_answered(
     run: &WorkflowRun,
     request_id: &str,
 ) -> Result<Option<WorkflowState>> {
-    let state = state_of(run)?;
     if run.has_signal(request_id)? {
-        return Ok(Some(state.clone()));
+        return Ok(Some(state_of(run)?.clone()));
     }
-    if state.signal_count < MAXIMUM_SIGNALS_PER_EXECUTION && run.closing()? {
+    refuse_a_late_signal(run)?;
+    Ok(None)
+}
+
+/// Refuse a new signal if `run` is about to close, but not if it has as many as it can have.
+pub(super) fn refuse_a_late_signal(run: &WorkflowRun) -> Result<()> {
+    if state_of(run)?.signal_count < MAXIMUM_SIGNALS_PER_EXECUTION && run.closing()? {
         return Err(WorkflowClosing.into());
     }
-    Ok(None)
+    Ok(())
 }
 
 /// What a cancel request is answered that changes nothing. `None` if the kernel has to decide.

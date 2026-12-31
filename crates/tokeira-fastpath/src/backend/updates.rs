@@ -283,7 +283,7 @@ impl FastPath {
             let message = message.clone();
             return Err(MultiOperationError::StartRefused { message }.into());
         }
-        let data = WorkflowRun::initial(&start);
+        let data = self.initial(&start, last.as_ref().map(|(_, last)| &last.run))?;
         let command = Command::StartAndUpdate(StartAndUpdateRequest {
             start,
             update_id: call.update.update_id.clone(),

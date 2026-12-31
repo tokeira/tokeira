@@ -15,11 +15,7 @@ use tokeira_storage::fast_path::LOGS;
 use tokeira_types::RunKey;
 use tokio::task::yield_now;
 
-use super::{
-    Arc, FastPath,
-    debts::{self, Debt},
-    is_workflow, load, take_state,
-};
+use super::{Arc, FastPath, debts, is_workflow, load, take_state};
 use crate::{record::ROOT, residents::Stage, serving::Logs, workflow::nanos};
 
 /// Wait until `logs` serve, and give the runs of `fast` then what they are owed.
@@ -57,7 +53,7 @@ async fn pay_debts(fast: &Weak<FastPath>, logs: &Logs) {
             match loaded.and_then(|loaded| Ok(loaded.run.post_close()?)) {
                 Ok(owed) => {
                     for effect in owed {
-                        debts::begin(fast.clone(), key.clone(), effect, Debt::Inherited);
+                        debts::begin(fast.clone(), key.clone(), effect);
                     }
                 }
                 Err(error) => {

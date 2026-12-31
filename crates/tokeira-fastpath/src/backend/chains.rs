@@ -23,7 +23,7 @@ use tokeira_runtime::{
 };
 use tokeira_types::{RunId, Uuid};
 
-use super::{WorkflowRun, execution_key, rejection, state_of};
+use super::{FastPath, WorkflowRun, execution_key, rejection, state_of};
 use crate::{
     successor::{Continuation, close_continuation, continues, successor_start},
     workflow::WorkflowError,
@@ -31,7 +31,7 @@ use crate::{
 
 /// The run that the close of `run` names, ready to begin together with that close. `None` if
 /// `run` hasn't closed, or if it was the last one.
-pub(super) fn next_run(run: &WorkflowRun, now: i64) -> Result<Option<NewExecution>> {
+pub(super) fn next_run(fast: &FastPath, run: &WorkflowRun) -> Result<Option<NewExecution>> {
     let Some(close) = run.close_event()? else {
         return Ok(None);
     };
@@ -43,7 +43,8 @@ pub(super) fn next_run(run: &WorkflowRun, now: i64) -> Result<Option<NewExecutio
     };
     let request = &start.request;
     let key = execution_key(request.namespace_id, &request.workflow_id, request.run_id);
-    let mut next = WorkflowRun::from_data(WorkflowRun::initial(request));
+    let mut next = WorkflowRun::from_data(fast.initial(request, Some(run))?);
+    let now = fast.engine.now();
     let mut ctx = TransitionContext::new(key.clone(), VersionedTransition::default(), now);
     next.start_successor(start, &mut ctx).map_err(rejection)?;
     Ok(Some(NewExecution {

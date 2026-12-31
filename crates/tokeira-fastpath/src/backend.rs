@@ -343,7 +343,7 @@ impl FastPath {
             Step::Keep(answer) => Ok(answer),
             Step::Commit(done) => {
                 let next = match had_closed {
-                    false => chains::next_run(&run, self.engine.now())?,
+                    false => chains::next_run(self, &run)?,
                     true => None,
                 };
                 self.commit(guard, version, run, ctx, next, |fast| then(fast, done))

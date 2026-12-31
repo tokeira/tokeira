@@ -388,6 +388,129 @@ async fn a_crash_between_the_two_changes_repeats_no_call() {
     }
 }
 
+impl Server {
+    /// [`WORKFLOW`] has made the call `command`, and [`TARGET`] has taken it. The server is gone
+    /// before it could record that. The next one makes the call again once the sender says so.
+    async fn with_a_call_to_repeat(command: WorkflowCommand) -> (Self, watch::Sender<bool>) {
+        let (server, _) = Self::with_a_target().await;
+        server.takes_time.store(true, Ordering::Relaxed);
+        server.complete(vec![command]).await;
+        server.loses_an_answer.store(true, Ordering::Relaxed);
+        sleep(Duration::from_secs(1)).await;
+        server.down.store(true, Ordering::Relaxed);
+        let (goes_on, names) = watch::channel(false);
+        let server = Self::with(server.store, server.clock, |config| {
+            config.namespace_names = Some(Arc::new(SlowNames(names)));
+        });
+        server.ready().await.unwrap();
+        (server, goes_on)
+    }
+}
+
+// The call names no run, so it is for the last one, and that is another one by now. v1.32.0 holds
+// the caller's lock until the call is recorded, so there the call can't come twice without a crash.
+#[tokio::test(start_paused = true)]
+async fn a_repeated_call_changes_nothing_if_its_target_has_gone_on_in_another_run() {
+    for (command, arrives, recorded) in calls() {
+        for continues in [false, true] {
+            let (server, goes_on) = Server::with_a_call_to_repeat(command.clone()).await;
+            let (source, target) = (run_key(WORKFLOW, RUN), run_key(TARGET, TARGET_RUN));
+            assert_eq!(server.count_of(target, arrives).await, 1);
+            assert_eq!(server.count_of(source, recorded).await, 0);
+            let next = if continues {
+                server
+                    .complete_run(target, vec![continue_as_new(None)])
+                    .await;
+                run_key(TARGET, NEXT)
+            } else {
+                server.complete_run(target, vec![complete_workflow()]).await;
+                let start = StartRequest {
+                    request: request_with("start-again", &server),
+                    ..start_request(TARGET, 5, server.now())
+                };
+                server.send(start).await.unwrap();
+                run_key(TARGET, 5)
+            };
+            let before = server.kinds_in(next).await;
+            goes_on.send(true).unwrap();
+            sleep(Duration::from_secs(20)).await;
+            assert_eq!(server.kinds_in(next).await, before);
+            assert_eq!(server.count_of(target, arrives).await, 1);
+            assert_eq!(server.count_of(source, recorded).await, 1);
+        }
+    }
+}
+
+// A caller that has closed can't call again, so nothing of it has to be known any more. Otherwise
+// each caller would make every later change of its target a little larger.
+#[tokio::test(start_paused = true)]
+async fn a_caller_that_is_gone_leaves_no_note() {
+    const CALLERS: u128 = 20;
+    let (server, target) = Server::with_a_target().await;
+    let id = async |run| server.fast.key_of(run).await.unwrap();
+    let notes = async |run| {
+        let look = |run: &mut WorkflowRun| Ok(run.taken()?.len());
+        server.fast.read(&id(run).await, look).await.unwrap()
+    };
+    for caller in 0..CALLERS {
+        let name = format!("caller-{caller}");
+        let start = start_request(&name, RUN, server.now());
+        server.send(start).await.unwrap();
+        let run = run_key(&name, RUN);
+        let task = async || loop {
+            if server.task().await.run_key == run {
+                break;
+            }
+        };
+        task().await;
+        for command in [signal(TARGET, None, false), complete_workflow()] {
+            let done = completion(&server.state_of(run).await, vec![command], server.now());
+            server.answer(done).await.unwrap();
+            sleep(Duration::from_secs(1)).await;
+            if server.state_of(run).await.is_open() {
+                assert_eq!(notes(target).await, 1);
+                task().await;
+            }
+        }
+    }
+    // Some wait for the end of the task that a worker has, so they aren't in the history yet.
+    let arrived = server.state_of(target).await.signal_count;
+    assert_eq!(u128::from(arrived), CALLERS);
+    let request = server.terminate_request("terminate");
+    server.terminate(target, request).await.unwrap();
+    let start = StartRequest {
+        request: request_with("start-again", &server),
+        ..start_request(TARGET, 5, server.now())
+    };
+    server.send(start).await.unwrap();
+    assert_eq!(notes(run_key(TARGET, 5)).await, 0);
+}
+
+// The request ID of such a signal can be guessed. v1.32.0 draws it, and has it in the event
+// (`event_factory.go:820-838 @ v1.32.0`), so it stays known here as well.
+#[tokio::test(start_paused = true)]
+async fn a_client_that_uses_the_request_id_of_a_call_takes_nothing_from_it() {
+    let (server, target) = Server::with_a_target().await;
+    let source = run_key(WORKFLOW, RUN);
+    let same = format!("ext-signal-{source:?}-5");
+    let signals = async || server.count_of(target, "WorkflowExecutionSignaled").await;
+    server
+        .signal(target, signal_request(&same, server.now()))
+        .await
+        .unwrap();
+    assert_eq!(signals().await, 1);
+    server.complete(vec![signal(TARGET, None, false)]).await;
+    sleep(Duration::from_secs(1)).await;
+    let recorded = "ExternalWorkflowExecutionSignaledV2";
+    assert_eq!(server.count_of(source, recorded).await, 1);
+    assert_eq!(signals().await, 2);
+    server
+        .signal(target, signal_request(&same, server.now()))
+        .await
+        .unwrap();
+    assert_eq!(signals().await, 2);
+}
+
 // Its sender has closed, so nobody would hear how the call went
 // (`transfer_queue_active_task_executor.go:528-534,671-678 @ v1.32.0`).
 #[tokio::test(start_paused = true)]

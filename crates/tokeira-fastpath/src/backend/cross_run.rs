@@ -3,8 +3,9 @@
 //!
 //! Most of this work takes two changes: one of the other run, and then one that records on this
 //! run how it went. Between the two there can be a crash. So the work can happen a second time,
-//! and then the other run has to show that it was done: a signal by its request ID, a cancel
-//! request by the run that was asked, a child by its run ID.
+//! and then the other run has to show that it was done. A child shows it by its run ID. A signal
+//! and a request to cancel leave a note ([`WorkflowData::taken`]), which goes on to the next run
+//! of the workflow, because the second call can find that one.
 //!
 //! **Only one lock at a time.** Two workflows can signal each other. If the work on the other run
 //! waited while it had this one's lock, both could wait for ever.
@@ -20,19 +21,26 @@ use std::time::Duration;
 use anyhow::{Context as _, Result};
 use tokeira_chasm::ExecutionKey;
 use tokeira_kernel::{
-    Command, HistoryEvent, Reject, WorkflowState, limits::MAXIMUM_SIGNALS_PER_EXECUTION,
+    Command, HistoryEvent, Reject, StartRequest, Transition, WorkflowState,
+    limits::MAXIMUM_SIGNALS_PER_EXECUTION,
 };
-use tokeira_runtime::{ExternalInitiation, KernelRejected, TerminalCause, external_command};
+use tokeira_runtime::{
+    ExternalInitiation, KernelRejected, TerminalCause, chasm::TransitionContext, external_command,
+};
+use tokeira_storage::fast_path::LOGS;
 use tokeira_types::{NamespaceId, RunId, Uuid, WorkflowId};
 use tokio::time::timeout;
 
 use super::{
-    Arc, FastPath, IdGuard, WorkflowRun,
-    clients::{cancel_answered, signal_answered},
-    execution_key, id_of, state_of, take_state,
+    Arc, FastPath, IdGuard, Step, WorkflowRun,
+    clients::{cancel_answered, refuse_a_late_signal},
+    decided, execution_key, id_of, state_of, take_state,
     timers::namespace_of,
 };
-use crate::workflow::CrossRunEffect;
+use crate::{
+    residents::{Resident, Stage},
+    workflow::{CrossRunEffect, Taken, WorkflowData},
+};
 
 /// How long a look for a name may take. v1.32.0 gives a whole task as long (`taskTimeout`,
 /// `transfer_queue_task_executor_base.go:36 @ v1.32.0`).
@@ -81,36 +89,41 @@ impl FastPath {
         if namespace_id == sender.namespace_id && workflow_id == sender.workflow_id {
             return Ok(Some(TerminalCause::MissingExecution));
         }
+        let call = Taken::new(sender.run_key, event.event_id);
         let children_only = event.kind.child_workflow_only();
-        let request_id = match &command {
-            Command::Signal(request) => Some(request.request.request_id.0.clone()),
-            _ => None,
-        };
-        // A run that is no child of the sender doesn't exist for a call to children only. The
-        // place of this check is v1.32.0's: a signal is first refused by a run that has closed,
-        // has too many of them, or is about to close, and a cancel request is granted by one that
-        // has closed (`signalworkflow/api.go:45-85`, `requestcancelworkflow/api.go:46-80
-        // @ v1.32.0`).
-        let answered = |run: &WorkflowRun| {
+        let take = |run: &mut WorkflowRun, ctx: &mut TransitionContext| {
+            // It came before, and the sender couldn't record that. The request ID of a signal
+            // isn't asked, because a client can have used the same one.
+            if run.taken()?.contains(&call) {
+                return Ok(Step::Keep(()));
+            }
             let state = state_of(run)?;
+            // A run that is no child of the sender doesn't exist for a call to children only. The
+            // place of this check is v1.32.0's: a signal is first refused by a run that has
+            // closed, has too many of them, or is about to close, and a cancel request is granted
+            // by one that has closed (`signalworkflow/api.go:45-85`,
+            // `requestcancelworkflow/api.go:46-80 @ v1.32.0`).
             let stranger =
                 children_only && state.is_open() && state.parent_run_key != Some(sender.run_key);
-            let Some(request_id) = &request_id else {
-                return match stranger {
-                    true => Err(KernelRejected(Reject::MissingRun).into()),
-                    false => cancel_answered(run, ""),
-                };
-            };
-            let answered = signal_answered(run, request_id)?;
-            if stranger && answered.is_none() && state.signal_count < MAXIMUM_SIGNALS_PER_EXECUTION
-            {
+            let full = signal && state.signal_count >= MAXIMUM_SIGNALS_PER_EXECUTION;
+            if signal {
+                refuse_a_late_signal(run)?;
+            }
+            if stranger && !full {
                 return Err(KernelRejected(Reject::MissingRun).into());
             }
-            Ok(answered)
+            if !signal && cancel_answered(run, "")?.is_some() {
+                return Ok(Step::Keep(()));
+            }
+            let transition = decided(run, command, ctx)?;
+            self.note(run, call)?;
+            Ok(Step::Commit(transition))
         };
         let sent = async {
             let (guard, target) = self.lock_target(namespace_id, &workflow_id, run_id).await?;
-            self.apply_locked(guard, &target, command, answered).await
+            let tell =
+                |fast: Arc<Self>, taken: Box<Transition>| async move { fast.tell(&taken).await };
+            self.change_locked(guard, &target, take, tell).await
         };
         let Err(error) = sent.await else {
             return Ok(None);
@@ -125,6 +138,53 @@ impl FastPath {
             None => Err(error),
             refused => Ok(refused),
         }
+    }
+
+    /// Note in `run` that it has taken `call`, in the change with which it does so.
+    pub(super) fn note(&self, run: &mut WorkflowRun, call: Taken) -> Result<()> {
+        let mut taken = self.taken_and_not_over(run)?;
+        taken.push(call);
+        Ok(run.set_taken(taken)?)
+    }
+
+    /// The data of the run that `request` starts. `last` is the run that had its workflow ID
+    /// before. If that one has taken a call that comes again, the new run is asked then, and has
+    /// to know it.
+    pub(super) fn initial(
+        &self,
+        request: &StartRequest,
+        last: Option<&WorkflowRun>,
+    ) -> Result<WorkflowData> {
+        let taken = last.map(|last| self.taken_and_not_over(last)).transpose()?;
+        Ok(WorkflowData {
+            taken: taken.unwrap_or_default(),
+            ..WorkflowRun::initial(request)
+        })
+    }
+
+    /// The calls that `run` has taken, without those that can't come again.
+    ///
+    /// Only a run that is in memory can make a call, and all that can are there once the fast path
+    /// serves. If a server ever serves before it has them all, a note has to stay until then.
+    fn taken_and_not_over(&self, run: &WorkflowRun) -> Result<Vec<Taken>> {
+        let mut again = Vec::new();
+        for call in run.taken()? {
+            let caller = call.caller()?;
+            let can_call = (0..LOGS).any(|log| {
+                let table = self.logs.residents().table(log);
+                match table.get(caller).map(Resident::stage) {
+                    None | Some(Stage::Settled { .. }) => false,
+                    // It has closed and calls nobody any more. But a server that starts applies
+                    // its close policy again.
+                    Some(Stage::Owing) => policy_of_the_parent(run).as_ref() == Some(call),
+                    Some(Stage::Running | Stage::Cut { .. } | Stage::Aside(_)) => true,
+                }
+            });
+            if can_call {
+                again.push(call.clone());
+            }
+        }
+        Ok(again)
     }
 
     /// The lock of a workflow ID, and the run that a call means: the one with `run_id`, or else
@@ -188,6 +248,14 @@ impl FastPath {
         let gone = name.is_none();
         Ok((name, gone))
     }
+}
+
+/// What the close policy of its parent is among the calls that the child `run` takes. `None` if it
+/// has no parent.
+pub(super) fn policy_of_the_parent(run: &WorkflowRun) -> Option<Taken> {
+    let state = state_of(run).ok()?;
+    let parent = state.parent_run_key?;
+    Some(Taken::new(parent, state.parent_initiated_event_id))
 }
 
 /// What a look for a name finds. If that takes too long, it is an error, and whoever needs the

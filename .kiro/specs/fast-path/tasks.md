@@ -133,7 +133,8 @@ The order follows two risks:
     run again only if that frees something else or the run has changed.
     - _Requirements: 8.6, 9.2, 9.8_
   - [ ] 6.4 Drop settled runs from memory, and read a run or a workflow ID from the store when memory doesn't know it:
-    one read for all who wait, and an unknown ID never treated as a free one.
+    one read for all who wait, and an unknown ID never treated as a free one. Write into the last-run row whether the
+    run has taken calls that other runs may repeat (`WorkflowData::taken`), and give those to the next run of its ID.
     - _Requirements: 8.1, 8.2, 8.3, 8.5, 8.7, 10.3, 10.6_
   - [ ] 6.5 Write the loader (`loader.rs`): cut runs first, then by `due_at`, overdue deadlines side by side, and the
     rule for a server that comes back with less memory.
@@ -167,7 +168,7 @@ The order follows two risks:
 
 - [ ] 7. Starts and chains
   - [ ] 7.1 Decide a start by the last run of its ID, in memory or by its last-run row, with the request IDs that
-    v1.32.0 compares and the two cases that read the run as well. Send lookups together.
+    v1.32.0 compares and the three cases that read the run as well. Send lookups together.
     - _Requirements: 8.4, 8.5_
   - [ ] 7.2 Add `SignalWithStartWorkflowExecution`: one change for start and signal, a repeated signal recognised while
     the workflow runs, and the reuse policy after that.

@@ -37,7 +37,7 @@ impl Server {
         history[0].0.kind.eager_execution_accepted()
     }
 
-    fn cancel_request(&self, request_id: &str) -> CancelRequest {
+    pub(super) fn cancel_request(&self, request_id: &str) -> CancelRequest {
         CancelRequest {
             reason: "no longer needed".into(),
             external_initiator: None,

@@ -36,29 +36,14 @@ impl SideEffectExecutor for Debts {
     async fn execute(&self, key: &ExecutionKey, task: &ScheduledTask) -> Result<()> {
         let effect = CrossRunEffect::decode(&task.payload)?;
         // The run has the lock of its ID while this is called, and the work may need it.
-        begin(self.0.clone(), key.clone(), effect, Debt::New);
+        begin(self.0.clone(), key.clone(), effect);
         Ok(())
     }
 }
 
-/// Whether the work may have been done already.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Debt {
-    /// This server has begun it.
-    New,
-    /// A run that has closed owes it since before this server started, and can't record that it
-    /// was done.
-    Inherited,
-}
-
 /// Do what the run `source` owes, apart from the caller.
-pub(super) fn begin(
-    fast: Weak<FastPath>,
-    source: ExecutionKey,
-    effect: CrossRunEffect,
-    debt: Debt,
-) {
-    spawn(fast, OnRuns(source, effect, debt));
+pub(super) fn begin(fast: Weak<FastPath>, source: ExecutionKey, effect: CrossRunEffect) {
+    spawn(fast, OnRuns(source, effect));
 }
 
 /// Something that is owed until it is done.
@@ -125,12 +110,12 @@ fn passes(error: &anyhow::Error) -> bool {
 }
 
 /// Work of the run at a key on other runs.
-struct OnRuns(ExecutionKey, CrossRunEffect, Debt);
+struct OnRuns(ExecutionKey, CrossRunEffect);
 
 #[async_trait]
 impl Work for OnRuns {
     async fn attempt(&mut self, fast: &Arc<FastPath>) -> Result<Next> {
-        let Self(source, effect, debt) = &*self;
+        let Self(source, effect) = &*self;
         match effect {
             CrossRunEffect::SignalExternal { initiated_event_id }
             | CrossRunEffect::CancelExternal { initiated_event_id } => {
@@ -146,7 +131,7 @@ impl Work for OnRuns {
                     .await?;
             }
             CrossRunEffect::ChildResult => fast.report_to_parent(source, effect).await?,
-            CrossRunEffect::ParentClose { .. } => fast.close_child(source, effect, *debt).await?,
+            CrossRunEffect::ParentClose { .. } => fast.close_child(source, effect).await?,
             CrossRunEffect::DeliverCallbacks => fast.deliver_callbacks(source).await?,
             // A call takes longer and has a state of its own.
             CrossRunEffect::NexusStart { .. } | CrossRunEffect::NexusCancel { .. } => {

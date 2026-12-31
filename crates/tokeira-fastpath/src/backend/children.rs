@@ -21,14 +21,18 @@ use time::OffsetDateTime;
 use tokeira_chasm::ExecutionKey;
 use tokeira_kernel::{
     ChildOutcomeIdentity, ChildStartConfirmedRequest, ChildStartResult, Command, HistoryEvent,
-    HistoryEventKind, ParentChildStartRecordedRequest, ParentClosePolicy, WorkflowState,
+    HistoryEventKind, ParentChildStartRecordedRequest, ParentClosePolicy, Transition,
+    WorkflowState,
 };
-use tokeira_runtime::{StartWorkflowResult, child_result_command, parent_close_command};
+use tokeira_runtime::{
+    StartWorkflowResult, chasm::TransitionContext, child_result_command, parent_close_command,
+};
 use tokeira_types::RunId;
 
 use super::{
-    Arc, FastPath, IdGuard, WorkflowRun, clients::cancel_answered, debts::Debt, execution_key,
-    id_of, is_missing, state_of, take_state, timers::namespace_of, unless_missing,
+    Arc, FastPath, IdGuard, Step, WorkflowRun, clients::cancel_answered,
+    cross_run::policy_of_the_parent, decided, execution_key, id_of, is_missing, state_of,
+    take_state, timers::namespace_of, unless_missing,
 };
 use crate::{
     child::{child_run, start_request},
@@ -207,7 +211,6 @@ impl FastPath {
         self: &Arc<Self>,
         parent: &ExecutionKey,
         effect: &CrossRunEffect,
-        debt: Debt,
     ) -> Result<()> {
         let CrossRunEffect::ParentClose {
             namespace_id,
@@ -255,51 +258,33 @@ impl FastPath {
             let release = release_of(&parent, initiated, *child_run_id, initiated, now);
             return self.open_gate(guard, &key, release).await;
         };
-        let asks = *policy == ParentClosePolicy::RequestCancel;
-        if asks && debt == Debt::Inherited && self.was_asked_to_cancel(&key, &parent).await? {
-            return Ok(());
+        if *policy == ParentClosePolicy::Terminate {
+            // The chain of the child ends with this, and shows it.
+            return self
+                .apply_locked(guard, &key, command, |_| Ok(None))
+                .await
+                .map(drop);
         }
-        let answered = |run: &WorkflowRun| match asks {
-            true => cancel_answered(run, ""),
-            false => Ok(None),
+        // The child can answer the request with a next run, which doesn't show it. So it leaves a
+        // note, also if somebody else has asked the child already and nothing else changes.
+        let ask = |run: &mut WorkflowRun, ctx: &mut TransitionContext| {
+            let policy = policy_of_the_parent(run).context("a child has no parent")?;
+            if run.taken()?.contains(&policy) {
+                return Ok(Step::Keep(()));
+            }
+            let asked = match cancel_answered(run, "")? {
+                Some(_) => None,
+                None => Some(decided(run, command, ctx)?),
+            };
+            self.note(run, policy)?;
+            Ok(Step::Commit(asked))
         };
-        self.apply_locked(guard, &key, command, answered)
-            .await
-            .map(drop)
-    }
-
-    /// Whether an earlier run of the chain that `last` belongs to was asked to cancel, and has
-    /// closed since `parent` closed.
-    ///
-    /// Such a run can have answered the request with a next run, and then the last run doesn't
-    /// show it. Without this, each start of the server would ask the child again.
-    async fn was_asked_to_cancel(
-        &self,
-        last: &ExecutionKey,
-        parent: &WorkflowState,
-    ) -> Result<bool> {
-        let mut run = last.clone();
-        loop {
-            let before = self
-                .read(&run, |run| {
-                    let started = run.event(1)?.context("a run has no first event")?;
-                    Ok(started.kind.continued_run())
-                })
-                .await?;
-            let Some(before) = before else {
-                return Ok(false);
-            };
-            run.run_id = before.0.to_string();
-            let Some(state) = unless_missing(self.state(&run).await)? else {
-                return Ok(false);
-            };
-            if state.closed_at < parent.closed_at {
-                return Ok(false);
+        let tell = |fast: Arc<Self>, asked: Option<Box<Transition>>| async move {
+            if let Some(asked) = asked {
+                fast.tell(&asked).await;
             }
-            if state.cancel_requested {
-                return Ok(true);
-            }
-        }
+        };
+        self.change_locked(guard, &key, ask, tell).await
     }
 }
 

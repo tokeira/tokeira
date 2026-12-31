@@ -171,6 +171,39 @@ pub struct WorkflowData {
     /// never recorded here. It is what a restart reads to finish them.
     #[prost(bytes = "vec", repeated, tag = "7")]
     pub post_close: Vec<Vec<u8>>,
+    /// The calls of other runs that this one has taken, or one before it with its workflow ID,
+    /// and that can come again. A caller that crashes before it has recorded the answer makes
+    /// its call again, and by then the workflow can have gone on in another run. So each run
+    /// hands these on to the next one. Nearly every run has none.
+    #[prost(message, repeated, tag = "8")]
+    pub taken: Vec<Taken>,
+}
+
+/// A signal, a request to cancel or a close policy that a run has sent to another one.
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct Taken {
+    /// The 16 bytes of the caller's run key.
+    #[prost(bytes = "vec", tag = "1")]
+    pub by: Vec<u8>,
+    /// The caller's event that asks for the call. For a close policy it is the one that asks for
+    /// the child.
+    #[prost(int64, tag = "2")]
+    pub event: i64,
+}
+
+impl Taken {
+    /// The call that the run `by` has asked for with its event `event`.
+    pub(crate) fn new(by: RunKey, event: i64) -> Self {
+        Self {
+            by: by.0.as_bytes().to_vec(),
+            event,
+        }
+    }
+
+    /// The caller.
+    pub(crate) fn caller(&self) -> Result<RunKey, ChasmError> {
+        decode_run_key(&self.by)
+    }
 }
 
 /// What one transition of a run added for good.
@@ -241,6 +274,11 @@ pub(crate) fn internal(context: &str) -> impl Fn(anyhow::Error) -> ChasmError + 
     move |e| ChasmError::Internal(format!("{context}: {e:#}"))
 }
 
+fn decode_run_key(bytes: &[u8]) -> Result<RunKey, ChasmError> {
+    let key = Uuid::from_slice(bytes).map(RunKey);
+    key.map_err(|e| ChasmError::Internal(format!("decode run key: {e}")))
+}
+
 fn decode_events(run_key: RunKey, batch: &Batch) -> Result<Vec<HistoryEvent>, ChasmError> {
     decode_history_events(run_key, &batch.events).map_err(internal("decode history"))
 }
@@ -295,9 +333,7 @@ impl WorkflowRun {
 
     /// The run key.
     pub fn run_key(&self) -> Result<RunKey, ChasmError> {
-        Uuid::from_slice(&self.data()?.run_key)
-            .map(RunKey)
-            .map_err(|e| ChasmError::Internal(format!("decode run key: {e}")))
+        decode_run_key(&self.data()?.run_key)
     }
 
     /// The request ID of the call that started the run.
@@ -415,6 +451,17 @@ impl WorkflowRun {
                 .batches
                 .iter()
                 .any(|batch| batch.signal_id == request_id))
+    }
+
+    /// The calls of other runs that the workflow has taken ([`WorkflowData::taken`]).
+    pub(crate) fn taken(&self) -> Result<&[Taken], ChasmError> {
+        Ok(&self.data()?.taken)
+    }
+
+    /// From now on the workflow has taken these calls and no others.
+    pub(crate) fn set_taken(&mut self, taken: Vec<Taken>) -> Result<(), ChasmError> {
+        self.data_mut()?.taken = taken;
+        Ok(())
     }
 
     /// Bytes of history held, encoded.

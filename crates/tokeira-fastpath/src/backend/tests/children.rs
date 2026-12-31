@@ -1,6 +1,7 @@
 //! Parents and their children, and what a crash between them does.
 
 use tokeira_kernel::{ContinueAsNewInitiator, HistoryEventKind, ParentClosePolicy, RetryState};
+use tokio::time::timeout;
 
 use super::*;
 use crate::{
@@ -400,6 +401,58 @@ async fn a_child_that_goes_on_after_a_request_to_cancel_gets_no_second_one() {
     server.complete_run(child(), goes_on).await;
     let next = run_key(CHILD, NEXT);
     server.complete_run(next, Vec::new()).await;
+    assert!(!server.state_of(next).await.cancel_requested);
+    restart_changes_nothing(server, &[child(), next]).await;
+}
+
+impl Server {
+    /// A client asks the child to cancel itself. Its worker sees that.
+    async fn a_client_asks_the_child(&self) {
+        let request = self.cancel_request("cancel");
+        self.request_cancel(child(), request).await.unwrap();
+        let asked = self.state_of(child()).await;
+        let sees_it = completion(&asked, Vec::new(), self.now());
+        self.answer(sees_it).await.unwrap();
+    }
+
+    /// The child goes on in another run, which waits then.
+    async fn child_goes_on(&self) -> RunKey {
+        let goes_on = vec![continue_as_new(None)];
+        self.complete_run(child(), goes_on).await;
+        let next = run_key(CHILD, NEXT);
+        self.complete_run(next, Vec::new()).await;
+        next
+    }
+}
+
+// The parent closes after the child has gone on, but its close has the time at which the client's
+// call came in, and that is earlier. So no time can tell the client's request from the policy.
+#[tokio::test(start_paused = true)]
+async fn a_client_that_has_asked_a_child_to_cancel_does_not_stand_for_its_parent() {
+    let server = Server::parent_and_child(ParentClosePolicy::RequestCancel).await;
+    server.a_client_asks_the_child().await;
+    let request = server.terminate_request("terminate");
+    let next = server.child_goes_on().await;
+    // The parent's close is written, and the server is gone before it could do more.
+    server.loses_an_answer.store(true, Ordering::Relaxed);
+    let closes = server.terminate(run_key(WORKFLOW, RUN), request);
+    timeout(Duration::from_secs(1), closes).await.unwrap_err();
+    let server = server.replaced();
+    server.ready().await.unwrap();
+    sleep(Duration::from_secs(1)).await;
+    assert_eq!(server.status().await, ExecutionStatus::Terminated);
+    assert!(server.state_of(next).await.cancel_requested);
+}
+
+// The child was asked already, so the policy changes nothing in it. After a restart it is still
+// known that it was applied.
+#[tokio::test(start_paused = true)]
+async fn a_policy_for_a_child_that_was_asked_already_is_not_repeated_either() {
+    let server = Server::parent_and_child(ParentClosePolicy::RequestCancel).await;
+    server.a_client_asks_the_child().await;
+    server.terminates(run_key(WORKFLOW, RUN)).await;
+    sleep(Duration::from_secs(1)).await;
+    let next = server.child_goes_on().await;
     assert!(!server.state_of(next).await.cancel_requested);
     restart_changes_nothing(server, &[child(), next]).await;
 }

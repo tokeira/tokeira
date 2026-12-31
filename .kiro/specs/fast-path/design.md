@@ -730,9 +730,18 @@ as well, a call for a further one is answered `UNAVAILABLE`, and timers wait, un
 A start resolves its workflow ID in this order: runs in memory, then the last-run row. The last-run row holds what
 v1.32.0 compares: run ID, status, the first run of the chain, and the request IDs by which a repeated start is
 recognised, which are those of the start, of the starts that joined the run and of its updates (`AttachRequestID`,
-`mutable_state_impl.go @ v1.32.0`). In two cases the row isn't enough, and the start reads the run as well: the run was
-cut by the tail and isn't loaded yet, or its request IDs take more than 64 KiB, which the row then says instead of
-holding them. The decision itself is the prototype's `resolve`, which follows `startworkflow/api.go @ v1.32.0`.
+`mutable_state_impl.go @ v1.32.0`). In three cases the row isn't enough, and the start reads the run as well: the run
+was cut by the tail and isn't loaded yet, its request IDs take more than 64 KiB, which the row then says instead of
+holding them, or it has taken calls of other runs that may come again, which the row says too. The decision itself is
+the prototype's `resolve`, which follows `startworkflow/api.go @ v1.32.0`.
+
+The third case is there because a signal, a request to cancel or a close policy that one run sends to another can come
+twice, if the sender crashes before it has recorded the answer. By then the target can have gone on in another run. So
+a run notes which such calls it has taken, by the sending run and its event (`WorkflowData::taken`), and hands the
+notes to the next run of its workflow ID, whether that continues the chain or a start begins it. A note goes when its
+sender can't repeat the call any more. Every running or owing run is in memory once the loader is through, so from then
+on that is so for each sender that isn't there. While the loader isn't through, or has stopped because memory is short,
+the note stays. The list is empty for a run that nobody has called, and a start reads nothing more for it.
 
 `SignalWithStartWorkflowExecution` uses the same resolution. A running workflow gets the signal as a change. Otherwise
 the kernel's `SignalWithStart` command writes start and signal as one `Create`. A repeated signal is recognised in the
@@ -1230,7 +1239,7 @@ causes none.
 from memory and restarts anywhere between them, each call has the result of a model that follows v1.32.0's rules and
 remembers everything. A signal that starts a run is in the run's first change. The start limit is asked exactly when a
 client's call is about to create a run. A call reads the store at most once to decide, and only if memory doesn't know
-the ID, but for the two cases in which it reads the last run as well.
+the ID, but for the three cases in which it reads the last run as well.
 
 **Validates: Requirements 4.1, 4.2, 4.3, 4.4, 4.5, 8.4, 8.5, 13.1**
 

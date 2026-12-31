@@ -15,7 +15,7 @@ use async_trait::async_trait;
 use prost::Message as _;
 use tokeira_chasm::{
     EngineComponent as _, ExecutionKey, MutableContext as _, ScheduledTask, Task as _,
-    TaskValidity, VersionedTransition, task_type_id_for_fqn,
+    TaskValidity, VersionedTransition,
 };
 use tokeira_runtime::{
     NexusNamespaceResolver,
@@ -30,7 +30,7 @@ use tokio_util::sync::CancellationToken;
 use super::{
     Arc, FastPath, Step, WorkflowData, WorkflowRun, at, counted,
     debts::{Next, Work, passes, spawn},
-    id_of, take_state, workflow_archetype,
+    id_of, take_state, unless_missing, workflow_archetype,
 };
 use crate::{
     matching::{Entry, Matching},
@@ -38,8 +38,7 @@ use crate::{
     record::ROOT,
     residents::Stage,
     workflow::{
-        ActivityDispatch, RunTimeout, WorkflowTaskDispatch, activity_dispatch_type,
-        workflow_task_dispatch_type,
+        ActivityDispatch, WorkflowTaskDispatch, activity_dispatch_type, workflow_task_dispatch_type,
     },
 };
 
@@ -167,39 +166,31 @@ impl FastPath {
         log: u8,
         run: RunKey,
     ) -> Result<()> {
-        let closes = self.due_tasks(log, run).iter().any(times_the_run_out);
-        let (residents, id) = (self.logs.residents(), id_of(key));
-        let mut turn = self.turns.next(log).await;
-        let mut closing = closes.then(|| residents.closing_now(id)).flatten();
-        if closes && closing.is_none() {
-            // The run waits for one of its calls to others, and that one can be in a log that is
-            // away. Meanwhile the others have their turn.
-            drop(turn);
-            closing = Some(residents.closing(id).await);
-            turn = self.turns.next(log).await;
-        }
-        let _until_done = turn;
+        let mut turn = Some(self.turns.next(log).await);
         let guard = self.lock(key).await?;
-        let guard = match closing {
-            Some(closing) => guard.closes_with(closing),
-            None => guard,
+        // The run waits for one of its calls to others, and that one can be in a log that is away.
+        // Meanwhile the others have their turn.
+        let in_line = async {
+            drop(turn.take());
+            let closing = self.logs.residents().closing(id_of(key)).await;
+            turn = Some(self.turns.next(log).await);
+            Ok((self.lock(key).await?, closing))
         };
-        let mut due = self.due_tasks(log, run);
-        // The end of the run can have come during the wait. It stays due, and is the next to be
-        // done.
-        due.retain(|task| closes || !times_the_run_out(task));
-        if due.is_empty() {
-            return Ok(());
-        }
         // Those that wait for their turn have none of this yet, and there can be thousands.
-        let change = self.change_locked(
+        let change = self.change_in_turn(
             guard,
             key,
-            |run, ctx| {
+            |changed, ctx| {
+                let due = self.due_tasks(log, run);
+                if due.is_empty() {
+                    return Ok(Step::Keep(()));
+                }
                 let registry = self.engine.registry();
                 let archetype = workflow_archetype();
-                let data = std::mem::replace(run, WorkflowRun::from_data(WorkflowData::default()));
-                let mut data = data.into_data().encode_to_vec();
+                let empty = WorkflowRun::from_data(WorkflowData::default());
+                let mut data = std::mem::replace(changed, empty)
+                    .into_data()
+                    .encode_to_vec();
                 for task in &due {
                     // Each is judged by what those before it have made of the run.
                     let valid = registry.validate_task(archetype, &data, task, &*ctx)?;
@@ -208,16 +199,18 @@ impl FastPath {
                     }
                     ctx.resolve_task(task.id);
                 }
-                *run = WorkflowRun::from_data(WorkflowData::decode(&*data)?);
-                Ok(Step::Commit((take_state(run)?, run.close_event()?)))
+                *changed = WorkflowRun::from_data(WorkflowData::decode(&*data)?);
+                Ok(Step::Commit((take_state(changed)?, changed.close_event()?)))
             },
             // Of all that a deadline can do, only a close concerns the callers of updates. That
             // it goes on in another run is in its event.
             |fast, (state, close)| async move {
                 fast.tell_events(&state, close.as_slice(), None).await;
             },
+            in_line,
         );
-        Box::pin(change).await
+        // Somebody can have deleted it meanwhile.
+        unless_missing(Box::pin(change).await).map(drop)
     }
 
     /// The tasks of a run whose time has come, the earliest first.
@@ -244,11 +237,6 @@ impl FastPath {
         });
         due
     }
-}
-
-/// Whether the deadline `task` closes its run. No other one does.
-fn times_the_run_out(task: &ScheduledTask) -> bool {
-    task.task_type_id == task_type_id_for_fqn(RunTimeout::FQN)
 }
 
 /// Puts workflow tasks into their queues.

@@ -115,23 +115,17 @@ impl Default for Residents {
 #[derive(Clone, Debug)]
 pub struct IdGuard {
     _locks: Arc<[OwnedMutexGuard<()>]>,
-    closing: Option<Arc<Hold>>,
+    _closing: Option<Arc<Hold>>,
 }
 
 impl IdGuard {
-    /// This with the whole of its workflow, for a change that can close its run.
+    /// This with the whole of its workflow, for a change that closes its run.
     #[must_use]
     pub fn closes_with(self, closing: Hold) -> Self {
         Self {
-            closing: Some(Arc::new(closing)),
+            _closing: Some(Arc::new(closing)),
             ..self
         }
-    }
-
-    /// Whether a change under this may close its run.
-    #[must_use]
-    pub fn may_close(&self) -> bool {
-        self.closing.is_some()
     }
 }
 
@@ -161,7 +155,7 @@ impl Residents {
         }
         IdGuard {
             _locks: locks.into(),
-            closing: None,
+            _closing: None,
         }
     }
 

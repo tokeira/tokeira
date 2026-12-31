@@ -462,7 +462,7 @@ impl FastPath {
     async fn record_nexus(
         self: &Arc<Self>,
         run_key: RunKey,
-        decide: impl FnOnce(&mut WorkflowRun, &mut TransitionContext) -> Result<Box<Transition>>,
+        decide: impl FnOnce(&mut WorkflowRun, &mut TransitionContext) -> Result<Box<Transition>> + Clone,
     ) -> Result<bool> {
         let recorded = async {
             let key = self.key_of(run_key).await?;

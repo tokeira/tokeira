@@ -173,9 +173,7 @@ impl FastPath {
         req: TerminateRequest,
     ) -> Result<WorkflowState> {
         let key = self.key_of(run_key).await?;
-        let guard = self.lock_to_close(&key).await?;
-        self.apply_locked(guard, &key, Command::Terminate(req), |_| Ok(None))
-            .await
+        self.apply(&key, Command::Terminate(req)).await
     }
 
     /// Ask a run to cancel itself.

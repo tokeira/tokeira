@@ -32,12 +32,12 @@ use std::{
     sync::{Arc, Weak},
 };
 
-use anyhow::{Context as _, Result, anyhow, ensure};
+use anyhow::{Context as _, Result, anyhow, bail};
 use prost::Message as _;
 use time::OffsetDateTime;
 use tokeira_chasm::{
-    BusinessIdPolicy, ChasmError, ChasmNode, Component, Context as _, EngineComponent as _,
-    ExecutionKey, MutableContext, Registry, VersionedTransition, archetype_id_for_fqn,
+    BusinessIdPolicy, ChasmError, ChasmNode, Component, EngineComponent as _, ExecutionKey,
+    MutableContext, Registry, VersionedTransition, archetype_id_for_fqn,
 };
 use tokeira_edge::HistoryWaitRegistry;
 use tokeira_kernel::{Command, DispatchOp, HistoryEvent, Reject, Transition, WorkflowState};
@@ -58,7 +58,7 @@ use crate::{
     matching::Matching,
     nodes::{CALLER, LogNodes, committing, place},
     record::{ROOT, log_for},
-    residents::{IdGuard, Resident, Stage, Table, id_hash},
+    residents::{Hold, IdGuard, Resident, Stage, Table, id_hash},
     serving::{Logs, StopReason},
     updates::UpdateRegistry,
     workflow::{FastPathLibrary, WorkflowData, WorkflowError, WorkflowRun, at},
@@ -200,6 +200,22 @@ struct Loaded {
     version: VersionedTransition,
 }
 
+/// A change that is decided and has all the locks that it needs.
+struct Decided<C> {
+    guard: IdGuard,
+    /// The run as the change leaves it.
+    request: UpdateRequest,
+    /// If the change closes the run and another one follows, that is this one, and it begins with
+    /// the change.
+    next: Option<NewExecution>,
+    /// What the caller goes on with ([`Step::Commit`]).
+    done: C,
+}
+
+/// What [`FastPath::round`] gives. An answer can be a whole state. It is in a box, so that the
+/// futures that wait for one don't need a large stack.
+type Round<C, A> = Option<Box<Step<Decided<C>, A>>>;
+
 impl FastPath {
     /// The workflows of `logs`. `waits` are the edge's calls that wait for more history.
     ///
@@ -284,13 +300,11 @@ impl FastPath {
         self.logs.lock(log, &[id]).await.map_err(refusal)
     }
 
-    /// [`Self::lock`] for a change that can close the run. The calls to other runs that are under
-    /// way come to their end before that ([`Residents::closing`]).
-    ///
-    /// [`Residents::closing`]: crate::residents::Residents::closing
-    async fn lock_to_close(&self, key: &ExecutionKey) -> Result<IdGuard> {
+    /// [`Self::lock`] for a change that closes the run. The calls to other runs that are under way
+    /// come to their end before that ([`Self::change`]).
+    async fn lock_to_close(&self, key: &ExecutionKey) -> Result<(IdGuard, Hold)> {
         let closing = self.logs.residents().closing(id_of(key)).await;
-        Ok(self.lock(key).await?.closes_with(closing))
+        Ok((self.lock(key).await?, closing))
     }
 
     /// The run `key` as memory has it.
@@ -313,10 +327,17 @@ impl FastPath {
     /// The next change of the workflow waits until `then` is done. So those who wait for a run hear
     /// of its changes in their order, as in v1.32.0, which tells them under the workflow's lock.
     /// `then` therefore can't change the workflow itself.
+    ///
+    /// **A change that closes the run** waits until the run's calls to others have come to their
+    /// end ([`Residents::closing`]). Nobody has to say that before, because often only `decide`
+    /// finds it out. If it has to wait, what it has decided is dropped, and `decide` is asked again
+    /// about the run as it is after that. So `decide` does nothing but to change the run.
+    ///
+    /// [`Residents::closing`]: crate::residents::Residents::closing
     async fn change<C, A, F>(
         self: &Arc<Self>,
         key: &ExecutionKey,
-        decide: impl FnOnce(&mut WorkflowRun, &mut TransitionContext) -> Result<Step<C, A>>,
+        decide: impl FnOnce(&mut WorkflowRun, &mut TransitionContext) -> Result<Step<C, A>> + Clone,
         then: impl FnOnce(Arc<Self>, C) -> F + Send + 'static,
     ) -> Result<A>
     where
@@ -334,7 +355,7 @@ impl FastPath {
         self: &Arc<Self>,
         guard: IdGuard,
         key: &ExecutionKey,
-        decide: impl FnOnce(&mut WorkflowRun, &mut TransitionContext) -> Result<Step<C, A>>,
+        decide: impl FnOnce(&mut WorkflowRun, &mut TransitionContext) -> Result<Step<C, A>> + Clone,
         then: impl FnOnce(Arc<Self>, C) -> F + Send + 'static,
     ) -> Result<A>
     where
@@ -342,44 +363,74 @@ impl FastPath {
         A: Send + 'static,
         F: Future<Output = A> + Send + 'static,
     {
-        let Loaded { mut run, version } = self.loaded(key)?;
-        let mut ctx = TransitionContext::new(key.clone(), version, self.engine.now());
-        let had_closed = run.is_closed()?;
-        match decide(&mut run, &mut ctx)? {
-            Step::Keep(answer) => Ok(answer),
-            Step::Commit(done) => {
-                let next = match had_closed {
-                    false => chains::next_run(self, &run)?,
-                    true => None,
-                };
-                self.commit(guard, version, run, ctx, next, |fast| then(fast, done))
-                    .await
-            }
-        }
+        // What a caller brings can be large, and each future around this one would hold it as well.
+        let change = self.change_in_turn(guard, key, decide, then, self.lock_to_close(key));
+        Box::pin(change).await
     }
 
-    /// Make `run` durable, which was made from `version` in `ctx`, and go on with `then`. If the
-    /// change closes the run and another one follows, that is `next`, and it begins with it.
-    async fn commit<A, F>(
+    /// [`Self::change_locked`] for a caller that has more to let go of while it waits. `in_line`
+    /// is that wait. It is begun only if the change has to wait, and without the lock of the ID.
+    async fn change_in_turn<C, A, F>(
         self: &Arc<Self>,
         guard: IdGuard,
-        version: VersionedTransition,
-        run: WorkflowRun,
-        mut ctx: TransitionContext,
-        next: Option<NewExecution>,
-        then: impl FnOnce(Arc<Self>) -> F + Send + 'static,
+        key: &ExecutionKey,
+        decide: impl FnOnce(&mut WorkflowRun, &mut TransitionContext) -> Result<Step<C, A>> + Clone,
+        then: impl FnOnce(Arc<Self>, C) -> F + Send + 'static,
+        in_line: impl Future<Output = Result<(IdGuard, Hold)>>,
     ) -> Result<A>
     where
+        C: Send + 'static,
         A: Send + 'static,
         F: Future<Output = A> + Send + 'static,
     {
-        // One of its calls to another run could still arrive after the close.
-        ensure!(
-            guard.may_close() || !run.is_closed()?,
-            "a change closes a run, and has only the lock of its ID"
-        );
+        // This has the lock of the ID, and a call can need that before it is over. So here nobody
+        // waits for one. If there is none, as for nearly all changes, one round is enough, and
+        // nothing has to be copied for another.
+        let closing = self.logs.residents().closing_now(id_of(key));
+        let again = closing.is_none().then(|| decide.clone());
+        let decided = match (self.round(guard, closing, key, decide)?, again) {
+            (Some(decided), _) => decided,
+            (None, Some(decide)) => {
+                let (guard, closing) = in_line.await?;
+                let decided = self.round(guard, Some(closing), key, decide)?;
+                decided.context("a run waits for its calls a second time")?
+            }
+            (None, None) => bail!("a run without a call waits for one"),
+        };
+        match *decided {
+            Step::Keep(answer) => Ok(answer),
+            Step::Commit(change) => self.commit(change, then).await,
+        }
+    }
+
+    /// What `decide` makes of the run `key` as it is now. `None` if that closes the run and this
+    /// has no `closing`. Nothing is left of it then, the lock neither.
+    fn round<C, A>(
+        &self,
+        guard: IdGuard,
+        closing: Option<Hold>,
+        key: &ExecutionKey,
+        decide: impl FnOnce(&mut WorkflowRun, &mut TransitionContext) -> Result<Step<C, A>>,
+    ) -> Result<Round<C, A>> {
+        let Loaded { mut run, version } = self.loaded(key)?;
+        let mut ctx = TransitionContext::new(key.clone(), version, self.engine.now());
+        let had_closed = run.is_closed()?;
+        let done = match decide(&mut run, &mut ctx)? {
+            Step::Keep(answer) => return Ok(Some(Box::new(Step::Keep(answer)))),
+            Step::Commit(done) => done,
+        };
+        let guard = match (run.is_closed()?, closing) {
+            // Calls can begin again while this is written.
+            (false, _) => guard,
+            (true, Some(closing)) => guard.closes_with(closing),
+            (true, None) => return Ok(None),
+        };
+        let next = match had_closed {
+            false => chains::next_run(self, &run)?,
+            true => None,
+        };
         let request = UpdateRequest {
-            key: ctx.execution_key().clone(),
+            key: key.clone(),
             expected_execution_vt: version,
             new_lifecycle: run.lifecycle(),
             new_root_data: run.into_data().encode_to_vec(),
@@ -388,6 +439,31 @@ impl FastPath {
             search_attributes: Vec::new(),
             visibility: None,
         };
+        Ok(Some(Box::new(Step::Commit(Decided {
+            guard,
+            request,
+            next,
+            done,
+        }))))
+    }
+
+    /// Make `change` durable, and go on with `then`.
+    async fn commit<C, A, F>(
+        self: &Arc<Self>,
+        change: Decided<C>,
+        then: impl FnOnce(Arc<Self>, C) -> F + Send + 'static,
+    ) -> Result<A>
+    where
+        C: Send + 'static,
+        A: Send + 'static,
+        F: Future<Output = A> + Send + 'static,
+    {
+        let Decided {
+            guard,
+            request,
+            next,
+            done,
+        } = change;
         let fast = Arc::clone(self);
         carried_through(async move {
             let _until_told = guard.clone();
@@ -403,7 +479,7 @@ impl FastPath {
                 return Err(refusal(refused));
             }
             match outcome? {
-                CommitOutcome::Applied(_) => Ok(then(fast).await),
+                CommitOutcome::Applied(_) => Ok(then(fast, done).await),
                 CommitOutcome::Conflict => {
                     Err(anyhow!("a workflow has changed although its ID was locked"))
                 }
@@ -473,7 +549,7 @@ impl FastPath {
         self: &Arc<Self>,
         key: &ExecutionKey,
         command: Command,
-        answered: impl FnOnce(&WorkflowRun) -> Result<Option<WorkflowState>>,
+        answered: impl Fn(&WorkflowRun) -> Result<Option<WorkflowState>>,
     ) -> Result<WorkflowState> {
         self.ready().await?;
         let guard = self.lock(key).await?;
@@ -486,7 +562,7 @@ impl FastPath {
         guard: IdGuard,
         key: &ExecutionKey,
         command: Command,
-        answered: impl FnOnce(&WorkflowRun) -> Result<Option<WorkflowState>>,
+        answered: impl Fn(&WorkflowRun) -> Result<Option<WorkflowState>>,
     ) -> Result<WorkflowState> {
         self.change_locked(
             guard,

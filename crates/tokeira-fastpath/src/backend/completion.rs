@@ -30,7 +30,7 @@ use tokeira_types::{
 
 use super::{
     Arc, FastPath, NotOnFastPath, Step, WorkflowRun, bytes_of_history,
-    chains::{closes, completion_command, refuse_successor},
+    chains::{completion_command, refuse_successor},
     clients::TERMINATING_START,
     decided,
     polls::{Schedule, started_activity_task, started_workflow_task, sticky_of},
@@ -102,12 +102,7 @@ impl FastPath {
         answers: QueryAnswers,
     ) -> Result<CompletedWorkflowTask> {
         let key = self.key_of(req.token.run_key).await?;
-        let guard = match req.commands.iter().any(closes) {
-            true => self.lock_to_close(&key).await?,
-            false => self.lock(&key).await?,
-        };
-        self.change_locked(
-            guard,
+        self.change(
             &key,
             |run, ctx| {
                 let token = req.token.clone();
@@ -250,25 +245,36 @@ impl FastPath {
         token: WorkflowTaskToken,
         error: anyhow::Error,
     ) -> Result<Settling> {
+        match self.unstick(run, ctx, &token)? {
+            Some(transition) => Ok(Settling {
+                transition,
+                token,
+                end: End::Refused(error),
+            }),
+            None => Err(error),
+        }
+    }
+
+    /// The change that [`Self::refuse`] makes, if it makes one.
+    fn unstick(
+        &self,
+        run: &mut WorkflowRun,
+        ctx: &mut TransitionContext,
+        token: &WorkflowTaskToken,
+    ) -> Result<Option<Box<Transition>>> {
         let state = state_of(run)?;
         let speculative = state.pending_workflow_task.as_ref().is_some_and(|task| {
             task.logical_seq == token.logical_seq && task.task_type == WorkflowTaskType::Speculative
         });
         if !speculative || !state.is_open() || sticky_of(state).is_none() {
-            return Err(error);
+            return Ok(None);
         }
         let reset = Command::ResetSticky(ResetStickyRequest { now: self.now() });
-        match decided(run, reset, ctx) {
-            Ok(transition) => Ok(Settling {
-                transition,
-                token,
-                end: End::Refused(error),
-            }),
-            Err(failed) => {
-                tracing::warn!(error = %failed, run_key = ?token.run_key, "could not end a stickiness");
-                Err(error)
-            }
+        let reset = decided(run, reset, ctx);
+        if let Err(error) = &reset {
+            tracing::warn!(%error, run_key = ?token.run_key, "could not end a stickiness");
         }
+        Ok(reset.ok())
     }
 
     /// [`Self::refuse`] for a call that has only looked at the run. Gives the error for the
@@ -282,15 +288,15 @@ impl FastPath {
             let key = self.key_of(token.run_key).await?;
             self.change(
                 &key,
-                |run, ctx| self.refuse(run, ctx, token, error).map(Step::Commit),
-                |fast, settling| async move { fast.settle(settling, QueryAnswers::new()).await },
+                |run, ctx| {
+                    let reset = self.unstick(run, ctx, &token)?;
+                    Ok(reset.map_or(Step::Keep(()), Step::Commit))
+                },
+                |fast, transition| async move { fast.tell(&transition).await },
             )
-            .await?
+            .await
         };
-        match refused.await {
-            Ok(_) => unreachable!("a refusal never completes a task"),
-            Err(error) => error,
-        }
+        refused.await.err().unwrap_or(error)
     }
 
     /// Tell everybody what a completion has brought, and its worker as well.
@@ -388,13 +394,8 @@ impl FastPath {
         request: RequestContext,
     ) -> Result<()> {
         let key = self.key_of(token.run_key).await?;
-        let too_large = matches!(failure_cause, WorkflowTaskFailedCause::GrpcMessageTooLarge);
-        let guard = match too_large {
-            true => self.lock_to_close(&key).await?,
-            false => self.lock(&key).await?,
-        };
         let now = self.now();
-        let command = if too_large {
+        let command = if matches!(failure_cause, WorkflowTaskFailedCause::GrpcMessageTooLarge) {
             Command::TerminateOnWorkflowTaskFailed(TerminateOnWorkflowTaskFailedRequest {
                 logical_seq: token.logical_seq,
                 started_event_id: token.started_event_id,
@@ -421,7 +422,7 @@ impl FastPath {
         };
         // The kernel compares the task and its start, and nothing else has the attempt
         // (`respondworkflowtaskfailed/api.go:61-69 @ v1.32.0`).
-        self.apply_locked(guard, &key, command, |run| {
+        self.apply_unless(&key, command, |run| {
             let pending = state_of(run)?.pending_workflow_task.as_ref();
             if pending.is_some_and(|task| task.attempt != token.attempt) {
                 return Err(KernelRejected(Reject::WorkflowTaskTokenMismatch).into());

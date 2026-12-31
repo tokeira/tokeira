@@ -224,22 +224,11 @@ impl FastPath {
         let Some(parent) = self.owed(parent, effect, take_state).await? else {
             return Ok(());
         };
-        // The child can be calling others itself.
-        let closing = match policy {
-            ParentClosePolicy::Terminate => {
-                let child = execution_key(*namespace_id, child_workflow_id, *child_run_id);
-                Some(self.logs.residents().closing(id_of(&child)).await)
-            }
-            _ => None,
-        };
         let locked = self.lock_target(*namespace_id, child_workflow_id, None);
-        let (mut guard, key) = match locked.await {
+        let (guard, key) = match locked.await {
             Err(error) if is_missing(&error) => return Ok(()),
             locked => locked?,
         };
-        if let Some(closing) = closing {
-            guard = guard.closes_with(closing);
-        }
         let child = self.state(&key).await?;
         let is_its_child =
             child.parent_run_key == Some(parent.run_key) && child.first_run() == *child_run_id;
@@ -259,7 +248,9 @@ impl FastPath {
             return self.open_gate(guard, &key, release).await;
         };
         if *policy == ParentClosePolicy::Terminate {
-            // The chain of the child ends with this, and shows it.
+            // The chain of the child ends with this, and shows it. If the child has to wait for its
+            // own calls to others first, it can close by itself meanwhile, and go on in another
+            // run. Then this is refused, and the next attempt finds that one.
             return self
                 .apply_locked(guard, &key, command, |_| Ok(None))
                 .await

@@ -58,7 +58,7 @@ pub(super) fn next_run(fast: &FastPath, run: &WorkflowRun) -> Result<Option<NewE
 }
 
 /// Whether a worker closes the run with `command`.
-pub(super) fn closes(command: &WorkflowCommand) -> bool {
+fn closes(command: &WorkflowCommand) -> bool {
     matches!(
         command.semantic_command(),
         WorkflowCommand::CompleteWorkflow { .. }

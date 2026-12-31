@@ -186,6 +186,38 @@ impl Server {
         let error = answered.await.unwrap_err();
         error.downcast().unwrap()
     }
+
+    /// A completion with an activity whose input is over the limit. The edge measures what a
+    /// command brings, and here that is all there is of it.
+    pub(super) async fn completion_over_a_limit(&self) -> WorkflowTaskCompletedRequest {
+        WorkflowTaskCompletedRequest {
+            command_sizes: vec![CommandPayloadSizes {
+                payload: Some(BLOB_SIZE_LIMIT_ERROR + 1),
+                ..CommandPayloadSizes::default()
+            }],
+            ..self.completion(vec![schedule_activity()]).await
+        }
+    }
+}
+
+// No command says so, but this closes the run (`workflow_task_completed_handler.go:513-519`,
+// `respondworkflowtaskcompleted/api.go:521-538,776-780 @ v1.32.0`).
+#[tokio::test(start_paused = true)]
+async fn a_first_attempt_with_a_command_over_a_limit_ends_the_run() {
+    let server = Server::begin_with_a_signal_mid_task().await;
+    let asked = server.ask().await;
+    let too_large = server.completion_over_a_limit().await;
+    let failed = server.fails(too_large, QueryAnswers::new()).await;
+    assert!(failed.message.contains("exceeds size limit"), "{failed:?}");
+    assert!(failed.task_failed);
+    assert_eq!(server.status().await, ExecutionStatus::Terminated);
+    let events = [
+        "WorkflowTaskFailed",
+        "WorkflowExecutionSignaled",
+        "WorkflowExecutionTerminated",
+    ];
+    assert_eq!(server.kinds().await[3..], events);
+    is_let_go(asked).await;
 }
 
 // The one cause that ends a repeated attempt, too. History has nothing of it, because the attempt
@@ -223,14 +255,7 @@ async fn a_repeated_attempt_that_fails_again_is_left_to_its_timeout() {
     let new = server.updates("new").await;
     let events = server.kinds().await;
 
-    // The edge measures what a command brings.
-    let too_large = WorkflowTaskCompletedRequest {
-        command_sizes: vec![CommandPayloadSizes {
-            payload: Some(BLOB_SIZE_LIMIT_ERROR + 1),
-            ..CommandPayloadSizes::default()
-        }],
-        ..server.completion(vec![schedule_activity()]).await
-    };
+    let too_large = server.completion_over_a_limit().await;
     let failed = server.fails(too_large, answers).await;
     assert!(failed.message.contains("exceeds size limit"), "{failed:?}");
     assert!(!failed.task_failed);

@@ -3,6 +3,7 @@
 //! calls nobody (`transfer_queue_active_task_executor.go:511-1177 @ v1.32.0`).
 
 use tokeira_kernel::{ParentClosePolicy, WorkflowTaskFailedCause};
+use tokeira_runtime::InvalidWorkflowCommand;
 
 use super::{
     cross_run::{TARGET, TARGET_RUN, calls},
@@ -10,7 +11,9 @@ use super::{
 };
 use crate::{
     residents,
-    testing::workflows::{complete_workflow, signal, start_child, start_request, token},
+    testing::workflows::{
+        CHILD, attempts, complete_workflow, signal, start_child, start_request, token,
+    },
 };
 
 /// A workflow ID that `fits`.
@@ -64,25 +67,54 @@ impl Server {
     }
 }
 
+/// Who closes [`WORKFLOW`] in a test.
+#[derive(Clone, Copy, Debug)]
+enum By {
+    Client,
+    /// The worker's completion is too large to be sent.
+    FailedTask,
+    /// A command of its completion is over a limit. Only the kernel knows that this ends the run.
+    Command,
+}
+
+impl Server {
+    /// [`WORKFLOW`] is to be closed, whoever waits for that.
+    async fn is_closed_by(&self, by: By) -> JoinHandle<Result<()>> {
+        let run = run_key(WORKFLOW, RUN);
+        let (fast, now) = (self.fast.clone(), self.now());
+        let terminate = self.terminate_request("terminate");
+        let token = token(&self.run().await);
+        let completion = self.completion_over_a_limit().await;
+        tokio::spawn(async move {
+            match by {
+                By::Client => fast.terminate(run, terminate).await.map(drop),
+                By::FailedTask => {
+                    let too_large = WorkflowTaskFailedCause::GrpcMessageTooLarge;
+                    let request = request("fail", now);
+                    fast.fail_workflow_task(token, too_large, None, worker(), request)
+                        .await
+                }
+                By::Command => {
+                    let (none, answers) = (CompletionDeployment::None, QueryAnswers::new());
+                    let refused = fast.complete_workflow_task(completion, none, None, answers);
+                    let error = refused.await.unwrap_err();
+                    match error.is::<InvalidWorkflowCommand>() {
+                        true => Ok(()),
+                        false => Err(error),
+                    }
+                }
+            }
+        })
+    }
+}
+
 // Whoever closes the run waits for the call.
 #[tokio::test(start_paused = true)]
 async fn a_workflow_closes_only_once_its_history_says_how_its_calls_went() {
     for (command, arrives, recorded) in calls() {
-        for by_client in [false, true] {
+        for by in [By::Client, By::FailedTask, By::Command] {
             let (server, target) = Server::with_a_call_in_doubt(command.clone()).await;
-            let run = run_key(WORKFLOW, RUN);
-            let (fast, now) = (server.fast.clone(), server.now());
-            let terminate = server.terminate_request("terminate");
-            let token = token(&server.run().await);
-            let closes = tokio::spawn(async move {
-                if by_client {
-                    return fast.terminate(run, terminate).await.map(drop);
-                }
-                let too_large = WorkflowTaskFailedCause::GrpcMessageTooLarge;
-                let request = request("fail", now);
-                fast.fail_workflow_task(token, too_large, None, worker(), request)
-                    .await
-            });
+            let closes = server.is_closed_by(by).await;
             time_passes(Duration::from_secs(3)).await;
             assert_eq!(server.status().await, ExecutionStatus::Running);
             server.reaches_all_logs();
@@ -125,31 +157,71 @@ async fn a_run_times_out_only_once_its_history_says_how_its_calls_went() {
     server.ends_with(run, &last).await;
 }
 
+impl Server {
+    /// [`WORKFLOW`] has a child that `change` has made. Its policy is to terminate that. The child
+    /// calls [`TARGET`], whose log can't be reached.
+    async fn with_a_child_in_doubt(change: impl FnOnce(&mut WorkflowCommand)) -> (Self, RunKey) {
+        let (server, _) = Self::with_a_target().await;
+        let asks = vec![start_child(ParentClosePolicy::Terminate, change)];
+        server.complete(asks).await;
+        let parent = run_key(WORKFLOW, RUN);
+        let tasks = [server.task().await, server.task().await];
+        let child = tasks.iter().find(|task| task.run_key != parent).unwrap();
+        server.log_down.store(log(TARGET), Ordering::Relaxed);
+        let calls = vec![signal(TARGET, None, false)];
+        server.goes_on_with(child.run_key, calls).await;
+        (server, child.run_key)
+    }
+}
+
 // The child is a caller as well. Its parent's policy closes it.
 #[tokio::test(start_paused = true)]
 async fn a_child_is_terminated_only_once_its_history_says_how_its_calls_went() {
-    let (server, _) = Server::with_a_target().await;
-    let asks = vec![start_child(ParentClosePolicy::Terminate, |_| {})];
-    server.complete(asks).await;
-    let parent = run_key(WORKFLOW, RUN);
-    let tasks = [server.task().await, server.task().await];
-    let child = tasks.iter().find(|task| task.run_key != parent).unwrap();
-    server.log_down.store(log(TARGET), Ordering::Relaxed);
-    let calls = vec![signal(TARGET, None, false)];
-    server.goes_on_with(child.run_key, calls).await;
+    let (server, child) = Server::with_a_child_in_doubt(|_| {}).await;
     let request = server.terminate_request("terminate");
+    let parent = run_key(WORKFLOW, RUN);
     server.terminate(parent, request).await.unwrap();
     time_passes(Duration::from_secs(3)).await;
-    assert!(server.state_of(child.run_key).await.is_open());
+    assert!(server.state_of(child).await.is_open());
     server.reaches_all_logs();
     let closes = "WorkflowExecutionTerminated";
-    server.has(child.run_key, closes).await;
-    let kinds = server.kinds_in(child.run_key).await;
+    server.has(child, closes).await;
+    let kinds = server.kinds_in(child).await;
     let recorded = kinds
         .iter()
         .any(|kind| kind == "ExternalWorkflowExecutionSignaledV2");
     assert!(recorded, "{kinds:?}");
     assert_eq!(kinds.last().unwrap(), closes);
+}
+
+// The policy waits behind the timeout, and comes to a run that has closed. It is for the last run
+// of the child.
+#[tokio::test(start_paused = true)]
+async fn a_child_that_goes_on_before_its_parent_can_end_it_is_ended_all_the_same() {
+    let tried_again = |command: &mut WorkflowCommand| {
+        let WorkflowCommand::StartChildWorkflow {
+            workflow_run_timeout,
+            retry_policy,
+            ..
+        } = command
+        else {
+            unreachable!("{command:?} starts no child");
+        };
+        *workflow_run_timeout = Some(time::Duration::seconds(2));
+        *retry_policy = Some(attempts(2));
+    };
+    let (server, first) = Server::with_a_child_in_doubt(tried_again).await;
+    time_passes(Duration::from_secs(3)).await;
+    let request = server.terminate_request("terminate");
+    let parent = run_key(WORKFLOW, RUN);
+    server.terminate(parent, request).await.unwrap();
+    turns().await;
+    server.reaches_all_logs();
+    server.has(first, "WorkflowExecutionTimedOut").await;
+    let child = WorkflowId(CHILD.into());
+    let second = server.resolve(NAMESPACE_ID, &child, None).await.unwrap();
+    let second = second.filter(|second| *second != first).unwrap();
+    server.has(second, "WorkflowExecutionTerminated").await;
 }
 
 // What the worker didn't know when it decided to close comes first

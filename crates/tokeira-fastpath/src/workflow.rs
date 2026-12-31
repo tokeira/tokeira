@@ -220,11 +220,14 @@ pub struct Batch {
     /// come after the history and so go to the log whole with every change.
     #[prost(bytes = "vec", tag = "2")]
     pub principals: Vec<u8>,
-    /// The request ID of the signal that it took, if it took one with an ID. v1.32.0
+    /// The request ID of the client's signal that it took, if it took one with an ID. v1.32.0
     /// compares a signal's request ID with those of earlier signals alone, so a signal that
     /// reuses the ID of the run's start or of an update is a new one (`IsSignalRequested`,
-    /// `mutable_state_impl.go:2511-2530` @ v1.32.0). The signal's event can come later than
-    /// the signal: a run with a started workflow task keeps it back until the task closes.
+    /// `mutable_state_impl.go:2511-2530` @ v1.32.0). So is one that reuses the ID of a
+    /// workflow's signal, because v1.32.0 forgets that as soon as the other workflow knows of
+    /// the delivery (`transfer_queue_active_task_executor.go:789-814` @ v1.32.0). The signal's
+    /// event can come later than the signal: a run with a started workflow task keeps it back
+    /// until the task closes.
     #[prost(string, tag = "3")]
     pub signal_id: String,
 }
@@ -444,7 +447,7 @@ impl WorkflowRun {
         Ok(self.data()?.lifecycle != 0)
     }
 
-    /// Whether the run took a signal with `request_id`. A signal without one
+    /// Whether the run took a client's signal with `request_id`. A signal without one
     /// repeats nothing (`signalworkflow/api.go:45` @ v1.32.0).
     pub fn has_signal(&self, request_id: &str) -> Result<bool, ChasmError> {
         Ok(!request_id.is_empty()
@@ -558,18 +561,44 @@ impl WorkflowRun {
         ctx: &mut dyn MutableContext,
         refuse: impl FnOnce(&Transition) -> Result<(), WorkflowError>,
     ) -> Result<Transition, WorkflowError> {
-        let loaded = self.loaded()?;
-        let before = Before::of(&loaded, Some(&command));
-        let close_attempt = close_attempt_after(&command);
         let signal_id = match &command {
             Command::Signal(request) => request.request.request_id.0.clone(),
             Command::SignalWithStart(request) => request.request.request_id.0.clone(),
             _ => String::new(),
         };
+        self.apply_as(command, signal_id, ctx, refuse)
+    }
+
+    /// [`Self::apply`] for what another workflow asks for.
+    ///
+    /// The request ID of such a signal is only in its event. A client whose signal has the same ID
+    /// repeats nothing, and whether the other workflow does says [`Self::taken`]
+    /// ([`Batch::signal_id`]).
+    pub(crate) fn apply_call(
+        &mut self,
+        command: Command,
+        ctx: &mut dyn MutableContext,
+    ) -> Result<Transition, WorkflowError> {
+        self.apply_as(command, String::new(), ctx, |_| Ok(()))
+    }
+
+    /// [`Self::apply_unless`]. `signal_id` is the request ID by which a client's signal is known
+    /// from now on.
+    fn apply_as(
+        &mut self,
+        command: Command,
+        signal_id: String,
+        ctx: &mut dyn MutableContext,
+        refuse: impl FnOnce(&Transition) -> Result<(), WorkflowError>,
+    ) -> Result<Transition, WorkflowError> {
+        let loaded = self.loaded()?;
+        let before = Before::of(&loaded, Some(&command));
+        let close_attempt = close_attempt_after(&command);
         let mut transition = BasicKernel
             .apply(loaded, command)
             .map_err(WorkflowError::Rejected)?;
-        before.time_tasks(&mut transition.history_events);
+        let run_key = transition.next_state.run_key;
+        before.time_tasks(run_key, &mut transition.history_events);
         refuse(&transition)?;
         self.record(&mut transition, &before, close_attempt, signal_id, ctx)?;
         Ok(transition)

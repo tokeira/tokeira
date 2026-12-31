@@ -36,7 +36,7 @@ use super::{
     Arc, FastPath, IdGuard, Step, WorkflowRun,
     clients::{cancel_answered, refuse_a_late_signal},
     debts::passes,
-    decided, execution_key, id_of, log_of, place, refusal, state_of, take_state,
+    execution_key, id_of, log_of, place, refusal, rejection, state_of, take_state,
     timers::namespace_of,
 };
 use crate::{
@@ -126,7 +126,8 @@ impl FastPath {
             if !signal && cancel_answered(run, "")?.is_some() {
                 return Ok(Step::Keep(()));
             }
-            let transition = decided(run, command, ctx)?;
+            let transition = run.apply_call(command, ctx).map(Box::new);
+            let transition = transition.map_err(rejection)?;
             self.note(run, call)?;
             Ok(Step::Commit(transition))
         };

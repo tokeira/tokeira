@@ -13,7 +13,7 @@ use tokeira_runtime::{
     decisions::{
         ActivityRetryBackoff, ActivityRetryDecision, activity_retry, exhausted_retry_state,
     },
-    evaluate_activity_timeout,
+    evaluate_activity_timeout, fingerprint32,
     retry::ActivityFailure,
 };
 use tokeira_storage::codec::{encode_history_events, encode_history_principals};
@@ -401,7 +401,8 @@ impl WorkflowRun {
                 (task.started_event_id, task.started_at)
         {
             let attempt = before.attempt_of(task.logical_seq).unwrap_or(task.attempt);
-            let timeout = time_for_attempt(state.workflow_task_timeout, attempt);
+            let first = state.workflow_task_timeout;
+            let timeout = time_for_attempt(state.run_key, task.logical_seq, first, attempt);
             stage(
                 ctx,
                 &WorkflowTaskTimeout {
@@ -469,9 +470,9 @@ impl Before {
         task.map(|task| task.attempt)
     }
 
-    /// Have the workflow tasks that `events` schedule say how long their workers have. The kernel
-    /// gives each attempt the same.
-    pub(super) fn time_tasks(&self, events: &mut [HistoryEvent]) {
+    /// Have the workflow tasks that `events` of `run` schedule say how long their workers have.
+    /// The kernel gives each attempt the same.
+    pub(super) fn time_tasks(&self, run: RunKey, events: &mut [HistoryEvent]) {
         for event in events {
             if let HistoryEventKind::WorkflowTaskScheduled {
                 logical_seq,
@@ -481,28 +482,43 @@ impl Before {
             } = &mut event.kind
             {
                 let attempt = self.attempt_of(*logical_seq).unwrap_or(*attempt);
-                *workflow_task_timeout = time_for_attempt(*workflow_task_timeout, attempt);
+                *workflow_task_timeout =
+                    time_for_attempt(run, *logical_seq, *workflow_task_timeout, attempt);
             }
         }
     }
 }
 
-/// How long a worker has for attempt `attempt` of a workflow task, if it has `first` for the first
-/// one.
+/// How long a worker has for `task` of `run`, which is attempt `attempt`, if it has `first` for the
+/// first one.
 ///
 /// A worker may be failing because its time is too short. So v1.32.0 adds five seconds to the
 /// fourth attempt and twice as much to each one after it, up to ten minutes
 /// (`getStartToCloseTimeout`, `workflow_task_state_machine.go:1465-1488`,
 /// `common/dynamicconfig/constants.go:2708-2712 @ v1.32.0`). It leaves up to a fifth of that out,
-/// at random. Here it is always the whole, so that it follows from the attempt and nobody has to
-/// store it.
-pub(crate) fn time_for_attempt(first: Duration, attempt: u32) -> Duration {
+/// at random (`addJitter`, `common/backoff/retrypolicy.go:173-184 @ v1.32.0`), and keeps the
+/// result with the task.
+///
+/// Here the random part follows from the run and the task, and each attempt is a task of its own.
+/// So everybody comes to the same without storing it, also after a restart.
+pub(crate) fn time_for_attempt(
+    run: RunKey,
+    task: LogicalTaskSeq,
+    first: Duration,
+    attempt: u32,
+) -> Duration {
     let Some(doubled) = attempt.checked_sub(4) else {
         return first;
     };
     // Seven times doubled it is more than the limit.
-    let more = (5_i64 << doubled.min(7)).min(600);
-    first.saturating_add(Duration::seconds(more))
+    let more = (5_u64 << doubled.min(7)).min(600);
+    // Four fifths of it are certain. A hash with 32 bits takes the place of the random number.
+    let fifth = more * 200_000_000;
+    let who = [&run.0.as_bytes()[..], &task.0.to_be_bytes()].concat();
+    let drawn = (u128::from(fingerprint32(&who)) * u128::from(fifth)) >> u32::BITS;
+    let drawn = u64::try_from(drawn).expect("it is less than the fifth");
+    let more = i64::try_from(4 * fifth + drawn).expect("it is less than ten minutes");
+    first.saturating_add(Duration::nanoseconds(more))
 }
 
 /// The run's started workflow task, by the incarnation and started event its

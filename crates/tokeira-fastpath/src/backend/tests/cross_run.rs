@@ -506,29 +506,39 @@ async fn a_caller_that_is_gone_leaves_no_note() {
     assert_eq!(server.notes(run_key(TARGET, 5)).await, 0);
 }
 
-// The request ID of such a signal can be guessed. v1.32.0 draws it, and has it in the event
-// (`event_factory.go:820-838 @ v1.32.0`), so it stays known here as well.
+// The request ID of such a signal can be guessed. v1.32.0 draws it, and forgets it once the sender
+// has recorded the answer. The event keeps it (`transfer_queue_active_task_executor.go:789-814,
+// 1650-1660`, `event_factory.go:820-838 @ v1.32.0`).
 #[tokio::test(start_paused = true)]
-async fn a_client_that_uses_the_request_id_of_a_call_takes_nothing_from_it() {
-    let (server, target) = Server::with_a_target().await;
-    let source = run_key(WORKFLOW, RUN);
-    let same = format!("ext-signal-{source:?}-5");
-    let signals = async || server.count_of(target, "WorkflowExecutionSignaled").await;
-    server
-        .signal(target, signal_request(&same, server.now()))
-        .await
-        .unwrap();
-    assert_eq!(signals().await, 1);
-    server.complete(vec![signal(TARGET, None, false)]).await;
-    server
-        .has(source, "ExternalWorkflowExecutionSignaledV2")
-        .await;
-    assert_eq!(signals().await, 2);
-    server
-        .signal(target, signal_request(&same, server.now()))
-        .await
-        .unwrap();
-    assert_eq!(signals().await, 2);
+async fn a_client_and_a_workflow_can_have_the_same_request_id_for_their_signals() {
+    for client_first in [true, false] {
+        let (server, target) = Server::with_a_target().await;
+        let source = run_key(WORKFLOW, RUN);
+        let same = format!("ext-signal-{source:?}-5");
+        for (nth, from_client) in [client_first, !client_first].into_iter().enumerate() {
+            if from_client {
+                // The second one is a repeat.
+                for _ in 0..2 {
+                    let request = signal_request(&same, server.now());
+                    server.signal(target, request).await.unwrap();
+                }
+            } else {
+                server.complete(vec![signal(TARGET, None, false)]).await;
+                server
+                    .has(source, "ExternalWorkflowExecutionSignaledV2")
+                    .await;
+            }
+            let history = server.history(target, 0, usize::MAX).await.unwrap();
+            let ids = history
+                .into_iter()
+                .filter_map(|(event, _)| match event.kind {
+                    Kind::WorkflowExecutionSignaled { request_id, .. } => Some(request_id),
+                    _ => None,
+                });
+            let ids = Vec::from_iter(ids);
+            assert_eq!(ids, vec![same.clone(); nth + 1], "{client_first}");
+        }
+    }
 }
 
 // Its sender has closed, so nobody would hear how the call went

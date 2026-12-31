@@ -10,11 +10,14 @@ use tokeira_runtime::{
     BufferedQueryCleared, InvalidWorkflowCommand, UpdateAbortedByServer,
     WorkflowTaskHeartbeatTimedOut,
 };
-use tokeira_types::Uuid;
+use tokeira_types::{LogicalTaskSeq, Uuid};
 
 use super::{nexus::schedule_operation, *};
-use crate::testing::workflows::{
-    cancel, complete_workflow, schedule_activity, signal, start_child, token,
+use crate::{
+    testing::workflows::{
+        cancel, complete_workflow, schedule_activity, signal, start_child, token,
+    },
+    workflow::time_for_attempt,
 };
 
 /// Commands that the fast path doesn't carry out yet, with what it says of them.
@@ -312,24 +315,59 @@ async fn the_failure_of_another_attempt_changes_nothing() {
     assert_eq!(server.kinds().await, events);
 }
 
+/// The worker of `task` fails it.
+async fn fails(server: &Server, task: StartedWorkflowTask) {
+    let failed = server.fail_workflow_task(
+        task.token,
+        WorkflowTaskFailedCause::NonDeterminismError,
+        None,
+        worker(),
+        request("fail", server.now()),
+    );
+    failed.await.unwrap();
+}
+
+/// The worker of a run fails the next three attempts of its workflow task, which are the first
+/// ones.
+async fn fail_three_times(server: &Server) {
+    for attempt in 1..=3 {
+        let task = next_attempt(server).await;
+        assert_eq!(task.token.attempt, attempt);
+        assert_eq!(task.workflow_task_timeout, TEN_SECONDS);
+        fails(server, task).await;
+    }
+}
+
 /// A run whose worker has failed the first three attempts of its first workflow task.
 async fn after_three_failed_attempts() -> Server {
     let server = Server::new();
     server.begin().await;
-    for attempt in 1..=3 {
-        let task = next_attempt(&server).await;
-        assert_eq!(task.token.attempt, attempt);
-        assert_eq!(task.workflow_task_timeout, time::Duration::seconds(10));
-        let failed = server.fail_workflow_task(
-            task.token,
-            WorkflowTaskFailedCause::NonDeterminismError,
-            None,
-            worker(),
-            request("fail", server.now()),
-        );
-        failed.await.unwrap();
-    }
+    fail_three_times(&server).await;
     server
+}
+
+/// What the first attempt of a workflow task gets.
+const TEN_SECONDS: time::Duration = time::Duration::seconds(10);
+
+/// Whether a later attempt has as much time as v1.32.0 could give it, if that adds up to `more`
+/// seconds (`addJitter`, `common/backoff/retrypolicy.go:173-184 @ v1.32.0`).
+fn has_up_to(more: i64, timeout: time::Duration) -> bool {
+    let more = time::Duration::seconds(more);
+    (TEN_SECONDS + more * 4 / 5..TEN_SECONDS + more).contains(&timeout)
+}
+
+/// The worker of a task that has `timeout` stays silent. The next attempt comes when that is over.
+async fn times_out_after(server: &Server, timeout: time::Duration) -> StartedWorkflowTask {
+    let timeout = timeout.unsigned_abs();
+    let began = Instant::now();
+    let next = server.poll_at(QUEUE, Duration::from_secs(700)).await;
+    let late = began.elapsed().checked_sub(timeout);
+    assert!(
+        late.is_some_and(|late| late < Duration::from_millis(10)),
+        "{:?} for {timeout:?}",
+        began.elapsed()
+    );
+    task_of(next)
 }
 
 /// The task that a worker gets, who waits as long as the pauses between attempts are.
@@ -338,14 +376,14 @@ async fn next_attempt(server: &Server) -> StartedWorkflowTask {
 }
 
 /// The timeouts that history has for workflow tasks.
-async fn recorded_timeouts(server: &Server) -> Vec<i64> {
+async fn recorded_timeouts(server: &Server) -> Vec<time::Duration> {
     let history = server.history(run_key(WORKFLOW, RUN), 0, usize::MAX).await;
     let events = history.unwrap().into_iter();
     let timeouts = events.filter_map(|(event, _)| match event.kind {
         HistoryEventKind::WorkflowTaskScheduled {
             workflow_task_timeout,
             ..
-        } => Some(workflow_task_timeout.whole_seconds()),
+        } => Some(workflow_task_timeout),
         _ => None,
     });
     timeouts.collect()
@@ -356,16 +394,63 @@ async fn recorded_timeouts(server: &Server) -> Vec<i64> {
 #[tokio::test(start_paused = true)]
 async fn a_task_gets_more_time_from_its_fourth_attempt_on() {
     let server = after_three_failed_attempts().await;
+    let mut task = next_attempt(&server).await;
+    for (attempt, more) in (4..=12).zip([5, 10, 20, 40, 80, 160, 320, 600, 600]) {
+        assert_eq!(task.token.attempt, attempt);
+        let timeout = task.workflow_task_timeout;
+        assert!(has_up_to(more, timeout), "{attempt}: {timeout}");
+        task = times_out_after(&server, timeout).await;
+    }
+    let timeout = task.workflow_task_timeout;
+    server.complete(Vec::new()).await;
+    assert_eq!(recorded_timeouts(&server).await, [TEN_SECONDS, timeout]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_deadline_of_a_later_attempt_stays_the_same_after_a_restart() {
+    let server = after_three_failed_attempts().await;
+    let timeout = next_attempt(&server).await.workflow_task_timeout;
+    let nine = Duration::from_secs(9);
+    tokio::time::advance(nine).await;
+    let server = server.restarted().await;
+    times_out_after(&server, timeout - nine).await;
+}
+
+// Two attempts of one task differ, and so do two runs, or all of them would come at once
+// (`addJitter`, `common/backoff/retrypolicy.go:173-184 @ v1.32.0`).
+#[test]
+fn how_much_time_a_later_attempt_gets_is_spread_over_what_it_can_be() {
+    let ends = |timeouts: &[time::Duration]| {
+        let least = timeouts.iter().min().unwrap().as_seconds_f64();
+        let most = timeouts.iter().max().unwrap().as_seconds_f64();
+        assert!(least < 14.02 && most > 14.98, "{least} {most}");
+    };
+    let timeout = |run, task| {
+        let run = RunKey(Uuid::from_u128(run));
+        let timeout = time_for_attempt(run, LogicalTaskSeq(task), TEN_SECONDS, 4);
+        assert!(has_up_to(5, timeout), "{timeout}");
+        timeout
+    };
+    ends(&Vec::from_iter((0..500).map(|run| timeout(run, 4))));
+    ends(&Vec::from_iter((0..500).map(|task| timeout(1, task))));
+}
+
+// A failure on the sticky queue counts for nothing. It only ends the stickiness (`failWorkflowTask`,
+// `workflow_task_state_machine.go:1040-1052 @ v1.32.0`).
+#[tokio::test(start_paused = true)]
+async fn a_failure_on_the_sticky_queue_gives_the_next_attempts_no_more_time() {
+    let server = Server::new();
+    server.begin().await;
+    server.task().await;
+    server.sticky_worker_polls().await;
+    server.complete_sticky(Duration::from_secs(10)).await;
+    server.nudge("signal").await;
+    let task = task_of(server.poll_at(STICKY, Duration::from_secs(1)).await);
+    fails(&server, task).await;
+    fail_three_times(&server).await;
     let task = next_attempt(&server).await;
     assert_eq!(task.token.attempt, 4);
-    assert_eq!(task.workflow_task_timeout, time::Duration::seconds(15));
-    // The deadline is the same after a restart.
-    tokio::time::advance(Duration::from_secs(9)).await;
-    let server = server.restarted().await;
-    let waits = server.poll_at(QUEUE, Duration::from_secs(5)).await;
-    assert!(waits.is_none(), "{waits:?}");
-    server.complete(Vec::new()).await;
-    assert_eq!(recorded_timeouts(&server).await, [10, 15]);
+    assert!(has_up_to(5, task.workflow_task_timeout));
 }
 
 // An attempt that has to be written after all, because something has come before its start, counts
@@ -377,11 +462,11 @@ async fn a_task_keeps_its_time_if_it_becomes_a_first_attempt() {
     server.nudge("signal").await;
     let task = next_attempt(&server).await;
     assert_eq!(task.token.attempt, 1);
-    assert_eq!(task.workflow_task_timeout, time::Duration::seconds(15));
-    assert_eq!(recorded_timeouts(&server).await, [10, 15]);
-    let began = Instant::now();
-    assert_eq!(next_attempt(&server).await.token.attempt, 2);
-    assert_eq!(began.elapsed().as_secs(), 15);
+    let timeout = task.workflow_task_timeout;
+    assert!(has_up_to(5, timeout), "{timeout}");
+    assert_eq!(recorded_timeouts(&server).await, [TEN_SECONDS, timeout]);
+    let next = times_out_after(&server, timeout).await;
+    assert_eq!(next.token.attempt, 2);
 }
 
 // `common/dynamicconfig/constants.go:2698-2702`,

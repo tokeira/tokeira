@@ -261,10 +261,10 @@ impl FastPath {
         let Some((state, attempt)) = self.or_back(queue, queued, started)? else {
             return Ok(None);
         };
-        Ok(Some(StartedWorkflowTask {
-            workflow_task_timeout: time_for_attempt(state.workflow_task_timeout, attempt),
-            ..started_workflow_task(&state, identity, queue)?
-        }))
+        let mut task = started_workflow_task(&state, identity, queue)?;
+        let (seq, first) = (task.token.logical_seq, state.workflow_task_timeout);
+        task.workflow_task_timeout = time_for_attempt(state.run_key, seq, first, attempt);
+        Ok(Some(task))
     }
 
     /// Start the attempt of an activity that `queued` names. `None` if nobody needs that any
@@ -544,7 +544,12 @@ pub(super) fn started_workflow_task(
         is_sticky_match: sticky_of(state).is_some(),
         scheduled_time: pending.scheduled_at,
         started_time,
-        workflow_task_timeout: time_for_attempt(state.workflow_task_timeout, pending.attempt),
+        workflow_task_timeout: time_for_attempt(
+            state.run_key,
+            pending.logical_seq,
+            state.workflow_task_timeout,
+            pending.attempt,
+        ),
         worker_identity,
         target_worker_deployment_version_changed: pending.target_worker_deployment_version_changed,
         token: WorkflowTaskToken {

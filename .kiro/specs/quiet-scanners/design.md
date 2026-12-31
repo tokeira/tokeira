@@ -329,16 +329,23 @@ A renewed claim or lease and a change on the fast path write none of these rows,
 - If every stream rests, the streams that a commit names are visited at once, also shortly after the last round. A
   stream that is found to have work doesn't rest any more, so this can't repeat itself.
 - If a stream has work, those that a commit names are visited with the next round, up to 100 ms later, before their
-  turn. They must take nothing from a stream whose turn comes soon. So none is visited before its turn whose shard has a
-  stream with work, because the streams of a shard share its eight places for attempts. And none is if fewer than 16 of
-  the 32 places for all shards are free, so that eight are left for a shard after the visit. The wake-up of such a
-  stream stays, and it is visited at its turn, within a full circle. As today, a scan ends at what was the last row as
-  it began. If one is under way in the stream, that visit only ends it, and the next one finds what was written since.
+  turn. They must not take the places for attempts that a stream with work needs at its turn. The streams of a shard
+  share eight. If one of them has work, a visit before its turn leaves two free, as announced work does, and both take
+  from the same six. Two can be too few for a stream with more rows, if the attempts in the other six go on past its
+  turn. The rest of its rows then wait for the first turn at which places are free. Today they wait in the same way if
+  another stream's turn comes first and takes all eight. Once a stream has left rows behind for want of places, no
+  stream of its shard is visited before its turn, until a turn of that stream leaves none behind.
+- Nor is a stream visited before its turn while another one has work and fewer than 16 of the 32 places for all shards
+  are free, so that eight are left for a shard after the visit. And a round makes no more than 16 visits. The wake-up of
+  a stream that isn't visited stays. A later round visits it, at its turn at the latest, which comes within a full
+  circle. As today, a scan ends at what was the last row as it began. If one is under way in the stream, that visit only
+  ends it, and the next one finds what was written since.
 - Today each commit that hands out a task is followed at once by a round over the next 16 streams, whatever it wrote. A
   server with one or two shards has no more than 16, so it reads a new row at once. From now on it can take up to 100 ms
-  longer while a stream has work. A server with more shards reads the row at its stream's turn, today and from now on.
-  Today the rounds after commits bring that turn forward when there are many of them, below the 1.6 s with 32 shards.
-  From now on nothing does. In return no commit starts a round that reads what nobody has written.
+  longer while a stream has work. A server with more shards reads the row at its stream's turn today. From now on it
+  reads it with the next round if the stream rests and there is room, and otherwise at its turn. Today the rounds after
+  commits bring that turn forward when there are many of them, below the 1.6 s with 32 shards. From now on nothing does.
+  In return no commit starts a round that reads what nobody has written.
 
 The model of the driver's order (`spec/tla/42_outbound_discovery.tla`) gets resting streams and wake-ups. It must show
 that a row in a resting stream always has a wake-up under way, and that the longest wait of a busy stream stays the

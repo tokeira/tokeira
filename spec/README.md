@@ -376,13 +376,16 @@ stream: N + K − 2 places, or 2N − 2 when a round can visit every stream. Wit
 the two bounds are equal. Rounds have as many places with rests as without, so resting
 streams don't put off the turn of another. This is about turns only. It says nothing
 about how long a round takes, nor whether a stream finds room for an attempt when its turn
-comes: a visit to a full home counts, too. So that a read out of turn doesn't take that
-room, the driver reads no stream out of turn whose home has work. The model leaves this
-out, and the Rust test `rows_that_wake_a_stream_take_no_place_from_a_stream_with_work`
-checks it. `RestingRowIsWoken` says that a row in a resting stream always has a wake under way, and `WokenIsRead` that
-every woken stream is read. `FirstPickRotates` requires every kind to lead its home
-infinitely often under weakly fair rounds and attempt completion. The Rust property
-also checks the stronger bound: every kind leads once in every K home visits.
+comes: a visit to a full home counts, too. So that a read out of turn doesn't take all of
+that room, it leaves two of the eight places in a home that has a stream with work. And
+once such a stream has lacked places, the driver reads none of that home out of turn until
+the stream has had enough at its turn. The model leaves this out, and the Rust tests
+`rows_that_wake_a_stream_take_no_place_from_a_stream_with_work` and
+`a_read_out_of_turn_leaves_places_for_the_streams_in_the_order` check it.
+`RestingRowIsWoken` says that a row in a resting stream always has a wake under way, and
+`WokenIsRead` that every woken stream is read. `FirstPickRotates` requires every kind to
+lead its home infinitely often under weakly fair rounds and attempt completion. The Rust
+property also checks the stronger bound: every kind leads once in every K home visits.
 
 `EventuallyOffered` fails under every rule. A home's kinds share its admission,
 and nothing is reserved: another kind can take the available slots before a

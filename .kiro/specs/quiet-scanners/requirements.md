@@ -65,9 +65,8 @@ become slower, and only after a fault. Work whose wake-up was lost is found by t
 two after the part was last busy, and at most a minute after a long rest. Today it is found within one or two seconds. A
 batch operation that a crash interrupted goes on up to ten seconds after its lease has ended, instead of one. A change
 of settings or of a namespace whose answer was lost takes effect within ten seconds, instead of one or two. Besides,
-outgoing work that isn't announced to the driver can wait for its turn while other outgoing work is waiting. That takes
-up to a tenth of a second on a small server and up to 1.6 seconds with 32 shards, or twice as long if a scan of its
-stream is under way.
+outgoing work that isn't announced to the driver can wait up to a tenth of a second for the next round while other
+outgoing work is waiting. If that round has no room for it, it waits for its stream's turn, as today.
 
 ## Evidence From Current Code
 
@@ -140,11 +139,11 @@ I don't notice this change.
 
 1. WHEN a commit makes work for a resting part, THE loop SHALL be woken after the commit and SHALL look at that part no
    later than it would have at today's pace. A part that has rested for longer than its pace SHALL be looked at at once.
-   A stream of outgoing work MAY wait for the next round, or for its turn, while another stream has work. All this SHALL
-   hold too when the commit's answer is late or lost. The exception is a commit whose caller has gone away and that the
-   store applies only after its connection was closed. THE loop MAY find its work later than at today's pace, by at most
-   the time that passed between the closing and the commit, and never by more than a minute. The criterion doesn't apply
-   to the three loops that look every ten seconds.
+   While other outgoing work is waiting, a stream of outgoing work MAY wait up to 100 ms for the next round, or for its
+   turn, as today, if that round has no room for it. All this SHALL hold too when the commit's answer is late or lost.
+   The exception is a commit whose caller has gone away and that the store applies only after its connection was closed.
+   THE loop MAY find its work later than at today's pace, by at most the time that passed between the closing and the
+   commit, and never by more than a minute. The criterion doesn't apply to the three loops that look every ten seconds.
 2. WHEN a loop knows the due time of a part's next work, THE loop SHALL look at that time, or as soon after it as its
    pace allows, whether the part rests or not. The timer scanner SHALL look at that time exactly.
 3. WHEN a commit happens while a part begins to rest, THE loop SHALL NOT miss it.

@@ -22,12 +22,14 @@ after a while is left out, so that nothing here depends on it. Two broken rules 
 for comparison: forgets ends the wake only as the read ends, and first gives woken
 streams the places of the order.
 
-What a read out of turn takes from others is outside this model. The driver reads
-no stream out of turn whose home has a stream with work, and none while fewer
-admission places are free than two homes can use. Here every woken stream can be
-read out of turn, and its rows can fill a home before the turn of another stream
-comes. The Rust tests check that rule. A stream that it holds back is read in turn,
-which WokenIsRead covers.
+What a read out of turn takes from others is outside this model. In a home that has
+a stream with work, the driver leaves it two of the eight places, and it reads none
+out of turn once such a stream has lacked places, until the order has come to that
+one again and it had enough. It also reads none out of turn while a stream has work
+and fewer admission places are free than two homes can use. Here every woken stream
+can be read out of turn, and its rows can fill a home before the turn of another
+stream comes. The Rust tests check that rule. A stream that it holds back is read in
+turn, which WokenIsRead covers.
 
 The reset, continue and full rules walk streams in home/kind key order. Reset
 hands over after the round's first stream, continue after its last, and full

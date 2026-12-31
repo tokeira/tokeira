@@ -14,22 +14,27 @@ outside this scheduling model.
 Unless Rests is "never", a stream rests once a read has found no row in it. An
 arrival wakes its stream. The order goes on by the same number of places in each
 round, and passes over a stream that rests and isn't woken. After the last place,
-the round reads woken streams out of turn, up to Pages reads in all, and none that
-it has read already. Only a read that finds nothing takes two steps, because only
-then can an arrival in between matter: the stream rests at the second. The wake of
-a stream ends as its read begins. The read that a resting stream gets for safety
-after a while is left out, so that nothing here depends on it. Two broken rules are
-for comparison: forgets ends the wake only as the read ends, and first gives woken
+the round reads streams out of turn, up to Pages reads in all, and none that it has
+read already. Only a read that finds nothing takes two steps, because only then can
+an arrival in between matter: the stream rests at the second. The wake of a stream
+ends as its read begins. The read that a resting stream gets for safety after a
+while is left out, so that nothing here depends on it. Two broken rules are for
+comparison: forgets ends the wake only as the read ends, and first gives woken
 streams the places of the order.
 
-What a read out of turn takes from others is outside this model. In a home that has
-a stream with work, the driver leaves it two of the eight places, and it reads none
-out of turn once such a stream has lacked places, until the order has come to that
-one again and it had enough. It also reads none out of turn while a stream has work
-and fewer admission places are free than two homes can use. Here every woken stream
-can be read out of turn, and its rows can fill a home before the turn of another
-stream comes. The Rust tests check that rule. A stream that it holds back is read in
-turn, which WokenIsRead covers.
+Out of turn the driver reads a stream that rests only if a commit has woken it, and
+one with work only until two scans after a commit into it are over. Scans are outside
+this model, so here a stream with work can be read out of turn in every round. That
+is more than the driver does, and it moves no turn either.
+
+What a read out of turn takes from others is outside this model, too. In a home that
+has a stream with work, the driver leaves it two of the eight places, and it reads
+none out of turn once such a stream has lacked places, until the order has come to
+that one again and it had enough. It also reads none out of turn while a stream has
+work and fewer admission places are free than two homes can use. Here the rows of a
+stream that is read out of turn can fill a home before the turn of another stream
+comes. The Rust tests check that rule. A stream that it holds back is read in turn,
+which WokenIsRead covers.
 
 The reset, continue and full rules walk streams in home/kind key order. Reset
 hands over after the round's first stream, continue after its last, and full
@@ -38,10 +43,11 @@ across rounds and rotates that home's kind offset after all its kinds are seen.
 
 The leader observer follows consecutive visits, including across rounds. A new
 home visit begins after another home or after all kinds of the same home were
-seen. Wait counters begin on a stream's first visit and saturate one beyond
+seen. Wait counters begin on a stream's first turn and saturate one beyond
 WaitBound so liveness-only checks still have a finite state space. They count
 places of the order, also those where a full home or a resting stream isn't read,
-so the bound is about turns and not about time or about attempts. In the driver a
+so the bound is about turns and not about time or about attempts. A read out of
+turn leaves every counter as it is, that of its own stream too. In the driver a
 round can also begin before the next tick, once a stream that lacked places can have
 one. That is a Tick here too, as nothing says when one comes. Passing over a
 stream resets its counter only while it rests and isn't woken. Fair visits
@@ -185,19 +191,18 @@ ReadInTurn(s) == ~Rested(s) /\ UsePlace(s) /\ Read(s)
 PassInTurn(s) == UsePlace(s) /\ PassOver(s)
 VisitStream(s) == ReadInTurn(s) \/ PassInTurn(s)
 
-\* The driver takes the one that has waited longest. Here any choice is allowed.
-VisitWoken(s) ==
+\* The driver takes the one that has waited longest, and one with work only for a commit.
+\* Here any choice is allowed.
+VisitEarly(s) ==
     /\ active
     /\ Rests # "never" /\ Rests # "first"
     /\ visits = RoundLimit
     /\ <<s[1], s[2]>> \notin reads
     /\ Cardinality(InFlight) < MaxInFlight
-    /\ rest[s[1]][s[2]] /\ woken[s[1]][s[2]]
+    /\ ~Rested(s)
     /\ Read(s)
-    /\ wait' = [other \in Streams |->
-           IF other[1] = s[1] /\ other[2] = s[2] THEN 0 ELSE wait[other]]
     /\ UNCHANGED <<active, visits, first, previous, home, offset, within,
-                    lastHome, seenKinds, leader>>
+                    lastHome, seenKinds, leader, wait>>
 
 VisitWokenFirst(s) ==
     /\ Rests = "first"
@@ -228,7 +233,7 @@ VisitHomeLast ==
     /\ within' = 0
     /\ UNCHANGED previous
 
-VisitOutOfTurn == \E s \in Streams : VisitWoken(s) \/ VisitWokenFirst(s)
+VisitOutOfTurn == \E s \in Streams : VisitEarly(s) \/ VisitWokenFirst(s)
 
 Visit == VisitKeyOrder \/ VisitHomeWithin \/ VisitHomeLast \/ VisitOutOfTurn
 

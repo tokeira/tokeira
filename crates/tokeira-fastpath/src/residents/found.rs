@@ -12,9 +12,10 @@
 use std::collections::BTreeSet;
 
 use tokeira_chasm::ScheduledTask;
+use tokeira_storage::fast_path::LogRow;
 use tokeira_types::RunKey;
 
-use super::{ROOT, Resident, Table};
+use super::{ROOT, Resident, Table, Tail};
 
 /// The runs of a log with something to hand out. A run can be in both, and leaves each only when
 /// it has its turn there. So once the start is through, both are empty.
@@ -50,25 +51,31 @@ pub(super) struct Places {
     pub(super) tasks: Option<u64>,
     /// In [`Found::deadlines`]. Only while the log is read.
     pub(super) deadline: Option<i64>,
+    /// Whether its copy has to move to the finished runs.
+    pub(super) moves: bool,
+    /// The bytes of the log that say only that its visibility record is owed.
+    pub(super) visibility_owed: usize,
 }
 
 impl Resident {
     /// Where it belongs. `reads` says whether its log is still being read.
     pub(super) fn places(&self, reads: bool) -> Places {
-        let needed = self.needed_from();
+        let always = Places {
+            needed: self.needed_from(),
+            moves: self.has_to_move(),
+            visibility_owed: self.visibility_owed.map_or(0, |(_, bytes)| bytes),
+            ..Places::default()
+        };
         let Some(root) = self.nodes.get(ROOT).filter(|_| reads) else {
-            return Places {
-                needed,
-                ..Places::default()
-            };
+            return always;
         };
         let outbox = &root.metadata.outbox;
         // The tasks are in the order of the changes that have brought them.
         let oldest = outbox.side_effect_tasks.first();
         Places {
-            needed,
             tasks: oldest.map(|task| self.place_of(version_of(task))),
             deadline: outbox.earliest_pure_deadline(),
+            ..always
         }
     }
 
@@ -82,11 +89,12 @@ impl Resident {
 }
 
 impl Table {
-    /// A table for a log that a start reads. Everything that it takes in is from earlier servers,
-    /// until [`Self::serves`].
-    pub(crate) fn that_reads() -> Self {
+    /// A table for the log of `row`, which a start reads. Everything that it takes in is from
+    /// earlier servers, until [`Self::serves`].
+    pub(crate) fn that_reads(row: &LogRow) -> Self {
         Self {
             reads: true,
+            tail: Tail::of(row),
             ..Self::default()
         }
     }
@@ -114,12 +122,33 @@ impl Table {
             .flatten()
     }
 
+    /// The store's row of a workflow ID says that `run`, which is in memory and has finished, is
+    /// its last run. A start doesn't look at those rows, and no call does so yet. So a test that
+    /// asks for a workflow after a start has to do it.
+    #[cfg(test)]
+    pub(crate) fn is_the_last(&mut self, run: RunKey) {
+        let id = super::id_of(&self.runs[&run]).expect("a run in memory has its key");
+        let row = Some(run);
+        self.know(id, Some(super::LastRun { run, row }));
+    }
+
     /// `run` was at `before` in the orders of this table, and is at `after` now.
     pub(super) fn move_places(&mut self, run: RunKey, before: Places, after: Places) {
         move_in(&mut self.needed, run, before.needed, after.needed);
         move_in(&mut self.found.tasks, run, before.tasks, after.tasks);
         let deadlines = &mut self.found.deadlines;
         move_in(deadlines, run, before.deadline, after.deadline);
+        match (before.moves, after.moves) {
+            (false, true) => {
+                self.to_move.insert(run);
+            }
+            (true, false) => {
+                self.to_move.remove(&run);
+            }
+            _ => {}
+        }
+        self.visibility_owed -= before.visibility_owed;
+        self.visibility_owed += after.visibility_owed;
     }
 }
 

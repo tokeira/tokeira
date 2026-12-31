@@ -383,6 +383,12 @@ impl Truth {
         run.map_or(&[], |run| &run.deliveries)
     }
 
+    /// The workflows that have a run.
+    pub(crate) fn names(&self) -> Vec<Name> {
+        let names = self.names.iter().filter(|(_, runs)| !runs.is_empty());
+        names.map(|(name, _)| name.clone()).collect()
+    }
+
     /// The runs of a workflow, the oldest first.
     pub(crate) fn runs_of(&self, name: &Name) -> &[RunKey] {
         self.names.get(name).map_or(&[], Vec::as_slice)

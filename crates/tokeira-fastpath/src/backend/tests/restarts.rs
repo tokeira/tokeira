@@ -46,9 +46,8 @@ impl Server {
     }
 }
 
-#[tokio::test(start_paused = true)]
-async fn a_restart_changes_nothing_and_brings_back_what_waits() {
-    let server = Server::new();
+async fn a_restart_brings_everything_back(tail: TailBound) {
+    let server = Server::of(tail);
     server.begin().await;
     server.task().await;
     let timer = WorkflowCommand::StartTimer {
@@ -83,6 +82,13 @@ async fn a_restart_changes_nothing_and_brings_back_what_waits() {
     assert!(events.iter().any(|it| it == "TimerFired"), "{events:?}");
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_restart_changes_nothing_and_brings_back_what_waits() {
+    for tail in TAILS {
+        a_restart_brings_everything_back(tail).await;
+    }
+}
+
 // The kernel keeps a run's delayed first task as a timer with this name. A workflow can give the
 // same one to a timer of its own, and v1.32.0 takes any that isn't empty (`validateTimerScheduleAttributes`,
 // `command_attr_validator.go:141-163`, `timer_queue_active_task_executor.go:142-188 @ v1.32.0`).
@@ -104,9 +110,8 @@ async fn a_timer_can_have_the_name_of_the_start_delay() {
 
 // Many tasks can wait at a start. Some of the runs have a deadline as well, the last one the
 // earliest, and some of the tasks have come with one append.
-#[tokio::test(start_paused = true)]
-async fn the_tasks_that_have_waited_the_longest_come_first_after_a_restart() {
-    let server = Server::new();
+async fn tasks_come_back_in_order(tail: TailBound) {
+    let server = Server::of(tail);
     let mut ids = ids_in(log_of(WORKFLOW), 21);
     let live = ids.pop().unwrap();
     let (alone, together) = ids.split_at_mut(10);
@@ -144,10 +149,16 @@ async fn the_tasks_that_have_waited_the_longest_come_first_after_a_restart() {
     }
 }
 
-// A run can have several tasks, and other runs can have added theirs between them.
 #[tokio::test(start_paused = true)]
-async fn the_activities_of_all_runs_come_back_in_the_order_in_which_they_were_added() {
-    let server = Server::new();
+async fn the_tasks_that_have_waited_the_longest_come_first_after_a_restart() {
+    for tail in TAILS {
+        tasks_come_back_in_order(tail).await;
+    }
+}
+
+// A run can have several tasks, and other runs can have added theirs between them.
+async fn activities_come_back_in_order(tail: TailBound) {
+    let server = Server::of(tail);
     let schedules = async |id: &str, activity: &str| {
         let mut command = schedule_activity();
         if let WorkflowCommand::ScheduleActivity { activity_id, .. } = &mut command {
@@ -191,6 +202,13 @@ async fn the_activities_of_all_runs_come_back_in_the_order_in_which_they_were_ad
     for activity in ["first", "second", "third", "again"] {
         let started = server.activity_task().await.unwrap();
         assert_eq!(started.activity_id, activity);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_activities_of_all_runs_come_back_in_the_order_in_which_they_were_added() {
+    for tail in TAILS {
+        activities_come_back_in_order(tail).await;
     }
 }
 

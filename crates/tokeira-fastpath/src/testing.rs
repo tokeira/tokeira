@@ -23,7 +23,7 @@ use tokeira_storage::{
     ExpectedVersion, NodeWrite,
     fast_path::{
         Append, AppendError, Begins, Call, DeleteRun, FastPathStore, Fault, Faults,
-        InMemoryFastPathStore, RunPart, Segment, Step as At, StoreRun,
+        InMemoryFastPathStore, RunPart, Segment, Step as At, StoreRun, Trim,
     },
 };
 use tokeira_types::{NamespaceId, RunKey};
@@ -35,8 +35,12 @@ use tracing::{Subscriber, field::Field, span};
 use uuid::Uuid;
 
 use crate::{
-    record::{Change, Claim, Create, Frame, NodeChange, Nodes, Record, StoredCopy, Whole},
+    record::{
+        Change, Claim, Create, Frame, FrameReader, NodeChange, Nodes, Record, StoredCopy, Whole,
+    },
     residents::{Residents, Table},
+    stored,
+    workflow::workflow_archetype,
     writer::{CopySource, Room, RunCopy},
 };
 
@@ -48,6 +52,16 @@ pub(crate) mod workload;
 pub(crate) const NAMESPACE: &str = "0b5a3f0e-6a0c-4f43-9a57-6d0f3d0c1a11";
 /// Their kind.
 pub(crate) const ARCHETYPE: u32 = 7;
+
+/// How many bytes and segments a keeper leaves in a tail.
+pub(crate) type TailBound = (u64, u64);
+/// A tail with room for everything that a test does, so nothing is stored beside the log.
+pub(crate) const LONG: TailBound = (16 * 1024 * 1024, 4_096);
+/// A tail with room for nothing. Each change is followed by a copy of its run, and the log loses
+/// what it has of it.
+pub(crate) const SHORT: TailBound = (0, 0);
+/// It makes no difference where a server finds the runs.
+pub(crate) const TAILS: [TailBound; 2] = [LONG, SHORT];
 
 /// [`NAMESPACE`] as the store has it.
 pub(crate) fn namespace() -> NamespaceId {
@@ -74,16 +88,43 @@ pub(crate) struct Step {
 type Effect = (RunKey, Option<State>);
 
 /// Everything that a test has made.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(crate) struct World {
-    /// By the frame, without what it says of stored rows. The writer can set that right.
-    effects: HashMap<Bytes, Vec<Effect>>,
+    /// By the frame, without what it says of stored rows. The writer can set that right. They are
+    /// in order because a frame can be large, and then a hash takes long.
+    effects: BTreeMap<Bytes, Vec<Effect>>,
     keys: BTreeMap<RunKey, ExecutionKey>,
     /// Counts what was made, so that no two frames are the same.
     made: u32,
+    /// Of what kind its runs are.
+    pub(crate) archetype: u32,
+    /// Whether a run that has ended has left something to do.
+    pub(crate) owes: bool,
+}
+
+impl Default for World {
+    fn default() -> Self {
+        Self {
+            effects: BTreeMap::new(),
+            keys: BTreeMap::new(),
+            made: 0,
+            archetype: ARCHETYPE,
+            owes: true,
+        }
+    }
 }
 
 impl World {
+    /// One whose runs are workflows as far as the log and the store can tell. Nobody can read
+    /// their data. `owes` says whether one that has ended has left something to do.
+    pub(crate) fn of_workflows(owes: bool) -> Self {
+        Self {
+            archetype: workflow_archetype(),
+            owes,
+            ..Self::default()
+        }
+    }
+
     pub(crate) fn key(&self, run: RunKey) -> &ExecutionKey {
         &self.keys[&run]
     }
@@ -196,28 +237,31 @@ impl World {
         &self,
         frames: impl IntoIterator<Item = impl Into<Bytes>>,
     ) -> BTreeMap<RunKey, State> {
-        let mut runs = BTreeMap::new();
+        // A run can be large, so only what is left in the end is copied.
+        let mut runs = BTreeMap::<RunKey, Cow<'_, State>>::new();
         for frame in frames.into_iter().map(Into::into) {
             if let Record::Whole(whole) = Record::read(&frame).unwrap() {
                 let state = State {
                     version: whole.version,
                     nodes: nodes_of(whole.nodes),
                 };
-                let before = runs.insert(whole.run, state.clone());
+                let before = runs.get(&whole.run);
                 assert!(
-                    before.is_none_or(|before| before == state),
+                    before.is_none_or(|before| **before == state),
                     "it is what the run was"
                 );
+                runs.insert(whole.run, Cow::Owned(state));
                 continue;
             }
             for (run, state) in self.effects.get(&bare(&frame)).into_iter().flatten() {
                 match state {
-                    Some(state) => runs.insert(*run, state.clone()),
+                    Some(state) => runs.insert(*run, Cow::Borrowed(state)),
                     None => runs.remove(run),
                 };
             }
         }
-        runs
+        let runs = runs.into_iter();
+        runs.map(|(run, state)| (run, state.into_owned())).collect()
     }
 
     fn remember(&mut self, frame: &Bytes, effects: Vec<Effect>) {
@@ -252,7 +296,12 @@ impl World {
         } else {
             LifecycleState::Running
         };
-        let mut writes = vec![node_write(b"", metadata(made, Some(state)), Some(history))];
+        let mut root = metadata(made, Some(state));
+        root.component_type_id = self.archetype;
+        if step.closes && !self.owes {
+            root.outbox.side_effect_tasks.clear();
+        }
+        let mut writes = vec![node_write(b"", root, Some(history))];
         if made.is_multiple_of(3) {
             let data = made.is_multiple_of(2).then(|| made.to_le_bytes().to_vec());
             writes.push(node_write(b"child", metadata(made, None), data));
@@ -262,11 +311,12 @@ impl World {
 }
 
 /// A frame without what it says of stored rows.
-fn bare(frame: &Bytes) -> Bytes {
+pub(crate) fn bare(frame: &Bytes) -> Bytes {
     let mut record = Record::read(frame).unwrap();
-    if let Record::Create(start) | Record::CloseAndStart { start, .. } = &mut record {
-        start.last_run_row = None;
-    }
+    let (Record::Create(start) | Record::CloseAndStart { start, .. }) = &mut record else {
+        return frame.clone();
+    };
+    start.last_run_row = None;
     Bytes::clone(&record.frame().unwrap())
 }
 
@@ -448,6 +498,89 @@ pub(crate) fn takes(time: Duration) -> Turn {
     })
 }
 
+/// All that the logs of a store have ever held, also what appends have taken away by now. So a
+/// test can say what a run is although its first changes are in no log any more.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Kept(Arc<Mutex<HashMap<u8, Vec<Segment>>>>);
+
+impl Kept {
+    /// Everything that `log` has held.
+    pub(crate) async fn segments(&self, store: &InMemoryFastPathStore, log: u8) -> Vec<Segment> {
+        self.look(store, log).await;
+        self.0.lock().unwrap()[&log].clone()
+    }
+
+    /// Remember what is new in `log`.
+    async fn look(&self, store: &InMemoryFastPathStore, log: u8) {
+        let next = |all: &[Segment]| all.last().map_or(0, |segment| segment.number + 1);
+        let from = next(self.0.lock().unwrap().entry(log).or_default());
+        let new = segments_from(store, log, from).await;
+        let mut all = self.0.lock().unwrap();
+        let all = all.entry(log).or_default();
+        // Two can look at the same time.
+        let from = next(all);
+        all.extend(new.into_iter().filter(|segment| segment.number >= from));
+    }
+
+    /// What was there before the first segment that this knows. `earlier` was another server's.
+    pub(crate) fn goes_on_after(&self, earlier: &Self) {
+        let earlier = earlier.0.lock().unwrap().clone();
+        let mut all = self.0.lock().unwrap();
+        for (log, mut segments) in earlier {
+            let later = all.entry(log).or_default();
+            let first = later.first().map_or(u64::MAX, |segment| segment.number);
+            segments.retain(|segment| segment.number < first);
+            segments.append(later);
+            *later = segments;
+        }
+    }
+
+    /// `faults`, and a look at a log before each append to it.
+    pub(crate) fn beside(
+        &self,
+        store: &InMemoryFastPathStore,
+        faults: Arc<dyn Faults>,
+    ) -> Arc<dyn Faults> {
+        let (kept, store) = (self.clone(), store.clone());
+        Arc::new(Keeping {
+            kept,
+            store,
+            faults,
+        })
+    }
+}
+
+#[derive(Debug)]
+struct Keeping {
+    kept: Kept,
+    store: InMemoryFastPathStore,
+    faults: Arc<dyn Faults>,
+}
+
+#[async_trait]
+impl Faults for Keeping {
+    async fn at(&self, call: Call<'_>, step: At) -> Option<Fault> {
+        let log = match (&call, step) {
+            (Call::Append(append), At::Sent) => Some(append.log),
+            _ => None,
+        };
+        // Once before, because this append can be held up for ever, and once after, because others
+        // can have written meanwhile.
+        if let Some(log) = log {
+            self.kept.look(&self.store, log).await;
+        }
+        let fault = self.faults.at(call, step).await;
+        if let Some(log) = log {
+            self.kept.look(&self.store, log).await;
+        }
+        fault
+    }
+
+    fn page(&self, call: Call<'_>, rows: usize) -> usize {
+        self.faults.page(call, rows)
+    }
+}
+
 /// An append that is still on its way to the store, although its sender has given it up.
 #[derive(Debug)]
 pub(crate) struct Attempt {
@@ -458,6 +591,7 @@ pub(crate) struct Attempt {
     stored: Vec<StoreRun>,
     parts: Vec<RunPart>,
     deleted: Vec<DeleteRun>,
+    trim: Option<Trim>,
 }
 
 impl Attempt {
@@ -470,6 +604,7 @@ impl Attempt {
             stored: append.stored.to_vec(),
             parts: append.parts.to_vec(),
             deleted: append.deleted.to_vec(),
+            trim: append.trim,
         }
     }
 
@@ -483,7 +618,7 @@ impl Attempt {
             stored: &self.stored,
             parts: &self.parts,
             deleted: &self.deleted,
-            trim: None,
+            trim: self.trim,
         };
         store.append(append).await
     }
@@ -527,15 +662,52 @@ fn in_a_row(mut bytes: &[u8]) -> impl Iterator<Item = &[u8]> {
 
 /// Everything that a log holds.
 pub(crate) async fn segments_of(store: &InMemoryFastPathStore, log: u8) -> Vec<Segment> {
+    segments_from(store, log, 0).await
+}
+
+/// The segments of a log from number `from` on.
+async fn segments_from(store: &InMemoryFastPathStore, log: u8, mut from: u64) -> Vec<Segment> {
     let mut segments: Vec<Segment> = Vec::new();
     loop {
-        let from = segments.last().map_or(0, |segment| segment.number + 1);
         let page = store.segments(log, from, usize::MAX).await.unwrap();
-        if page.is_empty() {
+        let Some(last) = page.last() else {
             return segments;
-        }
+        };
+        from = last.number + 1;
         segments.extend(page);
     }
+}
+
+/// What a start makes of what `log` holds, before it has loaded any copy.
+pub(crate) async fn read_again(store: &InMemoryFastPathStore, log: u8) -> Table {
+    let rows = store.logs().await.unwrap();
+    let row = rows.iter().find(|row| row.log == log).unwrap();
+    let mut table = Table::that_reads(row);
+    let mut reader = FrameReader::default();
+    for segment in segments_of(store, log).await {
+        table.tail.grows(&segment);
+        for (from, frame) in reader.read(segment).unwrap() {
+            table.apply(from, &frame).unwrap();
+        }
+    }
+    table
+}
+
+/// All runs of `log` that can be found again in the store: what is left of the log, on top of the
+/// copies.
+pub(crate) async fn found_again(store: &InMemoryFastPathStore, log: u8) -> Table {
+    let mut table = read_again(store, log).await;
+    let rows = store.runs_of(namespace(), usize::MAX).await.unwrap();
+    for row in rows {
+        let row = store.run(row.run).await.unwrap().unwrap();
+        if row.log == log {
+            let (key, copy, nodes) = stored::read(&row).unwrap();
+            table.load(row.run, key, copy, nodes).unwrap();
+        }
+    }
+    let cut: Vec<RunKey> = table.cut().collect();
+    assert_eq!(cut, [], "their beginnings are gone, and they have no copy");
+    table
 }
 
 /// Make `owner` the owner of `log`, whoever has it, and write its claim. Gives the number after

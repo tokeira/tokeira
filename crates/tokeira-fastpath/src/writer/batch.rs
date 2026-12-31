@@ -7,6 +7,15 @@
 //! has. Whoever queues a change has looked earlier, and can be wrong by now.
 //!
 //! The copies of runs come first in an append, and the changes after them.
+//!
+//! # What an append takes away from the beginning of the log
+//!
+//! Each append trims what the log can do without once it is durable. The copies that it stores
+//! itself count for that, and so do its deletions: all of them are in one transaction with the
+//! trim. So nothing is trimmed on account of a copy that isn't there, and no append is needed only
+//! to trim. What counts are the copies that are in the append in the end, and not those that the
+//! source has given ([`Batch::trims`]). If the store takes the append without its copies, the
+//! trim is found out anew.
 
 use std::{
     borrow::Cow,
@@ -17,6 +26,7 @@ use std::{
 use bytes::Bytes;
 use tokeira_storage::fast_path::{
     APPEND_BYTES, AppendError, DeleteRun, IdHash, PartKey, Place, RunPart, StoreLastRun, StoreRun,
+    TRIM_SEGMENTS, Trim,
 };
 use tokeira_types::{NamespaceId, RunKey};
 use tokio::task::yield_now;
@@ -37,6 +47,11 @@ use crate::{
 /// The source decides by what memory has then. So it finds out from memory, too, what became of
 /// the copies that it gave before.
 pub trait CopySource: Debug + Send + Sync {
+    /// Whether the log holds so much that its changes have to wait for the copies.
+    fn pressure(&self, _log: u8, _residents: &Residents) -> Pressure {
+        Pressure::None
+    }
+
     /// The copies for the next append of `log`. What doesn't fit into `room` is left out.
     ///
     /// A run is copied as of a change that is durable. Whether the store has rows for it by now
@@ -55,10 +70,25 @@ pub trait CopySource: Debug + Send + Sync {
     fn refused(&self, log: u8, runs: &[RunKey], why: &AppendError);
 }
 
+/// How far the copies are behind, and which changes wait for that.
+///
+/// While some do, the writer first asks for copies. If there are none, waiting wouldn't help, and
+/// the changes go as usual.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Pressure {
+    /// None do.
+    None,
+    /// One that is larger than an append. It would add too much at once.
+    Large,
+    /// Each append takes no more bytes of changes than its copies cover.
+    All,
+}
+
 /// What an append has room for beside its changes.
 #[derive(Clone, Copy, Debug)]
 pub struct Room {
-    /// The bytes that the changes add to the log.
+    /// The bytes that the changes add to the log. Under [`Pressure::All`] this is what those have
+    /// that would go if the copies cover enough.
     pub changes: usize,
     /// How many bytes the copies can have, in the log and in the other tables together. That is
     /// less than usual while the store is slow, because all of them have to get through in one
@@ -120,6 +150,12 @@ pub enum RunCopy {
         /// Whether the visibility record of a finished run still has to be written.
         visibility_owed: bool,
     },
+    /// Nothing of the run itself. The record of its last copy goes to the end of the log, because
+    /// that is all that the log is still needed for: it says that the visibility record is owed.
+    Owed {
+        /// The run.
+        run: RunKey,
+    },
     /// All of a run into the log, because the store refuses its rows. The writer takes it from
     /// memory. It can be larger than an append. Then it goes alone and before the changes that
     /// wait.
@@ -134,7 +170,10 @@ impl RunCopy {
     #[must_use]
     pub fn run(&self) -> RunKey {
         match self {
-            Self::Parts { run, .. } | Self::Row { run, .. } | Self::Whole { run } => *run,
+            Self::Parts { run, .. }
+            | Self::Row { run, .. }
+            | Self::Owed { run }
+            | Self::Whole { run } => *run,
         }
     }
 }
@@ -151,10 +190,17 @@ pub(super) struct Batch {
     pub(super) stored: Vec<StoreRun>,
     pub(super) parts: Vec<RunPart>,
     pub(super) deleted: Vec<DeleteRun>,
+    /// What goes from the beginning of the log.
+    pub(super) trim: Option<Trim>,
     /// Whether the source gave a copy that can't be stored, and was told so.
     pub(super) has_refused: bool,
     /// The workflow IDs whose rows are written, and the run that each names from then on.
     named: HashMap<IdHash, RunKey>,
+    /// The runs that the log is needed less for once this is durable, and from where on it still
+    /// is ([`Table::needed_after`]).
+    relieved: HashMap<RunKey, Option<u64>>,
+    /// How many bytes of changes the copies cover.
+    covered: usize,
     /// How much of an append is used.
     bytes: usize,
     rows: usize,
@@ -166,7 +212,14 @@ struct Added {
     row: Option<StoreRun>,
     parts: Vec<RunPart>,
     old_parts: Vec<PartKey>,
+    /// If the log is needed less for the run then: from where on it still is for changes that this
+    /// doesn't cover, and how many bytes those have that it does.
+    covers: Option<(Option<u64>, usize)>,
 }
+
+/// How many rows the copies of an append have with its changes. The rest is left for the segments
+/// that it trims. Otherwise a long row of full appends would store and never trim.
+const ROWS_WITH_COPIES: usize = ROWS - TRIM_SEGMENTS;
 
 impl Batch {
     /// The first of the changes in `waiting`, at most `most` and as many as go together, in the
@@ -179,7 +232,33 @@ impl Batch {
         residents: &Residents,
     ) -> Self {
         let mut batch = Self::default();
-        while batch.changes.len() < most
+        batch.take_in(waiting, most, APPEND_BYTES, log, residents);
+        batch
+    }
+
+    /// Add the first of the changes in `waiting` to the copies that are here, as many as these
+    /// cover. None goes before one that has to wait.
+    pub(super) fn take_covered(
+        &mut self,
+        waiting: &mut VecDeque<Waiting>,
+        log: u8,
+        residents: &Residents,
+    ) {
+        let most = self.bytes + Layout::SEVERAL_BYTES + self.covered;
+        self.take_in(waiting, usize::MAX, most.min(APPEND_BYTES), log, residents);
+    }
+
+    /// Add the first of the changes in `waiting`, at most `most`, until this has `most_bytes`. If
+    /// it is empty, one change goes whatever its size.
+    fn take_in(
+        &mut self,
+        waiting: &mut VecDeque<Waiting>,
+        most: usize,
+        most_bytes: usize,
+        log: u8,
+        residents: &Residents,
+    ) {
+        while self.changes.len() < most
             && let Some(next) = waiting.front()
         {
             let entry = &next.entry;
@@ -199,19 +278,18 @@ impl Batch {
                 // The copy, and the row of the workflow ID.
                 rows = 2 + table.rows_of(read).parts.len();
             }
-            if !batch.fits(bytes, rows, APPEND_BYTES) && !batch.changes.is_empty() {
+            if !self.fits(bytes, rows, most_bytes, ROWS) && !self.is_empty() {
                 break;
             }
-            batch.bytes += bytes;
-            batch.rows += rows;
-            batch.changes.extend(waiting.pop_front());
+            self.bytes += bytes;
+            self.rows += rows;
+            self.changes.extend(waiting.pop_front());
         }
-        batch
     }
 
-    /// Whether so much more still goes into an append of at most `most` bytes.
-    fn fits(&self, bytes: usize, rows: usize, most: usize) -> bool {
-        self.bytes + bytes + Layout::SEVERAL_BYTES <= most && self.rows + rows <= ROWS
+    /// Whether so much more still goes into an append of at most `most` bytes and `most_rows` rows.
+    fn fits(&self, bytes: usize, rows: usize, most: usize, most_rows: usize) -> bool {
+        self.bytes + bytes + Layout::SEVERAL_BYTES <= most && self.rows + rows <= most_rows
     }
 
     /// The bytes of the rows that go into other tables.
@@ -221,7 +299,8 @@ impl Batch {
         runs.chain(parts).sum()
     }
 
-    /// Whether it writes or deletes rows of other tables. All of them go in one transaction.
+    /// Whether it writes or deletes rows of other tables. All of them go in one transaction. So
+    /// does a trim, but that is the same work whatever the size of the append.
     pub(super) fn has_rows(&self) -> bool {
         !(self.stored.is_empty() && self.parts.is_empty() && self.deleted.is_empty())
     }
@@ -235,6 +314,11 @@ impl Batch {
     pub(super) fn frames(&self) -> impl Iterator<Item = &Bytes> {
         let changes = self.changes.iter().map(|waiting| &waiting.entry.frame);
         self.records.iter().chain(changes).map(|frame| &**frame)
+    }
+
+    /// Whether it has a copy.
+    pub(super) fn has_copies(&self) -> bool {
+        !self.copied.is_empty()
     }
 
     /// The records of the copies, which nobody waits for, and the changes.
@@ -252,28 +336,30 @@ impl Batch {
 
     /// Ask `source` for copies, and take in those with which the append has no more than `most`
     /// bytes. If one can only go alone, the changes go back to where they were, in front of all
-    /// in `waiting`.
+    /// in `waiting`. `expected` is how many bytes of changes may still come.
     pub(super) fn add_copies(
         &mut self,
         source: &dyn CopySource,
         log: u8,
         residents: &Residents,
-        most: usize,
+        (most, expected): (usize, usize),
         waiting: &mut VecDeque<Waiting>,
     ) {
         let room = Room {
-            changes: self.bytes,
+            changes: self.bytes + expected,
             bytes: most.saturating_sub(self.bytes + Layout::SEVERAL_BYTES),
-            rows: ROWS.saturating_sub(self.rows),
+            rows: ROWS_WITH_COPIES.saturating_sub(self.rows),
         };
         if room.bytes == 0 || room.rows == 0 {
             return;
         }
-        let gone = self.changes.iter().filter_map(|change| {
+        // A copy that goes with the deletion of its run would stay in the store for ever. Some of
+        // those that wait may still go with this.
+        let changes = self.changes.iter().chain(&*waiting);
+        let gone = changes.filter_map(|change| {
             let read = change.entry.deletes.as_ref()?;
             Some(read.run)
         });
-        // Their rows would stay in the store for ever.
         let gone: HashSet<RunKey> = gone.collect();
         for copy in source.copies(log, residents, room) {
             let (run, is_whole) = (copy.run(), matches!(copy, RunCopy::Whole { .. }));
@@ -291,7 +377,7 @@ impl Batch {
                 }
             };
             let (bytes, rows) = added.size();
-            if self.fits(bytes, rows, most) {
+            if self.fits(bytes, rows, most, ROWS_WITH_COPIES) {
                 self.bytes += bytes;
                 self.rows += rows;
                 self.add(run, added);
@@ -302,7 +388,11 @@ impl Batch {
                 for change in self.changes.drain(..).rev() {
                     waiting.push_front(change);
                 }
-                *self = Self::default();
+                *self = Self {
+                    bytes,
+                    rows,
+                    ..Self::default()
+                };
                 self.add(run, added);
                 return;
             }
@@ -312,6 +402,10 @@ impl Batch {
     fn add(&mut self, run: RunKey, added: Added) {
         self.copied.push(run);
         self.records.push(added.record);
+        if let Some((needed, bytes)) = added.covers {
+            self.relieved.insert(run, needed);
+            self.covered += bytes;
+        }
         if let Some(last_run) = added.row.as_ref().and_then(|row| row.last_run.as_ref()) {
             self.named.insert(last_run.id, run);
         }
@@ -340,6 +434,7 @@ impl Batch {
                 // If a copy writes the row of the ID, it is that of a later run, and the row
                 // names that one when this append is durable.
                 rows.last_run = rows.last_run.filter(|(id, _)| !self.named.contains_key(id));
+                self.relieved.insert(rows.run, None);
                 self.deleted.push(rows);
             } else if entry.frame.may_grow() > 0 {
                 let named = |id| match self.named.get(&id) {
@@ -352,6 +447,17 @@ impl Batch {
                 yield_now().await;
             }
         }
+    }
+
+    /// Have the append trim what the log can do without once it is durable. `first` is the number
+    /// of its first segment. Everything else is decided by then.
+    ///
+    /// The log never begins after `first`. Whoever looks there for this append finds it.
+    pub(super) fn trims(&mut self, log: u8, residents: &Residents, first: u64) {
+        let table = residents.table(log);
+        let needed = table.needed_after(&self.relieved, first);
+        let rows = ROWS.saturating_sub(self.rows);
+        self.trim = table.tail.trim(needed, rows.min(TRIM_SEGMENTS) as u64);
     }
 }
 
@@ -493,6 +599,8 @@ fn added(copy: RunCopy, log: u8, residents: &Residents) -> Result<Option<Added>,
                 row: None,
                 parts: of(run, version, parts),
                 old_parts,
+                // They count only with the row.
+                covers: None,
             }
         }
         RunCopy::Row {
@@ -541,6 +649,37 @@ fn added(copy: RunCopy, log: u8, residents: &Residents) -> Result<Option<Added>,
                 row: Some(row),
                 parts: of(run, version, parts),
                 old_parts: old_parts.into_iter().collect(),
+                covers: Some(resident.covered_by(version)),
+            }
+        }
+        RunCopy::Owed { run } => {
+            // Somebody can have written the visibility record meanwhile.
+            let owes = resident.owes_visibility();
+            let Some(copy) = resident.copy().filter(|_| owes).cloned() else {
+                return Ok(None);
+            };
+            // If this is the ID's last run, its row was written with the copy.
+            let last_run = last_run_of(&table, run, resident).is_some();
+            let covers = resident.covered_by(copy.version);
+            // A reader of this record takes it that the store has no other parts than the copy's.
+            let loose = resident.loose_parts().iter();
+            let old_parts = loose.map(|(version, part)| PartKey {
+                part: *part,
+                version: *version,
+            });
+            let old_parts = old_parts.collect();
+            let record = Record::Stored {
+                run,
+                copy,
+                last_run,
+                visibility_owed: true,
+            };
+            Added {
+                record: small(&record),
+                row: None,
+                parts: Vec::new(),
+                old_parts,
+                covers: Some(covers),
             }
         }
         RunCopy::Whole { run } => {
@@ -568,6 +707,7 @@ fn added(copy: RunCopy, log: u8, residents: &Residents) -> Result<Option<Added>,
                 row: None,
                 parts: Vec::new(),
                 old_parts: Vec::new(),
+                covers: Some(resident.covered_by(resident.version())),
             }
         }
     };

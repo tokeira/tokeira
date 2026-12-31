@@ -1,7 +1,10 @@
 use std::{borrow::Cow, collections::BTreeMap, slice, time::Duration};
 
 use tokeira_chasm::{ChasmNode, LifecycleState, NodeMetadata, VersionedTransition};
-use tokeira_storage::{ExpectedVersion, NodeWrite, fast_path::RunTable};
+use tokeira_storage::{
+    ExpectedVersion, NodeWrite,
+    fast_path::{RunTable, Trim},
+};
 use tokio::{sync::oneshot, time::timeout};
 use uuid::Uuid;
 
@@ -25,6 +28,15 @@ impl Residents {
     /// without waiting.
     pub(crate) fn is_free(&self, log: u8) -> bool {
         self.tables[usize::from(log)].try_lock().is_ok()
+    }
+}
+
+impl Tail {
+    /// All that a trim or the keeper can learn from this, wherever they look.
+    pub(crate) fn says(&self) -> Vec<(u64, (u64, u64), Option<Trim>)> {
+        let numbers = self.first()..=self.first() + self.segments();
+        let says = numbers.map(|from| (from, self.since(from), self.trim(from, u64::MAX)));
+        says.collect()
     }
 }
 
@@ -85,6 +97,13 @@ fn table(first: u64, frames: &[Frame]) -> Table {
     for (number, frame) in (first..).zip(frames) {
         table.apply(number, frame).unwrap();
     }
+    table
+}
+
+/// Without how many runs have ended. The log's row says how many of them had begun before a tail
+/// that is cut.
+fn without_tail(mut table: Table) -> Table {
+    table.tail = Default::default();
     table
 }
 
@@ -326,7 +345,7 @@ fn deliveries_that_still_wait_are_not_counted_once_they_are_deleted() {
     // row then says what ran before that.
     for trimmed in 0..=log.len() {
         let (before, tail) = log.split_at(trimmed);
-        assert_eq!(table(1, tail), Table::default());
+        assert_eq!(without_tail(table(1, tail)), Table::default());
         let row = running(world.after(before.to_vec()).values());
         let tail = tail.to_vec();
         assert_eq!(counted_on(row, tail), (0, 0), "without the first {trimmed}");
@@ -362,7 +381,7 @@ fn a_deletion_that_is_wrong_about_its_run_is_refused() {
             for from in [version - 1, version] {
                 let mut cut = table(9, &frames[from..version]);
                 assert_eq!(cut.apply(9, &frame), Ok(()));
-                assert_eq!(cut, Table::default());
+                assert_eq!(without_tail(cut), Table::default());
             }
         }
     }
@@ -528,7 +547,7 @@ fn a_run_that_is_in_its_copy_needs_no_memory() {
         vec![parts(run, 6, vec![0]), copied],
     ];
     for tail in tails {
-        assert_eq!(table(6, &tail), Table::default());
+        assert_eq!(without_tail(table(6, &tail)), Table::default());
     }
 }
 
@@ -827,10 +846,6 @@ fn a_finished_run_may_leave_once_nobody_needs_it() {
     let residents = Arc::new(Residents::default());
     *residents.table(1) = table(1, &frames);
     let may_leave = || residents.table(1).get(run).unwrap().may_leave();
-    let settled = |version| {
-        let at = OffsetDateTime::UNIX_EPOCH;
-        residents.table(1).settle(run, version, at);
-    };
     let finished = StoredCopy {
         finished: true,
         ..copy(6)
@@ -840,9 +855,7 @@ fn a_finished_run_may_leave_once_nobody_needs_it() {
         .apply(7, &stored(run, copy(6), false, false))
         .unwrap();
     assert!(!may_leave(), "something may still be owed");
-    settled(5);
-    assert!(!may_leave(), "what the caller knows is older than the run");
-    settled(6);
+    residents.table(1).settle(run);
     assert!(!may_leave(), "its copy is still among the active runs");
     residents
         .table(1)

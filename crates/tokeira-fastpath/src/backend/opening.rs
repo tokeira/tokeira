@@ -22,7 +22,7 @@ use tokeira_chasm::{
 };
 use tokeira_runtime::chasm::{DispatchSink, RebuildStats};
 use tokeira_storage::fast_path::LOGS;
-use tokeira_types::{LogicalTaskSeq, RunKey};
+use tokeira_types::RunKey;
 use tokio::{
     task::{JoinSet, yield_now},
     time::Instant,
@@ -37,8 +37,7 @@ use crate::{
     residents::{Order, Resident, Stage, version_of},
     serving::Logs,
     workflow::{
-        ActivityDispatch, WorkflowTaskDispatch, activity_dispatch_type, attempt_waiting,
-        task_waiting, workflow_task_dispatch_type,
+        ActivityDispatch, WorkflowTaskDispatch, activity_dispatch_type, workflow_task_dispatch_type,
     },
 };
 
@@ -142,7 +141,13 @@ impl FastPath {
     ///
     /// The run can have changed since. The change has handed out its own tasks, so they aren't
     /// repeated here. Of the deadlines the engine keeps those of the newest version.
-    async fn hand_out_found(&self, log: u8, run: RunKey, clocks: Clocks, stats: &mut RebuildStats) {
+    async fn hand_out_found(
+        self: &Arc<Self>,
+        log: u8,
+        run: RunKey,
+        clocks: Clocks,
+        stats: &mut RebuildStats,
+    ) {
         let Some(owing) = self.owing(log, run) else {
             return;
         };
@@ -158,8 +163,18 @@ impl FastPath {
                     task,
                 })
                 .collect();
+            if tasks.is_empty() {
+                return;
+            }
             stats.effects_dispatched += tasks.len();
-            if let Err(error) = self.dispatch.dispatch(key, tasks).await {
+            // The first of it can be done before the last has begun.
+            let begun = async {
+                let owes = self.debt(key)?;
+                self.dispatch.dispatch(key, tasks).await?;
+                owes.done();
+                anyhow::Ok(())
+            };
+            if let Err(error) = begun.await {
                 tracing::error!(?key, %error, "what a finished workflow owes can't be begun");
             }
             return;
@@ -196,7 +211,10 @@ impl FastPath {
             };
             let goes_on = match resident.stage() {
                 Stage::Running => true,
-                Stage::Owing | Stage::Settled { .. } => false,
+                Stage::Owing => false,
+                // It has nothing left to do. A copy among the finished runs says that also of one
+                // whose data still has the tasks of its close.
+                Stage::Settled => return None,
                 Stage::Cut { .. } | Stage::Aside(_) => return None,
             };
             (owing, found, resident.inherited(), goes_on)
@@ -263,18 +281,13 @@ impl Back<'_> {
         };
         if task.task_type_id == workflow_task_dispatch_type() {
             let dispatch = WorkflowTaskDispatch::decode(&task.payload)?;
-            let waits = task_waiting(self.state, LogicalTaskSeq(dispatch.logical_seq));
+            let added = dispatch.waits_since(self.state);
             let names = self.fast.names.clone();
             let queues = WorkflowTasks { matching, names };
-            queues.queue(key, dispatch, before(waits.map(|task| task.scheduled_at)))?;
+            queues.queue(key, dispatch, before(added))?;
         } else if task.task_type_id == activity_dispatch_type() {
             let dispatch = ActivityDispatch::decode(&task.payload)?;
-            let activity = (dispatch.activity_id.as_str(), dispatch.scheduled_event_id);
-            let waits = attempt_waiting(self.state, activity, dispatch.attempt, dispatch.stamp);
-            let added = waits.map(|activity| {
-                let of_attempt = activity.current_attempt_scheduled_at;
-                of_attempt.unwrap_or(activity.scheduled_at)
-            });
+            let added = dispatch.waits_since(self.state);
             ActivityTasks { matching }.queue(key, dispatch, before(added))?;
         } else {
             return Ok(false);

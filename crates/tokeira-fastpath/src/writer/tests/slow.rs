@@ -62,8 +62,8 @@ impl Slow {
                 Some(first) => script(noted.count() - first - 1, append, at),
             }
         });
-        let faulty = store.with_faults(Arc::new(script));
-        let mut bench = Bench::copying(store, faulty, wants.clone(), Table::default()).await;
+        let script = Arc::new(script);
+        let mut bench = Bench::copying(store, script, wants.clone(), Table::default()).await;
         let (copied, first) = bench.create("copied", SMALL).await;
         assert_eq!(first.await.unwrap(), Ok(()));
 
@@ -94,11 +94,9 @@ impl Slow {
             assert_eq!(sent.await.unwrap(), Ok(()));
         }
         self.bench.agrees().await;
-        let table = self.bench.residents.table(LOG).clone();
-        assert_eq!(table.tail.segments, self.written().await as u64);
     }
 
-    /// How many segments the log has behind the claim.
+    /// How many segments the log has had behind the claim.
     async fn written(&self) -> usize {
         self.bench.segments().await.len() - 1
     }
@@ -166,15 +164,15 @@ async fn an_append_that_can_not_get_smaller_gets_more_time() {
         let line = Arc::new(AtomicUsize::new(usize::MAX));
         let (store, appends) = (InMemoryFastPathStore::default(), Appends::default());
         let (noted, now_takes) = (appends.clone(), line.clone());
-        let faulty = store.with_faults(Arc::new(Script(move |call: Call<'_>, at| {
+        let script = Arc::new(Script(move |call: Call<'_>, at| {
             let (Call::Append(append), At::Sent) = (call, at) else {
                 return now(None);
             };
             noted.note(append);
             crosses(append, now_takes.load(Ordering::Relaxed))
-        })));
+        }));
         let wants = Arc::<Wants>::default();
-        let mut bench = Bench::copying(store, faulty, wants.clone(), Table::default()).await;
+        let mut bench = Bench::copying(store, script, wants.clone(), Table::default()).await;
         let (copied, first) = bench.create("copied", MOST_OF_A_SEGMENT).await;
         assert_eq!(first.await.unwrap(), Ok(()));
 
@@ -314,7 +312,7 @@ async fn a_server_that_ends_between_two_pieces_leaves_nothing_of_the_append() {
     assert_eq!(slow.written().await, 1 + 2, "the first piece is there");
     assert_eq!(slow.has_copy().await, (false, false));
     // Memory has nothing of it, and a restart finds the same.
-    slow.bench.agrees().await;
+    slow.bench.runs_agree().await;
 }
 
 /// The store refuses the copy with the last piece, when the first is durable.
@@ -342,14 +340,14 @@ async fn copies_get_as_much_room_as_gets_through() {
     let times_out = Arc::new(Mutex::new(false));
     let (store, wants) = (InMemoryFastPathStore::default(), Arc::<Wants>::default());
     let slow = times_out.clone();
-    let faulty = store.with_faults(Arc::new(Script(move |call: Call<'_>, at| {
+    let script = Arc::new(Script(move |call: Call<'_>, at| {
         let is_append = matches!((call, at), (Call::Append(_), At::Sent));
         if is_append && mem::take(&mut *slow.lock().unwrap()) {
             return never();
         }
         now(None)
-    })));
-    let mut bench = Bench::copying(store, faulty, wants.clone(), Table::default()).await;
+    }));
+    let mut bench = Bench::copying(store, script, wants.clone(), Table::default()).await;
     let all = |room: &Room| room.changes + room.bytes + Layout::SEVERAL_BYTES;
     let newest = || all(wants.rooms.lock().unwrap().last().unwrap());
 

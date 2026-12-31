@@ -22,7 +22,7 @@ use tokeira_runtime::{
     UpdateAbortedByServer,
 };
 use tokeira_storage::fast_path::{
-    Call, FastPathStore as _, Fault, InMemoryFastPathStore, LOGS, Step as At,
+    Call, FastPathStore as _, Fault, InMemoryFastPathStore, LOGS, Place, Step as At,
 };
 use tokeira_types::{NamespaceId, RunKey, Uuid, WorkflowTaskToken};
 use tokio::{
@@ -44,9 +44,12 @@ use super::{
 use crate::{
     backend::{FastPath, FastPathConfig},
     callback::CallbackData,
+    keeper::Keeper,
+    residents::{Residents, id_of},
     serving::{Logs, Serving},
+    stored,
     testing::{
-        NoCopies, Script, State, Turn, states_of,
+        Script, State, TailBound, Turn, states_of,
         truth::{Name, Truth, Version, Workflow},
     },
     workflow::nanos,
@@ -59,6 +62,7 @@ const HANGOVER: Duration = Duration::from_secs(20);
 
 /// Everything around the clients and workers.
 pub(crate) struct World {
+    tail: TailBound,
     store: InMemoryFastPathStore,
     truth: Mutex<Truth>,
     /// The time at which all this has begun, on the clock of the servers and on that of the tasks.
@@ -245,7 +249,7 @@ impl Server {
         let faults = Script(move |call: Call<'_>, step| turn(of.clone(), me.clone(), call, step));
         let logs = Logs::new(
             Arc::new(world.store.with_faults(Arc::new(faults))),
-            Arc::new(NoCopies),
+            Arc::new(Keeper::with_bound(world.tail.0, world.tail.1)),
             move || !claims.replaced.load(Ordering::Relaxed),
         );
         let mut config = FastPathConfig {
@@ -428,13 +432,15 @@ impl NexusCompletionClient for Receiver {
 }
 
 impl World {
-    pub(super) async fn new() -> Arc<Self> {
+    /// One whose servers have so much room in their tails.
+    pub(super) async fn new(tail: TailBound) -> Arc<Self> {
         let began = (OffsetDateTime::now_utc(), Instant::now());
         let clock = move || {
             let now = began.0 + began.1.elapsed();
             i64::try_from(now.unix_timestamp_nanos()).expect("it is before the year 2262")
         };
         let world = Arc::new_cyclic(|itself| Self {
+            tail,
             store: InMemoryFastPathStore::default(),
             truth: Mutex::default(),
             began,
@@ -470,7 +476,7 @@ impl World {
             }
             let server = Server::new(&self);
             if self.opens(&server).await {
-                self.agrees(&server);
+                self.agrees(&server).await;
                 // Another server has the logs now, so one of these may come back.
                 for server in before.drain(..) {
                     if server.reach.returns.load(Ordering::Relaxed) {
@@ -507,15 +513,32 @@ impl World {
     }
 
     /// `server` serves from now on. Its memory is what the store holds: each run is what its last
-    /// durable change has made it, and nothing is there that isn't durable.
-    fn agrees(&self, server: &Server) {
-        let truth = lock(&self.truth);
-        let holds = truth.runs();
+    /// durable change has made it, and nothing is there that isn't durable. A run that has finished
+    /// and owes nothing can be in the store alone.
+    async fn agrees(&self, server: &Server) {
+        let holds = self.truth().runs();
         let tables = server.fast.logs().residents();
         let mut memory = BTreeMap::<RunKey, State>::new();
         for log in 0..LOGS {
             memory.append(&mut states_of(&tables.table(log)));
         }
+        for run in holds.keys() {
+            let row = self.store.run(*run).await;
+            let row = row.expect("a store without faults answers");
+            if let Some(row) = row
+                && matches!(row.place, Place::Finished { .. })
+                && !memory.contains_key(run)
+            {
+                let (_, copy, nodes) = stored::read(&row).expect("this release has written it");
+                let version = copy.version;
+                memory.insert(*run, State { version, nodes });
+            }
+        }
+        let names = self.truth().names();
+        for name in &names {
+            self.looks_up(tables, name).await;
+        }
+        let truth = self.truth();
         let runs = holds.keys().chain(memory.keys());
         for run in runs.filter(|run| holds.get(run) != memory.get(run)) {
             let version = |of: &BTreeMap<_, State>| of.get(run).map(|state| state.version);
@@ -532,6 +555,28 @@ impl World {
             known.learn(&truth, run, number);
             known.learn_of_attempts(run, truth.deliveries_of(it).len());
             found.insert(run, number);
+        }
+    }
+
+    /// Memory doesn't know the last run of a workflow if that had finished when it was stored. Its
+    /// row says so. The servers here look for no such row yet, so that is done in their place.
+    async fn looks_up(&self, tables: &Residents, name: &Name) {
+        let last = *self.truth().runs_of(name).last().expect("it has a run");
+        let unknown = |log: u8| {
+            let table = tables.table(log);
+            let id = id_of(table.get(last)?)?;
+            table.last_run(id).is_none().then_some((log, id))
+        };
+        let Some((log, id)) = (0..LOGS).find_map(unknown) else {
+            return;
+        };
+        let rows = self.store.last_runs(&[id]).await;
+        let row = rows.expect("a store without faults answers").remove(0);
+        match row.map(|row| row.run) {
+            Some(run) if run == last => tables.table(log).is_the_last(last),
+            other => self.is_wrong(format!(
+                "nobody knows that {last:?} is the last run of {name:?}, and its row has {other:?}"
+            )),
         }
     }
 

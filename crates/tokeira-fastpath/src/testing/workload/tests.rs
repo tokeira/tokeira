@@ -15,14 +15,14 @@ use super::{
     world::name,
     *,
 };
-use crate::testing::on_a_paused_clock;
+use crate::testing::{LONG, on_a_paused_clock};
 
 const WORKFLOW: usize = 0;
 const THINKS: Duration = Duration::from_secs(1);
 
 /// A world in which the workflow runs.
 async fn world() -> Arc<World> {
-    let world = World::new().await;
+    let world = World::new(LONG).await;
     let start = Start {
         name: WORKFLOW,
         uses_existing: false,

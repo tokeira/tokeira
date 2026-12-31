@@ -406,8 +406,7 @@ proptest! {
         on_a_paused_clock(async {
             let (calls, store) = (Calls::default(), InMemoryFastPathStore::default());
             let script = calls.script(fates.clone(), store.clone());
-            let faulty = store.with_faults(Arc::new(Script(script)));
-            let mut bench = Bench::with(store, faulty).await;
+            let mut bench = Bench::with(store, Arc::new(Script(script))).await;
             let whole = async {
                 let (mut clients, mut answered) = (Vec::new(), Vec::new());
                 for (index, pause) in arrivals.iter().enumerate() {
@@ -472,7 +471,7 @@ proptest! {
             let counts = Arc::new(OnceLock::<(Arc<Residents>, [usize; 2])>::new());
             let (store, copies) = (InMemoryFastPathStore::default(), Arc::<Copies>::default());
             let (now_takes, seen) = (line.clone(), counts.clone());
-            let faulty = store.with_faults(Arc::new(Script(move |call: Call<'_>, at| {
+            let script = Arc::new(Script(move |call: Call<'_>, at| {
                 let (Call::Append(append), At::Sent) = (call, at) else {
                     return now(None);
                 };
@@ -481,8 +480,8 @@ proptest! {
                     assert!(counts.contains(&runs), "it has {runs} runs, not {counts:?}");
                 }
                 crosses(append, now_takes.load(Ordering::Relaxed))
-            })));
-            let mut bench = Bench::copying(store, faulty, copies.clone(), Table::default()).await;
+            }));
+            let mut bench = Bench::copying(store, script, copies.clone(), Table::default()).await;
             let mut runs = Vec::new();
             for (index, bytes) in copied.into_iter().enumerate() {
                 let (run, sent) = bench.create(&format!("copied {index}"), step(bytes)).await;

@@ -15,6 +15,16 @@
 //! and how long it is. The run whose oldest one lies furthest back is the one that holds the
 //! log's beginning ([`Table::oldest_needed`]).
 //!
+//! # What a finished run owes
+//!
+//! A workflow that has finished can still have to report to its parent, to end its children or to
+//! make its callbacks. Its last change has left a task for each of these, and most workflows leave
+//! none. The code that carries them out says when it is through ([`Table::settle`]). The record
+//! that visibility gets is a debt of its own, because it is nearly always paid within a second or
+//! two ([`Table::visibility_written`]). Both say so to memory only. A restart finds out by the
+//! copy: one among the finished runs says that the first kind is paid. Until there is one, the
+//! next server does the work again.
+//!
 //! # Runs that a tail has only in part
 //!
 //! A tail can begin after the start of a run. Then its first record of the run is a change, and
@@ -58,7 +68,6 @@ use std::{
 };
 
 use bytes::Bytes;
-use time::OffsetDateTime;
 use tokeira_chasm::ExecutionKey;
 use tokeira_storage::fast_path::{DeleteRun, IdHash, LOGS, PartKey};
 use tokeira_types::{RunKey, spread::dsql_spread_uuid};
@@ -74,6 +83,8 @@ use crate::{
 mod calls;
 mod found;
 mod last_runs;
+mod needed;
+mod tail;
 #[cfg(test)]
 mod tests;
 
@@ -82,6 +93,7 @@ pub use calls::Hold;
 use found::{Found, Places};
 pub(crate) use found::{Order, version_of};
 pub use last_runs::{LastRuns, StoreUnavailable};
+pub use tail::Tail;
 
 /// How many locks the workflow IDs of one log share. At high rates some 1,800 are held at any
 /// moment in all logs together, and two IDs that share one wait for each other.
@@ -276,14 +288,12 @@ fn end(bytes: &Option<u64>) -> String {
 pub enum Stage {
     /// It runs.
     Running,
-    /// It has finished, and may still owe something. Only the code that knows what a workflow
-    /// owes can say that it doesn't ([`Table::settle`]).
+    /// It has finished and has left tasks. Only the code that carries them out can say that all of
+    /// them are done ([`Table::settle`]).
     Owing,
-    /// It has finished and owes nothing.
-    Settled {
-        /// When it is to be deleted.
-        delete_at: OffsetDateTime,
-    },
+    /// It has finished and owes nothing, but perhaps the record that visibility gets
+    /// ([`Resident::owes_visibility`]).
+    Settled,
     /// Memory has none of it but what the tail said, and its copy in the store isn't loaded yet.
     Cut {
         /// Its changes, as they are in the log.
@@ -314,8 +324,9 @@ fn kept(changes: &[NodeChange<'_>]) -> u32 {
 /// its waiting tasks. A bound on memory that counted only the data would let in several times as
 /// many small runs as fit.
 ///
-/// The prototype measured 7.3 KiB for a small waiting workflow with 1 to 2 KiB of data. The
-/// amount has to be measured again once all that a run has in memory is in this crate.
+/// It was measured in a release build with 100,000 workflows, each with 0.6 to 2 KiB of data. One
+/// that waits for a timer takes 4.7 KiB beside them, for a worker 5.4 KiB, and for an activity
+/// 5.6 KiB. More of any of these in one run takes more, and that isn't counted.
 pub const RUN_BYTES: usize = 6 * 1024;
 
 /// What memory knows of one run.
@@ -327,8 +338,11 @@ pub struct Resident {
     nodes: Nodes,
     /// The changes that no copy covers, one for each version up to the newest.
     uncovered: VecDeque<Uncovered>,
-    /// The `Stored` record that says that the visibility record is still to be written.
-    visibility_owed: Option<u64>,
+    /// The `Stored` record that says that the visibility record is still to be written: from
+    /// which segment on the log has it, and how many bytes it takes.
+    visibility_owed: Option<(u64, usize)>,
+    /// Whether the visibility record of this run's end is written.
+    visibility_written: bool,
     copy: Option<StoredCopy>,
     /// Parts of a copy that isn't complete, by version and number. All of them have one version.
     loose_parts: Vec<(u64, u16)>,
@@ -356,6 +370,7 @@ impl Resident {
             nodes: Nodes::new(),
             uncovered: VecDeque::new(),
             visibility_owed: None,
+            visibility_written: false,
             copy: None,
             loose_parts: Vec::new(),
             followed: false,
@@ -434,26 +449,6 @@ impl Resident {
         }))
     }
 
-    /// From which segment on the log has to be kept for it. `None` if the log can do without.
-    #[must_use]
-    pub fn needed_from(&self) -> Option<u64> {
-        let change = self.uncovered.front().map(|change| change.from);
-        change.into_iter().chain(self.visibility_owed).min()
-    }
-
-    /// The bytes that its changes take in the log, those that no copy covers.
-    #[must_use]
-    pub fn uncovered_bytes(&self) -> usize {
-        self.uncovered.iter().map(|change| change.bytes).sum()
-    }
-
-    /// How many bytes at the beginning of the root's data are the same as in the run's last copy.
-    /// More than there are if nothing has changed since. The history is there, and only grows.
-    pub(crate) fn unchanged(&self) -> usize {
-        let kept = self.uncovered.iter().map(|change| change.keep as usize);
-        kept.min().unwrap_or(usize::MAX)
-    }
-
     /// The bytes of its data. The change that ends the run says how many there were before it.
     pub(crate) fn data_bytes(&self) -> usize {
         self.bytes
@@ -473,7 +468,7 @@ impl Resident {
     /// decided by it, and the writer looks at it once more.
     #[must_use]
     pub fn may_leave(&self) -> bool {
-        matches!(self.stage, Stage::Settled { .. })
+        self.stage == Stage::Settled
             && Arc::strong_count(&self.pins) == 1
             && self.needed_from().is_none()
             && self.copy.as_ref().is_some_and(|copy| copy.finished)
@@ -486,13 +481,24 @@ impl Resident {
             change.apply(&mut self.nodes)?;
             self.bytes = self.bytes - before + after;
         }
-        let root = self.nodes.get(ROOT).ok_or(Mismatch::NoRoot(run))?;
-        self.stage = if has_ended(&root.metadata) {
-            Stage::Owing
-        } else {
+        let root = &self.nodes.get(ROOT).ok_or(Mismatch::NoRoot(run))?.metadata;
+        self.stage = if !has_ended(root) {
             Stage::Running
+        } else if root.outbox.side_effect_tasks.is_empty() {
+            Stage::Settled
+        } else {
+            Stage::Owing
         };
         Ok(())
+    }
+
+    /// Its copy as it is now is among the finished runs, so an earlier look has found that it owes
+    /// nothing. The log would say so if its visibility record were still owed.
+    fn is_settled(&mut self) {
+        if matches!(self.stage, Stage::Owing | Stage::Settled) {
+            self.stage = Stage::Settled;
+            self.visibility_written |= self.visibility_owed.is_none();
+        }
     }
 
     /// Take in a change. The run isn't cut.
@@ -562,15 +568,6 @@ pub struct LastRun {
     pub row: Option<RunKey>,
 }
 
-/// How much a log holds.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Tail {
-    /// How many segments.
-    pub segments: u64,
-    /// Their bytes.
-    pub bytes: u64,
-}
-
 /// What memory knows of one log.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Table {
@@ -581,6 +578,10 @@ pub struct Table {
     named: HashMap<RunKey, IdHash>,
     /// The runs that the log is still needed for, by where.
     needed: BTreeSet<(u64, RunKey)>,
+    /// Those that have nothing to do any more, while their copies are still among those that do.
+    to_move: BTreeSet<RunKey>,
+    /// How many bytes the `Stored` records take that say that a visibility record is owed.
+    visibility_owed: usize,
     /// Those that a start has found and that still have something to hand out. Only a start needs
     /// it, and it is empty afterwards.
     found: Found,
@@ -600,6 +601,13 @@ impl Table {
     /// Whether memory has all of `run`, and not only what the tail says of it.
     pub(crate) fn has_whole(&self, run: RunKey) -> bool {
         self.get(run).is_some_and(|run| run.key.is_some())
+    }
+
+    /// The runs whose copies aren't loaded yet, in no order.
+    pub(crate) fn cut(&self) -> impl Iterator<Item = RunKey> {
+        let runs = self.runs.iter();
+        let cut = runs.filter(|(_, run)| matches!(run.stage, Stage::Cut { .. }));
+        cut.map(|(run, _)| *run)
     }
 
     /// All runs that memory knows, in no order.
@@ -646,13 +654,6 @@ impl Table {
         rows
     }
 
-    /// The run that needs the log from furthest back, and from where. Everything before that
-    /// can go. `None` if the log is needed for none.
-    #[must_use]
-    pub fn oldest_needed(&self) -> Option<(u64, RunKey)> {
-        self.needed.first().copied()
-    }
-
     /// Take in a durable record. `from` says from which segment on the log has to be kept so
     /// that it still has it. The records of a log come one after the other, in its order.
     ///
@@ -661,7 +662,11 @@ impl Table {
     /// If the record doesn't fit what is here. The table is then of no use any more.
     pub fn apply(&mut self, from: u64, frame: &Bytes) -> Result<(), Mismatch> {
         let bytes = frame.len();
-        match Record::read(frame)? {
+        let record = Record::read(frame)?;
+        let is_whole = matches!(record, Record::Whole(_));
+        let whole = if is_whole { bytes as u64 } else { 0 };
+        self.tail.count(record.adds(), whole);
+        match record {
             Record::Change(change) => self.change(from, bytes, frame, change),
             Record::Create(create) => self.create(from, bytes, create),
             Record::CloseAndStart { close, start } => {
@@ -693,7 +698,10 @@ impl Table {
                 copy,
                 last_run,
                 visibility_owed,
-            } => self.stored(from, run, copy, last_run, visibility_owed),
+            } => {
+                let owed = visibility_owed.then_some((from, bytes));
+                self.stored(run, copy, last_run, owed)
+            }
             Record::Whole(whole) => self.whole(from, bytes, whole),
             Record::Deleted { run, ran: says, .. } => {
                 // Of a run that is cut, or not here at all, nobody can say it but the caller.
@@ -754,8 +762,12 @@ impl Table {
         resident.bytes = data.map(Vec::len).sum();
         resident.key = Some(key);
         resident.nodes = nodes;
+        let is_settled = copy.finished;
         resident.copy = Some(copy);
         resident.put(run, Vec::new())?;
+        if is_settled {
+            resident.is_settled();
+        }
         // As long as a run runs, no other can have its workflow ID. So the ID's row was written
         // with this copy, and it names the run until a later one has come.
         let was_last = resident.stage == Stage::Running && !resident.followed;
@@ -779,33 +791,38 @@ impl Table {
         Ok(())
     }
 
-    /// Say that `run`, which has finished, owes nothing any more and is to be deleted at
-    /// `delete_at`. `version` is the one by which the caller has found that out. Nothing changes
-    /// if the run has another by now.
-    pub fn settle(&mut self, run: RunKey, version: u64, delete_at: OffsetDateTime) {
-        if let Some(resident) = self.runs.get_mut(&run)
-            && resident.version == version
-            && resident.stage == Stage::Owing
-        {
-            resident.stage = Stage::Settled { delete_at };
-        }
+    /// Say that everything is done that `run` has left tasks for. Nothing changes if it still runs.
+    /// The caller knows that none of its changes is on the way.
+    pub fn settle(&mut self, run: RunKey) {
+        self.tell(run, |resident| {
+            if resident.stage == Stage::Owing {
+                resident.stage = Stage::Settled;
+            }
+        });
     }
 
     /// Say that the visibility record of a finished run is written. The log doesn't need the
     /// record any more that says it was owed.
     pub fn visibility_written(&mut self, run: RunKey) {
-        if let Some(resident) = self.runs.get_mut(&run) {
-            let before = resident.places(self.reads);
+        self.tell(run, |resident| {
             resident.visibility_owed = None;
-            let after = resident.places(self.reads);
-            self.move_places(run, before, after);
-        }
+            resident.visibility_written = true;
+        });
     }
 
-    /// Say that the copy of `run` can't be read, and why.
+    /// Say that the copy of `run` can't be read, and why. Memory may not know the run yet.
     pub fn set_aside(&mut self, run: RunKey, why: &str) {
+        self.runs.entry(run).or_insert_with(|| Resident::cut(0));
+        self.tell(run, |resident| resident.stage = Stage::Aside(why.into()));
+    }
+
+    /// Change what is known of a run beside what the log says.
+    fn tell(&mut self, run: RunKey, change: impl FnOnce(&mut Resident)) {
         if let Some(resident) = self.runs.get_mut(&run) {
-            resident.stage = Stage::Aside(why.into());
+            let before = resident.places(self.reads);
+            change(resident);
+            let after = resident.places(self.reads);
+            self.move_places(run, before, after);
         }
     }
 
@@ -862,17 +879,27 @@ impl Table {
     fn whole(&mut self, from: u64, bytes: usize, whole: Whole<'_>) -> Result<(), Mismatch> {
         let (run, version) = (whole.run, whole.version);
         let mut resident = Resident::new(version, Stage::Running);
+        // A copy of it as it is now is among the finished runs. So everything was done by then, but
+        // perhaps its visibility record. This record doesn't say that, and to write it twice does
+        // no harm.
+        let copy = whole.copy.as_ref();
+        let mut was_settled = copy.is_some_and(|copy| copy.finished && copy.version == version);
         if let Some(known) = self.runs.get_mut(&run) {
             known.had(run, version)?;
             if known.version != version {
                 return Err(known.other_than(run, version));
             }
+            was_settled |= known.stage == Stage::Settled;
+            resident.visibility_written = known.visibility_written;
             resident.pins = known.pins.clone();
             resident.followed = known.followed;
             resident.found = known.found;
             resident.has_to_go_out = known.has_to_go_out;
         }
         resident.put(run, whole.nodes)?;
+        if was_settled {
+            resident.stage = Stage::Settled;
+        }
         // The changes since the copy are gone from the log, and nobody knows what they kept.
         let keep = 0;
         resident
@@ -890,20 +917,25 @@ impl Table {
         Ok(())
     }
 
+    /// `owed` says where the record is, if it says that the run's visibility record is owed.
     fn stored(
         &mut self,
-        from: u64,
         run: RunKey,
         copy: StoredCopy,
         last_run: bool,
-        visibility_owed: bool,
+        owed: Option<(u64, usize)>,
     ) -> Result<(), Mismatch> {
         self.update(run, copy.version, |resident| {
             resident.cover(copy.version);
-            resident.copy = Some(copy);
             // Those that the copy doesn't name went when it came.
             resident.loose_parts.clear();
-            resident.visibility_owed = visibility_owed.then_some(from);
+            // It can have been written between the making of this record and now.
+            resident.visibility_owed = owed.filter(|_| !resident.visibility_written);
+            let is_settled = copy.finished && resident.version == copy.version;
+            resident.copy = Some(copy);
+            if is_settled {
+                resident.is_settled();
+            }
             // The copy can be older than the end of the run, and the start of a later one lie
             // between. If that one is gone when this copy is loaded, nothing else says so.
             resident.followed |= !last_run;
@@ -917,7 +949,7 @@ impl Table {
             let row = Some(run);
             self.know(id, Some(LastRun { row, ..last }));
         }
-        if bare && !visibility_owed {
+        if bare && owed.is_none() {
             // Everything that the tail said of this run is in its copy, and nothing is left to
             // do. It is read from the store when somebody asks for it.
             self.leave(run);
@@ -939,6 +971,17 @@ impl Table {
             before.followed = true;
         }
         self.know(id, Some(LastRun { run, row }));
+    }
+
+    /// The row of the workflow ID `id` names `run`, as the store says. Tells whether memory didn't
+    /// know that.
+    pub(crate) fn has_row(&mut self, id: IdHash, run: RunKey) -> bool {
+        let row = Some(run);
+        let last = self.last_run(id).filter(|last| last.row != row);
+        if let Some(last) = last {
+            self.know(id, Some(LastRun { row, ..last }));
+        }
+        last.is_some()
     }
 
     /// `last` is what is known of a workflow ID from now on.

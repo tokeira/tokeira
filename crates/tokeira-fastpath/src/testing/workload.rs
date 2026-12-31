@@ -34,6 +34,8 @@ use tokio::time::{sleep, timeout};
 
 pub(crate) use world::{Mishap, World};
 
+use super::TailBound;
+
 mod answers;
 mod calls;
 mod duties;
@@ -300,10 +302,10 @@ pub(crate) fn scripts(mix: Mix) -> impl Strategy<Value = Script> {
     prop::collection::vec((act, 0..30_u64), 1..80)
 }
 
-/// Carry `script` out, check every answer, and see everything through to its end. Gives what has
-/// come of it.
-pub(crate) async fn run(script: &Script) -> Arc<World> {
-    let world = World::new().await;
+/// Carry `script` out, check every answer, and see everything through to its end. The servers have
+/// so much room in their tails. Gives what has come of it.
+pub(crate) async fn run(script: &Script, tail: TailBound) -> Arc<World> {
+    let world = World::new(tail).await;
     let whole = async {
         for (act, pause) in script {
             world.does(act.clone()).await;

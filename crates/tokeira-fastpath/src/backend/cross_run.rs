@@ -41,7 +41,7 @@ use super::{
 };
 use crate::{
     pauses::Pauses,
-    residents::{Hold, Resident, Stage},
+    residents::{Hold, Stage},
     workflow::{CrossRunEffect, Taken, WorkflowData},
     writer::{PATIENCE, WriteError},
 };
@@ -182,12 +182,18 @@ impl FastPath {
             let caller = call.caller()?;
             let can_call = (0..LOGS).any(|log| {
                 let table = self.logs.residents().table(log);
-                match table.get(caller).map(Resident::stage) {
-                    None | Some(Stage::Settled { .. }) => false,
-                    // It has closed and calls nobody any more. But a server that starts applies
-                    // its close policy again.
-                    Some(Stage::Owing) => policy_of_the_parent(run).as_ref() == Some(call),
-                    Some(Stage::Running | Stage::Cut { .. } | Stage::Aside(_)) => true,
+                let Some(caller) = table.get(caller) else {
+                    return false;
+                };
+                match caller.stage() {
+                    Stage::Running | Stage::Cut { .. } | Stage::Aside(_) => true,
+                    // It has closed and calls nobody any more. But the next server applies its
+                    // close policy again, unless the store says that this is done. What only
+                    // memory knows of that isn't enough.
+                    Stage::Owing | Stage::Settled => {
+                        !caller.copy().is_some_and(|copy| copy.finished)
+                            && policy_of_the_parent(run).as_ref() == Some(call)
+                    }
                 }
             });
             if can_call {

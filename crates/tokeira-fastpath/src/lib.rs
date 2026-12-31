@@ -17,12 +17,14 @@
 //!   has them, by the same code when they are made and when a restart reads them.
 //! - **One server writes.** Each append checks in the store that the log still belongs to this
 //!   server. The first one that finds another owner stops all logs.
-//! - **A start takes a fixed time.** It reads what the logs still hold, which has a bound, and
-//!   nothing that grows with the number of workflows.
+//! - **A start reads what the logs still hold**, which has a bound ([`keeper`]). For the time being
+//!   it also reads every workflow that hasn't finished, and that has none. So nothing may open the
+//!   fast path for clients before those are loaded in the background.
 
 pub mod backend;
 mod callback;
 mod child;
+pub mod keeper;
 mod matching;
 pub mod metrics;
 pub mod nodes;

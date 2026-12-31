@@ -34,14 +34,14 @@ use tokio::time::timeout;
 
 use super::{
     Arc, FastPath,
-    debts::{Next, Work, spawn},
+    debts::{Next, Work, spawn_owed},
     place, refusal, take_state, unless_missing,
 };
 use crate::{
     callback::{CallbackData, CallbackDelivery, delivery_archetype, delivery_key, is_owed},
     nodes::committing,
     record::ROOT,
-    residents::id_hash,
+    residents::{Resident, id_hash},
     workflow::CrossRunEffect,
 };
 
@@ -96,11 +96,37 @@ impl FastPath {
         let Some(mut closed) = owed else {
             return Ok(());
         };
+        self.find_callbacks(&closed).await?;
         self.show_callbacks(&mut closed)?;
         for (index, callback) in closed.completion_callbacks.iter().enumerate() {
             if is_owed(callback) {
-                spawn(Arc::downgrade(self), Delivery::new(source.clone(), index));
+                let delivery = Delivery::new(source.clone(), index);
+                spawn_owed(Arc::downgrade(self), delivery, self.debt(source)?);
             }
+        }
+        Ok(())
+    }
+
+    /// Have the deliveries of `run` in memory if there are any. Those of a run that has closed here
+    /// are. But if an earlier server has closed it, they can be stored, and memory knows nothing of
+    /// them. An attempt that isn't found would be made again.
+    pub(super) async fn find_callbacks(&self, run: &WorkflowState) -> Result<()> {
+        if run.is_open() || run.completion_callbacks.is_empty() {
+            return Ok(());
+        }
+        // They have the workflow ID of the run, so they are in the same log.
+        let (log, deliveries) = place(&delivery_key(run))?;
+        let inherited = {
+            let table = self.logs.residents().table(log);
+            table.get(run.run_key).is_some_and(Resident::inherited)
+        };
+        if inherited {
+            let loaded = self.logs.load(log, deliveries).await;
+            loaded.map_err(|why| {
+                let run = run.run_key.0;
+                let what = "nobody can say at the moment how far the callbacks of run";
+                tonic::Status::unavailable(format!("{what} {run} are: {why:#}"))
+            })?;
         }
         Ok(())
     }

@@ -42,7 +42,8 @@
 //! - **The store refuses the content, or has a row that was taken for new.** The writer sends
 //!   the changes again without the copies of runs that were to go with them, and tells the
 //!   source of the copies if that works. If the store still refuses, it sends the changes one by
-//!   one, so that only the one that is to blame gets an error.
+//!   one, so that only the one that is to blame gets an error. A row that was taken for new it
+//!   looks up and notes in memory (the module `rows`).
 //! - **The log belongs to somebody else.** All writers stop at once. If the store hasn't said by
 //!   then who that is, the writer looks it up once everybody is answered, for the log output.
 //!
@@ -87,11 +88,13 @@ use crate::{
 };
 
 mod batch;
+mod rows;
 #[cfg(test)]
 mod tests;
 
 use batch::Batch;
-pub use batch::{CopySource, Room, RunCopy};
+pub use batch::{CopySource, Pressure, Room, RunCopy};
+use rows::LeftOut;
 
 /// How long one call of the store may take, how long an append may fail before others are
 /// refused, and the longest pause between two attempts.
@@ -107,8 +110,8 @@ pub(crate) const FIRST_PAUSE: Duration = Duration::from_millis(50);
 /// The most segments that one append can have.
 const SEGMENTS: usize = APPEND_BYTES.div_ceil(VALUE_BYTES);
 
-/// The most rows that it can have beside them.
-const ROWS: usize = APPEND_ROWS - SEGMENTS;
+/// The most rows that it can have beside them. A trim changes the log's own row as well.
+const ROWS: usize = APPEND_ROWS - SEGMENTS - 1;
 
 /// After how many changes that are applied the others get the thread. Thousands can be in an
 /// append that an outage has held up.
@@ -531,31 +534,53 @@ impl Task {
             self.one_by_one -= 1;
             return Batch::take(&mut self.waiting, 1, log, residents);
         }
-        let mut batch = Batch::take(&mut self.waiting, usize::MAX, log, residents);
         // The rows of the copies can't be spread over several transactions, so an append that
         // has some is no larger than what got through before. One row beside one segment is the
         // least that a copy needs.
         let most = self.at_a_time.max(2) * VALUE_BYTES;
         let most = most.min(APPEND_BYTES);
         let source = &*self.writer.copies;
-        batch.add_copies(source, log, residents, most, &mut self.waiting);
+        let waiting = &mut self.waiting;
+        let next = waiting.front().map_or(0, |next| next.entry.frame.len());
+        let have_to_wait = match source.pressure(log, residents) {
+            Pressure::None => false,
+            Pressure::Large => next > APPEND_BYTES,
+            Pressure::All => true,
+        };
+        if have_to_wait {
+            let mut batch = Batch::default();
+            let changes = waiting.iter().map(|waiting| waiting.entry.frame.len());
+            // Copies could always fill an append, and then no change would ever go.
+            let changes = changes.sum::<usize>().min(most / 2);
+            let room = (most - changes, changes);
+            batch.add_copies(source, log, residents, room, waiting);
+            if batch.has_copies() {
+                batch.take_covered(waiting, log, residents);
+                return batch;
+            }
+            if batch.has_refused {
+                return batch;
+            }
+        }
+        let mut batch = Batch::take(waiting, usize::MAX, log, residents);
+        batch.add_copies(source, log, residents, (most, 0), waiting);
         batch
     }
 
     /// Bring `batch` into the log and into memory, and answer everybody in it. A change that
     /// the store may refuse for another one's sake goes back to those that wait.
     async fn write(&mut self, mut batch: Batch) -> Result<(), StopReason> {
-        let log = self.writer.log;
-        let (copies, residents) = (self.writer.copies.clone(), self.writer.residents.clone());
-        let mut left_out: Option<(Vec<RunKey>, _)> = None;
+        let (log, residents) = (self.writer.log, self.writer.residents.clone());
+        let mut left_out: Option<LeftOut> = None;
         loop {
             batch.decide(log, &residents).await;
+            batch.trims(log, &residents, self.writer.next);
             let (appends, begins) = lay_out(self.writer.next, &batch);
             let why = match self.append(&appends, &batch).await {
                 Ok(()) => {
                     self.apply(batch, &begins).await?;
-                    if let Some((runs, why)) = left_out {
-                        copies.refused(log, &runs, &why);
+                    if let Some(left_out) = left_out {
+                        self.without(left_out).await?;
                     }
                     return Ok(());
                 }
@@ -567,15 +592,19 @@ impl Task {
                     return Err(reason);
                 }
             };
-            if batch.copied.is_empty() {
+            if !batch.has_copies() {
                 return self.refused(batch.changes, why);
             }
-            if batch.changes.is_empty() {
-                copies.refused(log, &batch.copied, &why);
-                return Ok(());
-            }
             // A change can be to blame as well. That shows when it is sent without them.
-            left_out = Some((mem::take(&mut batch.copied), why));
+            let copies = LeftOut {
+                runs: mem::take(&mut batch.copied),
+                stored: mem::take(&mut batch.stored),
+                why,
+            };
+            if batch.changes.is_empty() {
+                return self.without(copies).await;
+            }
+            left_out = Some(copies);
             batch = batch.without_copies();
         }
     }
@@ -651,7 +680,7 @@ impl Task {
                 stored: batch.map_or(&[], |batch| &batch.stored),
                 parts: batch.map_or(&[], |batch| &batch.parts),
                 deleted: batch.map_or(&[], |batch| &batch.deleted),
-                trim: None,
+                trim: batch.and_then(|batch| batch.trim),
             };
             let sent_at = Instant::now();
             let error = match self.answer(patience, store.append(append)).await {
@@ -890,7 +919,7 @@ impl Task {
     /// Bring a durable batch into memory in the order of the log, and answer each entry once it
     /// is there.
     async fn apply(&mut self, batch: Batch, begins: &[u64]) -> Result<(), StopReason> {
-        let log = self.writer.log;
+        let (log, trim) = (self.writer.log, batch.trim);
         let (records, changes) = batch.into_parts();
         let (of_records, begins) = begins.split_at(records.len());
         let mut stopped = None;
@@ -913,6 +942,11 @@ impl Task {
             if index % AT_ONCE == AT_ONCE - 1 {
                 yield_now().await;
             }
+        }
+        if let Some(trim) = trim {
+            let mut table = self.writer.residents.table(log);
+            table.tail.begins_at(trim.first_segment);
+            report_tail(&self.label, &table.tail);
         }
         stopped.map_or(Ok(()), Err)
     }
@@ -942,9 +976,10 @@ impl Task {
         histogram!(LOG_APPEND_CHANGES, "log" => label()).record(changes as f64);
         histogram!(LOG_APPEND_BYTES, "log" => label()).record(bytes as f64);
         let mut table = self.writer.residents.table(self.writer.log);
-        table.tail.segments += segments.len() as u64;
-        table.tail.bytes += bytes as u64;
-        report_tail(&self.label, table.tail);
+        for segment in segments {
+            table.tail.grows(segment);
+        }
+        report_tail(&self.label, &table.tail);
     }
 }
 
@@ -953,9 +988,9 @@ fn bytes_of(segments: &[Segment]) -> usize {
 }
 
 /// Say how much a log holds.
-pub(crate) fn report_tail(log: &str, tail: Tail) {
-    gauge!(LOG_TAIL_BYTES, "log" => log.to_owned()).set(tail.bytes as f64);
-    gauge!(LOG_TAIL_SEGMENTS, "log" => log.to_owned()).set(tail.segments as f64);
+pub(crate) fn report_tail(log: &str, tail: &Tail) {
+    gauge!(LOG_TAIL_BYTES, "log" => log.to_owned()).set(tail.bytes() as f64);
+    gauge!(LOG_TAIL_SEGMENTS, "log" => log.to_owned()).set(tail.segments() as f64);
 }
 
 /// The segments of the appends that `batch` takes, from number `first` on, and for each record

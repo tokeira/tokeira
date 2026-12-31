@@ -124,10 +124,10 @@ The order follows two risks:
     of the form. Test with random runs that each comes back as it was, also one with 8 MiB of state, and that a new copy
     leaves the full parts of the history alone.
     - _Requirements: 8.3, 15.2, 15.3_
-  - [ ] 6.2 Write the keeper (`keeper.rs`): the oldest runs first, at a pace set by the bytes that its copies cover, the
+  - [x] 6.2 Write the keeper (`keeper.rs`): the oldest runs first, at a pace set by the bytes that its copies cover, the
     trim in every append, parts of large runs, and the brake.
     - _Requirements: 8.1, 9.1, 9.2, 9.5, 9.6, 9.7, 9.8_
-  - [ ] 6.3 Give each kind of debt its place: a visibility record in the `Stored` record, up to a quarter of the tail's
+  - [x] 6.3 Give each kind of debt its place: a visibility record in the `Stored` record, up to a quarter of the tail's
     bound, and every other debt in the table of active runs. Move a copy when its debt is paid. Put a run whose rows are
     refused at the end of the log as a whole, add the bytes of such records to the tail's bound, and try to store the
     run again only if that frees something else or the run has changed.
@@ -139,11 +139,11 @@ The order follows two risks:
   - [ ] 6.5 Write the loader (`loader.rs`): cut runs first, then by `due_at`, overdue deadlines side by side, and the
     rule for a server that comes back with less memory.
     - _Requirements: 10.3, 10.4, 10.5_
-  - [ ] 6.6 Keep the number and the bytes of the running workflows in the log row, and for each segment of the tail the
+  - [x] 6.6 Keep the number and the bytes of the running workflows in the log row, and for each segment of the tail the
     difference that its records make (`Record::adds`). Measure what a small waiting workflow takes in memory beside the
     bytes of its data, set the fixed amount of a run (`RUN_BYTES`) by it, and record it in the design.
     - _Requirements: 13.2_
-  - [ ] 6.7 Write the property test for Property 3
+  - [x] 6.7 Write the property test for Property 3
     - **Property 3: Trimming changes nothing**
     - **Validates: Requirements 9.2, 9.3, 9.4, 10.2, 13.2**
   - [ ] 6.8 Write the property test for Property 7, with a visibility store that lags and stops, running workflows with

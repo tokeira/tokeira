@@ -8,21 +8,86 @@
 //!
 //! **What can't be done now is tried again**, after a pause that gets longer each time
 //! ([`Pauses`]).
+//!
+//! **A run that has closed owes nothing once all of that is done.** Nobody writes it down, because
+//! the run can't change any more. Its copy goes to the finished runs then, and that is what a later
+//! server finds ([`Table::settle`]). So each piece of work holds a [`Debt`] of its run, and so does
+//! whoever begins the work of a run, until he is through. The last one to give it back says that the
+//! run is settled.
+//!
+//! [`Table::settle`]: crate::residents::Table::settle
 
-use std::{sync::Weak, time::Duration};
+use std::{
+    collections::HashMap,
+    sync::{Mutex, MutexGuard, Weak},
+    time::Duration,
+};
 
 use anyhow::Result;
 use async_trait::async_trait;
 use time::OffsetDateTime;
 use tokeira_chasm::{ExecutionKey, ScheduledTask, Task as _};
 use tokeira_runtime::{WorkflowClosing, chasm::SideEffectExecutor};
+use tokeira_types::RunKey;
 use tokio::time::sleep;
 
-use super::{Arc, FastPath, WorkflowRun, nexus::NexusCall, unless_missing};
+use super::{Arc, FastPath, WorkflowRun, nexus::NexusCall, place, unless_missing};
 use crate::{
     pauses::Pauses,
     workflow::{CrossRunEffect, cross_run_type},
 };
+
+/// The runs that somebody works for: how many pieces of work each has under way, and whether all
+/// that have ended were done.
+#[derive(Debug, Default)]
+pub(super) struct Debtors(Mutex<HashMap<RunKey, (usize, bool)>>);
+
+/// A share in what a run owes. As long as anybody has one, the run owes something.
+pub(super) struct Debt {
+    fast: Weak<FastPath>,
+    log: u8,
+    run: RunKey,
+    is_done: bool,
+}
+
+impl Debt {
+    /// The work is done, or nobody wants it any more.
+    ///
+    /// Work that ends without this isn't: its task has panicked, or the process ends. Then the run
+    /// never counts as settled here, and the next server begins again.
+    pub(super) fn done(mut self) {
+        self.is_done = true;
+    }
+}
+
+impl Drop for Debt {
+    fn drop(&mut self) {
+        let Some(fast) = self.fast.upgrade() else {
+            return;
+        };
+        let mut debtors = fast.debtors.lock();
+        let Some((under_way, all_done)) = debtors.get_mut(&self.run) else {
+            return;
+        };
+        *under_way -= 1;
+        *all_done &= self.is_done;
+        // An entry with work that has come to nothing stays, so that nobody settles the run later.
+        if *under_way == 0 && *all_done {
+            debtors.remove(&self.run);
+            // Under the lock, so that no other share comes in between.
+            let mut table = fast.logs.residents().table(self.log);
+            table.settle(self.run);
+        }
+    }
+}
+
+impl Debtors {
+    fn lock(&self) -> MutexGuard<'_, HashMap<RunKey, (usize, bool)>> {
+        self.0
+            .lock()
+            .expect("nothing panics with the list of debtors")
+    }
+}
 
 /// Begins what a durable change of a run has asked for.
 pub(super) struct Debts(pub(super) Weak<FastPath>);
@@ -34,16 +99,16 @@ impl SideEffectExecutor for Debts {
     }
 
     async fn execute(&self, key: &ExecutionKey, task: &ScheduledTask) -> Result<()> {
+        let Some(fast) = self.0.upgrade() else {
+            return Ok(());
+        };
+        // Before the task is read. If it can't be, the run goes on owing it.
+        let debt = fast.debt(key)?;
         let effect = CrossRunEffect::decode(&task.payload)?;
         // The run has the lock of its ID while this is called, and the work may need it.
-        begin(self.0.clone(), key.clone(), effect);
+        spawn_owed(self.0.clone(), OnRuns(key.clone(), effect), debt);
         Ok(())
     }
-}
-
-/// Do what the run `source` owes, apart from the caller.
-pub(super) fn begin(fast: Weak<FastPath>, source: ExecutionKey, effect: CrossRunEffect) {
-    spawn(fast, OnRuns(source, effect));
 }
 
 /// Something that is owed until it is done.
@@ -77,13 +142,23 @@ pub(super) fn spawn(fast: Weak<FastPath>, work: impl Work) {
     tokio::spawn(work_off(fast, work));
 }
 
-async fn work_off(fast: Weak<FastPath>, mut work: impl Work) {
+/// [`spawn`] for work that a run owes also when it has closed.
+pub(super) fn spawn_owed(fast: Weak<FastPath>, work: impl Work, debt: Debt) {
+    tokio::spawn(async move {
+        if work_off(fast, work).await {
+            debt.done();
+        }
+    });
+}
+
+/// Tells whether `work` is done. It isn't if the fast path has stopped before that.
+async fn work_off(fast: Weak<FastPath>, mut work: impl Work) -> bool {
     let mut pauses = Pauses::default();
     // Nothing holds the fast path during a pause, so that it can go. Nor does the pause hold what
     // an attempt needs in memory: it can take an hour, and there can be many.
     while let Some(held) = fast.upgrade() {
         let pause = match work.attempt(&held).await {
-            Ok(Next::Done) => return,
+            Ok(Next::Done) => return true,
             Ok(Next::After(pause)) => {
                 pauses = Pauses::default();
                 pause
@@ -104,6 +179,7 @@ async fn work_off(fast: Weak<FastPath>, mut work: impl Work) {
         }
     }
     work.stop().await;
+    false
 }
 
 /// Whether nobody needs to hear that work has failed with `error`. The writer says itself that the
@@ -139,7 +215,7 @@ impl Work for OnRuns {
             CrossRunEffect::ChildResult => fast.report_to_parent(source, effect).await?,
             CrossRunEffect::ParentClose { .. } => fast.close_child(source, effect).await?,
             CrossRunEffect::DeliverCallbacks => fast.deliver_callbacks(source).await?,
-            // A call takes longer and has a state of its own.
+            // A call takes longer and has a state of its own. A run that has closed owes none.
             CrossRunEffect::NexusStart { .. } | CrossRunEffect::NexusCancel { .. } => {
                 if let Some(call) = NexusCall::new(source, effect) {
                     spawn(Arc::downgrade(fast), call);
@@ -155,6 +231,18 @@ impl Work for OnRuns {
 }
 
 impl FastPath {
+    /// A share in what the run `source` owes.
+    pub(super) fn debt(self: &Arc<Self>, source: &ExecutionKey) -> Result<Debt> {
+        let (log, run) = place(source)?;
+        self.debtors.lock().entry(run).or_insert((0, true)).0 += 1;
+        Ok(Debt {
+            fast: Arc::downgrade(self),
+            log,
+            run,
+            is_done: false,
+        })
+    }
+
     /// The work goes on at `due`.
     pub(super) fn at(&self, due: OffsetDateTime) -> Next {
         Next::After((due - self.now()).try_into().unwrap_or_default())

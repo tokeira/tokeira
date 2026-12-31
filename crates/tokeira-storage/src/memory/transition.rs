@@ -170,6 +170,30 @@ pub(super) fn prepare_with_intents(
     })
 }
 
+/// What a commit of `transition` would write for the outgoing work and the queues of workflow
+/// tasks. A commit on DSQL has written all of its rows before it is sent, so it can tell of
+/// them before anybody can read them. Nothing if it would be refused.
+#[cfg(any(test, feature = "test-support"))]
+pub(super) fn written_ahead(
+    store: &StoreState,
+    run_key: RunKey,
+    transition: Transition,
+) -> Written {
+    let mut written = Written::default();
+    if let Ok(prepared) = prepare(store, run_key, transition) {
+        prepared
+            .workflow_dispatch
+            .iter()
+            .for_each(|row| written.workflow_task(row));
+        prepared
+            .operations
+            .iter()
+            .for_each(|row| written.operation(row));
+        prepared.intents.iter().for_each(|row| written.intent(row));
+    }
+    written
+}
+
 pub(super) fn write(
     store: &mut StoreState,
     written: &mut Written,

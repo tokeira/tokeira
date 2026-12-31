@@ -20,6 +20,8 @@
 //!   there or the store is done with the connection, and once more then. Only a commit whose
 //!   connection broke or was closed can land after its last wake-up. The looks that follow it
 //!   find that.
+//! - The rounds over the outgoing work can also ask which commits wait long for their answer
+//!   ([`StoreWakes::late_outgoing`]). That is no wake-up, and asking changes nothing.
 //! - Nothing is noted for a part before a loop has waited for it. In a fleet most loops never
 //!   rest and so never wait, and what was noted for them would only grow. A loop therefore
 //!   looks once more after it has begun to wait, before it rests for longer.
@@ -32,19 +34,20 @@
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, RwLock},
+    time::Duration,
 };
 
+#[cfg(any(test, feature = "dsql", feature = "test-support"))]
+use std::pin::pin;
 #[cfg(any(test, feature = "test-support"))]
 use std::sync::atomic::{AtomicBool, Ordering};
-#[cfg(any(test, feature = "dsql", feature = "test-support"))]
-use std::{pin::pin, time::Duration};
 
 use time::OffsetDateTime;
 use tokeira_kernel::OperationKind;
 #[cfg(any(test, feature = "test-support"))]
 use tokeira_types::TaskKind;
 use tokeira_types::{QueueKey, ShardId};
-use tokio::sync::Notify;
+use tokio::{sync::Notify, time::Instant};
 
 use crate::{
     ActivityDiscoveryRange, IntentRow, OperationRow, WorkflowDiscoveryRange, WorkflowDispatchRow,
@@ -113,6 +116,27 @@ pub(crate) async fn telling_until<F: Future>(over: F, tell: impl Fn()) -> F::Out
             ended = &mut over => return ended,
             () = tokio::time::sleep(TOLD_EVERY) => tell(),
         }
+    }
+}
+
+/// How long a commit has waited for its answer before each round over the outgoing work reads
+/// its streams. DSQL answers within 10 to 40 ms as a rule. Such a commit names them itself once
+/// it is over, and a read before that would only be one more.
+const LATE: Duration = Duration::from_millis(50);
+
+/// The commits that wrote outgoing work and aren't over, each with the time at which it was sent.
+type Commits = Mutex<BTreeMap<u64, (Instant, Streams)>>;
+
+/// One of them. It is over when this is dropped.
+#[cfg(any(test, feature = "dsql", feature = "test-support"))]
+#[derive(Debug)]
+pub(crate) struct Sent(Arc<Commits>, u64);
+
+#[cfg(any(test, feature = "dsql", feature = "test-support"))]
+impl Drop for Sent {
+    fn drop(&mut self) {
+        let mut commits = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        commits.remove(&self.1);
     }
 }
 
@@ -242,6 +266,8 @@ pub struct StoreWakes {
     schedules: OnceLock<Arc<Notify>>,
     outgoing: OnceLock<Arc<Names<Streams>>>,
     queues: OnceLock<Arc<Names<Queues>>>,
+    /// Those that a loop asks for in each round, whether it was told or not.
+    commits: Arc<Commits>,
     #[cfg(any(test, feature = "test-support"))]
     gate: OnceLock<Arc<dyn HintGate>>,
     #[cfg(any(test, feature = "test-support"))]
@@ -307,11 +333,37 @@ impl StoreWakes {
         }
     }
 
+    /// Take note that a commit of `written` is sent now, for as long as the caller keeps this.
+    #[cfg(any(test, feature = "dsql", feature = "test-support"))]
+    pub(crate) fn sent(&self, written: &Written) -> Option<Sent> {
+        // As with the wake-ups, nothing is noted before a loop has waited for it.
+        if written.outgoing.is_empty() || self.outgoing.get().is_none() {
+            return None;
+        }
+        let mut commits = self.commits.lock().unwrap_or_else(PoisonError::into_inner);
+        let id = commits.last_key_value().map_or(0, |(last, _)| last + 1);
+        commits.insert(id, (Instant::now(), written.outgoing.clone()));
+        Some(Sent(Arc::clone(&self.commits), id))
+    }
+
+    /// The streams of the commits that have waited for their answer for [`LATE`]. The store may
+    /// have applied each of them at any moment since, and only the next wake-up would tell of it.
+    /// To ask changes nothing, so a read that finds no row yet uses nothing up.
+    pub fn late_outgoing(&self) -> BTreeSet<(ShardId, OutgoingStream)> {
+        let commits = self.commits.lock().unwrap_or_else(PoisonError::into_inner);
+        let late = commits.values().filter(|(sent, _)| sent.elapsed() >= LATE);
+        late.flat_map(|(_, streams)| streams.iter().copied())
+            .collect()
+    }
+
     /// Make `call`, whose answer is slow or lost, as a commit on DSQL is made: what it writes is
     /// told every tenth of a second while the caller waits, and once more when that is over.
     /// The in-memory store would otherwise tell it at the very moment at which it is there.
+    ///
+    /// DSQL's rows are written before the commit is sent, so they are told from then on, also
+    /// if nobody can read them yet. `ahead` are those of which the caller knows it before.
     #[cfg(any(test, feature = "test-support"))]
-    pub(crate) async fn unanswered<F: Future>(&self, call: F) -> F::Output {
+    pub(crate) async fn unanswered<F: Future>(&self, ahead: Written, call: F) -> F::Output {
         struct Held<'a>(&'a StoreWakes, Arc<Mutex<Vec<Written>>>);
 
         impl Held<'_> {
@@ -329,7 +381,8 @@ impl StoreWakes {
             }
         }
 
-        let held = Held(self, Arc::default());
+        let _sent = self.sent(&ahead);
+        let held = Held(self, Arc::new(Mutex::new(vec![ahead])));
         telling_until(HELD_BACK.scope(held.1.clone(), call), || held.tell()).await
     }
 

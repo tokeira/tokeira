@@ -141,9 +141,11 @@ I don't notice this change.
    later than it would have at today's pace. A part that has rested for longer than its pace SHALL be looked at at once.
    While other outgoing work is waiting, a stream of outgoing work MAY wait up to 100 ms for the next round, or for its
    turn, as today, if that round has no room for it. All this SHALL hold too when the commit's answer is late or lost.
-   The exception is a commit whose caller has gone away and that the store applies only after its connection was closed.
-   THE loop MAY find its work later than at today's pace, by at most the time that passed between the closing and the
-   commit, and never by more than a minute. The criterion doesn't apply to the three loops that look every ten seconds.
+   Only a commit that was sent less than 50 ms before that round MAY wait for the one after it if it isn't answered yet.
+   The other exception is a commit whose caller has gone away and that the store applies only after its connection was
+   closed. THE loop MAY find its work later than at today's pace, by at most the time that passed between the closing
+   and the commit, and never by more than a minute. The criterion doesn't apply to the three loops that look every ten
+   seconds.
 2. WHEN a loop knows the due time of a part's next work, THE loop SHALL look at that time, or as soon after it as its
    pace allows, whether the part rests or not. The timer scanner SHALL look at that time exactly.
 3. WHEN a commit happens while a part begins to rest, THE loop SHALL NOT miss it.

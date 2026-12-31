@@ -4,6 +4,7 @@ use std::sync::Mutex;
 
 use time::Duration;
 use tokeira_types::{NamespaceId, TaskKind, TaskQueueName};
+use tokio::sync::oneshot;
 
 use super::{
     contract::{Ears, now},
@@ -87,28 +88,75 @@ fn a_part_is_noted_once_however_often_it_is_written() {
     assert!(now(wakes.sticky(ShardId(2))).is_none());
 }
 
-/// A commit is told as on DSQL while a fault of the in-memory store holds its answer back.
+/// A commit is told as on DSQL while a fault of the in-memory store holds its answer back. What
+/// it is known to write is told before it is there.
 #[tokio::test(start_paused = true)]
 async fn what_an_unanswered_call_writes_is_told_until_its_end() {
-    let wakes = Arc::new(StoreWakes::default());
-    let ears = Ears::new(wakes.clone(), 1, 1);
-    let start = tokio::time::Instant::now();
-    let since = |milliseconds| start + std::time::Duration::from_millis(milliseconds);
-    let call = wakes.unanswered(async {
-        tokio::time::sleep_until(since(250)).await;
-        wakes.tell(written(0));
-        tokio::time::sleep_until(since(450)).await;
-    });
-    let mut call = pin!(call);
-    let mut told = Vec::new();
-    for time in (1..=450).map(since) {
-        let ended = tokio::time::timeout_at(time, call.as_mut()).await.is_ok();
-        if !ears.told().is_empty() {
-            told.push((time - start).as_millis());
+    for (ahead, expected) in [
+        (Written::default(), [300, 400, 450].as_slice()),
+        (written(0), &[100, 200, 300, 400, 450]),
+    ] {
+        let wakes = Arc::new(StoreWakes::default());
+        let ears = Ears::new(wakes.clone(), 1, 1);
+        let start = Instant::now();
+        let (applies, applied) = oneshot::channel();
+        let (answers, answered) = oneshot::channel();
+        let call = wakes.unanswered(ahead, async {
+            applied.await.unwrap();
+            wakes.tell(written(0));
+            answered.await.unwrap();
+        });
+        let mut call = pin!(call);
+        let (mut applies, mut answers) = (Some(applies), Some(answers));
+        let mut told = Vec::new();
+        for millis in 1..=450 {
+            let time = start + std::time::Duration::from_millis(millis);
+            assert!(tokio::time::timeout_at(time, call.as_mut()).await.is_err());
+            match millis {
+                250 => applies.take().unwrap().send(()).unwrap(),
+                450 => {
+                    answers.take().unwrap().send(()).unwrap();
+                    call.as_mut().await;
+                }
+                _ => {}
+            }
+            if !ears.told().is_empty() {
+                told.push(millis);
+            }
         }
-        assert_eq!(ended, time == since(450));
+        assert_eq!(told, expected);
     }
-    assert_eq!(told, [300, 400, 450]);
+}
+
+/// A loop can ask for the outgoing work of the commits that wait long for their answer. It is
+/// the same however often it asks, and a commit that is over isn't among them.
+#[tokio::test(start_paused = true)]
+async fn a_commit_that_waits_long_is_late_until_it_is_over() {
+    let wakes = StoreWakes::default();
+    assert!(wakes.sent(&written(0)).is_none(), "nobody listens");
+    assert!(now(wakes.outgoing()).is_none());
+    assert!(wakes.sent(&Written::default()).is_none());
+    let stream = |number| (ShardId(number), OutgoingStream::Publication);
+    let after = |time| tokio::time::advance(time);
+    let moment = std::time::Duration::from_millis(1);
+
+    let first = wakes.sent(&written(1)).unwrap();
+    after(LATE - moment).await;
+    let second = wakes.sent(&written(2)).unwrap();
+    assert!(wakes.late_outgoing().is_empty());
+    after(moment).await;
+    assert_eq!(wakes.late_outgoing(), [stream(1)].into());
+    after(LATE).await;
+    for _ in 0..3 {
+        assert_eq!(wakes.late_outgoing(), [stream(1), stream(2)].into());
+    }
+    drop(first);
+    let third = wakes.sent(&written(3)).unwrap();
+    after(LATE).await;
+    assert_eq!(wakes.late_outgoing(), [stream(2), stream(3)].into());
+    drop((second, third));
+    assert!(wakes.late_outgoing().is_empty());
+    assert!(now(wakes.outgoing()).is_none(), "nobody was told");
 }
 
 #[test]

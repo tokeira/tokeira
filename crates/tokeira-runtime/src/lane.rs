@@ -3506,7 +3506,7 @@ where
             // result owns two inline states; separate await branches would
             // retain extra large result temporaries on the polling stack.
             let pair = pair_commit(repo, run_key, &transition, successor, outbound, &fence);
-            let pair = timers.until_answered(execution_home_bundle, timer_due, pair);
+            let pair = timers.until_answered(execution_home_bundle, timer_due, clock, pair);
             match pair.await {
                 Err(error) => Err(error),
                 Ok(PairCommitResult::Applied {
@@ -3562,7 +3562,7 @@ where
                         successor_fallback(repo, run_key, transition, start, fence)
                     };
                     timers
-                        .until_answered(execution_home_bundle, timer_due, alone)
+                        .until_answered(execution_home_bundle, timer_due, clock, alone)
                         .await
                 }
             }
@@ -3586,7 +3586,7 @@ where
             )
             .instrument(span);
             timers
-                .until_answered(execution_home_bundle, timer_due, commit)
+                .until_answered(execution_home_bundle, timer_due, clock, commit)
                 .await
         };
         let may_be_written = crate::errors::may_be_written(&commit_result);

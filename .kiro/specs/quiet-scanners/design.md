@@ -268,6 +268,8 @@ impl StoreWakes {
   outcome is known, every 100 ms from the first 100 ms on, and once more when the answer comes. While an answer is
   outstanding, the parts of its commit are therefore looked at as often as parts with work. DSQL normally answers within
   10 to 40 ms, so as a rule this costs nothing. A certain refusal adds no wake-up, and the loops have looked in vain.
+  Two loops don't wait for the first of these wake-ups, because 100 ms can be too late for them: the timer scanner for a
+  timer that is due before it, and the outbound driver. Their sections say what they do.
 - **A caller that goes away during the commit.** Nobody reads the answer then. The store may have applied the commit
   already, or it may do so seconds later. So the names stay with the connection. The loops are told when the caller
   goes, every 100 ms while the connection settles, and once more when it has settled, or when it is closed because it
@@ -306,8 +308,9 @@ A renewed claim or lease and a change on the fast path write none of these rows,
 - Today a timer is announced only if the commit's answer arrives. It must be announced also if the outcome is unknown,
   because the timer may be stored. If it isn't, the announcement costs one look.
 - While the answer to any commit that writes a timer is outstanding, the timer is announced every 100 ms, by the same
-  rule as above. A look notes when it found a timer due, and history gets that time. So a timer whose commit is answered
-  late still fires at its time, and before a signal that comes after it.
+  rule as above, and also at its own time if that comes before the first of these. A look notes when it found a timer
+  due, and history gets that time. So a timer whose commit is answered late still fires at its time, and before a signal
+  that comes after it. If the store applies the commit only after the timer is due, the next announcement finds it.
 - A shard with a full page, or with a timer whose command failed, keeps today's pace. Failed timers are tried again
   after 200 ms, as today.
 
@@ -338,6 +341,11 @@ A renewed claim or lease and a change on the fast path write none of these rows,
 - If a stream has work, those that a commit names are visited with the next round, up to 100 ms later, before their
   turn. That holds for those at rest and for those that have work themselves. Such a visit is one more. The stream's
   turn stays where it was in the order, and the scan goes on where it had stopped.
+- The first wake-up of a commit whose answer is late can come just after a round, and the next round may have no room.
+  So a round doesn't wait for it. It also visits the streams of the commits that have waited for their answer for 50 ms,
+  and so does each later round until the commit is over. A visit that comes too soon and finds nothing changes nothing
+  about that. DSQL normally answers within 40 ms, and such a commit costs no visit before its answer. A row whose commit
+  was sent less than 50 ms before a round and isn't answered by then waits for the next round, up to 150 ms in all.
 - A visit before the turn must not take the places for attempts that a stream with work needs at its turn. The streams
   of a shard share eight. If one of them has work, a visit before its turn leaves two free, as announced work does, and
   both take from the same six. Two can be too few for a stream with more rows, if the attempts in the other six go on
@@ -381,8 +389,9 @@ moves the turn of any stream.
 
 Each shard's task rests by a `LookTimes`. A committed sticky task wakes it for one second after the task was scheduled,
 because the sweep leaves younger tasks to the ordinary delivery. The wake-up carries that time. So a task whose commit
-is answered late, or never, is offered as early as today, also if its worker's queue takes it for two seconds only.
-While a sticky task is pending, the sweep keeps its pace.
+is answered late, or never, is offered as early as today, also if its worker's queue takes it for two seconds only. If
+such a task can be read only after that look, the next one finds it at most a second later, which is the sweep's pace
+today as well. While a sticky task is pending, the sweep keeps its pace.
 
 Every sticky task wakes it, not only one that couldn't be handed over. Another server can accept a task and then crash.
 The first server never learns of that, and only its own sweep finds the task again.

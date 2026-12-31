@@ -30,7 +30,7 @@ use super::{
     record_write::lost_to_another,
     run_repository::pair::is_size_refusal,
 };
-use crate::wakes::{StoreWakes, Written, telling_until};
+use crate::wakes::{Sent, StoreWakes, Written, telling_until};
 
 /// What a transaction wrote for which `COMMIT` was sent. The loops are told when this is
 /// dropped, so whoever has it last can't forget them.
@@ -38,9 +38,19 @@ use crate::wakes::{StoreWakes, Written, telling_until};
 pub(super) struct UnderWay {
     wakes: Arc<StoreWakes>,
     written: Written,
+    _sent: Option<Sent>,
 }
 
 impl UnderWay {
+    /// `COMMIT` is sent now.
+    fn new(wakes: &Arc<StoreWakes>, written: Written) -> Self {
+        Self {
+            _sent: wakes.sent(&written),
+            wakes: Arc::clone(wakes),
+            written,
+        }
+    }
+
     /// Tell the loops although it isn't over: the server may have applied it already.
     pub(super) fn tell(&self) {
         self.wakes.tell(self.written.clone());
@@ -78,10 +88,7 @@ pub(super) async fn commit_and_tell(
     }
 
     let mut attended = Attended {
-        commit: Some(UnderWay {
-            wakes: Arc::clone(wakes),
-            written,
-        }),
+        commit: Some(UnderWay::new(wakes, written)),
         connection: checked_out(),
     };
     let result = telling_until(tx.commit(), || {

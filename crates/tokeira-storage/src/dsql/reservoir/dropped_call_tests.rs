@@ -22,7 +22,7 @@ use super::{
 };
 use crate::{
     ConnectionDirector, ControlRepository, CurrentExecutionConflictPolicy, DbClass, LastTake,
-    LeaseRepository, NodeSighting, PairCommitResult, RunRepository, WriteFence,
+    LeaseRepository, NodeSighting, OutgoingStream, PairCommitResult, RunRepository, WriteFence,
     atomic_successors_test_support::{pair, start},
     dsql::{
         DsqlConnectionDirector, DsqlPermit, DsqlRunRepository, MigrationRunner,
@@ -519,6 +519,36 @@ async fn a_caller_that_unwinds_in_its_commit_gives_a_marked_connection_back() {
     assert_eq!(ears.kinds(), told, "the caller went");
     store.assert_free_only_once_settled("unwound").await;
     assert_eq!(ears.kinds(), told, "it is over");
+}
+
+/// While its caller waits, and after that while its connection settles, a commit of outgoing
+/// work is one that waits long for its answer.
+#[tokio::test]
+async fn a_commit_without_an_answer_is_late_until_its_connection_is_settled() {
+    let store = Store::start().await;
+    // From now on the wake-ups are kept for the loop.
+    store.ears();
+    let wakes = store.director.wakes();
+    store.wire.hold_at_statement("COMMIT");
+    let (director, wire) = (Arc::clone(&store.director), Arc::clone(&store.wire));
+    let commit = tokio::spawn(in_operation(tracing::Span::none(), async move {
+        let mut permit = ConnectionDirector::acquire(&*director, DbClass::Commit).await?;
+        let mut written = Written::default();
+        written.publication(ShardId(0));
+        commit_and_tell(permit.begin().await?, &director.wakes(), written).await?;
+        anyhow::Ok(())
+    }));
+    wire.reply_held().await;
+    let stream = (ShardId(0), OutgoingStream::Publication);
+    tokio::time::pause();
+    tokio::time::advance(StdDuration::from_millis(50)).await;
+    tokio::time::resume();
+    assert_eq!(wakes.late_outgoing(), [stream].into(), "its caller waits");
+    commit.abort();
+    assert!(commit.await.unwrap_err().is_cancelled());
+    assert_eq!(wakes.late_outgoing(), [stream].into(), "its caller went");
+    store.assert_free_only_once_settled("late").await;
+    assert!(wakes.late_outgoing().is_empty(), "it is over");
 }
 
 /// Look for committed runs as a loop does that has found none for so long that its looks are a

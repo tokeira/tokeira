@@ -31,7 +31,7 @@ use tokeira_types::{
 };
 use tokio::{
     sync::mpsc,
-    time::{Instant, advance, sleep, timeout},
+    time::{Instant, sleep},
 };
 
 use super::{
@@ -841,9 +841,17 @@ fn a_child_and_its_result_also_come_when_every_hint_is_lost() {
 }
 
 /// The timer is there long before the server hears of it. What came after its time comes after
-/// it in the history, too.
+/// it in the history, too. The second one is due before the store tells of a commit that isn't
+/// answered.
 #[test]
 fn a_timer_fires_in_time_while_its_commit_isnt_answered() {
+    for (due, signaled) in [(1_000, 1_200), (50, 70)] {
+        a_signal_comes_after_the_timer(due, signaled);
+    }
+}
+
+/// How many milliseconds after its commit was sent the timer is due, and the signal comes.
+fn a_signal_comes_after_the_timer(due: i64, signaled: u64) {
     paused().block_on(async {
         let server = Server::start().await;
         let run = server.opens("timed", 9).await;
@@ -858,21 +866,14 @@ fn a_timer_fires_in_time_while_its_commit_isnt_answered() {
         let held = PlannedFault::next(LeaseCall::Commit, held);
         let planned = held.clone().for_workflow(run.workflow_id.clone());
         server.store.plan_lease_fault(planned);
-        let due = server.clock.now() + time::Duration::seconds(1);
+        let late = i64::try_from(signaled).unwrap() - due;
+        let due = server.clock.now() + time::Duration::milliseconds(due);
         let timer = WorkflowCommand::StartTimer {
             timer_id: "due".into(),
             fire_at: due,
         };
-        let (looks, mut looked) = mpsc::unbounded_channel();
-        *server.repo.looks.lock().unwrap() = Some(looks);
         let signal = async {
-            // The scanner has found the timer. If it doesn't, the signal comes all the same.
-            let finds = async {
-                let timers = (BackgroundLoopLabel::Timers, ShardId(9));
-                while looked.recv().await.unwrap() != timers || server.clock.now() < due {}
-            };
-            let _ = timeout(Duration::from_millis(1_100), finds).await;
-            advance(Duration::from_millis(200)).await;
+            sleep(Duration::from_millis(signaled)).await;
             let now = server.clock.now();
             let signal = SignalRequest {
                 signal_name: "later".into(),
@@ -898,7 +899,7 @@ fn a_timer_fires_in_time_while_its_commit_isnt_answered() {
                 _ => None,
             })
             .collect();
-        let expected = [("timer", 0), ("signal", 200)];
+        let expected = [("timer", 0), ("signal", late)];
         assert_eq!(
             events,
             expected.map(|(name, late)| (name, time::Duration::milliseconds(late)))

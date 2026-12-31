@@ -508,22 +508,40 @@ async fn a_scanner_at_rest_ends_at_once() {
 #[tokio::test(start_paused = true)]
 async fn a_commit_without_an_answer_announces_its_timer_ten_times_a_second() {
     let wake = TimerWake::default();
-    let due = OffsetDateTime::UNIX_EPOCH;
-    let (answer, answered) = tokio::sync::oneshot::channel();
-    let mut commit = pin!(wake.until_answered(BUSY, Some(due), answered));
-    for _ in 0..3 {
-        let waited = tokio::time::timeout(Duration::from_millis(101), &mut commit).await;
-        waited.expect_err("there is no answer");
-        assert_eq!(wake.take_changed(), BTreeMap::from([(BUSY, due)]));
+    let clock = TestClock::new();
+    // A timer that is due sooner is announced at its time as well.
+    for (left, expected) in [
+        (-1, [100, 200, 300].as_slice()),
+        (0, &[100, 200, 300]),
+        (50, &[50, 100, 200, 300]),
+        (100, &[100, 200, 300]),
+        (9_000, &[100, 200, 300]),
+    ] {
+        let due = clock.now() + time::Duration::milliseconds(left);
+        let (answer, answered) = tokio::sync::oneshot::channel();
+        let mut commit = pin!(wake.until_answered(BUSY, Some(due), &clock, answered));
+        let sent = Instant::now();
+        let mut announced = Vec::new();
+        for millis in 1..=350 {
+            let until = sent + Duration::from_millis(millis);
+            let waited = tokio::time::timeout_at(until, &mut commit).await;
+            waited.expect_err("there is no answer");
+            let changed = wake.take_changed();
+            if !changed.is_empty() {
+                assert_eq!(changed, BTreeMap::from([(BUSY, due)]));
+                announced.push(millis);
+            }
+        }
+        assert_eq!(announced, expected, "due in {left} ms");
+        answer.send("applied").unwrap();
+        assert_eq!(commit.await, Ok("applied"));
+        assert!(
+            wake.take_changed().is_empty(),
+            "the caller knows the answer"
+        );
     }
-    answer.send("applied").unwrap();
-    assert_eq!(commit.await, Ok("applied"));
-    assert!(
-        wake.take_changed().is_empty(),
-        "the caller knows the answer"
-    );
 
-    let nothing = wake.until_answered(BUSY, None, std::future::pending::<()>());
+    let nothing = wake.until_answered(BUSY, None, &clock, std::future::pending::<()>());
     let waited = tokio::time::timeout(5 * PACE, nothing).await;
     waited.expect_err("there is no answer");
     assert!(wake.take_changed().is_empty());

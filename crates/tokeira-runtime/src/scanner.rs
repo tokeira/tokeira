@@ -449,24 +449,34 @@ impl TimerWake {
     ///
     /// That also counts where the commit holds up the timer's own command. A look notes when
     /// it found the timer due, and history gets that time. What is queued after the timer
-    /// stays behind it.
+    /// stays behind it. A signal can come as soon as the timer is due, so a timer that is due
+    /// before the first of these times is announced then, too.
     pub(crate) async fn until_answered<F: Future>(
         &self,
         shard: ShardId,
         due: Option<OffsetDateTime>,
+        clock: &dyn Clock,
         commit: F,
     ) -> F::Output {
         let Some(due) = due else {
             return commit.await;
         };
+        // Zero for a timer that is due already. The store can't have it yet, so a look now would
+        // find nothing.
+        let left = std::time::Duration::try_from(due - clock.now()).unwrap_or_default();
+        let mut comes_due = !left.is_zero() && left < ANNOUNCED_EVERY;
+        let mut at_deadline = pin!(tokio::time::sleep(left));
         let mut commit = pin!(commit);
+        let mut next = Instant::now() + ANNOUNCED_EVERY;
         loop {
             tokio::select! {
                 // An answer that is there makes one more announcement needless.
                 biased;
                 answer = &mut commit => return answer,
-                () = tokio::time::sleep(ANNOUNCED_EVERY) => self.changed(shard, due),
+                () = &mut at_deadline, if comes_due => comes_due = false,
+                () = tokio::time::sleep_until(next) => next = Instant::now() + ANNOUNCED_EVERY,
             }
+            self.changed(shard, due);
         }
     }
 

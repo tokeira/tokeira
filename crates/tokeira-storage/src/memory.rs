@@ -2993,8 +2993,11 @@ impl RunRepository for InMemoryStore {
         {
             let workflow = &transition.next_state.workflow_id;
             if let Some(fault) = self.lease_faults.meet(LeaseCall::Commit, workflow) {
+                let store = self.inner.lock().await;
+                let ahead = transition::written_ahead(&store, run_key, transition.clone());
+                drop(store);
                 let effect = self.commit_transition(run_key, transition, fence);
-                return self.wakes.unanswered(fault.befall(effect)).await;
+                return self.wakes.unanswered(ahead, fault.befall(effect)).await;
             }
         }
         self.commit_guarded(run_key, transition, None, fence).await

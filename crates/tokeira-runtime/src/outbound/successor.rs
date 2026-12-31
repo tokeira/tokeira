@@ -160,8 +160,9 @@ impl<R: RunRepository + 'static> Executor for Recovery<R> {
                     owner.timer_wake.clone()
                 };
                 let publication = repo.publish_prepared_run(token.clone(), attempt.fence.clone());
+                let clock = publisher.clock.as_ref();
                 let result = timers
-                    .until_answered(intent.source_home, timer_due, publication)
+                    .until_answered(intent.source_home, timer_due, clock, publication)
                     .await;
                 let timer_due = crate::scanner::published_timer(timer_due, &result);
                 {

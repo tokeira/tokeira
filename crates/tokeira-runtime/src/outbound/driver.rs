@@ -1986,6 +1986,10 @@ impl<R: RunRepository + 'static, E: Executor> OutboundPass<R, E> {
 
     /// Go one round over the streams that are due, and read at most [`VISITS_PER_PASS`].
     async fn visit_streams(&mut self) {
+        // The first wake-up of a commit without an answer can come just after a round, and the
+        // next round may have no room. So each round until it is over counts it as a wake-up,
+        // also after a read that came too soon and found nothing.
+        self.written(self.wakes.late_outgoing());
         let mut places = self.discovery.visit_budget();
         // A read out of turn may take nothing that a stream with work needs at its turn, which
         // can come soon. One that was short of places needs all that become free in its home.

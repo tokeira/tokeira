@@ -326,19 +326,21 @@ async fn the_wake_up_for_a_task_goes_through_the_gate() {
 }
 
 // Its node never hears of the commit and can't hand the task on, so only the sweep can. The
-// worker's queue takes the task for two seconds, and the home was at rest.
+// home was at rest. The loops are told of the task before anybody can read it. If it is there
+// only after the look that this brings, it waits for the next one, which comes at the sweep's
+// pace of a second.
 #[tokio::test(start_paused = true)]
 async fn a_task_whose_commit_isnt_answered_reaches_its_worker_in_time() {
     // How long before its commit the task was scheduled, how long after its commit it is there,
-    // and when the connection breaks. Then when it is offered, counted from its scheduling.
-    for (age, applied, broken, offered) in [
-        (0, 300, 1_200, 1_010),
+    // and when the connection breaks. Then for how long the worker's queue takes it, and when
+    // the home is read until it is offered. These two count from its scheduling.
+    for (age, applied, broken, window, looks) in [
+        (0, 300, 1_200, 2, [1_010].as_slice()),
         // It is there after a second, and told a moment later.
-        (950, 50, 950, 1_050),
-        (0, 1_050, 1_900, 1_100),
+        (950, 50, 950, 2, &[1_050]),
+        (0, 1_050, 1_900, 3, &[1_010, 2_010]),
     ] {
-        let [age, applied, answered, offered] =
-            [age, applied, broken, offered].map(Duration::from_millis);
+        let [age, applied, answered] = [age, applied, broken].map(Duration::from_millis);
         // The worker's queue has a home of its own.
         let mut sweeping = Sweeping::new((0..8).map(ShardId));
         sweeping.go_on(Duration::from_millis(70_250)).await;
@@ -352,7 +354,8 @@ async fn a_task_whose_commit_isnt_answered_reaches_its_worker_in_time() {
         };
         repo.plan_lease_fault(PlannedFault::next(LeaseCall::Commit, lost));
         let scheduled = Instant::now() - age;
-        let window = time::Duration::seconds(2);
+        let window = time::Duration::seconds(window);
+        let known = sweeping.looks.len();
         let commit = seed_for(repo, 1, clock.as_ref(), age, window);
         let (worker, cached) = (WorkerIdentity("worker".into()), queue(100));
         let poll = async {
@@ -365,7 +368,16 @@ async fn a_task_whose_commit_isnt_answered_reaches_its_worker_in_time() {
         let ((_, committed), (task, polled), ()) = tokio::join!(commit, poll, goes_on);
         committed.unwrap_err();
         assert!(task.is_some(), "{lost}");
-        assert_eq!(polled, offered, "{lost}");
+        let read = sweeping.looks[known..].iter().map(|look| {
+            let at = sweeping.start + look.at - scheduled;
+            (at.as_millis(), look.home, look.met)
+        });
+        let read = read.filter(|(at, ..)| *at <= polled.as_millis());
+        let (offered, empty) = looks.split_last().unwrap();
+        let expected = empty.iter().map(|at| (*at, BUSY, Met::Nothing));
+        let expected = expected.chain([(*offered, BUSY, Met::Task)]);
+        assert_eq!(read.collect::<Vec<_>>(), expected.collect::<Vec<_>>());
+        assert_eq!(polled.as_millis(), *offered, "{lost}");
         stop(&delivery).await;
     }
 }

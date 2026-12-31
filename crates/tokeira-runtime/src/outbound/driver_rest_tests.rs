@@ -1609,27 +1609,79 @@ async fn a_backlog_that_cant_be_read_waits_for_the_tick() {
     driving.stop().await;
 }
 
-// The answer to the commit takes long, and its row is there long before. The stream rests.
-#[tokio::test(start_paused = true)]
-async fn a_row_is_found_in_time_while_its_commit_isnt_answered() {
-    for applied in [5, 30, 101, 250] {
-        let mut driving = Driving::new(32);
-        driving.go_on(Duration::from_millis(200_030)).await;
+impl Driving {
+    /// Have the answer to the next commit come 900 ms after it was sent, and its rows so long.
+    fn hold_next_commit(&self, applied: Duration) -> PlannedFault {
         let held = CallFault::HeldBack {
-            applied: Duration::from_millis(applied),
+            applied,
             answered: Duration::from_millis(900),
             lost: false,
         };
         let held = PlannedFault::next(LeaseCall::Commit, held);
-        driving.repo.inner.plan_lease_fault(held.clone());
+        self.repo.inner.plan_lease_fault(held.clone());
+        held
+    }
+}
+
+// The answer to the commit takes long, and its row is there long before. The stream rests. If
+// another one is busy, only the rounds read it, and they come at whole tenths of a second.
+#[tokio::test(start_paused = true)]
+async fn a_row_is_found_in_time_while_its_commit_isnt_answered() {
+    // When the commit is sent after a round, how long it then takes until the row is there,
+    // and until it is tried.
+    let at_rest = [(30, 5, 70), (30, 30, 70), (30, 101, 200), (30, 250, 300)];
+    let busy = [
+        // The first wake-up would come after 100 ms, just after the round.
+        (50, 10, 50),
+        // That round comes too soon, and the next one looks again.
+        (50, 60, 150),
+        // A commit that was sent just before the round may be over in a moment.
+        (51, 10, 149),
+        (70, 101, 130),
+        (90, 711, 810),
+    ];
+    let cases = at_rest.map(|case| (false, case)).into_iter();
+    for (busy, case) in cases.chain(busy.map(|case| (true, case))) {
+        let [sent, applied, tried] = [case.0, case.1, case.2].map(Duration::from_millis);
+        let mut driving = Driving::new(32);
+        if busy {
+            let hour = Duration::from_secs(3_600);
+            driving.write((ShardId(20), CALL), hour).await;
+        }
+        driving.go_on(Duration::from_secs(200) + sent).await;
+        let held = driving.hold_next_commit(applied);
         let sent = Instant::now();
         driving.write((BUSY, SIGNAL), Duration::ZERO).await;
         assert!(held.has_hit() && sent.elapsed() == Duration::from_millis(900));
-        let tried = driving.next_attempt().await - sent;
-        let applied = Duration::from_millis(applied);
-        assert!(applied <= tried && tried <= applied + TICK, "{tried:?}");
+        let first = driving.next_attempt().await - sent;
+        assert_eq!(first, tried, "{case:?}, busy: {busy}");
         driving.stop().await;
     }
+}
+
+// A commit wakes its stream ten times a second until it is answered, and each round until then
+// counts it, too. So the stream is read once in each round, from its first row on because the
+// row can lie anywhere, and twice after the answer at most.
+#[tokio::test(start_paused = true)]
+async fn a_commit_without_an_answer_costs_one_scan_in_each_round() {
+    let mut driving = Driving::new(32);
+    let hour = Duration::from_secs(3_600);
+    driving.write((BUSY, CALL), hour).await;
+    // The turns of the home are at 3.2 and at 4.8 seconds.
+    driving.go_on(SETTLED + Duration::from_millis(3_210)).await;
+    driving.hold_next_commit(Duration::from_millis(850));
+    let sent = Instant::now();
+    driving.write((BUSY, CALL), hour).await;
+    driving.go_on(Duration::from_millis(600)).await;
+    let scans = driving.scans_of((BUSY, CALL)).into_iter();
+    let scans: Vec<_> = scans
+        .filter(|page| page.at > sent && page.new_bound)
+        .map(|page| ((page.at - sent).as_millis(), page.rows))
+        .collect();
+    let mut expected: Vec<_> = (0..8).map(|nth| (90 + 100 * nth, Some(1))).collect();
+    expected.extend([(890, Some(2)), (990, Some(2))]);
+    assert_eq!(scans, expected);
+    driving.stop().await;
 }
 
 #[tokio::test(start_paused = true)]

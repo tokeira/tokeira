@@ -4,7 +4,7 @@ use anyhow::Result;
 use tokeira_kernel::{
     CancelRequest, Command, FieldChange, SignalRequest, StartRequest, TerminateRequest,
     UpdateExecutionOptionsRequest, VersioningOverrideChange, WorkflowIdConflictPolicy,
-    WorkflowIdReusePolicy, WorkflowState, deadline_after, limits::MAXIMUM_SIGNALS_PER_EXECUTION,
+    WorkflowIdReusePolicy, WorkflowState, limits::MAXIMUM_SIGNALS_PER_EXECUTION,
 };
 use tokeira_runtime::{
     MutationMetadata, NewRunRefused, StartRejectReason, StartWorkflowResult, StartedWorkflowTask,
@@ -341,8 +341,8 @@ fn eager_workflow_task(
 /// worker polls for what follows.
 ///
 /// v1.32.0 doesn't ask whether the first start was an eager one too, so a first task that a
-/// worker has polled is answered in the same way. A task whose time is over counts as gone, even
-/// if its timer hasn't been carried out yet.
+/// worker has polled is answered in the same way. It doesn't look at the clock either. A task
+/// whose time is over is there until its timeout is carried out.
 fn retried_eager_task(
     state: &WorkflowState,
     req: &StartRequest,
@@ -352,10 +352,7 @@ fn retried_eager_task(
     else {
         return Ok(None);
     };
-    let runs = task.started_at.is_some_and(|started_at| {
-        req.now < deadline_after(started_at, state.workflow_task_timeout)
-    });
-    if task.started_event_id != Some(3) || task.attempt != 1 || !runs {
+    if task.started_event_id != Some(3) || task.attempt != 1 {
         return Ok(None);
     }
     eager_workflow_task(state, reserved.identity.clone())

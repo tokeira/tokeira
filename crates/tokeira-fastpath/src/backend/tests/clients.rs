@@ -163,15 +163,31 @@ async fn an_eager_start_sent_again_gets_its_task_while_that_is_in_its_first_atte
         eager_execution_accepted: false,
         ..start.clone()
     };
-    let too_late = StartRequest {
-        now: start.now + time::Duration::seconds(11),
-        ..start.clone()
-    };
-    for start in [not_eager, too_late] {
-        assert!(eager_task_of(server.send(start).await.unwrap()).is_none());
-    }
+    assert!(eager_task_of(server.send(not_eager).await.unwrap()).is_none());
     server.complete(Vec::new()).await;
     assert!(eager_task_of(server.send(start).await.unwrap()).is_none());
+}
+
+// v1.32.0 looks at the run and not at the clock, so the task is there until its timeout is carried
+// out (`startworkflow/api.go:586-612, 642-655`, `workflow_task_state_machine.go:1198-1210 @
+// v1.32.0`).
+#[tokio::test(start_paused = true)]
+async fn an_eager_start_sent_again_gets_its_task_until_that_has_timed_out() {
+    let server = Server::new();
+    let again = async || {
+        let start = StartRequest {
+            now: server.now(),
+            ..server.eager_start()
+        };
+        eager_task_of(server.send(start).await.unwrap())
+    };
+    let first = again().await.unwrap();
+    server.refuses.store(1, Ordering::Relaxed);
+    let polled = server.poll_at(QUEUE, Duration::from_millis(10_500)).await;
+    assert!(polled.is_none(), "the store hasn't taken the timeout");
+    assert_eq!(again().await.expect("it is there").token, first.token);
+    assert_eq!(server.task_after_its_timeout().await.token.attempt, 2);
+    assert!(again().await.is_none());
 }
 
 // What Tokeira refuses by itself counts only if a run would begin, after the policies.

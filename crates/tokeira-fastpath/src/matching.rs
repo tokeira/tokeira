@@ -97,7 +97,7 @@ impl Entry {
         }
     }
 
-    /// Whether an idle queue may forget the task.
+    /// Whether a queue that goes may forget the task.
     fn may_go(&self) -> bool {
         matches!(self, Self::Workflow { sticky: true, .. })
     }
@@ -610,16 +610,20 @@ impl Matching {
     /// A poll that took the queue just before the unload, and starts waiting
     /// just after the wake, waits out its own timeout instead; only a worker
     /// that is shutting down polls there.
+    ///
+    /// A worker chooses the name, and a normal queue can have the same. Then the queue has
+    /// tasks that nothing would bring again, and it stays.
     pub(crate) fn unload(&self, id: &QueueId) {
-        let Some(queue) = self
-            .queues
-            .lock()
-            .expect("matching lock poisoned")
-            .by_id
-            .remove(id)
-        else {
-            return;
+        let mut queues = self.queues.lock().expect("matching lock poisoned");
+        let may_go = |queue: &Arc<Queue>| {
+            let entries = queue.entries.lock().expect("queue lock poisoned");
+            entries.all().all(|queued| queued.entry.may_go())
         };
+        if !queues.by_id.get(id).is_some_and(may_go) {
+            return;
+        }
+        let queue = queues.by_id.remove(id).expect("it was there just now");
+        drop(queues);
         queue.unloaded.store(true, Ordering::Relaxed);
         queue.ready.notify_waiters();
     }

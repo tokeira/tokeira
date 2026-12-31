@@ -349,6 +349,36 @@ async fn idle_queues_go_once_there_are_many() {
     assert!(poll.await.unwrap());
 }
 
+// A worker that shuts down has its sticky queue unloaded, and it chose the name itself. A task of
+// a run that isn't sticky has no deadline that would bring it again.
+#[tokio::test(start_paused = true)]
+async fn a_queue_with_a_task_that_nothing_brings_again_is_not_unloaded() {
+    let (matching, id) = (Matching::default(), queue_id());
+    matching.add(&id, entry(1));
+    matching.unload(&id);
+    let Some(Popped::Task(queued, starting)) = matching.pop(&id, None).await else {
+        panic!("the task has gone with the queue");
+    };
+    let aside = matching.put_aside(&id, *queued);
+    drop(starting);
+    matching.unload(&id);
+    assert_eq!(backlog(&matching, &id).0, 1);
+    aside.ends();
+    matching.agrees();
+    let taken = matching.pop(&id, None).await;
+    assert!(matches!(taken, Some(Popped::Task(..))));
+    drop(taken);
+
+    let sticky = Entry::Workflow {
+        key: ExecutionKey::new("namespace", "sticky", "run"),
+        logical_seq: 1,
+        sticky: true,
+    };
+    matching.add(&id, sticky);
+    matching.unload(&id);
+    assert_eq!(matching.holds(), [0, 0]);
+}
+
 // The end of a poll's wait and something for it come at once. v1.32.0 leaves a second at that
 // moment to answer the worker, and starts nothing any more (`returnEmptyTaskTimeBudget`,
 // `matching_engine.go:3049 @ v1.32.0`). So the next poll gets it.

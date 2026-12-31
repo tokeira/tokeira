@@ -12,7 +12,10 @@ use tokeira_runtime::{
 };
 use tokeira_types::BuildId;
 
-use super::{updates::is_done, *};
+use super::{
+    updates::{asks_to_try_again, is_done},
+    *,
+};
 use crate::testing::workflows::{complete_workflow, respond, start_request};
 
 type Waiting = JoinHandle<Result<MultiOperationResult>>;
@@ -89,6 +92,34 @@ async fn no_run_begins_without_its_update() {
     assert!(sent.await.unwrap_err().is_cancelled());
     server.down.store(false, Ordering::Relaxed);
     assert_eq!(server.next_updates().await, ["u1"]);
+}
+
+// Nobody knows whether the store has the start, so nobody may say that the workflow runs. The
+// client asks again, and then meets its own run.
+#[tokio::test(start_paused = true)]
+async fn a_call_ends_in_time_although_its_start_is_in_doubt() {
+    let server = Server::new();
+    server.ready().await.unwrap();
+    server.down.store(true, Ordering::Relaxed);
+    let (began, second) = (Instant::now(), Duration::from_secs(1));
+    let call = UpdateCall {
+        timeout: second,
+        ..server.update_call("u1")
+    };
+    let start = server.start_request();
+    let sent = server.start_and_update(start, call, NewRunRefusals::default());
+    asks_to_try_again(sent.await);
+    assert_eq!(began.elapsed(), second);
+    server.down.store(false, Ordering::Relaxed);
+    let start = server.another_start(3, "start");
+    let sent = server.starts_and_updates(start, "u1").await;
+    // The writer tries again after a pause.
+    task_of(server.poll_at(QUEUE, Duration::from_secs(5)).await);
+    assert_eq!(server.updates_of_the_task().await, ["u1"]);
+    server.does(&["u1"]).await;
+    let result = sent.await.unwrap().unwrap();
+    assert_eq!(result.run_key, run_key(WORKFLOW, RUN));
+    assert!(is_done(&result.update, "done"), "{result:?}");
 }
 
 // `multioperation/api.go:193-232, 303-342 @ v1.32.0`.

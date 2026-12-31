@@ -7,17 +7,12 @@ use tokio::time::timeout;
 
 use super::{
     cross_run::{TARGET, TARGET_RUN, calls},
-    *,
+    log_of as log, *,
 };
 use crate::{
     residents,
     testing::workflows::{complete_workflow, signal, start_child, start_request, token},
 };
-
-/// The log of a workflow ID.
-fn log(id: &str) -> u8 {
-    log_for(&NAMESPACE_ID.0.to_string(), id)
-}
 
 /// A workflow ID that `fits`.
 fn id_that(fits: impl Fn(&str) -> bool) -> String {

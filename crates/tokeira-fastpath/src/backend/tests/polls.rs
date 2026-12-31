@@ -214,6 +214,67 @@ async fn a_task_comes_back_if_its_worker_goes_away_while_it_starts() {
     assert_eq!(events[2..4], [started, timed_out]);
 }
 
+// The worker stays, and the store doesn't answer. The start is on its way, so it goes on, but the
+// worker is told that there is nothing, a second after the end of its wait at most
+// (`returnEmptyTaskTimeBudget`, `physical_task_queue_manager.go:41 @ v1.32.0`).
+#[tokio::test(start_paused = true)]
+async fn a_poll_ends_in_time_although_its_task_is_starting() {
+    let server = Server::new();
+    server.begin().await;
+    server.down.store(true, Ordering::Relaxed);
+    let began = Instant::now();
+    let polled = server.poll_at(QUEUE, Duration::from_secs(1)).await;
+    assert!(polled.is_none());
+    assert_eq!(began.elapsed(), Duration::from_secs(2));
+    assert_eq!(server.waiting(QUEUE, TaskKind::Workflow), 1);
+    server.down.store(false, Ordering::Relaxed);
+    assert_eq!(server.task_after_its_timeout().await.token.attempt, 2);
+
+    server.complete(vec![schedule_activity()]).await;
+    server.down.store(true, Ordering::Relaxed);
+    let began = Instant::now();
+    assert!(server.activity_task().await.is_none());
+    assert_eq!(began.elapsed(), Duration::from_secs(5));
+}
+
+// The start still waits for another append of its log when the worker's time is over. So it isn't
+// made, and the next worker gets the task.
+#[tokio::test(start_paused = true)]
+async fn a_start_that_was_never_sent_is_not_made_after_the_end_of_its_poll() {
+    let server = Server::new();
+    server.begin().await;
+    server.down.store(true, Ordering::Relaxed);
+    let other = start_request(&ids_in(log_of(WORKFLOW), 1)[0], RUN, server.now());
+    let fast = server.fast.clone();
+    let other = tokio::spawn(async move { fast.start(other, None, None).await });
+    turns().await;
+    let began = Instant::now();
+    let polled = server.poll_at(QUEUE, Duration::from_secs(1)).await;
+    assert!(polled.is_none());
+    assert_eq!(began.elapsed(), Duration::from_secs(2));
+    server.down.store(false, Ordering::Relaxed);
+    other.await.unwrap().unwrap();
+    let task = server.task().await;
+    assert_eq!(task.run_key, run_key(WORKFLOW, RUN));
+    assert_eq!(task.token.attempt, 1);
+}
+
+// Each task in the queue costs an append and comes to nothing. The poll takes no further one once
+// its time is over.
+#[tokio::test(start_paused = true)]
+async fn a_poll_takes_no_further_task_after_its_time() {
+    let server = Server::new();
+    for id in ids_in(log_of(WORKFLOW), 5) {
+        let start = start_request(&id, RUN, server.now());
+        server.send(start).await.unwrap();
+    }
+    server.takes_time.store(true, Ordering::Relaxed);
+    server.refuses.store(5, Ordering::Relaxed);
+    let polled = server.poll_at(QUEUE, Duration::from_millis(15)).await;
+    assert!(polled.is_none());
+    assert_eq!(server.refuses.load(Ordering::Relaxed), 3);
+}
+
 // The store takes nothing for a while. The worker hears that, and its next poll gets the task.
 #[tokio::test(start_paused = true)]
 async fn a_task_that_cant_start_during_an_outage_goes_back_into_its_queue() {

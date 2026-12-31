@@ -55,7 +55,8 @@ pub struct UpdateCall {
     pub callbacks_without_request_id: bool,
     /// How far the update has to be before the call is answered.
     pub policy: UpdateWaitPolicy,
-    /// How long the call waits for that. Then it is answered with how far the update is.
+    /// How long the call waits for that. Then it is answered with how far the update is. If the
+    /// store hasn't confirmed by then that it was admitted, the call is `UNAVAILABLE`.
     pub timeout: Duration,
 }
 
@@ -86,10 +87,12 @@ impl FastPath {
         call: UpdateCall,
     ) -> Result<UpdateLifecycleSnapshot> {
         let deadline = Instant::now() + call.timeout;
-        let key = self.key_of(run_key).await?;
-        let guard = self.lock(&key).await?;
-        let joined = self.join_or_admit(guard, &key, call).await?;
-        self.reached(joined, deadline).await
+        let joined = in_time(deadline, async {
+            let key = self.key_of(run_key).await?;
+            let guard = self.lock(&key).await?;
+            self.join_or_admit(guard, &key, call).await
+        });
+        self.reached(joined.await?, deadline).await
     }
 
     /// Wait for an update that the run knows (`PollWorkflowExecutionUpdate`).
@@ -104,7 +107,7 @@ impl FastPath {
         timeout: Duration,
     ) -> Result<UpdateLifecycleSnapshot> {
         let deadline = Instant::now() + timeout;
-        let key = self.key_of(run_key).await?;
+        let key = in_time(deadline, self.key_of(run_key)).await?;
         let find = || {
             let run = self.loaded(&key)?.run;
             let found = self.look_up_update(&run, state_of(&run)?, update_id)?;
@@ -180,8 +183,9 @@ impl FastPath {
         prepare_start(&mut start, false)?;
         let key = execution_key(start.namespace_id, &start.workflow_id, start.run_id);
         (_, start.run_key) = place(&key)?;
+        let deadline = Instant::now() + call.timeout;
         retry_closing_update(|| {
-            self.start_and_update_once(&key, start.clone(), call.clone(), &refusals)
+            self.start_and_update_once(&key, start.clone(), call.clone(), &refusals, deadline)
         })
         .await
     }
@@ -192,10 +196,10 @@ impl FastPath {
         start: StartRequest,
         call: UpdateCall,
         refusals: &NewRunRefusals,
+        deadline: Instant,
     ) -> Result<MultiOperationResult> {
-        let deadline = Instant::now() + call.timeout;
-        self.ready().await?;
-        let guard = self.lock(key).await?;
+        in_time(deadline, self.ready()).await?;
+        let guard = in_time(deadline, self.lock(key)).await?;
         let last = self.last_run(start.namespace_id, &start.workflow_id)?;
         if let Some((last, Loaded { run, .. })) = &last {
             let state = state_of(run)?;
@@ -229,7 +233,7 @@ impl FastPath {
                     || start.conflict_policy == WorkflowIdConflictPolicy::UseExisting)
             {
                 let reached = async {
-                    let joined = self.join_or_admit(guard, last, call).await?;
+                    let joined = in_time(deadline, self.join_or_admit(guard, last, call)).await?;
                     self.reached(joined, deadline).await
                 };
                 return match reached.await {
@@ -288,14 +292,13 @@ impl FastPath {
             start,
             update_id: call.update.update_id.clone(),
         });
-        let (state, joined) = self
-            .begin(guard, key.clone(), data, command, move |fast, state| {
-                let found = admitted(state, &call.update);
-                fast.updates
-                    .hold(state.run_key, call.update, call.request_bytes);
-                fast.join(state.run_key, found, call.policy)
-            })
-            .await?;
+        let begun = self.begin(guard, key.clone(), data, command, move |fast, state| {
+            let found = admitted(state, &call.update);
+            fast.updates
+                .hold(state.run_key, call.update, call.request_bytes);
+            fast.join(state.run_key, found, call.policy)
+        });
+        let (state, joined) = in_time(deadline, begun).await?;
         let update = self.reached(joined, deadline).await;
         Ok(MultiOperationResult {
             run_key: state.run_key,
@@ -490,6 +493,17 @@ impl FastPath {
         let held = self.updates.info(state.run_key, update_id);
         Ok(held.map(|request| admitted(state, &request)))
     }
+}
+
+/// What `work` comes to by `deadline`. If it isn't done by then, nobody knows whether its change is
+/// in the store, so the call can't say how far its update is. The client can send it again, and
+/// meets its own update if that was admitted after all.
+async fn in_time<T>(deadline: Instant, work: impl Future<Output = Result<T>>) -> Result<T> {
+    timeout_at(deadline, work).await.unwrap_or_else(|_| {
+        let message = "the store hasn't confirmed the update in time. Send it again with the same \
+                       update ID";
+        Err(tonic::Status::unavailable(message).into())
+    })
 }
 
 fn update_failed(started: bool, source: anyhow::Error) -> anyhow::Error {

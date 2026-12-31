@@ -9,10 +9,7 @@ use tokio::{
 };
 
 use super::*;
-use crate::{
-    record::log_for,
-    testing::workflows::{complete_workflow, schedule_activity, signal, start_request},
-};
+use crate::testing::workflows::{complete_workflow, schedule_activity, signal, start_request};
 
 /// The queue of a workflow whose tasks don't stand behind those of others.
 const OWN_QUEUE: &str = "own-queue";
@@ -283,15 +280,6 @@ async fn deadlines_that_fall_due_while_the_store_is_away_are_done_after_that() {
     }
     assert!(history.has_changed().unwrap());
     assert_eq!(in_doubt.join_all().await.len(), ids.len());
-}
-
-/// `count` workflow IDs whose runs are all in `log`.
-fn ids_in(log: u8, count: usize) -> Vec<String> {
-    let ids = (0..).map(|n| format!("workflow-{n}"));
-    let namespace = NAMESPACE_ID.0.to_string();
-    ids.filter(|id| log_for(&namespace, id) == log)
-        .take(count)
-        .collect()
 }
 
 impl Server {

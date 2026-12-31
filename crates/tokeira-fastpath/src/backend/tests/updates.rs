@@ -283,6 +283,46 @@ async fn an_update_sent_twice_is_made_once() {
     assert_eq!(events.iter().filter(accepted).count(), 1);
 }
 
+/// The client is told that it can send its call again.
+pub(super) fn asks_to_try_again<T: fmt::Debug>(answer: Result<T>) {
+    let error = answer.unwrap_err();
+    let status = error.downcast_ref::<tonic::Status>();
+    let code = status.map(tonic::Status::code);
+    assert_eq!(code, Some(tonic::Code::Unavailable), "{error:?}");
+}
+
+// Nobody knows whether the store has the update, so nobody may say that it was admitted. The client
+// asks again, and then meets its own update.
+#[tokio::test(start_paused = true)]
+async fn a_call_ends_in_time_although_its_update_is_in_doubt() {
+    let server = Server::new();
+    server.begin_and_wait().await;
+    server.down.store(true, Ordering::Relaxed);
+    let (began, second) = (Instant::now(), Duration::from_secs(1));
+    let call = |id| UpdateCall {
+        timeout: second,
+        ..server.update_call(id)
+    };
+    let run = run_key(WORKFLOW, RUN);
+    let (first, second_one) = tokio::join!(
+        async { (server.update(run, call("u1")).await, began.elapsed()) },
+        // It waits for the workflow, which the first one has.
+        async { (server.update(run, call("u2")).await, began.elapsed()) },
+    );
+    for (answer, after) in [first, second_one] {
+        asks_to_try_again(answer);
+        assert_eq!(after, second);
+    }
+    server.down.store(false, Ordering::Relaxed);
+    let again = server.updates("u1").await;
+    // The writer tries again after a pause.
+    task_of(server.poll_at(QUEUE, Duration::from_secs(5)).await);
+    assert_eq!(server.updates_of_the_task().await, ["u1"]);
+    let accept = server.accept("u1").await;
+    server.complete(vec![accept, respond("u1", "done")]).await;
+    assert!(is_done(&again.await.unwrap().unwrap(), "done"));
+}
+
 // How far the update is by then is the answer, and not an error (`update/update.go:244-255 @
 // v1.32.0`).
 #[tokio::test(start_paused = true)]

@@ -117,7 +117,8 @@ impl FastPath {
         timeout: Duration,
     ) -> Result<QueryResult> {
         let ends = Instant::now() + timeout;
-        let key = self.key_of(run_key).await?;
+        let key = timeout_at(ends, self.key_of(run_key)).await;
+        let key = key.map_err(|_| QueryTimedOut)??;
         let deadline = time::Duration::try_from(timeout)
             .ok()
             .and_then(|timeout| self.now().checked_add(timeout))

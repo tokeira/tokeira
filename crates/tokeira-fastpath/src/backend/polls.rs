@@ -1,11 +1,12 @@
 //! Workers that wait for tasks, and the start of the task that one of them gets.
 //!
 //! Only the wait belongs to the worker's call. Once a poll has taken a task from its queue, it has
-//! the only copy of it, so the start is carried through also if the worker has gone. If nobody is
-//! left to get the started task, its start-to-close timeout brings it back, as it does for an
-//! answer that is lost on its way.
+//! the only copy of it, so somebody looks after it also if the worker has gone or its time is
+//! over. A start that is on its way is carried through. If nobody is left to get the started task,
+//! its start-to-close timeout brings it back, as it does for an answer that is lost on its way. A
+//! start that was never sent isn't made, and the task goes back into its queue.
 
-use std::{pin::Pin, time::Duration};
+use std::{mem, pin::Pin, time::Duration};
 
 use anyhow::{Result, anyhow};
 use tokeira_kernel::{
@@ -22,7 +23,7 @@ use tokeira_types::{
     StickyAffinity, TaskKind, Uuid, WorkerIdentity, WorkerTaskClass, WorkerTaskOrigin,
     WorkflowTaskToken,
 };
-use tokio::time::Instant;
+use tokio::time::{Instant, timeout_at};
 
 use super::{
     Arc, EPOCH, FastPath, NotOnFastPath, Step, WorkflowRun, bytes_of_history, carried_through,
@@ -33,10 +34,46 @@ use crate::{
     workflow::time_for_attempt,
 };
 
+/// How long the start of a task may take after the end of the wait for one. v1.32.0 ends that wait
+/// a second before the worker's own deadline, and so does the edge. A task that comes at the last
+/// moment can still be started by then (`returnEmptyTaskTimeBudget`, `matching_engine.go:3049`,
+/// `physical_task_queue_manager.go:41 @ v1.32.0`).
+const TIME_TO_START: Duration = Duration::from_secs(1);
+
+/// The time of a worker's poll.
+struct Wait {
+    /// No task is taken after this.
+    ends: Instant,
+    has_looked: bool,
+}
+
+impl Wait {
+    fn new(timeout: Duration) -> Self {
+        Self {
+            ends: Instant::now() + timeout,
+            has_looked: false,
+        }
+    }
+
+    /// What `start` comes to, or `None` if that takes too long. If the start was sent by then, it
+    /// goes on, and nobody has the task until it times out. Otherwise the task goes back into its
+    /// queue ([`FastPath::or_back`]). The worker is told of none in either case.
+    async fn for_start<T>(
+        &self,
+        start: impl Future<Output = Result<Option<T>>>,
+    ) -> Result<Option<T>> {
+        let started = timeout_at(self.ends + TIME_TO_START, start).await;
+        started.unwrap_or(Ok(None))
+    }
+}
+
 impl FastPath {
     /// Wait for `timeout` at most until there is a workflow task in `queue`, and start it. If
     /// there is none but a query, that is the answer, as `PollWorkflowTaskQueue` has either
-    /// (`matching_engine.go:672-770 @ v1.32.0`). `leave` ends the wait early.
+    /// (`matching_engine.go:672-770 @ v1.32.0`). The start may take a second longer.
+    ///
+    /// `leave` ends the wait for a task early, and not the start of one, as in v1.32.0
+    /// (`outstandingPollers`, `matching_engine.go:3049-3073 @ v1.32.0`).
     ///
     /// A `sticky` poll names the sticky queue of its worker and gets only what is in that one
     /// (`matching_engine.go:702-714 @ v1.32.0`).
@@ -51,22 +88,24 @@ impl FastPath {
         // The build that an unversioned worker says it has belongs to this call, and the start is
         // carried out elsewhere.
         let stamp = poll_stamp(queue);
-        self.admit_poll(queue).await?;
-        let deadline = Instant::now() + timeout;
+        let mut wait = Wait::new(timeout);
+        if !self.admit_poll(queue, &wait).await? {
+            return Ok(None);
+        }
         tokio::pin!(leave);
-        while let Some(popped) = self.next(queue, deadline, leave.as_mut()).await? {
+        while let Some(popped) = self.next(queue, &mut wait, leave.as_mut()).await? {
             let (queued, starting) = match popped {
                 Popped::Query(query) => return Ok(Some(WorkflowActivation::QueryTask(*query))),
                 Popped::Task(queued, starting) => (queued, starting),
             };
             let (fast, queue, identity, stamp) =
                 (self.clone(), queue.clone(), identity.clone(), stamp.clone());
-            let started = carried_through(async move {
+            let started = wait.for_start(carried_through(async move {
                 // The task counts as waiting until its start has ended.
                 let _starting = starting;
                 fast.start_workflow_task(queued, &queue, sticky, identity, stamp)
                     .await
-            });
+            }));
             if let Some(started) = started.await? {
                 return Ok(Some(WorkflowActivation::WorkflowTask(started)));
             }
@@ -74,9 +113,9 @@ impl FastPath {
         Ok(None)
     }
 
-    /// Wait for `timeout` at most until there is an activity task in `queue`, and start it.
-    /// `leave` ends the wait early, for example because another part of the server has a task for
-    /// the same poll.
+    /// Wait for `timeout` at most until there is an activity task in `queue`, and start it. The
+    /// start may take a second longer. `leave` ends the wait early, for example because another
+    /// part of the server has a task for the same poll.
     pub async fn poll_activity_task(
         self: &Arc<Self>,
         queue: &QueueKey,
@@ -85,21 +124,23 @@ impl FastPath {
         leave: impl Future<Output = ()> + Send,
     ) -> Result<Option<StartedActivityTask>> {
         let stamp = poll_stamp(queue);
-        self.admit_poll(queue).await?;
-        let deadline = Instant::now() + timeout;
+        let mut wait = Wait::new(timeout);
+        if !self.admit_poll(queue, &wait).await? {
+            return Ok(None);
+        }
         tokio::pin!(leave);
-        while let Some(popped) = self.next(queue, deadline, leave.as_mut()).await? {
+        while let Some(popped) = self.next(queue, &mut wait, leave.as_mut()).await? {
             // Only workflow queues have queries.
             let Popped::Task(queued, starting) = popped else {
                 continue;
             };
             let (fast, queue, identity, stamp) =
                 (self.clone(), queue.clone(), identity.clone(), stamp.clone());
-            let started = carried_through(async move {
+            let started = wait.for_start(carried_through(async move {
                 let _starting = starting;
                 fast.start_activity_task(queued, &queue, identity, stamp)
                     .await
-            });
+            }));
             if let Some(started) = started.await? {
                 return Ok(Some(started));
             }
@@ -107,8 +148,9 @@ impl FastPath {
         Ok(None)
     }
 
-    /// Wait until the fast path serves, and refuse a poll that it can't answer.
-    async fn admit_poll(&self, queue: &QueueKey) -> Result<()> {
+    /// Wait until the fast path serves, and say whether it does before the end of `wait`. A poll
+    /// that it can't answer is refused.
+    async fn admit_poll(&self, queue: &QueueKey, wait: &Wait) -> Result<bool> {
         // v1.32.0 gives each version of a worker deployment a queue of its own, and a queue
         // without a version gives its tasks to the workers of the current one
         // (`getPhysicalQueuesForAdd`, `task_queue_partition_manager.go:2122-2265 @ v1.32.0`). One
@@ -119,18 +161,24 @@ impl FastPath {
             }
             .into());
         }
-        self.ready().await
+        let serves = timeout_at(wait.ends, self.ready()).await;
+        serves.map_or(Ok(false), |ready| ready.map(|()| true))
     }
 
-    /// What comes to `queue` next. `None` if that takes until `deadline`, or if `leave` ends the
-    /// wait.
+    /// What comes to `queue` next. `None` if that takes until the end of `wait`, or if `leave`
+    /// comes first.
     async fn next(
         &self,
         queue: &QueueKey,
-        deadline: Instant,
+        wait: &mut Wait,
         leave: Pin<&mut (impl Future<Output = ()> + Send)>,
     ) -> Result<Option<Popped>> {
-        let id = queue_id(queue);
+        // The first look is free. A queue can be full of tasks that nobody needs any more, or
+        // that can't be started.
+        if mem::replace(&mut wait.has_looked, true) && Instant::now() >= wait.ends {
+            return Ok(None);
+        }
+        let (id, deadline) = (queue_id(queue), wait.ends);
         tokio::select! {
             // To take a task is the last thing that `pop` does. So ending its wait here can't
             // lose one, and one that is there goes before the other two.

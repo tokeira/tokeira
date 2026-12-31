@@ -56,6 +56,17 @@ const RUN: u128 = 2;
 /// The queue that the one worker has for itself.
 const STICKY: &str = "worker-sticky-queue";
 
+/// The log of a workflow ID.
+fn log_of(workflow_id: &str) -> u8 {
+    log_for(&NAMESPACE_ID.0.to_string(), workflow_id)
+}
+
+/// `count` workflow IDs whose runs are all in `log`.
+fn ids_in(log: u8, count: usize) -> Vec<String> {
+    let ids = (0..).map(|n| format!("workflow-{n}"));
+    ids.filter(|id| log_of(id) == log).take(count).collect()
+}
+
 type Clock = Arc<dyn Fn() -> i64 + Send + Sync>;
 
 /// A clock that begins now and goes on with Tokio's. It goes on through a restart.

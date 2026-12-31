@@ -333,17 +333,13 @@ pub(super) fn calls() -> [(WorkflowCommand, &'static str, &'static str); 2] {
 // waits. If it comes behind something else in that state, it is refused, and is made again.
 #[tokio::test(start_paused = true)]
 async fn a_call_is_made_once_the_store_can_be_reached_again() {
-    let log = |id: &str| log_for(&NAMESPACE_ID.0.to_string(), id);
-    assert_ne!(log(WORKFLOW), log(TARGET));
-    let neighbour = (0..)
-        .map(|n| format!("neighbour-{n}"))
-        .find(|id| log(id) == log(TARGET))
-        .unwrap();
+    assert_ne!(log_of(WORKFLOW), log_of(TARGET));
+    let neighbour = &ids_in(log_of(TARGET), 1)[0];
     for (command, arrives, recorded) in calls() {
         for comes_behind in [false, true] {
             let (server, target) = Server::with_a_target().await;
             server.takes_time.store(true, Ordering::Relaxed);
-            let start = start_request(&neighbour, RUN, server.now());
+            let start = start_request(neighbour, RUN, server.now());
             let fast = server.fast.clone();
             let first = tokio::spawn(async move {
                 if comes_behind {

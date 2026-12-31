@@ -263,7 +263,7 @@ impl FastPath {
                 },
             )
             .await;
-        let Some((state, attempt)) = self.or_back(queue, queued, started, log_is_back)? else {
+        let Some((state, attempt)) = self.or_back(queue, *queued, started, log_is_back)? else {
             return Ok(None);
         };
         let mut task = started_workflow_task(&state, identity, queue)?;
@@ -324,7 +324,7 @@ impl FastPath {
             .await;
         // The entry says which activity, and it may go back into its queue.
         let activity_id = activity_id.clone();
-        match self.or_back(queue, queued, started, log_is_back)? {
+        match self.or_back(queue, *queued, started, log_is_back)? {
             Some((state, schedule)) => {
                 started_activity_task(&state, &activity_id, schedule, queue).map(Some)
             }
@@ -348,7 +348,7 @@ impl FastPath {
     fn or_back<T>(
         &self,
         queue: &QueueKey,
-        queued: Box<Queued>,
+        queued: Queued,
         started: Result<Option<T>>,
         log_is_back: impl Future<Output = ()> + Send + 'static,
     ) -> Result<Option<T>> {
@@ -364,7 +364,7 @@ impl FastPath {
             // The worker has gone before the start was on its way.
             tonic::Code::Cancelled => {
                 let key = queued.entry.key().clone();
-                self.matching.unpop(&queue_id(queue), *queued);
+                self.matching.unpop(&queue_id(queue), queued);
                 self.keep_needed(&key);
                 return Err(error);
             }
@@ -391,11 +391,11 @@ impl FastPath {
     fn back_later(
         &self,
         queue: &QueueKey,
-        mut queued: Box<Queued>,
+        mut queued: Queued,
         log_is_back: impl Future<Output = ()> + Send + 'static,
     ) {
         let (key, pause) = (queued.entry.key().clone(), queued.pauses.next());
-        let aside = self.matching.put_aside(&queue_id(queue), *queued);
+        let aside = self.matching.put_aside(&queue_id(queue), queued);
         self.keep_needed(&key);
         // The pause can take seconds, and doesn't keep the fast path from going.
         let logs = self.logs.clone();

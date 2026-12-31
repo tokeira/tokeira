@@ -2,7 +2,6 @@
 
 use std::{sync::Arc, time::Duration};
 
-use anyhow::Error;
 use tokeira_kernel::{
     HistoryEventKind, WorkflowCommand, WorkflowState, WorkflowTaskCompletedRequest,
     WorkflowTaskFailedCause,
@@ -271,10 +270,12 @@ impl World {
         }
     }
 
-    /// Somebody else has ended the task `token`, or this worker with an earlier call.
-    fn is_over(&self, known: &Known, token: &WorkflowTaskToken, error: &Error) {
-        self.finds(known, token.run_key, error, |_, version| {
-            !runs(&version.state, token)
+    /// Somebody else has ended the task `token`, or this worker with an earlier call. Or it was a
+    /// speculative one, and the server has begun since then and never knew it
+    /// (`respondworkflowtaskcompleted/api.go:204-211` @ v1.32.0).
+    fn is_over(&self, known: &Known, token: &WorkflowTaskToken, what: &dyn std::fmt::Debug) {
+        self.finds_read(known, token.run_key, what, |_, version, found| {
+            !runs(&version.state, token) || found && !runs(&version.recalled, token)
         });
     }
 
@@ -291,9 +292,7 @@ impl World {
                 }
             })
             .await;
-        self.finds(&answer.known, token.run_key, &answer.what, |_, version| {
-            !runs(&version.state, token)
-        });
+        self.is_over(&answer.known, token, &answer.what);
     }
 
     pub(super) async fn does_an_activity(self: Arc<Self>, namespace: usize, doing: Doing) {

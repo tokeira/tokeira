@@ -508,11 +508,12 @@ async fn a_run_that_can_not_end_yet_waits_for_its_end_only_once() {
     let calls = vec![signal(&target[0], None, false), schedule_activity()];
     server.complete_run(caller, calls).await;
     let activity = server.activity_task().await.unwrap();
-    // The end is overdue, and has its job.
-    time_passes(Duration::from_millis(1_500)).await;
+    // The end is overdue, and its job waits for the call to the target.
+    sleep(Duration::from_millis(1_500)).await;
+    server.has_under_way(&callers[0], 2).await;
     let tasks = || Handle::current().metrics().num_alive_tasks();
+    let waiting = tasks();
     let goes_on = async || {
-        let before = tasks();
         for _ in 0..20 {
             let attempt = Attempt::Token(activity.token.clone());
             let progress = Some(payloads("progress"));
@@ -520,13 +521,13 @@ async fn a_run_that_can_not_end_yet_waits_for_its_end_only_once() {
             heard.unwrap();
             turns().await;
         }
-        assert_eq!(tasks(), before);
+        // The call to the target has a task more while the store has it.
+        soon("a time without other jobs", || tasks() <= waiting + 1).await;
         assert!(server.state_of(caller).await.is_open());
-        before
     };
-    let waiting = goes_on().await;
+    goes_on().await;
     // Now the end is refused, and tried again after a while.
-    time_passes(Duration::from_secs(9)).await;
+    sleep(Duration::from_secs(9)).await;
     goes_on().await;
 
     server.begin_with_a_second(&callers[1]).await;
@@ -538,7 +539,7 @@ async fn a_run_that_can_not_end_yet_waits_for_its_end_only_once() {
     for run in [caller, other] {
         assert_eq!(server.count_of(run, "WorkflowExecutionTimedOut").await, 1);
     }
-    assert!(tasks() < waiting);
+    soon("the end of that job", || tasks() < waiting).await;
 }
 
 // The store has the change, and its answer gets lost. The writer reads the log, finds what it has

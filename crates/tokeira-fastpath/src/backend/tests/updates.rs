@@ -670,14 +670,18 @@ async fn whatever_is_stored_of_a_run_keeps_its_speculative_task() {
             assert_eq!(server.task_type().await, speculative);
             let events = server.kinds().await;
             let last = i64::try_from(events.len()).unwrap();
-            let reader = server.waits.receiver(run, last).await;
+            let mut reader = server.waits.receiver(run, last).await;
             match what {
                 "heartbeat" => {
                     let beat = server.record_heartbeat(attempt, None, None).await;
                     beat.unwrap();
                 }
                 "retry" => fails(&server, attempt).await,
-                "deadline" => time_passes(Duration::from_secs(1)).await,
+                // It comes after a second.
+                "deadline" => {
+                    let comes = timeout(Duration::from_secs(5), reader.changed()).await;
+                    comes.expect("nobody hears of the deadline").unwrap();
+                }
                 _ => server.nudge("nudge").await,
             }
             let stored = server.kinds().await;
@@ -717,8 +721,8 @@ async fn what_is_not_stored_leaves_a_speculative_task_as_it_is() {
     let _first = server.updates("u1").await;
     let _second = server.updates("u2").await;
     // The next attempt goes into its queue.
-    time_passes(Duration::from_secs(1)).await;
-    assert_eq!(server.waiting(QUEUE, TaskKind::Activity), 1);
+    sleep(Duration::from_secs(1)).await;
+    server.hands_out(QUEUE, TaskKind::Activity, 1).await;
     assert_eq!(server.next_updates().await, ["u1", "u2"]);
     let _third = server.updates("u3").await;
     let speculative = Some(WorkflowTaskType::Speculative);

@@ -73,9 +73,10 @@ async fn a_worker_answers_a_query_together_with_its_task_unless_that_fails() {
             .complete_workflow_task(completion, CompletionDeployment::None, None, answers)
             .await;
         assert_eq!(completed.is_err(), fails);
-        turns().await;
-        assert!(asked.is_finished(), "answers it: {answers_it}");
-        match asked.await.unwrap() {
+        // A query that nobody answers would wait longer.
+        let told = timeout(Duration::from_secs(1), asked).await;
+        let told = told.unwrap_or_else(|_| panic!("answers it: {answers_it}"));
+        match told.unwrap() {
             Ok(got) => assert_eq!((got, fails), (answer, false)),
             Err(error) => assert!(fails && error.is::<BufferedQueryCleared>(), "{error:?}"),
         }
@@ -122,7 +123,10 @@ async fn a_query_after_a_failure(older_waits: bool) {
     let fast = server.fast.clone();
     let newer = tokio::spawn(async move {
         let run = run_key(WORKFLOW, RUN);
+        let mut steps = 0;
         while fast.load_run(run).await?.unwrap().0.workflow_task_attempt == 1 {
+            steps += 1;
+            assert!(steps < 10_000, "the task never fails");
             step().await;
         }
         // The call that has failed the task hasn't gone on yet.
@@ -134,7 +138,7 @@ async fn a_query_after_a_failure(older_waits: bool) {
         let error = older.await.unwrap().unwrap_err();
         assert!(error.is::<BufferedQueryCleared>(), "{error:?}");
     }
-    turns().await;
+    soon("the newer query", || server.waits_in_the_buffer()).await;
     assert!(!newer.is_finished(), "{older_waits}");
 
     server.task().await;

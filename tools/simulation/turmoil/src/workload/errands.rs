@@ -7,7 +7,8 @@
 //!
 //! [`draw`] makes up a list from a seed, and [`run`] carries it out on the worker host.
 //! [`waits`] then reads from the histories how long each piece of work had to wait, by the
-//! times that the nodes stamped. How long is too long is for the scenario to say.
+//! times that the nodes stamped. When a loop found it is in the record of the
+//! [`looks`](crate::looks). How long is too long is for the scenario to say.
 //!
 //! The answer to the commit that makes the work can be lost. The node then hands nothing on,
 //! because it doesn't know whether there is anything, and only the loop finds the work. A
@@ -25,6 +26,7 @@ use std::{
 };
 
 use anyhow::{Context as _, bail, ensure};
+use tokeira_kernel::OperationKind;
 use tokeira_proto::{
     common::WorkflowExecution,
     enums::{CommandType, EventType, TaskQueueKind},
@@ -37,7 +39,7 @@ use tokeira_proto::{
         RespondWorkflowTaskCompletedRequest, SignalWorkflowExecutionRequest,
     },
 };
-use tokeira_storage::{CallFault, InMemoryStore, LeaseCall, PlannedFault};
+use tokeira_storage::{CallFault, InMemoryStore, LeaseCall, LookedFor, PlannedFault};
 use tokeira_types::{
     DEFAULT_NAMESPACE_ID, ShardId, WorkflowId, bundle_for_partition, execution_home_bundle,
     workflow_queue_partition,
@@ -586,23 +588,40 @@ pub enum Work {
     Timer,
     /// A child that its parent had asked for.
     ChildStart,
+    /// The first task of a child whose start its parent had recorded.
+    ChildRelease,
     /// The result of a child that had completed.
     ChildResult,
     /// A task in a sticky queue.
     StickyTask,
 }
 
+impl Work {
+    /// What the loop looks for that has to find it.
+    pub fn looked_for(self) -> LookedFor {
+        match self {
+            Self::Timer => LookedFor::DueTimers,
+            Self::ChildStart => LookedFor::Operations(OperationKind::ChildStart),
+            Self::ChildRelease => LookedFor::Operations(OperationKind::ChildRelease),
+            Self::ChildResult => LookedFor::Intents,
+            Self::StickyTask => LookedFor::StickyTasks,
+        }
+    }
+}
+
 /// How long a piece of work waited, by the times that the nodes stamped.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct Wait {
     /// The errand that it belongs to.
     pub errand: &'static str,
     /// What waited.
     pub work: Work,
+    /// The workflow that it belongs to, by which a look shows that it met it.
+    pub workflow: String,
     /// The shard whose owner had to find it, and the one that it was handed to. Without an
     /// owner of both it can't be done.
     pub shards: [ShardId; 2],
-    /// When its commit was sent, since the start of the run.
+    /// When it was in the store, since the start of the run.
     pub made: Duration,
     /// When it could have been done, since the start of the run: once it was in the store, and
     /// a timer was due or a sticky task old enough for the sweep.
@@ -629,23 +648,28 @@ pub fn waits(trace: &Trace, errands: &[Errand], shards: u32) -> anyhow::Result<V
         let own = Times(trace, errand.name);
         let child_name = child_role(errand);
         let child = Times(trace, &child_name);
-        let mut wait = |work, shards, made, until| {
-            let visible = errand.visible_after();
+        let mut wait = |work, shards, sent, until| {
+            let visible = match (work, errand.kind) {
+                // Of a child's three commits only one can have a fault.
+                (Work::ChildStart | Work::ChildRelease, Kind::ChildResult)
+                | (Work::ChildRelease | Work::ChildResult, Kind::Child) => Duration::ZERO,
+                _ => errand.visible_after(),
+            };
             let ready = match (work, errand.kind) {
                 (Work::Timer, Kind::Timer(length)) => length.max(visible),
                 (Work::StickyTask, _) => LEFT_ALONE.max(visible),
-                // Of a child's two commits only one can have a fault.
-                (Work::ChildStart, Kind::ChildResult) | (Work::ChildResult, Kind::Child) => {
-                    Duration::ZERO
-                }
                 _ => visible,
             };
             waits.push(Wait {
                 errand: errand.name,
                 work,
+                workflow: match work {
+                    Work::ChildResult => errand.child(),
+                    _ => errand.workflow(),
+                },
                 shards,
-                made,
-                from: made + ready,
+                made: sent + visible,
+                from: sent + ready,
                 until,
             });
         };
@@ -664,6 +688,15 @@ pub fn waits(trace: &Trace, errands: &[Errand], shards: u32) -> anyhow::Result<V
                     [home, child_home],
                     own.of(EventType::StartChildWorkflowExecutionInitiated)?,
                     child.of(EventType::WorkflowExecutionStarted)?,
+                );
+                // The child waits in its shard until the parent's history has its start. Then
+                // the driver has to find a second row, and only that one gives the child a task.
+                let released = child.next(EventType::WorkflowTaskScheduled, Duration::ZERO);
+                wait(
+                    Work::ChildRelease,
+                    [home, child_home],
+                    own.of(EventType::ChildWorkflowExecutionStarted)?,
+                    released.context("the child never got a task")?,
                 );
                 wait(
                     Work::ChildResult,

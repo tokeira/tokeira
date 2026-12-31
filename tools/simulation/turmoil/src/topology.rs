@@ -72,6 +72,7 @@ use hyper_util::{
     rt::{TokioExecutor, TokioIo},
     service::TowerToHyperService,
 };
+use time::OffsetDateTime;
 use tokeira_auth::peer::PeerMaterial;
 use tokeira_config::peer::{PeerConfig, create_protected_file};
 use tokeira_controller::{ConnectPlacementController, ControllerConfig, PlacementControllerState};
@@ -98,6 +99,7 @@ pub use self::upgrade::upgrade;
 use crate::{
     PORT, SimClock, StoreFault, Trace, WORKER, epoch,
     faults::{Fault, Hosts, Schedule},
+    looks::Look,
     observe, record, turmoil_channel, turmoil_connection, turmoil_connector,
 };
 
@@ -200,6 +202,26 @@ impl Run {
         self.store.wakes().never_rest();
     }
 
+    /// Record in the trace when the loops that rest look for work, and what they
+    /// meet. A run with loops that never rest has hundreds of looks in a second.
+    pub fn record_looks(&self) {
+        self.store.record_looks();
+    }
+
+    fn looks(&self) -> Vec<Look> {
+        let looks = self.store.looks().into_iter();
+        looks
+            .map(|look| Look {
+                at: (look.at - OffsetDateTime::from(epoch()))
+                    .try_into()
+                    .expect("no host looks before the run begins"),
+                shard: look.shard,
+                what: look.what,
+                found: look.found.into_iter().map(|workflow| workflow.0).collect(),
+            })
+            .collect()
+    }
+
     /// Let `gate` decide what becomes of every hint that a part of a node sends
     /// to another.
     pub fn gate_wakes(&self, gate: Arc<dyn HintGate>) {
@@ -243,6 +265,7 @@ impl Run {
         }
         let mut trace = self.trace();
         trace.store_calls = self.hosts.store_calls();
+        trace.looks = self.looks();
         if let Some(fault) = schedule.never_hit() {
             bail!("no store call met this fault: {fault}\ntrace:\n{trace}");
         }

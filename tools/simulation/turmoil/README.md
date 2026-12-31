@@ -196,26 +196,30 @@ minute before them. The last three are one of each kind after a long break, what
 seed. The answer to the commit that makes the work is lost for these three, for every sticky
 task and for about half of the others, so that only the loop can find it.
 
-The times in the histories say how long each piece of work waited, from when a loop could
-have found it. Each kind of work has its own bound:
+Each piece of work is judged twice. First, its loop has to look by a certain time and meet
+it then. The store in memory records every page that these loops read, with the workflows
+that were on it ([`src/looks.rs`](src/looks.rs)). Second, the work has to be done as soon as
+the messages that are still to come allow it, by the times in the histories. So a row that is
+found in time and then left alone shows as well. Each kind of work has its own bounds:
 
-| Work | Could be found | Has to be found | Messages on two nodes |
+| Work | Could be found | Has to be found | Then, from one node to the other |
 |---|---|---|---|
-| Timer | When it is due | At once | None, history has the time of the look |
-| Child, its result | When it is in the store | Within 100 ms, on two nodes 300 | Up to 300 ms |
+| Timer | When it is due | At once | Nothing, history has the time of the look |
+| Start of a child, its first task, its result | When it is in the store | Within a turn, 100 to 300 ms | Up to 300 ms |
 | Sticky task | When it is a second old | Within a second | Up to 600 ms |
 
-The bounds are the same whether loops rest or not. A sweep that rests mostly looks just when
-the task is a second old. But two looks are a second apart, and one that comes shortly before
-finds the task too young. A child's bound is one turn of its stream. It is two if the same
-stream had a row just before, because the first turn then only ends the scan that found it.
+What stays on its node may take no time after the look. The bounds are the same whether loops
+rest or not. A sweep that rests mostly looks just when the task is a second old. But two looks
+are a second apart, and one that comes shortly before finds the task too young. A turn takes
+as many rounds as the node needs for all streams of the bundles that it has at that time. The
+driver gets two of them if the record shows that a scan of the stream was under way, because
+the first turn may then only end that scan.
 
 - **Nothing is later than with loops that never rest.** The same errands are carried out
-  twice, once by loops that never rest and once by loops that do. The two runs are compared
-  errand by errand, and in each of them every piece of work has to keep to its bound. On one
-  node, and on two.
+  twice, once by loops that never rest and once by loops that do. In each of the two runs
+  every piece of work has to keep to its bounds. On one node, and on two.
 - **A late answer makes nothing later.** A timer, a child's result and a sticky task, each
-  after a long break, compared in the same way. The work is in the store up to 300
+  after a long break, judged in the same way. The work is in the store up to 300
   milliseconds after its commit was sent, and the answer comes two to three and a half
   seconds after that, or the connection breaks then. On one node, a loop that hears of its
   work only with the answer is always too late. The timer runs for half a second. The sticky
@@ -225,16 +229,18 @@ stream had a row just before, because the first turn then only ends the scan tha
   to end or is drained within twenty seconds after the errand has asked for its work, and it
   starts again before the next errand. In the last three every node ends within a tenth of a
   second after the commit that makes the work. All wake-ups are lost, so nothing but the first
-  look of the next owner can find the work in time. The bounds count from when the work's
-  bundle and the one that it goes to both have an owner again, or from when the only node
-  started again, plus a second to recover a bundle and 1.5 seconds for calls to a node that
-  has just ended. Work whose bundle keeps its owner may wait for the longest rest besides. On
-  two nodes, and on one.
+  look of the next owner can find the work in time. That look has to come within half a
+  second after the bundle was taken, or after the only node started again, and it has to
+  meet the work. The look after it is a second later. After the look there are 1.5 seconds
+  more for calls to a node that has just ended. If the bundle has kept its owner, the owner's
+  next planned look has to meet the work. On two nodes, and on one.
 - **A lost wake-up costs time only.** Of the wake-ups of these loops one in three is lost, and
-  one in three comes up to half a minute late. All work is done, and no piece of it waits
-  longer than the longest rest, a minute, and the bound. On one node, and on two.
+  one in three comes up to half a minute late. All work is done, and each piece of it is met
+  by the next look that its loop had planned, if not sooner. The scenario works out when that
+  is from the two looks before the work came, because each rest is twice as long as the last,
+  up to a minute. So one look that is left out fails the run. On one node, and on two.
 - **There is no wake-up that the gate doesn't see.** Every wake-up is lost, and the errands
-  come just after a look. If a loop finds its work long before its next look, something else
+  come just after a look. If a loop finds its work before its next planned look, something else
   has woken it. The gate must also have been asked for each kind of wake-up that the errands
   need. On one node, and on two. There, the announcement of a child to its own node isn't
   asked for, because the child can be on the other node.
@@ -248,12 +254,10 @@ These scenarios can't see everything:
 - **The loops that never rest are those of this build**, with a switch. An earlier release
   also began a round of the outbound driver after each commit that handed out a task. That
   isn't in the comparison.
-- **A first look that a new owner skips.** The safety look comes a second later, and the
-  allowance for the recovery is as long. In the same way a piece of work whose wake-up was
-  lost may be found by the second look after it. When each look has to come is checked to the
-  millisecond by the tests of the loops in `crates/tokeira-runtime/src`:
-  `scanner/rest_tests.rs`, `outbound/driver_rest_tests.rs` and
-  `workflow_delivery/sweep_rest_tests.rs`.
+- **A look that is a little late.** The bounds leave the time of a turn, or half a second for
+  a new owner. When each look has to come is checked to the millisecond by the tests of the
+  loops in `crates/tokeira-runtime/src`: `scanner/rest_tests.rs`,
+  `outbound/driver_rest_tests.rs` and `workflow_delivery/sweep_rest_tests.rs`.
 - **How early the start of a child is found while its commit isn't answered.** The driver
   first commits the child's run id to the parent, and that waits for the answer to the commit
   before it. So the child starts with the answer, whether loops rest or not.

@@ -38,6 +38,13 @@ impl InMemoryStore {
             .collect();
         #[cfg(feature = "test-support")]
         store.observe_runs(rows.iter().map(|row| row.incarnation.key.source_run));
+        #[cfg(feature = "test-support")]
+        self.looked(
+            &store,
+            home,
+            super::LookedFor::Operations(kind),
+            rows.iter().map(|row| row.incarnation.key.source_run),
+        );
         Ok(OutboundPage { through, rows })
     }
 
@@ -69,6 +76,13 @@ impl InMemoryStore {
             .collect();
         #[cfg(feature = "test-support")]
         store.observe_runs(rows.iter().map(|row| row.key.source_run));
+        #[cfg(feature = "test-support")]
+        self.looked(
+            &store,
+            home,
+            super::LookedFor::Intents,
+            rows.iter().map(|row| row.key.source_run),
+        );
         Ok(OutboundPage { through, rows })
     }
 

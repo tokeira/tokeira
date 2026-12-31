@@ -36,6 +36,13 @@ impl InMemoryStore {
             .collect();
         #[cfg(feature = "test-support")]
         store.observe_runs(rows.iter().map(|token| token.target_run));
+        #[cfg(feature = "test-support")]
+        self.looked(
+            &store,
+            home,
+            LookedFor::Preparations,
+            rows.iter().map(|token| token.target_run),
+        );
         Ok(crate::OutboundPage { through, rows })
     }
 

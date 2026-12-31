@@ -63,6 +63,8 @@ mod close_batch_tests;
 mod dispatch_rows;
 #[cfg(test)]
 mod growth_tests;
+#[cfg(feature = "test-support")]
+mod looks;
 mod outbound;
 #[cfg(test)]
 mod outbound_tests;
@@ -125,6 +127,8 @@ use crate::{
 };
 #[cfg(feature = "test-support")]
 use crate::{api::may_be_open_and_pinned_to_version, recovery_index::recovery_state};
+#[cfg(feature = "test-support")]
+pub use looks::{Look, LookedFor};
 #[cfg(test)]
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -159,6 +163,10 @@ pub struct InMemoryStore {
     /// What this handle's writes tell its process's background loops. Clones share it;
     /// [`InMemoryStore::with_own_wakes`] gives a handle its own.
     wakes: Arc<StoreWakes>,
+    /// Test hook: which pages the background loops have read. Every handle on the store
+    /// shares it.
+    #[cfg(feature = "test-support")]
+    looks: Arc<looks::Looks>,
     /// Whether a commit of one run waits, as if the database didn't answer.
     /// Clones share it; see [`InMemoryStore::stall_commits`].
     commit_stall: Arc<watch::Sender<bool>>,
@@ -899,6 +907,8 @@ impl InMemoryStore {
             identities: Arc::new(tokeira_types::RandomIdentities),
             lease_faults: Arc::default(),
             wakes: Arc::default(),
+            #[cfg(feature = "test-support")]
+            looks: Arc::default(),
             commit_stall: Arc::new(watch::Sender::new(false)),
             commit_concurrency_ceiling: None,
             shared_forms: SharedFormsHandle::new(SharedForms::Current),
@@ -1284,6 +1294,8 @@ impl InMemoryStore {
             identities: Arc::new(tokeira_types::RandomIdentities),
             lease_faults: Arc::default(),
             wakes: Arc::default(),
+            #[cfg(feature = "test-support")]
+            looks: Arc::default(),
             commit_stall: Arc::new(watch::Sender::new(false)),
             commit_concurrency_ceiling: None,
             shared_forms: SharedFormsHandle::new(SharedForms::Current),
@@ -3850,6 +3862,13 @@ impl RunRepository for InMemoryStore {
         let page = store.workflow_dispatch.sticky_page(home, after, limit);
         #[cfg(feature = "test-support")]
         store.observe_runs(page.candidates.iter().map(|row| row.incarnation.run_key));
+        #[cfg(feature = "test-support")]
+        self.looked(
+            &store,
+            home,
+            LookedFor::StickyTasks,
+            page.candidates.iter().map(|row| row.incarnation.run_key),
+        );
         Ok(page)
     }
 
@@ -4350,6 +4369,13 @@ impl RunRepository for InMemoryStore {
         let next = next.filter(|next| *next <= crate::api::look_ahead(now));
         #[cfg(feature = "test-support")]
         store.observe_runs(found.iter().map(|timer| timer.run_key));
+        #[cfg(feature = "test-support")]
+        self.looked(
+            &store,
+            shard_id,
+            LookedFor::DueTimers,
+            found.iter().map(|timer| timer.run_key),
+        );
         Ok(DueTimers { found, next })
     }
 

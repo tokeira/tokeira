@@ -147,6 +147,8 @@ struct Server {
     takes_time: Arc<AtomicBool>,
     /// How many of the next appends the store refuses.
     refuses: Arc<AtomicUsize>,
+    /// Whether this server has the claim of the node. If not, another one can have its logs.
+    holds: Arc<AtomicBool>,
     /// How often this server has called it.
     calls: Arc<AtomicUsize>,
     /// Changes whenever a call of this server gets on.
@@ -190,6 +192,8 @@ impl Server {
         let slow = takes_time.clone();
         let refuses = Arc::<AtomicUsize>::default();
         let to_refuse = refuses.clone();
+        let holds = Arc::new(AtomicBool::new(true));
+        let claim = holds.clone();
         let log_down = Arc::new(AtomicU8::new(LOGS));
         let down_log = log_down.clone();
         let steps = Arc::new(watch::Sender::new(()));
@@ -227,7 +231,7 @@ impl Server {
         let logs = Logs::new(
             Arc::new(store.with_faults(Arc::new(faults))),
             Arc::new(NoCopies),
-            || true,
+            move || claim.load(Ordering::Relaxed),
         );
         let queries = BufferedQueryRegistry::default();
         let waits = HistoryWaitRegistry::default();
@@ -248,6 +252,7 @@ impl Server {
             loses_only_an_answer,
             takes_time,
             refuses,
+            holds,
             calls,
             steps,
             clock,

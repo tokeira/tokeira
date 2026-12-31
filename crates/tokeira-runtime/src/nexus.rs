@@ -2438,6 +2438,10 @@ impl NexusTaskBroker {
     /// until the caller takes it back ([`Self::withdraw_call`]), unless the run or the
     /// operation is removed first ([`Self::remove_run`]). What taking it back returns says
     /// whether the caller records the failure.
+    ///
+    /// Where the task goes may have to be looked up, and the run can change meanwhile, or
+    /// this node can lose it. So `may_go_out` is asked when there is nothing left to wait
+    /// for. If it fails, or if the caller stops waiting for this, no worker gets the task.
     pub async fn publish_call(
         &self,
         namespace_id: NamespaceId,
@@ -2449,6 +2453,7 @@ impl NexusTaskBroker {
         request: NexusTaskRequest,
         header: BTreeMap<String, String>,
         budget: std::time::Duration,
+        may_go_out: impl FnOnce() -> Result<()>,
     ) -> Result<(String, tokio::time::Instant)> {
         let task_kind = match &request {
             NexusTaskRequest::StartOperation { .. } => NexusWorkflowTaskKind::StartOperation,
@@ -2460,6 +2465,7 @@ impl NexusTaskBroker {
         let window = dispatch::Window::of_call(budget);
         let NexusDispatch { key, snapshot, .. } = self.own_queue(namespace_id, task_queue).await?;
         let mut inner = self.inner.lock().await;
+        may_go_out()?;
         let task_id = self.identities.next_uuid().to_string();
         inner.call_ends.insert(task_id.clone(), window.ends);
         inner.outstanding.insert(
@@ -4970,6 +4976,14 @@ mod tests {
             &self,
             request: NexusTaskRequest,
         ) -> Result<(String, tokio::time::Instant)> {
+            self.publish_if(request, || true).await
+        }
+
+        async fn publish_if(
+            &self,
+            request: NexusTaskRequest,
+            is_wanted: impl FnOnce() -> bool,
+        ) -> Result<(String, tokio::time::Instant)> {
             self.broker
                 .publish_call(
                     self.namespace_id,
@@ -4981,6 +4995,10 @@ mod tests {
                     request,
                     BTreeMap::from([("tenant".to_owned(), "acme".to_owned())]),
                     std::time::Duration::from_secs(10),
+                    || match is_wanted() {
+                        true => Ok(()),
+                        false => bail!("nobody wants it any more"),
+                    },
                 )
                 .await
         }
@@ -5029,6 +5047,24 @@ mod tests {
         assert!(calls.poll().await.is_none());
         assert_eq!(broker.route_counts().await, (0, 0));
         assert!(broker.inner.lock().await.call_ends.is_empty());
+    }
+
+    // The run can close while its call waits for the broker.
+    #[tokio::test]
+    async fn a_call_that_nobody_wants_any_more_is_not_published() {
+        let calls = Calls::default();
+        let wanted = std::cell::Cell::new(true);
+        let busy = calls.broker.inner.lock().await;
+        let publish = calls.publish_if(cancel_request("operation"), || wanted.get());
+        let close = async {
+            wanted.set(false);
+            drop(busy);
+        };
+        let (published, ()) = tokio::join!(biased; publish, close);
+        assert!(published.is_err());
+        assert!(calls.poll().await.is_none());
+        assert_eq!(calls.broker.route_counts().await, (0, 0));
+        assert!(calls.broker.inner.lock().await.call_ends.is_empty());
     }
 
     // The caller may come late to take the call back. Until then nobody else may get it.

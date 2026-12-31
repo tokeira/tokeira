@@ -198,6 +198,9 @@ impl FastPath {
             nexus_completion(&outcome, url, false),
             &context,
         );
+        // The look for the link can have taken a while. Somebody can have made the attempt
+        // meanwhile, or deleted the workflow.
+        self.may_call(|| self.waits_for_attempt(source, index, callback.attempt))?;
         let delivery = tokio::select! {
             biased;
             stopped = self.logs.until_stopped() => return Err(refusal(stopped.into())),
@@ -213,6 +216,20 @@ impl FastPath {
             delivery,
             self.now(),
         ))
+    }
+
+    /// Whether callback `index` of the closed run `source` still waits for the attempt that comes
+    /// after `attempts` others.
+    fn waits_for_attempt(&self, source: &ExecutionKey, index: usize, attempts: u32) -> bool {
+        let shown = self.loaded(source).and_then(|mut it| {
+            let mut run = take_state(&mut it.run)?;
+            self.show_callbacks(&mut run)?;
+            Ok(run)
+        });
+        shown.is_ok_and(|run| {
+            let callback = run.completion_callbacks.get(index);
+            callback.is_some_and(|it| is_owed(it) && it.attempt == attempts)
+        })
     }
 
     /// The link to the run that goes with its callback `index`: it names the request that attached

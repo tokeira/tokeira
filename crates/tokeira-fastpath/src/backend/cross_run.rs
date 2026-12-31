@@ -294,9 +294,10 @@ pub(super) fn policy_of_the_parent(run: &WorkflowRun) -> Option<Taken> {
     Some(Taken::new(parent, state.parent_initiated_event_id))
 }
 
-/// What a look for a name finds. If that takes too long, it is an error, and whoever needs the
-/// name begins again. So a look that got lost holds nothing up for good.
+/// What a look for a name finds, or for where the tasks of a queue go. If that takes too long, it
+/// is an error, and whoever needs it begins again. So a look that got lost holds nothing up for
+/// good.
 pub(super) async fn found_in_time<T>(look: impl Future<Output = Result<T>>) -> Result<T> {
     let found = timeout(LOOK, look).await;
-    found.context("the look for a name has taken too long")?
+    found.context("the look for a name or a queue has taken too long")?
 }

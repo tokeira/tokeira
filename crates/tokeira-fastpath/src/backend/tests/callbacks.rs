@@ -257,6 +257,67 @@ async fn a_callback_does_not_wait_for_ever_for_the_name_of_its_namespace() {
     assert_eq!(receiver.urls(), [URL]);
 }
 
+/// A registry of namespaces that gives its first answer only once it is told to, and all others at
+/// once.
+struct FirstIsSlow(AtomicBool, SlowNames);
+
+#[async_trait]
+impl NexusNamespaceResolver for FirstIsSlow {
+    async fn name_for_id(&self, id: NamespaceId) -> Result<Option<String>> {
+        match self.0.swap(true, Ordering::Relaxed) {
+            false => self.1.name_for_id(id).await,
+            true => Named.name_for_id(id).await,
+        }
+    }
+}
+
+impl Server {
+    /// [`WORKFLOW`] has ended, and the delivery of its one callback waits for a name until the
+    /// sender says that it can have it.
+    async fn that_looks_for_a_name(receiver: &Arc<Receiver>) -> (Self, watch::Sender<bool>) {
+        let (names, answers) = watch::channel(false);
+        let store = InMemoryFastPathStore::default();
+        let server = Self::with(store, clock(), |config| {
+            receiver.hears()(config);
+            let slow = FirstIsSlow(AtomicBool::new(false), SlowNames(answers));
+            config.namespace_names = Some(Arc::new(slow));
+        });
+        server.begins_with(&[URL]).await;
+        server.complete(vec![complete_workflow()]).await;
+        turns().await;
+        (server, names)
+    }
+}
+
+// The claim can run out while a name is looked up, and then another server can have made the call.
+#[tokio::test(start_paused = true)]
+async fn a_server_without_its_claim_calls_nobody_back() {
+    let receiver = Receiver::answers([]);
+    let (server, names) = Server::that_looks_for_a_name(&receiver).await;
+    server.holds.store(false, Ordering::Relaxed);
+    names.send(true).unwrap();
+    nothing_follows().await;
+    assert!(receiver.urls().is_empty(), "{:?}", receiver.urls());
+    // Nobody has taken the store, and the claim is there again.
+    server.holds.store(true, Ordering::Relaxed);
+    server.gets_to(&[(CallbackState::Succeeded, 1)]).await;
+    assert_eq!(receiver.urls(), [URL]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_callback_that_was_done_during_the_look_for_a_name_is_not_made_again() {
+    let receiver = Receiver::answers([]);
+    let (server, names) = Server::that_looks_for_a_name(&receiver).await;
+    let run_id = RunId(Uuid::from_u128(RUN));
+    let source = execution_key(NAMESPACE_ID, &WorkflowId(WORKFLOW.into()), run_id);
+    let mut other = Delivery::new(source, 0);
+    other.attempt(&server.fast).await.unwrap();
+    names.send(true).unwrap();
+    nothing_follows().await;
+    assert_eq!(server.progress().await, [(CallbackState::Succeeded, 1)]);
+    assert_eq!(receiver.urls(), [URL]);
+}
+
 // `TransitionFailed`, `chasm/lib/callback/statemachine.go:92-111 @ v1.32.0`.
 #[tokio::test(start_paused = true)]
 async fn a_callback_that_refuses_is_left_alone() {

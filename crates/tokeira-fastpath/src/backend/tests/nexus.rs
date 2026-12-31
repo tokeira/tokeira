@@ -644,23 +644,59 @@ async fn nobody_is_called_for_an_operation_that_ended_during_the_look_for_a_name
     }
 }
 
-// Another server has the store by then, and makes the call.
+// Another server has the store by then, and makes the call. This one was told to stop, or it only
+// has no claim any more. It writes nothing, so the store doesn't tell it either.
 #[tokio::test(start_paused = true)]
 async fn a_server_that_was_replaced_during_the_look_for_a_name_calls_nobody() {
-    for endpoint in [WORKERS, OUTSIDE] {
+    for (endpoint, stops) in [
+        (WORKERS, true),
+        (OUTSIDE, true),
+        (WORKERS, false),
+        (OUTSIDE, false),
+    ] {
         let handler = Handler::answers([]);
         let deps = endpoints(handler.clone()).await;
         let (server, names) = Server::that_calls_without_names(&deps, endpoint, None).await;
         time_passes(Duration::from_secs(1)).await;
+        if stops {
+            server.logs().shut_down().await;
+        }
+        server.holds.store(false, Ordering::Relaxed);
         let next = workers_only().await;
         let (_next_names, away) = watch::channel(false);
-        let server = server.restarted_with(|config| {
+        let next = Server::with(server.store.clone(), server.clock.clone(), |config| {
             uses(&next)(config);
             config.namespace_names = Some(Arc::new(SlowNames(away)));
         });
-        let server = server.await;
-        server.ready().await.unwrap();
+        next.ready().await.unwrap();
+        assert_eq!(server.ready().await.is_err(), stops);
         nobody_is_called(&deps, &handler, &names).await;
+    }
+}
+
+// The store was away for so long that the claim ran out. Nobody else has taken it since.
+#[tokio::test(start_paused = true)]
+async fn a_call_is_made_when_the_server_has_its_claim_again() {
+    for endpoint in [WORKERS, OUTSIDE] {
+        let handler = Handler::answers([NexusStartResult::SyncCompleted {
+            result: payloads("done"),
+            links: Vec::new(),
+        }]);
+        let deps = endpoints(handler.clone()).await;
+        let (server, names) = Server::that_calls_without_names(&deps, endpoint, None).await;
+        server.holds.store(false, Ordering::Relaxed);
+        nobody_is_called(&deps, &handler, &names).await;
+        server.holds.store(true, Ordering::Relaxed);
+        let is_called = async || match endpoint {
+            OUTSIDE => server.nexus_kinds().await == [SCHEDULED, COMPLETED],
+            _ => {
+                nexus_task(&deps.tasks).await;
+                true
+            }
+        };
+        let began = Instant::now();
+        server.until("the call", is_called).await;
+        assert!(began.elapsed() <= Duration::from_secs(10));
     }
 }
 

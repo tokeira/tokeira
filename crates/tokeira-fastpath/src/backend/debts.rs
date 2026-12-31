@@ -160,6 +160,32 @@ impl FastPath {
         Next::After((due - self.now()).try_into().unwrap_or_default())
     }
 
+    /// Refuse to tell somebody outside something of a run, unless `waits` finds in memory that the
+    /// run still wants that, and memory still counts.
+    ///
+    /// Whoever calls outside asks this last, after everything that he has to wait for. The run can
+    /// have ended meanwhile, and another server can have the store. What only changes runs needs
+    /// none of this: the store takes no change of a server that was replaced.
+    ///
+    /// # Errors
+    ///
+    /// The work goes on after a pause, and its next attempt looks at everything again.
+    pub(super) fn may_call(&self, waits: impl FnOnce() -> bool) -> Result<()> {
+        let why = if !self.logs.hold() {
+            "this server can't be sure at the moment that it still has the store"
+        } else if !waits() {
+            "the workflow has changed while the call was prepared"
+        } else {
+            return Ok(());
+        };
+        Err(tonic::Status::unavailable(why).into())
+    }
+
+    /// Whether the run `source` still owes `effect`, as memory has it now.
+    pub(super) fn owes(&self, source: &ExecutionKey, effect: &CrossRunEffect) -> bool {
+        self.loaded(source).is_ok_and(|it| it.run.owes(effect))
+    }
+
     /// What `look` finds in the run `source`, or `None` if it doesn't owe `effect` any more.
     pub(super) async fn owed<T>(
         &self,

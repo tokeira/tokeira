@@ -267,17 +267,16 @@ impl NexusCall {
                 }
             }));
         };
-        let (attempt, namespace) = (self.attempt, self.namespace.as_deref());
-        match attempt.requested {
-            None => {
-                let start = fast.start_operation(state, op, attempt, target, namespace);
-                start.await
-            }
-            Some(_) => {
-                let cancel = fast.cancel_operation(state, op, attempt, target, namespace);
-                cancel.await
-            }
+        match self.attempt.requested {
+            None => fast.start_operation(self, state, op, target).await,
+            Some(_) => fast.cancel_operation(self, state, op, target).await,
         }
+    }
+
+    /// Whether the run still waits for this attempt, and this server may say so
+    /// ([`FastPath::may_call`]).
+    fn may_go_out(&self, fast: &FastPath) -> Result<()> {
+        fast.may_call(|| fast.owes(&self.source, &self.effect))
     }
 }
 
@@ -605,15 +604,15 @@ impl FastPath {
         }))
     }
 
-    /// Call `target` to start `op`.
+    /// Make `call` at `target` to start `op`.
     async fn start_operation(
         &self,
+        call: &NexusCall,
         state: &WorkflowState,
         op: &PendingNexusOperation,
-        attempt: Attempt,
         target: Target,
-        namespace: Option<&str>,
     ) -> Result<Reply> {
+        let (attempt, namespace) = (call.attempt, call.namespace.as_deref());
         let Target {
             endpoint,
             mut headers,
@@ -675,6 +674,7 @@ impl FastPath {
                 };
                 let options = NexusRequestOptions { request, headers };
                 let http = &self.nexus.http;
+                call.may_go_out(self)?;
                 let began = Instant::now();
                 let result = self
                     .unless_stopped(http.start_with_callback(address, op, &callback, options, &[]))
@@ -718,21 +718,21 @@ impl FastPath {
                     callback_token: Some(token),
                 };
                 let queue = (*namespace_id, task_queue.clone());
-                self.ask_workers(state, op, attempt, queue, task, headers, request)
+                self.ask_workers(call, state, op, queue, task, headers, request)
                     .await
             }
         }
     }
 
-    /// Call `target` to cancel `op`.
+    /// Make `call` at `target` to cancel `op`.
     async fn cancel_operation(
         &self,
+        call: &NexusCall,
         state: &WorkflowState,
         op: &PendingNexusOperation,
-        attempt: Attempt,
         target: Target,
-        namespace: Option<&str>,
     ) -> Result<Reply> {
+        let (attempt, namespace) = (call.attempt, call.namespace.as_deref());
         let Target {
             endpoint,
             mut headers,
@@ -750,6 +750,7 @@ impl FastPath {
             EndpointTarget::External { address } => {
                 let options = NexusRequestOptions { request, headers };
                 let http = &self.nexus.http;
+                call.may_go_out(self)?;
                 let began = Instant::now();
                 let result = self
                     .unless_stopped(http.cancel_operation(
@@ -795,22 +796,25 @@ impl FastPath {
                     operation_token: op.operation_token.clone(),
                 };
                 let queue = (*namespace_id, task_queue.clone());
-                self.ask_workers(state, op, attempt, queue, task, headers, request)
+                self.ask_workers(call, state, op, queue, task, headers, request)
                     .await
             }
         }
     }
 
-    /// Give `task` to the workers of `queue`, who have `budget` for it.
+    /// Make `call` at the workers of `queue`, who get `task` and have `budget` for it.
+    ///
+    /// The queue may have to look up where its tasks go. A look that got lost ends as in
+    /// [`found_in_time`], and nobody has the task then.
     #[expect(
         clippy::too_many_arguments,
         reason = "a start and a cancel differ only in these"
     )]
     async fn ask_workers(
         &self,
+        call: &NexusCall,
         state: &WorkflowState,
         op: &PendingNexusOperation,
-        attempt: Attempt,
         queue: (NamespaceId, TaskQueueName),
         task: NexusTaskRequest,
         headers: BTreeMap<String, String>,
@@ -818,22 +822,22 @@ impl FastPath {
     ) -> Result<Reply> {
         let tasks = self.nexus.tasks.clone();
         let began = Instant::now();
-        let (task_id, ends) = tasks
-            .publish_call(
-                queue.0,
-                queue.1,
-                state.run_key,
-                op.operation_id.clone(),
-                op.scheduled_event_id,
-                NexusWorkflowAttempt {
-                    generation: attempt.before,
-                    requested_event_id: attempt.requested,
-                },
-                task,
-                headers,
-                budget,
-            )
-            .await?;
+        let publish = tasks.publish_call(
+            queue.0,
+            queue.1,
+            state.run_key,
+            op.operation_id.clone(),
+            op.scheduled_event_id,
+            NexusWorkflowAttempt {
+                generation: call.attempt.before,
+                requested_event_id: call.attempt.requested,
+            },
+            task,
+            headers,
+            budget,
+            || call.may_go_out(self),
+        );
+        let (task_id, ends) = self.unless_stopped(found_in_time(publish)).await??;
         Ok(Reply::Workers(WorkerCall {
             tasks,
             task_id,
@@ -842,7 +846,7 @@ impl FastPath {
         }))
     }
 
-    /// The answer to a call over HTTP, unless the fast path stops before it is there.
+    /// What `call` comes to, unless the fast path stops before that.
     async fn unless_stopped<T>(&self, call: impl Future<Output = T>) -> Result<T> {
         tokio::select! {
             biased;

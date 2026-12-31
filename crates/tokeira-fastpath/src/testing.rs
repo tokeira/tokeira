@@ -246,11 +246,8 @@ impl World {
                     nodes: nodes_of(whole.nodes),
                 };
                 let before = runs.get(&whole.run);
-                assert!(
-                    before.is_none_or(|before| **before == state),
-                    "it is what the run was"
-                );
-                runs.insert(whole.run, Cow::Owned(state));
+                let before = before.expect("nobody writes a run again that is gone");
+                assert!(**before == state, "it is what the run was");
                 continue;
             }
             for (run, state) in self.effects.get(&bare(&frame)).into_iter().flatten() {
@@ -262,6 +259,28 @@ impl World {
         }
         let runs = runs.into_iter();
         runs.map(|(run, state)| (run, state.into_owned())).collect()
+    }
+
+    /// The last run of each workflow ID if a log holds these frames, in this order. An ID isn't in
+    /// there if it has never had a run or its last one is deleted.
+    pub(crate) fn last_runs(&self, frames: &[Bytes]) -> BTreeMap<&str, RunKey> {
+        let mut last_runs = BTreeMap::new();
+        for frame in frames {
+            let begins = match Record::read(frame).unwrap() {
+                Record::Create(start) | Record::CloseAndStart { start, .. } => start.run,
+                Record::Deleted { run, .. } => {
+                    let id = self.keys[&run].business_id.as_str();
+                    // If a later run has the ID, that one keeps it.
+                    if last_runs.get(id) == Some(&run) {
+                        last_runs.remove(id);
+                    }
+                    continue;
+                }
+                _ => continue,
+            };
+            last_runs.insert(self.keys[&begins].business_id.as_str(), begins);
+        }
+        last_runs
     }
 
     fn remember(&mut self, frame: &Bytes, effects: Vec<Effect>) {

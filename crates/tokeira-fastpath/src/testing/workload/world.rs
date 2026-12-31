@@ -86,6 +86,9 @@ pub(crate) struct World {
     heard: Mutex<BTreeMap<String, Vec<Heard>>>,
     /// The tasks that workers have got.
     handed_out: Mutex<HashSet<String>>,
+    /// How many workflow tasks workers have begun to think about, with the updates that were there
+    /// by then.
+    pub(super) thought_about: watch::Sender<usize>,
     /// What was wrong where nobody hears a panic.
     wrong: Mutex<Vec<String>>,
     itself: Weak<Self>,
@@ -455,6 +458,7 @@ impl World {
             sent: Mutex::default(),
             heard: Mutex::default(),
             handed_out: Mutex::default(),
+            thought_about: watch::Sender::default(),
             wrong: Mutex::default(),
             itself: itself.clone(),
         });

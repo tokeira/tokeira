@@ -35,9 +35,13 @@ async fn world() -> Arc<World> {
     world
 }
 
-/// Give a worker the time to take its task.
-async fn a_moment() {
-    sleep(Duration::from_millis(100)).await;
+/// Wait until workers have begun to think about `tasks` tasks. The last of them has a second left
+/// then in which others can do something.
+async fn has_thought_about(world: &World, tasks: usize) {
+    let mut thinks = world.thought_about.subscribe();
+    let thinks = thinks.wait_for(|thought| *thought >= tasks);
+    let thinks = timeout(Duration::from_secs(60), thinks).await;
+    assert!(thinks.is_ok(), "no worker gets task {tasks}");
 }
 
 fn plan(wants: Vec<Want>, updates: Reply) -> Act {
@@ -60,7 +64,7 @@ fn a_mistake_explains_one_lost_update_and_not_the_next() {
         let world = world().await;
         let asks_and_cancels = vec![Want::Child(1, ParentClosePolicy::Abandon), Want::Cancel(1)];
         world.does(plan(asks_and_cancels, Reply::Does)).await;
-        a_moment().await;
+        has_thought_about(&world, 1).await;
         let name = name(WORKFLOW);
         let run = world.finds_the_last(&name).await.unwrap();
         let asks = world.asks_for_an_update(Some((&name, "update")), |fast| {
@@ -95,9 +99,9 @@ fn a_refusal_that_comes_too_late_is_none() {
             let asked = world.ask(|_| async { Ok(()) }).await.asked;
             let update = Act::Update(WORKFLOW, UpdateWaitPolicy::Completed);
             world.does(update).await;
-            a_moment().await;
+            // This worker waits until there is a task for the update.
             world.does(plan(Vec::new(), Reply::Rejects)).await;
-            a_moment().await;
+            has_thought_about(&world, 2).await;
             if comes_late {
                 world.does(Act::Terminate(WORKFLOW)).await;
             }

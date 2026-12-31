@@ -127,6 +127,7 @@ impl World {
             updates: ids.collect(),
         };
 
+        self.thought_about.send_modify(|tasks| *tasks += 1);
         sleep(plan.thinks).await;
         let mut commands = Vec::new();
         for update in updates {

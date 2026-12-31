@@ -16,10 +16,7 @@ use tokeira_storage::fast_path::{
     APPEND_BYTES, Call, FastPathStore, Fault, InMemoryFastPathStore, LOGS, Step as At,
 };
 use tokeira_types::RunKey;
-use tokio::{
-    task::JoinHandle,
-    time::{Instant, sleep},
-};
+use tokio::{task::JoinHandle, time::Instant};
 
 use super::{
     Act, IDS, LAST, Logs, SMALL, Serving, StopReason, WriteError, act, agrees, crash, logs_of,
@@ -28,7 +25,7 @@ use super::{
 use crate::{
     keeper::Keeper,
     record::log_for,
-    residents::{Resident, Stage, Table},
+    residents::{Resident, Stage, Table, id_hash},
     testing::{
         Kept, NAMESPACE, Script, Step, Turn, World, bare, found_again, frames_of, namespace, never,
         on_a_paused_clock, pass, running, segments_of, states_of, turns,
@@ -294,21 +291,13 @@ impl History {
 
     /// Wait until nothing of `logs` is on its way.
     async fn rests(&self, logs: &Logs) {
-        for _ in 0..500 {
-            // The clock goes on only once nobody has anything left to do.
-            sleep(Duration::from_secs(1)).await;
-            let mut rests = true;
-            for row in self.store.logs().await.unwrap() {
-                let segments = segments_of(&self.store, row.log).await;
-                let tail = logs.residents().table(row.log).tail.clone();
-                let there = (row.first_segment, segments.len() as u64);
-                rests &= (tail.first(), tail.segments()) == there;
-            }
-            if rests {
-                return;
-            }
+        logs.rests().await;
+        for row in self.store.logs().await.unwrap() {
+            let segments = segments_of(&self.store, row.log).await;
+            let tail = logs.residents().table(row.log).tail.clone();
+            let there = (row.first_segment, segments.len() as u64);
+            assert_eq!((tail.first(), tail.segments()), there);
         }
-        panic!("the writers never come to an end");
     }
 
     /// Nothing of `log` is lost although its beginning is gone: every run is what a log would say
@@ -320,12 +309,16 @@ impl History {
         }
         let expected = self.world.lock().unwrap().after(frames_of(&all));
         let again = found_again(&self.store, log).await;
+        let table = logs.residents().table(log).clone();
+        for server in [&table, &again] {
+            self.names_the_last_runs(server, log, &frames_of(&all))
+                .await;
+        }
         assert!(
             states_of(&again) == expected,
             "log {log} has lost something"
         );
 
-        let table = logs.residents().table(log).clone();
         assert_eq!(table.tail.says(), again.tail.says());
         let runs = (table.tail.running(), table.tail.running_bytes());
         assert_eq!(runs, running(expected.values()));
@@ -350,6 +343,29 @@ impl History {
             }
         }
         again
+    }
+
+    /// Whoever starts a workflow finds the last run of its ID, in `table` or in the ID's row. These
+    /// two agree with `frames`, which are all that `log` has ever held.
+    async fn names_the_last_runs(&self, table: &Table, log: u8, frames: &[Bytes]) {
+        for id in IDS.iter().filter(|id| log_for(NAMESPACE, id) == log) {
+            let (expected, hash) = {
+                let world = self.world.lock().unwrap();
+                let expected = world.last_runs(frames).get(id).copied();
+                (expected, id_hash(NAMESPACE, world.archetype, id))
+            };
+            let rows = self.store.last_runs(&[hash]).await.unwrap();
+            let row = rows[0].as_ref().map(|row| row.run);
+            let Some(last) = table.last_run(hash) else {
+                assert_eq!(row, expected, "the row of {id:?}");
+                continue;
+            };
+            assert_eq!(Some(last.run), expected, "{id:?} in memory");
+            // A server that has read the ID nowhere takes it that there is no row, until it copies a
+            // run of it. The row is of an earlier run then. They are numbered as they come.
+            let is_unknown = last.row.is_none() && row.is_some_and(|row| row.0 < last.run.0);
+            assert!(last.row == row || is_unknown, "{id:?}: {last:?}, {row:?}");
+        }
     }
 
     /// Say of each run of `logs` that has ended that nothing is left to do, or that its visibility

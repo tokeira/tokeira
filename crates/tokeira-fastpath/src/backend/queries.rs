@@ -237,11 +237,16 @@ impl FastPath {
             query_args: query.query_args,
             deadline: query.deadline,
         };
-        let response_tx = query.response_tx;
+        let mut response_tx = query.response_tx;
         // A query can last longer than the fast path, and must not keep it alive.
         let fast = Arc::downgrade(self);
         tokio::spawn(async move {
-            if let Some(answer) = ask_workers(&fast, direct, &response_tx).await {
+            // The offer to the workers ends with the client that has asked.
+            let answer = tokio::select! {
+                answer = ask_workers(&fast, direct) => answer,
+                () = response_tx.closed() => None,
+            };
+            if let Some(answer) = answer {
                 let _ = response_tx.send(answer);
             }
         });
@@ -249,18 +254,13 @@ impl FastPath {
 }
 
 /// Ask the workers of a run, the sticky one first (`queryDirectlyThroughMatching`,
-/// `queryworkflow/api.go:315-416 @ v1.32.0`). `None` if nobody is left to answer, or to hear the
-/// answer.
+/// `queryworkflow/api.go:315-416 @ v1.32.0`). `None` if nobody is left to answer.
 ///
 /// The sticky worker has the run in its cache, so it gets no history with the query. It has its
 /// usual time to take a task, and not the caller's, so that a silent worker is found out even if
 /// the caller has little time. Then the run stops being sticky, and the query goes to the normal
 /// queue. If the worker says that the query has failed, that is an answer.
-async fn ask_workers(
-    fast: &Weak<FastPath>,
-    query: DirectQuery,
-    response_tx: &oneshot::Sender<Result<QueryResult>>,
-) -> Option<Result<QueryResult>> {
+async fn ask_workers(fast: &Weak<FastPath>, query: DirectQuery) -> Option<Result<QueryResult>> {
     if let Some(sticky) = &query.sticky {
         let window = sticky.schedule_to_start_timeout;
         match offer(fast, &query, Some(sticky), window).await? {
@@ -274,9 +274,6 @@ async fn ask_workers(
             && !matches!(error.downcast_ref(), Some(KernelRejected(Reject::RunClosed(_))))
         {
             return Some(Err(error));
-        }
-        if response_tx.is_closed() {
-            return None;
         }
     }
     let left = query.deadline - fast.upgrade()?.now();
@@ -308,7 +305,7 @@ async fn offer(
     }
     let ends = Instant::now() + Duration::try_from(window).unwrap_or_default();
     let (response_tx, mut response_rx) = oneshot::channel();
-    let untaken = {
+    let offered = {
         let fast = fast.upgrade()?;
         if sticky.is_some() && !fast.matching.has_poller(&id) {
             return Some(Offer::Unanswered);
@@ -341,7 +338,7 @@ async fn offer(
         Ok(Err(_)) => return Some(Offer::Unanswered),
         Err(_) => {}
     }
-    if untaken.strong_count() > 0 && fast.upgrade()?.matching.unpolled(&id) {
+    if !offered.is_taken() && fast.upgrade()?.matching.unpolled(&id) {
         return Some(Offer::NoPoller);
     }
     Some(match timeout_at(ends, &mut response_rx).await {

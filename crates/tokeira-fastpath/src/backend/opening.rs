@@ -90,6 +90,7 @@ async fn run_again(fast: &Weak<FastPath>, logs: &Logs) {
             fast.engine
                 .rebuild_execution(&key, &root, now, &*fast.dispatch, &mut stats)
                 .await;
+            fast.keep_needed(&key);
         }
         drop(fast);
         yield_now().await;

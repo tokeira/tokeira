@@ -259,6 +259,34 @@ async fn a_start_that_was_never_sent_is_not_made_after_the_end_of_its_poll() {
     assert_eq!(task.token.attempt, 1);
 }
 
+// The run closes with a task that no worker has started. The second time a poll has taken the task
+// before that, and puts it back because the store doesn't answer.
+#[tokio::test(start_paused = true)]
+async fn the_task_of_a_run_that_has_closed_leaves_its_queue() {
+    for taken in [false, true] {
+        let server = Server::new();
+        server.begin().await;
+        let terminate = server.terminate_request("terminate");
+        let fast = server.fast.clone();
+        server.down.store(taken, Ordering::Relaxed);
+        let terminated = tokio::spawn(async move {
+            let run = run_key(WORKFLOW, RUN);
+            fast.terminate(run, terminate).await
+        });
+        turns().await;
+        if taken {
+            let queue = queue_of(QUEUE, TaskKind::Workflow);
+            let (wait, never) = (Duration::from_secs(10), std::future::pending());
+            let polled = server.poll_workflow_task(&queue, false, worker(), wait, never);
+            assert!(polled.await.is_err());
+            assert_eq!(server.matching.holds(), [1, 0]);
+            server.down.store(false, Ordering::Relaxed);
+        }
+        terminated.await.unwrap().unwrap();
+        assert_eq!(server.matching.holds(), [0, 0], "taken: {taken}");
+    }
+}
+
 // Each task in the queue costs an append and comes to nothing. The poll takes no further one once
 // its time is over.
 #[tokio::test(start_paused = true)]

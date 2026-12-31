@@ -287,7 +287,7 @@ impl SideEffectExecutor for WorkflowTasks {
             logical_seq: dispatch.logical_seq,
             sticky,
         };
-        self.matching.push(&queue, entry);
+        self.matching.push(&queue, place(key)?.1, entry);
         Ok(())
     }
 }
@@ -313,7 +313,7 @@ impl SideEffectExecutor for ActivityTasks {
             attempt: dispatch.attempt,
             stamp: dispatch.stamp,
         };
-        self.matching.push(&queue, entry);
+        self.matching.push(&queue, place(key)?.1, entry);
         Ok(())
     }
 }

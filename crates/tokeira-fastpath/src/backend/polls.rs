@@ -9,6 +9,7 @@
 use std::{mem, pin::Pin, time::Duration};
 
 use anyhow::{Result, anyhow};
+use tokeira_chasm::ExecutionKey;
 use tokeira_kernel::{
     ActivityStartMode, ActivityStartRequest, Command, HistoryEventKind, ResetStickyRequest,
     StartWorkflowTaskRequest, WorkerVersionStamp, WorkflowState, merge_priority,
@@ -27,11 +28,11 @@ use tokio::time::{Instant, timeout_at};
 
 use super::{
     Arc, EPOCH, FastPath, NotOnFastPath, Step, WorkflowRun, bytes_of_history, carried_through,
-    decided, is_missing, open_state, refusal, rejection, state_of,
+    decided, is_missing, open_state, place, refusal, rejection, state_of, take_state,
 };
 use crate::{
     matching::{Entry, Popped, QueueId, Queued, queue_id},
-    workflow::time_for_attempt,
+    workflow::{attempt_waiting, task_waiting, time_for_attempt},
 };
 
 /// How long the start of a task may take after the end of the wait for one. v1.32.0 ends that wait
@@ -279,8 +280,7 @@ impl FastPath {
             key,
             activity_id,
             scheduled_event_id,
-            attempt,
-            stamp,
+            ..
         } = &queued.entry
         else {
             return Ok(None);
@@ -289,15 +289,7 @@ impl FastPath {
             .change(
                 key,
                 |run, ctx| {
-                    let waits = needed(open_state(run))?.is_some_and(|state| {
-                        state.activities.get(activity_id).is_some_and(|activity| {
-                            activity.schedule_event_id == *scheduled_event_id
-                                && activity.attempt == *attempt
-                                && activity.stamp == *stamp
-                                && activity.started_at.is_none()
-                        })
-                    });
-                    if !waits {
+                    if !needs(state_of(run)?, &queued.entry) {
                         return Ok(Step::Keep(None));
                     }
                     let schedule = Schedule::read(run, *scheduled_event_id)?;
@@ -344,7 +336,7 @@ impl FastPath {
     /// would stand in front of all others, so it is dropped (`nonRetryableErrorsDropTask`,
     /// `matching_engine.go:785-792 @ v1.32.0`). The next start of the server brings it again.
     fn or_back<T>(
-        &self,
+        self: &Arc<Self>,
         queue: &QueueKey,
         queued: Queued,
         started: Result<Option<T>>,
@@ -360,7 +352,9 @@ impl FastPath {
         match status.map_or(tonic::Code::Internal, tonic::Status::code) {
             // The worker of a cancelled one has gone before the start was on its way.
             tonic::Code::Unavailable | tonic::Code::Cancelled => {
+                let key = queued.entry.key().clone();
                 self.matching.unpop(&queue_id(queue), queued);
+                self.keep_needed(&key);
                 return Err(error);
             }
             tonic::Code::Internal | tonic::Code::DataLoss => {
@@ -372,17 +366,35 @@ impl FastPath {
                     why,
                     "the start of a task was refused. It is tried again"
                 );
-                self.matching.unpop_later(&queue_id(queue), queued);
+                let (fast, key) = (Arc::downgrade(self), queued.entry.key().clone());
+                self.matching.unpop_later(queue_id(queue), queued, move || {
+                    if let Some(fast) = fast.upgrade() {
+                        fast.keep_needed(&key);
+                    }
+                });
             }
         }
         Ok(None)
     }
 
+    /// Take the tasks of the run `key` out of their queues that it doesn't need any more, by what
+    /// memory has. That is for tasks that somebody else than the run's latest change has queued.
+    pub(super) fn keep_needed(&self, key: &ExecutionKey) {
+        let Ok((_, run)) = place(key) else {
+            return;
+        };
+        // A run that is gone needs no task. One that can't be read has none that can start.
+        let read = || take_state(&mut self.loaded(key).ok()?.run).ok();
+        self.matching.keep(run, read, |state, entry| {
+            state.as_ref().is_some_and(|state| needs(state, entry))
+        });
+    }
+
     /// End a run's stickiness (`ResetStickyTaskQueue`). A closed run is answered as completed
     /// (`resetstickytaskqueue/api.go:34-45 @ v1.32.0`), and one that isn't sticky isn't changed.
     ///
-    /// A task that is in the sticky queue already stays there until its schedule-to-start timeout
-    /// brings it to the normal one.
+    /// A task that is in the sticky queue already gets to no worker of that one any more. Its
+    /// schedule-to-start timeout brings it to the normal one.
     pub async fn reset_sticky_task_queue(self: &Arc<Self>, run_key: RunKey) -> Result<()> {
         let key = self.key_of(run_key).await?;
         let reset = Command::ResetSticky(ResetStickyRequest { now: self.now() });
@@ -426,6 +438,34 @@ impl FastPath {
     #[must_use]
     pub fn task_queue_stats(&self, queue: &QueueKey, rates: bool) -> PriorityBacklogStats {
         self.matching.stats(&queue_id(queue), rates)
+    }
+}
+
+/// Whether a worker can start `entry` as the run is in `state`. If not, it never can.
+///
+/// In a sticky queue is no task of a run that isn't sticky any more. Its schedule-to-start timeout
+/// brings it to the normal queue.
+pub(super) fn needs(state: &WorkflowState, entry: &Entry) -> bool {
+    match entry {
+        Entry::Workflow {
+            logical_seq,
+            sticky,
+            ..
+        } => {
+            state.is_open()
+                && (!sticky || sticky_of(state).is_some())
+                && task_waiting(state, LogicalTaskSeq(*logical_seq)).is_some()
+        }
+        Entry::Activity {
+            activity_id,
+            scheduled_event_id,
+            attempt,
+            stamp,
+            ..
+        } => {
+            let activity = (activity_id.as_str(), *scheduled_event_id);
+            attempt_waiting(state, activity, *attempt, *stamp).is_some()
+        }
     }
 }
 

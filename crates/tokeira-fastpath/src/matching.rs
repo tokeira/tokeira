@@ -2,9 +2,13 @@
 //!
 //! **The queues can be lost.** A task gets here from the engine, once the change that owes it is
 //! durable, and the run goes on owing it until a worker has started it. A restart reads the runs
-//! and queues their tasks again. So a queue can hold a task that somebody has started already or
+//! and queues their tasks again. So a poll can get a task that somebody has started already or
 //! that nobody needs any more. Its start is a change of the run, which the kernel refuses then,
 //! and the poll goes on to the next one.
+//!
+//! **Nothing waits for a worker in vain.** A task that its run doesn't need any more leaves its
+//! queue with the change that has made it so ([`Matching::keep`]), and a query leaves with the
+//! client that has asked it ([`QueryOffer`]). A queue that no worker polls would keep them.
 //!
 //! **A sticky queue is a queue like any other.** A worker that keeps a run in its cache names a
 //! queue of its own, and the run's next task goes there while the worker still polls it
@@ -20,10 +24,10 @@
 //! many queues as the last such look has left ([`Matching::queue`]).
 
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{BTreeMap, HashMap, VecDeque},
     sync::{
         Arc, Mutex, Weak,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -34,7 +38,7 @@ use tokeira_runtime::{
     DEFAULT_PRIORITY_KEY, PriorityBacklogStats, QueryTask,
     poller_scaling::{self, MatchBacklog, PollMatch, ReadyBacklog, ScalingBook},
 };
-use tokeira_types::{NamespaceId, QueueKey, TaskKind};
+use tokeira_types::{NamespaceId, QueueKey, RunKey, TaskKind};
 use tokio::sync::Notify;
 
 use crate::pauses::Pauses;
@@ -82,19 +86,34 @@ pub(crate) enum Entry {
 }
 
 impl Entry {
+    /// The run whose task it is.
+    pub(crate) fn key(&self) -> &ExecutionKey {
+        match self {
+            Self::Workflow { key, .. } | Self::Activity { key, .. } => key,
+        }
+    }
+
     /// Whether an idle queue may forget the task.
     fn may_go(&self) -> bool {
         matches!(self, Self::Workflow { sticky: true, .. })
     }
 }
 
+/// Where an entry is in its queue: when dispatch queued it, and a number that no
+/// other entry has. An entry put back after a failed start keeps both, as v1.32.0
+/// keeps a respooled task's `CreateTime`.
+type Place = (tokio::time::Instant, u64);
+
+/// Which queue an entry is in, and where.
+type InQueue = (Weak<Queue>, Place);
+
 /// An entry in a queue, with when it was queued and whether it is backlog.
 #[derive(Debug)]
 pub(crate) struct Queued {
     pub(crate) entry: Entry,
-    /// When dispatch queued the entry. An entry put back after a failed start
-    /// keeps it, as v1.32.0 keeps a respooled task's `CreateTime`.
-    added: tokio::time::Instant,
+    /// Whose task it is.
+    run: RunKey,
+    place: Place,
     /// Whether the entry is backlog. v1.32.0's matching hands a new task to a
     /// poll already waiting, when one is and no backlog is ahead of it, and
     /// writes the task to its backlog only when not (`MatchTaskImmediately`,
@@ -189,24 +208,29 @@ impl Drop for Starting {
 /// polls.
 #[derive(Debug, Default)]
 struct Entries {
-    queued: VecDeque<Queued>,
+    queued: BTreeMap<Place, Queued>,
     /// Entries that are not backlog: each is meant for a poll waiting now.
     offered: usize,
     spooled: usize,
 }
 
 impl Entries {
-    fn insert(&mut self, at: usize, queued: Queued) {
+    fn insert(&mut self, queued: Queued) {
         if queued.spooled {
             self.spooled += 1;
         } else {
             self.offered += 1;
         }
-        self.queued.insert(at, queued);
+        self.queued.insert(queued.place, queued);
     }
 
     fn take(&mut self) -> Option<Queued> {
-        let queued = self.queued.pop_front()?;
+        let first = *self.queued.first_key_value()?.0;
+        self.remove(first)
+    }
+
+    fn remove(&mut self, place: Place) -> Option<Queued> {
+        let queued = self.queued.remove(&place)?;
         if queued.spooled {
             self.spooled -= 1;
         } else {
@@ -221,9 +245,9 @@ impl Entries {
     fn backlog(&self) -> (usize, Option<tokio::time::Instant>) {
         let oldest = self
             .queued
-            .iter()
+            .values()
             .find(|queued| queued.spooled)
-            .map(|queued| queued.added);
+            .map(|queued| queued.place.0);
         (self.spooled, oldest)
     }
 
@@ -233,7 +257,7 @@ impl Entries {
     /// backlog when it was added. The newest go first; the age they keep is
     /// their own.
     fn withdraw(&mut self, waiting: usize) {
-        for queued in self.queued.iter_mut().rev() {
+        for queued in self.queued.values_mut().rev() {
             if self.offered <= waiting {
                 break;
             }
@@ -251,8 +275,35 @@ impl Entries {
 struct OfferedQuery {
     task: QueryTask,
     /// Dropped when a worker takes the query, which tells whoever offered it
-    /// ([`Matching::push_query`]).
-    _untaken: Arc<()>,
+    /// ([`QueryOffer::is_taken`]).
+    untaken: Arc<()>,
+}
+
+/// The offer of a direct query to one queue. The query leaves the queue when this
+/// is dropped. It has everything that its client has sent, and in a queue that
+/// nobody polls it would stay for ever.
+#[derive(Debug)]
+pub(crate) struct QueryOffer {
+    queue: Weak<Queue>,
+    untaken: Weak<()>,
+}
+
+impl QueryOffer {
+    /// Whether a worker has taken the query, or its queue has dropped it.
+    pub(crate) fn is_taken(&self) -> bool {
+        self.untaken.strong_count() == 0
+    }
+}
+
+impl Drop for QueryOffer {
+    fn drop(&mut self) {
+        if !self.is_taken()
+            && let Some(queue) = self.queue.upgrade()
+        {
+            let mut queries = queue.queries.lock().expect("queue lock poisoned");
+            queries.retain(|query| Arc::as_ptr(&query.untaken) != self.untaken.as_ptr());
+        }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -311,6 +362,14 @@ impl Drop for PollWaiting<'_> {
 #[derive(Debug, Default)]
 pub(crate) struct Matching {
     queues: Mutex<Queues>,
+    /// Where the tasks of each run are, for [`Self::keep`]. An entry is here before it
+    /// gets into its queue, and until it has left that. If its queue goes, the run's
+    /// next change takes it from here.
+    ///
+    /// This lock is taken last.
+    offers: Mutex<HashMap<RunKey, Vec<InQueue>>>,
+    /// Counts the entries, for their [`Place`].
+    made: AtomicU64,
 }
 
 #[derive(Debug, Default)]
@@ -324,15 +383,10 @@ impl Queue {
     /// Put back an entry that a poll has taken ([`Matching::unpop`]).
     fn put_back(&self, mut queued: Queued) {
         queued.spooled = true;
-        {
-            let mut entries = self.entries.lock().expect("queue lock poisoned");
-            let at = entries
-                .queued
-                .iter()
-                .position(|other| other.added > queued.added)
-                .unwrap_or(entries.queued.len());
-            entries.insert(at, queued);
-        }
+        self.entries
+            .lock()
+            .expect("queue lock poisoned")
+            .insert(queued);
         self.ready.notify_one();
     }
 
@@ -343,10 +397,8 @@ impl Queue {
         let queries = self.queries.lock().expect("queue lock poisoned");
         self.waiting.load(Ordering::Relaxed) == 0
             && last_poll.is_none_or(|began| began.elapsed() > IDLE)
-            && entries.queued.iter().all(|queued| queued.entry.may_go())
-            && queries
-                .iter()
-                .all(|query| query.task.response_tx.is_closed())
+            && entries.queued.values().all(|queued| queued.entry.may_go())
+            && queries.is_empty()
     }
 }
 
@@ -368,30 +420,28 @@ impl Matching {
         Arc::clone(queues.by_id.entry(id.clone()).or_default())
     }
 
-    /// Queue `entry`: offered to a waiting poll when one is free and no
+    /// Queue `entry` of `run`: offered to a waiting poll when one is free and no
     /// backlog is ahead of it, as v1.32.0 matches it, and backlog otherwise
     /// ([`Queued::spooled`]). It counts as added, as every task history hands
     /// v1.32.0's matching does (`TrySyncMatch`,
     /// `physical_task_queue_manager.go:722` @ v1.32.0).
-    pub(crate) fn push(&self, id: &QueueId, entry: Entry) {
+    pub(crate) fn push(&self, id: &QueueId, run: RunKey, entry: Entry) {
         let queue = self.queue(id);
         {
-            // Stamped under the lock, so the queue stays in the order its
-            // entries were queued and its front is its oldest.
+            // Stamped under the lock, so whoever comes later is behind this one.
             let mut entries = queue.entries.lock().expect("queue lock poisoned");
-            let added = tokio::time::Instant::now();
+            let number = self.made.fetch_add(1, Ordering::Relaxed);
+            let place = (tokio::time::Instant::now(), number);
             let spooled =
                 entries.spooled > 0 || queue.waiting.load(Ordering::Relaxed) <= entries.offered;
-            let at = entries.queued.len();
-            entries.insert(
-                at,
-                Queued {
-                    entry,
-                    added,
-                    spooled,
-                    pauses: Pauses::default(),
-                },
-            );
+            self.is_offered(run, &queue, place);
+            entries.insert(Queued {
+                entry,
+                run,
+                place,
+                spooled,
+                pauses: Pauses::default(),
+            });
         }
         queue
             .scaling
@@ -399,6 +449,64 @@ impl Matching {
             .expect("scaling lock poisoned")
             .added(tokio::time::Instant::now());
         queue.ready.notify_one();
+    }
+
+    fn is_offered(&self, run: RunKey, queue: &Arc<Queue>, place: Place) {
+        let mut offers = self.offers.lock().expect("offers lock poisoned");
+        let of_run = offers.entry(run).or_default();
+        of_run.push((Arc::downgrade(queue), place));
+    }
+
+    fn was_taken(&self, queued: &Queued) {
+        let mut offers = self.offers.lock().expect("offers lock poisoned");
+        if let Some(of_run) = offers.get_mut(&queued.run) {
+            of_run.retain(|(_, place)| *place != queued.place);
+            if of_run.is_empty() {
+                offers.remove(&queued.run);
+            }
+        }
+    }
+
+    /// Take the tasks of `run` out of their queues that it doesn't need any more, which `needs`
+    /// says by what `read` gives. Nobody else would ever do that in a queue that no worker polls.
+    ///
+    /// Memory has each change before its tasks are queued, and `read` comes after the look at
+    /// what is queued. So it knows of everything that is judged here, and a task that comes
+    /// meanwhile isn't. One that a run doesn't need it never needs again.
+    pub(crate) fn keep<S>(
+        &self,
+        run: RunKey,
+        read: impl FnOnce() -> S,
+        needs: impl Fn(&S, &Entry) -> bool,
+    ) {
+        let of_run = {
+            let offers = self.offers.lock().expect("offers lock poisoned");
+            offers.get(&run).cloned()
+        };
+        let Some(mut gone) = of_run else {
+            return;
+        };
+        let state = read();
+        gone.retain(|(queue, place)| {
+            let Some(queue) = queue.upgrade() else {
+                return true;
+            };
+            let mut entries = queue.entries.lock().expect("queue lock poisoned");
+            // If a poll has just taken it, that can bring it back.
+            let entry = entries.queued.get(place).map(|queued| &queued.entry);
+            let goes = entry.is_some_and(|entry| !needs(&state, entry));
+            if goes {
+                entries.remove(*place);
+            }
+            goes
+        });
+        let mut offers = self.offers.lock().expect("offers lock poisoned");
+        if let Some(of_run) = offers.get_mut(&run) {
+            of_run.retain(|(_, place)| gone.iter().all(|(_, other)| other != place));
+            if of_run.is_empty() {
+                offers.remove(&run);
+            }
+        }
     }
 
     /// The queue `id`, if anything ever used it. Asking doesn't make it.
@@ -457,15 +565,18 @@ impl Matching {
     /// Queue a direct query. It counts as added, as v1.32.0 counts a query
     /// matching dispatches (`DispatchQueryTask`,
     /// `physical_task_queue_manager.go:607-615` @ v1.32.0); it never counts as
-    /// backlog, which holds only tasks. The answer lives until a worker takes the
-    /// query or the queue drops it.
-    pub(crate) fn push_query(&self, id: &QueueId, task: QueryTask) -> Weak<()> {
+    /// backlog, which holds only tasks. It stays in the queue as long as the
+    /// answer lives, or until a worker takes it.
+    pub(crate) fn push_query(&self, id: &QueueId, task: QueryTask) -> QueryOffer {
         let queue = self.queue(id);
         let offered = OfferedQuery {
             task,
-            _untaken: Arc::new(()),
+            untaken: Arc::new(()),
         };
-        let untaken = Arc::downgrade(&offered._untaken);
+        let offer = QueryOffer {
+            queue: Arc::downgrade(&queue),
+            untaken: Arc::downgrade(&offered.untaken),
+        };
         queue
             .queries
             .lock()
@@ -477,7 +588,7 @@ impl Matching {
             .expect("scaling lock poisoned")
             .added(tokio::time::Instant::now());
         queue.ready.notify_one();
-        untaken
+        offer
     }
 
     /// Whether no worker serves the queries on queue `id`: no poll waits on it,
@@ -500,27 +611,36 @@ impl Matching {
     /// v1.32.0 writes a task whose handed-over start failed to its backlog
     /// (`shouldBacklogSyncMatchTaskOnError`,
     /// `task_queue_partition_manager.go:620,709-717` @ v1.32.0).
+    ///
+    /// The run can have changed since the poll took the entry, and that change didn't
+    /// find it here. So the caller has a look after this ([`Self::keep`]).
     pub(crate) fn unpop(&self, id: &QueueId, queued: Queued) {
-        self.queue(id).put_back(queued);
+        let queue = self.queue(id);
+        self.is_offered(queued.run, &queue, queued.place);
+        queue.put_back(queued);
     }
 
     /// [`Self::unpop`] for an entry whose start was refused and is likely to be refused again. It
     /// waits longer each time, so that it doesn't keep the polls from the others in the queue. It
-    /// counts as backlog meanwhile.
-    pub(crate) fn unpop_later(&self, id: &QueueId, mut queued: Queued) {
-        let queue = self.queue(id);
+    /// counts as backlog meanwhile. `then` is called when it is back.
+    pub(crate) fn unpop_later(
+        self: &Arc<Self>,
+        id: QueueId,
+        mut queued: Queued,
+        then: impl FnOnce() + Send + 'static,
+    ) {
+        let (queue, added) = (self.queue(&id), queued.place.0);
         let pause = queued.pauses.next();
         let mut scaling = queue.scaling.lock().expect("scaling lock poisoned");
-        scaling.starting.push(queued.added);
+        scaling.starting.push(added);
         drop(scaling);
-        let waits = Starting {
-            queue: Arc::clone(&queue),
-            added: queued.added,
-        };
+        let waits = Starting { queue, added };
+        let matching = Arc::clone(self);
         tokio::spawn(async move {
             tokio::time::sleep(pause).await;
-            queue.put_back(queued);
+            matching.unpop(&id, queued);
             drop(waits);
+            then();
         });
     }
 
@@ -650,10 +770,11 @@ impl Matching {
                     scaling.dispatched(now);
                     let spooled = task.as_ref().filter(|queued| queued.spooled);
                     let starting = spooled.map(|queued| {
-                        scaling.starting.push(queued.added);
+                        let added = queued.place.0;
+                        scaling.starting.push(added);
                         Starting {
                             queue: Arc::clone(&queue),
-                            added: queued.added,
+                            added,
                         }
                     });
                     // The match sees the backlog with the task it took, if that
@@ -668,7 +789,10 @@ impl Matching {
             };
             if let Some((task, query, starting)) = taken {
                 return match (task, query) {
-                    (Some(queued), _) => Some(Popped::Task(queued, starting)),
+                    (Some(queued), _) => {
+                        self.was_taken(&queued);
+                        Some(Popped::Task(queued, starting))
+                    }
                     (None, query) => query.map(Popped::Query),
                 };
             }

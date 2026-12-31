@@ -86,6 +86,7 @@ pub use activities::Attempt;
 pub use completion::CompletedWorkflowTask;
 use cross_run::found_in_time;
 pub use nexus::NexusDeps;
+use polls::needs;
 pub use updates::UpdateCall;
 
 /// The epoch that each token has. One server has all logs, and a log that another one takes over
@@ -519,6 +520,8 @@ impl FastPath {
     ) {
         self.updates.observe(state, events);
         self.settle_queries(state, answers);
+        self.matching
+            .keep(state.run_key, || state, |state, entry| needs(state, entry));
         self.waits.notify(state.run_key, state.last_event_id).await;
     }
 

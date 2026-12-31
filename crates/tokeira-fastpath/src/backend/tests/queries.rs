@@ -1,4 +1,6 @@
-use tokeira_runtime::{BufferedQueryCleared, NoRecentQueryPoller, QueryTask, WorkflowNotReady};
+use tokeira_runtime::{
+    BufferedQueryCleared, NoRecentQueryPoller, QueryTask, QueryTimedOut, WorkflowNotReady,
+};
 
 use super::*;
 use crate::testing::workflows::complete_workflow;
@@ -147,6 +149,30 @@ async fn a_query_that_no_worker_can_answer_says_why() {
     server.terminate(run, terminate).await.unwrap();
     let error = server.ask().await.await.unwrap().unwrap_err();
     assert!(error.is::<WorkflowNotReady>(), "{error:?}");
+}
+
+// The queries of a client that asks again and again would pile up with all that was sent with them.
+#[tokio::test(start_paused = true)]
+async fn a_query_that_no_worker_takes_leaves_nothing_behind() {
+    let server = Server::new();
+    server.begin_and_wait().await;
+    // The worker polls once, and not again.
+    assert!(server.poll().await.is_none());
+    let error = server.ask().await.await.unwrap().unwrap_err();
+    assert!(error.is::<QueryTimedOut>(), "{error:?}");
+    assert_eq!(server.matching.holds(), [0, 0]);
+
+    let asked = server.ask().await;
+    assert_eq!(server.matching.holds(), [0, 1]);
+    asked.abort();
+    assert!(asked.await.unwrap_err().is_cancelled());
+    turns().await;
+    assert_eq!(server.matching.holds(), [0, 0]);
+
+    tokio::time::advance(Duration::from_secs(600)).await;
+    let error = server.ask().await.await.unwrap().unwrap_err();
+    assert!(error.is::<NoRecentQueryPoller>(), "{error:?}");
+    assert_eq!(server.matching.holds(), [0, 0]);
 }
 
 // A query only reads, and what it reads is in memory.

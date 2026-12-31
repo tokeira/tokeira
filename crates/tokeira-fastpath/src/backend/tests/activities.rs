@@ -131,8 +131,36 @@ async fn an_activity_can_be_completed_by_its_id_before_a_worker_starts_it() {
     let error = error.downcast_ref();
     assert!(matches!(error, Some(ActivityNotFound { .. })), "{error:?}");
     assert_eq!(server.kinds().await, after);
-    // The task in the queue is of no use to anybody now.
     assert!(server.activity_task().await.is_none());
+}
+
+// No worker ever polls for the activities. Each is completed by its ID, so its task is of no use to
+// anybody from then on.
+#[tokio::test(start_paused = true)]
+async fn an_activity_that_nobody_needs_any_more_leaves_its_queue() {
+    let server = Server::new();
+    server.begin_an_activity().await;
+    for round in 0..3 {
+        assert_eq!(server.waiting(QUEUE, TaskKind::Activity), 1, "{round}");
+        server.finish(by_id("a1"), "somebody").await.unwrap();
+        // The next workflow task is there.
+        assert_eq!(server.matching.holds(), [1, 0], "{round}");
+        assert_eq!(server.waiting(QUEUE, TaskKind::Activity), 0, "{round}");
+        server.task().await;
+        server.complete(vec![schedule_activity()]).await;
+    }
+
+    // The store refuses the start of the next one, so that it waits outside its queue.
+    let queue = queue_of(QUEUE, TaskKind::Activity);
+    server.refuses.store(1, Ordering::Relaxed);
+    let (soon, never) = (Duration::from_millis(1), std::future::pending());
+    let polled = server.poll_activity_task(&queue, worker(), soon, never);
+    assert!(polled.await.unwrap().is_none());
+    server.finish(by_id("a1"), "somebody").await.unwrap();
+    tokio::time::advance(Duration::from_secs(1)).await;
+    turns().await;
+    assert_eq!(server.matching.holds(), [1, 0]);
+    assert_eq!(server.waiting(QUEUE, TaskKind::Activity), 0);
 }
 
 // `respondactivitytaskcanceled/api.go:59-105 @ v1.32.0`.

@@ -48,7 +48,7 @@ fn current_state(c: &WorkflowRun) -> Option<&WorkflowState> {
 }
 
 /// The workflow task `logical_seq`, if it waits for a worker.
-pub(super) fn task_waiting(
+pub(crate) fn task_waiting(
     state: &WorkflowState,
     logical_seq: LogicalTaskSeq,
 ) -> Option<&PendingWorkflowTask> {
@@ -229,7 +229,7 @@ fn scheduled<'a>(
 
 /// The activity of an open run that waits for a worker with this attempt. A closed run keeps the
 /// activities that it had.
-pub(super) fn attempt_waiting<'a>(
+pub(crate) fn attempt_waiting<'a>(
     state: &'a WorkflowState,
     (activity_id, scheduled_event_id): (&str, i64),
     attempt: u32,

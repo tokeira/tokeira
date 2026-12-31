@@ -106,7 +106,7 @@ use effects::{
     stage_started_activity, started_task,
 };
 pub use handlers::FastPathLibrary;
-pub(crate) use handlers::pending_nexus;
+pub(crate) use handlers::{attempt_waiting, pending_nexus, task_waiting};
 use handlers::{nexus_deadline, wants};
 pub use tasks::{
     ActivityDispatch, ActivityRetryDue, ActivityTimeout, CrossRunEffect, NexusCancelRetryDue,

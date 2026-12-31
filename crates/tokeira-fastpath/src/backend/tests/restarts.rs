@@ -1,5 +1,6 @@
 //! What becomes of the workflows if the server ends, and if the store can't be reached for a while.
 
+use tokeira_kernel::WORKFLOW_START_DELAY_TIMER_ID;
 use tokeira_runtime::{UpdateWaitPolicy, WorkflowClosing};
 use tokeira_types::Uuid;
 use tokio::{
@@ -80,6 +81,25 @@ async fn a_restart_changes_nothing_and_brings_back_what_waits() {
     assert_eq!(server.task().await.run_key, runs[0]);
     let events = server.kinds().await;
     assert!(events.iter().any(|it| it == "TimerFired"), "{events:?}");
+}
+
+// The kernel keeps a run's delayed first task as a timer with this name. A workflow can give the
+// same one to a timer of its own, and v1.32.0 takes any that isn't empty (`validateTimerScheduleAttributes`,
+// `command_attr_validator.go:141-163`, `timer_queue_active_task_executor.go:142-188 @ v1.32.0`).
+#[tokio::test(start_paused = true)]
+async fn a_timer_can_have_the_name_of_the_start_delay() {
+    let server = Server::new();
+    server.begin().await;
+    server.task().await;
+    let timer = WorkflowCommand::StartTimer {
+        timer_id: WORKFLOW_START_DELAY_TIMER_ID.into(),
+        fire_at: server.now() + time::Duration::seconds(1),
+    };
+    server.complete(vec![timer]).await;
+    let server = server.restarted().await;
+    server.task().await;
+    let fired = ["TimerFired", "WorkflowTaskScheduled", "WorkflowTaskStarted"];
+    assert_eq!(server.kinds().await[5..], fired);
 }
 
 // Many tasks can wait at a start, and the oldest ones have waited the longest.

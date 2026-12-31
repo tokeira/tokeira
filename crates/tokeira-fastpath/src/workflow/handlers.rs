@@ -324,9 +324,11 @@ impl PureTaskHandler for TimerFireHandler {
         // is a workflow backoff timer, which schedules the first task and
         // records no `TimerFired` (`executeWorkflowBackoffTimerTask` vs
         // `executeUserTimerTimeoutTask`, timer_queue_active_task_executor.go:467,
-        // 142 @ v1.32.0). The normal engine makes the same split
-        // (`scanner.rs`, `command_for_due_timer`).
-        let command = if t.timer_id == WORKFLOW_START_DELAY_TIMER_ID {
+        // 142 @ v1.32.0). No event has started it. A workflow can give a timer
+        // of its own the same name, and that one has a `TimerStarted`.
+        let delays_the_start =
+            t.timer_id == WORKFLOW_START_DELAY_TIMER_ID && t.started_event_id == 0;
+        let command = if delays_the_start {
             Command::WorkflowStartDelayElapsed(WorkflowStartDelayElapsedRequest { fired_at })
         } else {
             Command::TimerDue(TimerDueRequest {

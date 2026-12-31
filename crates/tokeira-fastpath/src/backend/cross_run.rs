@@ -141,13 +141,9 @@ impl FastPath {
         let Err(error) = self.logs.call(share, log, sent).await else {
             return Ok(None);
         };
-        // v1.32.0 records any signal that the target refuses as invalid with this cause, so also
-        // one that is too large (`transfer_queue_active_task_executor.go:755-786 @ v1.32.0`).
-        let invalid = error
-            .downcast_ref::<tonic::Status>()
-            .is_some_and(|status| status.code() == tonic::Code::InvalidArgument);
+        // A store that refuses the content of the change says nothing about the call, so that comes
+        // again (`convertError` in `handler.go:2281-2302 @ v1.32.0`).
         match TerminalCause::from_error(&error, signal) {
-            None if signal && invalid => Ok(Some(TerminalCause::SignalLimit)),
             None => Err(error),
             refused => Ok(refused),
         }

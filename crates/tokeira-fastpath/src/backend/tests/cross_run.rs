@@ -391,6 +391,26 @@ async fn a_call_is_made_once_the_store_can_be_reached_again() {
     }
 }
 
+// The store takes other changes of the target's log, but not this call. v1.32.0 says "too many
+// signals" of a change that is too large for its store, and tries again after any other refusal
+// (`convertError` in `handler.go:2281-2302 @ v1.32.0`). No change is too large for a log.
+#[tokio::test(start_paused = true)]
+async fn a_call_that_the_store_refuses_is_made_again() {
+    for (command, arrives, recorded) in calls() {
+        let (server, target) = Server::with_a_target().await;
+        server.log_down.store(log_of(TARGET), Ordering::Relaxed);
+        server.complete(vec![command]).await;
+        server.has_under_way(WORKFLOW, 1).await;
+        server.refuses.store(1, Ordering::Relaxed);
+        server.log_down.store(LOGS, Ordering::Relaxed);
+        let source = run_key(WORKFLOW, RUN);
+        server.knows_of(source, 1).await;
+        assert_eq!(server.refuses.load(Ordering::Relaxed), 0);
+        assert_eq!(server.count_of(source, recorded).await, 1);
+        assert_eq!(server.count_of(target, arrives).await, 1);
+    }
+}
+
 // The other workflow has got the call, and the caller doesn't know that. The next server makes it
 // again, and the other workflow shows that it has it.
 #[tokio::test(start_paused = true)]

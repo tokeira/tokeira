@@ -144,11 +144,12 @@ records each lease that lapses.
   a new incarnation id. Its leases still name the old id, so nobody can renew them. Once
   they have lapsed, either node may take the bundles, and the workflow completes.
 
-### `dispatch`: activity attempts, timeouts, retries and completions
+### `dispatch`: attempts, timeouts, retries and completions
 
-Property: each attempt starts at most once, and only the live attempt can complete the
-activity (`AtMostOneStartPerIncarnation`,
-[`40_dispatch_handoff`](../../../spec/tla/40_dispatch_handoff.tla)).
+Properties: each activity attempt starts at most once, and only the live attempt can complete
+the activity (`AtMostOneStartPerIncarnation`,
+[`40_dispatch_handoff`](../../../spec/tla/40_dispatch_handoff.tla)). An attempt that no worker
+has times out, also when the node doesn't know that it has started.
 
 - **A completion held past its timeout is refused, and the retry completes.** The
   activity has a 10-second start-to-close timeout. The worker's completion of the first
@@ -156,6 +157,10 @@ activity (`AtMostOneStartPerIncarnation`,
   arrives, and the second attempt completes the activity. The history has one scheduled,
   one started and one completed event. The started event, which records the attempt that
   completed, is at least 10 seconds after the scheduled one.
+- **A workflow task whose start has no answer is given out again.** The store applies the
+  start of the task, and the answer to the node is lost. The worker has an error instead of
+  the task and only goes on asking. The attempt times out 10 to 11 seconds after its start,
+  and the worker gets the second one, which completes the workflow.
 
 ### `outbound`: work one run starts on another run's home
 

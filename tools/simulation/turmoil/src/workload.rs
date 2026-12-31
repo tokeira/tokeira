@@ -74,6 +74,14 @@ pub const ACTIVITY_TIMEOUT: Duration = Duration::from_secs(10);
 /// The step [`late_completion`] records when the first attempt of its
 /// activity reaches the worker, for a fault schedule to trigger on.
 pub const FIRST_ATTEMPT_RECEIVED: &str = "activity attempt 1 received";
+/// The start-to-close timeout of a workflow task whose workflow names none
+/// (`DefaultWorkflowTaskTimeout`, common/primitives/constants.go:16 @ v1.32.0).
+pub const WORKFLOW_TASK_TIMEOUT: Duration = Duration::from_secs(10);
+/// The workflow of [`unanswered_task_start`].
+pub const UNANSWERED: &str = "turmoil-unanswered";
+/// The step [`unanswered_task_start`] records just before it asks for the
+/// workflow's first task, for a fault to be planned for the task's start.
+pub const ASKING_FOR_A_TASK: &str = "the worker asks for the first task";
 
 const TASK_QUEUE: &str = "turmoil-queue";
 /// The node [`work_a_lease_later`] homes its workflow on, for a fault
@@ -380,6 +388,27 @@ pub async fn late_completion(trace: Arc<Mutex<Trace>>) -> anyhow::Result<()> {
         return Ok(());
     }
     worker.record_history("workflow", WORKFLOW_ID).await;
+    Ok(())
+}
+
+/// A workflow on the single node that its first completed task ends.
+///
+/// The worker only asks for a task until it gets one, and says which attempt
+/// that is. A task that has started and never reached it costs an attempt.
+pub async fn unanswered_task_start(trace: Arc<Mutex<Trace>>) -> anyhow::Result<()> {
+    let worker = Worker::new(&[NODE], trace)?;
+    if !worker.start(UNANSWERED, "unanswered", TASK_QUEUE).await {
+        return Ok(());
+    }
+    worker.observe(ASKING_FOR_A_TASK);
+    let Some(task) = worker.poll_workflow_task(TASK_QUEUE).await else {
+        return Ok(());
+    };
+    worker.observe(format!("workflow task attempt {} received", task.attempt));
+    let done = vec![complete_workflow("finished")];
+    if worker.complete_workflow_task(task.task_token, done).await {
+        worker.record_history("workflow", UNANSWERED).await;
+    }
     Ok(())
 }
 

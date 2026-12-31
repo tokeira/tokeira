@@ -313,12 +313,14 @@ async fn the_task_of_a_run_that_has_closed_leaves_its_queue() {
             let queue = queue_of(QUEUE, TaskKind::Workflow);
             let (wait, never) = (Duration::from_secs(10), std::future::pending());
             let polled = server.poll_workflow_task(&queue, false, worker(), wait, never);
-            assert!(polled.await.is_err());
-            assert_eq!(server.matching.holds(), [1, 0]);
+            assert!(polled.await.unwrap().is_none());
+            assert_eq!(server.waiting(QUEUE, TaskKind::Workflow), 1);
             server.down.store(false, Ordering::Relaxed);
         }
         terminated.await.unwrap().unwrap();
+        turns().await;
         assert_eq!(server.matching.holds(), [0, 0], "taken: {taken}");
+        assert_eq!(server.waiting(QUEUE, TaskKind::Workflow), 0);
     }
 }
 
@@ -338,7 +340,8 @@ async fn a_poll_takes_no_further_task_after_its_time() {
     assert_eq!(server.refuses.load(Ordering::Relaxed), 3);
 }
 
-// The store takes nothing for a while. The worker hears that, and its next poll gets the task.
+// The store takes nothing for a while. The worker gets nothing meanwhile, and its next poll gets the
+// task.
 #[tokio::test(start_paused = true)]
 async fn a_task_that_cant_start_during_an_outage_goes_back_into_its_queue() {
     let server = Server::new();
@@ -357,9 +360,7 @@ async fn a_task_that_cant_start_during_an_outage_goes_back_into_its_queue() {
     let fast = server.fast.clone();
     let other = tokio::spawn(async move { fast.start(other, None, None).await });
     turns().await;
-    let error = poll().await.unwrap_err();
-    let status = error.downcast_ref::<tonic::Status>().unwrap();
-    assert_eq!(status.code(), tonic::Code::Unavailable, "{status:?}");
+    assert!(poll().await.unwrap().is_none());
     assert_eq!(server.waiting(QUEUE, TaskKind::Workflow), 1);
     server.down.store(false, Ordering::Relaxed);
     other.await.unwrap().unwrap();
@@ -398,4 +399,36 @@ async fn a_task_whose_start_is_refused_is_tried_again_after_a_pause() {
     let waited = began.elapsed().as_millis();
     assert!((350..=710).contains(&waited), "{waited} ms");
     assert_eq!(server.waiting(QUEUE, TaskKind::Activity), 0);
+}
+
+// Two workflows wait for a worker in one queue, and the log of the first takes nothing any more.
+// Its task waits aside, so the worker gets the other one with the same poll (`default` in
+// `matching_engine.go:848-857 @ v1.32.0`). Once the log is back, the first is the first again.
+#[tokio::test(start_paused = true)]
+async fn a_task_whose_log_is_away_holds_up_none_of_another_log() {
+    let server = Server::new();
+    let (away, there) = (ids_in(0, 2), ids_in(1, 1));
+    for id in [&away[0], &there[0]] {
+        let start = start_request(id, RUN, server.now());
+        server.send(start).await.unwrap();
+    }
+    server.log_down.store(0, Ordering::Relaxed);
+    let last = start_request(&away[1], RUN, server.now());
+    let fast = server.fast.clone();
+    let last = tokio::spawn(async move { fast.start(last, None, None).await });
+    time_passes(Duration::from_secs(6)).await;
+
+    let there = run_key(&there[0], RUN);
+    server.complete_run(there, Vec::new()).await;
+    let began = Instant::now();
+    let polled = server.poll_at(QUEUE, Duration::from_secs(3)).await;
+    assert!(polled.is_none());
+    assert_eq!(began.elapsed(), Duration::from_secs(3));
+    assert_eq!(server.waiting(QUEUE, TaskKind::Workflow), 1);
+    server.log_down.store(LOGS, Ordering::Relaxed);
+    last.await.unwrap().unwrap();
+    turns().await;
+    for id in &away {
+        assert_eq!(server.task().await.run_key, run_key(id, RUN));
+    }
 }

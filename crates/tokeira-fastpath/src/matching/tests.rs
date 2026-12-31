@@ -1,11 +1,12 @@
-use std::sync::atomic::Ordering;
+use std::{collections::BTreeSet, pin::pin, sync::atomic::Ordering, task::Poll};
 
 use tokeira_runtime::{
-    DEFAULT_PRIORITY_KEY,
+    DEFAULT_PRIORITY_KEY, QueryResult,
     poller_scaling::{SCALING_BACKLOG_AGE, SCALING_WAIT_TIME},
     scope_poll_match,
 };
-use tokeira_types::Uuid;
+use tokeira_types::{Payloads, TaskQueueName, Uuid, WorkerTaskClass, WorkerTaskOrigin};
+use tokio::sync::oneshot;
 
 use super::*;
 
@@ -26,6 +27,23 @@ impl Matching {
                 .sum(),
             queues().map(|it| it.queries.lock().unwrap().len()).sum(),
         ]
+    }
+
+    /// Each task in a queue is known as one of its run, and nothing else is.
+    fn agrees(&self) {
+        let queues = self.queues.lock().unwrap();
+        let queued: BTreeSet<Place> = queues
+            .by_id
+            .values()
+            .flat_map(|it| Vec::from_iter(it.entries.lock().unwrap().queued.keys().copied()))
+            .collect();
+        let offers = self.offers.lock().unwrap();
+        let known: BTreeSet<Place> = offers
+            .values()
+            .flat_map(|of_run| of_run.keys().copied())
+            .collect();
+        assert!(queued == known, "{} and {}", queued.len(), known.len());
+        assert!(offers.values().all(|of_run| !of_run.is_empty()));
     }
 }
 
@@ -325,4 +343,127 @@ async fn idle_queues_go_once_there_are_many() {
     take(&matching, &has_a_task).await;
     matching.add(&is_polled, entry(4));
     assert!(poll.await.unwrap());
+}
+
+// The end of a poll's wait and something for it come at once. v1.32.0 leaves a second at that
+// moment to answer the worker, and starts nothing any more (`returnEmptyTaskTimeBudget`,
+// `matching_engine.go:3049 @ v1.32.0`). So the next poll gets it.
+#[tokio::test(start_paused = true)]
+async fn a_poll_takes_nothing_that_comes_after_its_time() {
+    let matching = Matching::default();
+    let id = queue_id();
+    for query in [false, true] {
+        let ends = tokio::time::Instant::now() + Duration::from_secs(1);
+        let mut late = pin!(matching.pop(&id, ends));
+        let mut next = pin!(matching.pop(&id, far()));
+        std::future::poll_fn(|cx| {
+            assert!(late.as_mut().poll(cx).is_pending());
+            assert!(next.as_mut().poll(cx).is_pending());
+            Poll::Ready(())
+        })
+        .await;
+        // Nobody has polled the two meanwhile, as on a busy server.
+        tokio::time::advance(Duration::from_millis(1_100)).await;
+        let (task, _reply) = a_query();
+        let _asked = query.then(|| matching.push_query(&id, task));
+        if !query {
+            matching.add(&id, entry(1));
+        }
+        assert!(late.await.is_none());
+        assert!(next.await.is_some());
+    }
+}
+
+// Each change of a run takes out the tasks that it doesn't need any more, and all polls and all
+// other runs wait for that.
+#[tokio::test]
+async fn the_tasks_of_a_run_leave_without_a_look_at_each_for_each() {
+    let matching = Matching::default();
+    let [id, others] = [queue_id(), queue_id()];
+    let run = RunKey(Uuid::from_u128(1));
+    for n in 0..50_000 {
+        matching.push(&id, run, entry(n));
+    }
+    matching.push(&others, run, entry(1));
+    let began = std::time::Instant::now();
+    matching.keep(
+        run,
+        || (),
+        |(), entry| matches!(entry, Entry::Workflow { logical_seq, .. } if *logical_seq == 1),
+    );
+    assert!(began.elapsed() < Duration::from_secs(5));
+    assert_eq!(matching.holds(), [2, 0]);
+    matching.agrees();
+    matching.keep(run, || (), |(), _| false);
+    assert_eq!(matching.holds(), [0, 0]);
+    matching.agrees();
+}
+
+// Polls take tasks of a run and put them back while the run's changes take them out.
+#[test]
+fn a_run_knows_where_its_tasks_are_whatever_comes_at_once() {
+    let matching = Matching::default();
+    let id = queue_id();
+    let run = RunKey(Uuid::from_u128(1));
+    let runs = || {
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+    };
+    std::thread::scope(|threads| {
+        threads.spawn(|| {
+            for n in 0..20_000 {
+                matching.push(&id, run, entry(n));
+            }
+        });
+        threads.spawn(|| {
+            runs().block_on(async {
+                let now = tokio::time::Instant::now();
+                for n in 0..20_000 {
+                    let taken = matching.pop(&id, now).await;
+                    if let Some(Popped::Task(queued, _)) = taken
+                        && n % 2 == 0
+                    {
+                        matching.unpop(&id, queued);
+                    }
+                }
+            });
+        });
+        for n in 0..200 {
+            let odd = |(): &(), entry: &Entry| matches!(entry, Entry::Workflow { logical_seq, .. } if logical_seq % 200 > n);
+            matching.keep(run, || (), odd);
+        }
+    });
+    matching.agrees();
+    matching.keep(run, || (), |(), _| false);
+    assert_eq!(matching.holds(), [0, 0]);
+    matching.agrees();
+}
+
+/// A query for nobody, and what its client waits for.
+fn a_query() -> (QueryTask, oneshot::Receiver<QueryResult>) {
+    let queue = QueueKey {
+        namespace_id: NamespaceId(Uuid::nil()),
+        task_queue: TaskQueueName("queries".into()),
+        task_kind: TaskKind::Workflow,
+        build_id: None,
+        deployment: None,
+    };
+    let (name, class) = (queue.task_queue.clone(), WorkerTaskClass::Query);
+    let (response_tx, reply) = oneshot::channel();
+    let task = QueryTask {
+        priority_key: DEFAULT_PRIORITY_KEY,
+        run_key: RunKey(Uuid::nil()),
+        required_barrier: 0,
+        query_type: "state".into(),
+        query_args: Payloads::default(),
+        origin: WorkerTaskOrigin::from_queue_key(&queue, name, class),
+        queue,
+        sticky_preferred: None,
+        sticky_queue: None,
+        deadline: OffsetDateTime::now_utc() + time::Duration::hours(1),
+        claim: None,
+        response_tx,
+    };
+    (task, reply)
 }

@@ -104,8 +104,11 @@ impl Entry {
 /// keeps a respooled task's `CreateTime`.
 type Place = (tokio::time::Instant, u64);
 
-/// Which queue an entry is in, and where.
-type InQueue = (Weak<Queue>, Place);
+/// Where the tasks of a run are, and in which queue each of them is.
+type Offers = HashMap<Place, Weak<Queue>>;
+
+/// How many tasks of a run are forgotten at a time. The polls wait meanwhile.
+const AT_ONCE: usize = 64;
 
 /// An entry in a queue, with when it was queued and whether it is backlog.
 #[derive(Debug)]
@@ -123,8 +126,8 @@ pub(crate) struct Queued {
     /// poll, so it marks the entry that poll will take as not backlog, and as
     /// backlog after all if the poll leaves first ([`Entries::withdraw`]).
     spooled: bool,
-    /// How long it waits each time that its start is refused ([`Matching::unpop_later`]).
-    pauses: Pauses,
+    /// How long it waits aside each time that its start is refused ([`Matching::aside`]).
+    pub(crate) pauses: Pauses,
 }
 
 /// What a poll takes from a queue. A backlog task comes with its place in the
@@ -366,8 +369,9 @@ pub(crate) struct Matching {
     /// gets into its queue, and until it has left that. If its queue goes, the run's
     /// next change takes it from here.
     ///
-    /// This lock is taken last.
-    offers: Mutex<HashMap<RunKey, Vec<InQueue>>>,
+    /// This lock is taken last. All queues share it, so nobody has it for longer than it
+    /// takes to look something up.
+    offers: Mutex<HashMap<RunKey, Offers>>,
     /// Counts the entries, for their [`Place`].
     made: AtomicU64,
 }
@@ -454,15 +458,18 @@ impl Matching {
     fn is_offered(&self, run: RunKey, queue: &Arc<Queue>, place: Place) {
         let mut offers = self.offers.lock().expect("offers lock poisoned");
         let of_run = offers.entry(run).or_default();
-        of_run.push((Arc::downgrade(queue), place));
+        of_run.insert(place, Arc::downgrade(queue));
     }
 
-    fn was_taken(&self, queued: &Queued) {
+    /// The tasks of `run` that were at `places` aren't in a queue any more.
+    fn have_left(&self, run: RunKey, places: &[Place]) {
         let mut offers = self.offers.lock().expect("offers lock poisoned");
-        if let Some(of_run) = offers.get_mut(&queued.run) {
-            of_run.retain(|(_, place)| *place != queued.place);
+        if let Some(of_run) = offers.get_mut(&run) {
+            for place in places {
+                of_run.remove(place);
+            }
             if of_run.is_empty() {
-                offers.remove(&queued.run);
+                offers.remove(&run);
             }
         }
     }
@@ -483,29 +490,23 @@ impl Matching {
             let offers = self.offers.lock().expect("offers lock poisoned");
             offers.get(&run).cloned()
         };
-        let Some(mut gone) = of_run else {
+        let Some(of_run) = of_run else {
             return;
         };
         let state = read();
-        gone.retain(|(queue, place)| {
+        let goes = |(place, queue): (Place, Weak<Queue>)| {
             let Some(queue) = queue.upgrade() else {
-                return true;
+                return Some(place);
             };
             let mut entries = queue.entries.lock().expect("queue lock poisoned");
             // If a poll has just taken it, that can bring it back.
-            let entry = entries.queued.get(place).map(|queued| &queued.entry);
-            let goes = entry.is_some_and(|entry| !needs(&state, entry));
-            if goes {
-                entries.remove(*place);
-            }
-            goes
-        });
-        let mut offers = self.offers.lock().expect("offers lock poisoned");
-        if let Some(of_run) = offers.get_mut(&run) {
-            of_run.retain(|(_, place)| gone.iter().all(|(_, other)| other != place));
-            if of_run.is_empty() {
-                offers.remove(&run);
-            }
+            let entry = &entries.queued.get(&place)?.entry;
+            let goes = !needs(&state, entry);
+            goes.then(|| entries.remove(place))?.map(|gone| gone.place)
+        };
+        let gone: Vec<Place> = of_run.into_iter().filter_map(goes).collect();
+        for some in gone.chunks(AT_ONCE) {
+            self.have_left(run, some);
         }
     }
 
@@ -620,28 +621,14 @@ impl Matching {
         queue.put_back(queued);
     }
 
-    /// [`Self::unpop`] for an entry whose start was refused and is likely to be refused again. It
-    /// waits longer each time, so that it doesn't keep the polls from the others in the queue. It
-    /// counts as backlog meanwhile. `then` is called when it is back.
-    pub(crate) fn unpop_later(
-        self: &Arc<Self>,
-        id: QueueId,
-        mut queued: Queued,
-        then: impl FnOnce() + Send + 'static,
-    ) {
-        let (queue, added) = (self.queue(&id), queued.place.0);
-        let pause = queued.pauses.next();
+    /// Count `queued`, whose start has ended, as backlog of queue `id` for as long as the answer
+    /// lives. It waits aside meanwhile, and doesn't keep the polls from the others in the queue.
+    pub(crate) fn aside(&self, id: &QueueId, queued: &Queued) -> Starting {
+        let (queue, added) = (self.queue(id), queued.place.0);
         let mut scaling = queue.scaling.lock().expect("scaling lock poisoned");
         scaling.starting.push(added);
         drop(scaling);
-        let waits = Starting { queue, added };
-        let matching = Arc::clone(self);
-        tokio::spawn(async move {
-            tokio::time::sleep(pause).await;
-            matching.unpop(&id, queued);
-            drop(waits);
-            then();
-        });
+        Starting { queue, added }
     }
 
     /// The poller-scaling decision for a poll on queue `id` that matched as
@@ -790,7 +777,7 @@ impl Matching {
             if let Some((task, query, starting)) = taken {
                 return match (task, query) {
                     (Some(queued), _) => {
-                        self.was_taken(&queued);
+                        self.have_left(queued.run, &[queued.place]);
                         Some(Popped::Task(queued, starting))
                     }
                     (None, query) => query.map(Popped::Query),
@@ -800,10 +787,13 @@ impl Matching {
             // mid-wait, and must leave the count, and any entry offered to it,
             // as it should.
             let mut waiting = PollWaiting::new(&queue);
-            if tokio::time::timeout_at(deadline, queue.ready.notified())
-                .await
-                .is_err()
-            {
+            let ready = tokio::time::timeout_at(deadline, queue.ready.notified()).await;
+            // Both can be over by the time somebody looks, and then `ready` says only that
+            // something is there. It is for the next poll.
+            if tokio::time::Instant::now() >= deadline {
+                if ready.is_ok() {
+                    queue.ready.notify_one();
+                }
                 return None;
             }
             waiting.woken = true;

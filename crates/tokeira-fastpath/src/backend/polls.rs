@@ -182,11 +182,11 @@ impl FastPath {
         let (id, deadline) = (queue_id(queue), wait.ends);
         tokio::select! {
             // To take a task is the last thing that `pop` does. So ending its wait here can't
-            // lose one, and one that is there goes before the other two.
+            // lose one, and one that is there goes before `leave`. After a stop none can start.
             biased;
+            reason = self.logs.until_stopped() => Err(refusal(reason.into())),
             popped = self.matching.pop(&id, deadline) => Ok(popped),
             () = leave => Ok(None),
-            reason = self.logs.until_stopped() => Err(refusal(reason.into())),
         }
     }
 
@@ -326,11 +326,11 @@ impl FastPath {
         }
     }
 
-    /// What became of the start of `queued`. If the logs don't take anything for now, the task goes
-    /// back into its queue and the worker hears it. If the store has refused what this start
-    /// writes, the run still needs the task, and only the queue can bring it. So it goes back
-    /// after a pause, and the poll goes on to the next one (`matching_engine.go:848-857 @
-    /// v1.32.0`). A run that is gone needs no task.
+    /// What became of the start of `queued`. If the run's log takes nothing for now, or the store
+    /// has refused what this start writes, the run still needs the task, and only the queue can
+    /// bring it. So it goes back after a pause, to the place that it had, and the poll goes on to
+    /// the next one (`matching_engine.go:848-857 @ v1.32.0`). That one can be of another log. A run
+    /// that is gone needs no task.
     ///
     /// A start that fails because the run is damaged will always fail. In its queue, the task
     /// would stand in front of all others, so it is dropped (`nonRetryableErrorsDropTask`,
@@ -350,31 +350,55 @@ impl FastPath {
         // Everything that isn't a status is a defect or damage.
         let status = error.downcast_ref::<tonic::Status>();
         match status.map_or(tonic::Code::Internal, tonic::Status::code) {
-            // The worker of a cancelled one has gone before the start was on its way.
-            tonic::Code::Unavailable | tonic::Code::Cancelled => {
-                let key = queued.entry.key().clone();
-                self.matching.unpop(&queue_id(queue), queued);
-                self.keep_needed(&key);
+            // The worker has gone before the start was on its way.
+            tonic::Code::Cancelled => {
+                self.back(&queue_id(queue), queued);
                 return Err(error);
             }
             tonic::Code::Internal | tonic::Code::DataLoss => {
                 tracing::error!(?task, why, "dropped a task, because it can't be started");
             }
+            // The writer says itself that it takes nothing.
+            tonic::Code::Unavailable => self.back_later(queue_id(queue), queued),
             _ => {
                 tracing::warn!(
                     ?task,
                     why,
                     "the start of a task was refused. It is tried again"
                 );
-                let (fast, key) = (Arc::downgrade(self), queued.entry.key().clone());
-                self.matching.unpop_later(queue_id(queue), queued, move || {
-                    if let Some(fast) = fast.upgrade() {
-                        fast.keep_needed(&key);
-                    }
-                });
+                self.back_later(queue_id(queue), queued);
             }
         }
         Ok(None)
+    }
+
+    /// Put a task back into its queue that a poll has taken and nobody has started.
+    fn back(&self, id: &QueueId, queued: Queued) {
+        let key = queued.entry.key().clone();
+        self.matching.unpop(id, queued);
+        // The change that has made it needless can have come before it was there again.
+        self.keep_needed(&key);
+    }
+
+    /// [`Self::back`] for a task whose next start is likely to be refused as well. That waits
+    /// longer each time, but if the log of its run takes nothing, at most until it does again.
+    fn back_later(self: &Arc<Self>, id: QueueId, mut queued: Queued) {
+        let Ok((log, _)) = place(queued.entry.key()) else {
+            return;
+        };
+        let pause = queued.pauses.next();
+        let counts = self.matching.aside(&id, &queued);
+        // The pause can take seconds, and doesn't keep the fast path from going.
+        let (fast, logs) = (Arc::downgrade(self), self.logs.clone());
+        tokio::spawn(async move {
+            // After a stop, the next server finds the task in the run.
+            if logs.pause(log, pause).await.is_ok()
+                && let Some(fast) = fast.upgrade()
+            {
+                fast.back(&id, queued);
+            }
+            drop(counts);
+        });
     }
 
     /// Take the tasks of the run `key` out of their queues that it doesn't need any more, by what

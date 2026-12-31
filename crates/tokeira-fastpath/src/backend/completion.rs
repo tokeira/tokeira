@@ -7,10 +7,11 @@
 
 use anyhow::Result;
 use tokeira_kernel::{
-    Command, LoadedRun, Reject, ResetStickyRequest, TerminateOnWorkflowTaskFailedRequest,
-    Transition, UpdateProtocolBody, VersioningBehavior, WorkflowCommand, WorkflowIdReusePolicy,
-    WorkflowState, WorkflowTaskCompletedRequest, WorkflowTaskFailedCause,
-    WorkflowTaskFailedRequest, WorkflowTaskType, limits::SYSTEM_NEXUS_ENDPOINT,
+    Command, LoadedRun, PendingWorkflowTask, Reject, ResetStickyRequest,
+    TerminateOnWorkflowTaskFailedRequest, Transition, UpdateProtocolBody, VersioningBehavior,
+    WorkflowCommand, WorkflowIdReusePolicy, WorkflowState, WorkflowTaskCompletedRequest,
+    WorkflowTaskFailedCause, WorkflowTaskFailedRequest, WorkflowTaskType,
+    limits::SYSTEM_NEXUS_ENDPOINT,
 };
 use tokeira_runtime::{
     CompletionDeployment, ContinueAsNewError, KernelRejected, QueryAnswers, StartedActivityTask,
@@ -329,10 +330,13 @@ impl FastPath {
         // again (`rejectUnprocessedUpdates`,
         // `workflow_task_completed_handler.go:226-275 @ v1.32.0`).
         if let End::Completed(completed) = &end {
-            if completed.heartbeat {
-                self.updates.keep_across_heartbeat(run, task);
-            } else if state.is_open() {
+            if !completed.heartbeat && state.is_open() {
                 self.updates.reject_unprocessed(run, task);
+            }
+            // The same worker goes on, so a task that has started with this change brings it only
+            // what it hasn't had (`respondworkflowtaskcompleted/api.go:784-792 @ v1.32.0`).
+            if let Some(next) = started_after(state, token.logical_seq) {
+                self.updates.send(run, next.logical_seq.0, false);
             }
         }
         self.count(&transition.dispatch_ops);
@@ -577,6 +581,12 @@ fn started_eager_activities(
     Ok(tasks)
 }
 
+/// The task that has started with the change that completed the task `completed`, if one has.
+fn started_after(state: &WorkflowState, completed: LogicalTaskSeq) -> Option<&PendingWorkflowTask> {
+    let task = state.pending_workflow_task.as_ref();
+    task.filter(|task| task.logical_seq != completed && task.started_event_id.is_some())
+}
+
 /// The workflow task that has started together with the completion of `completed`, if one has.
 ///
 /// It counts as a sticky match whatever the run says, so the worker gets the events since its last
@@ -587,10 +597,7 @@ fn inline_workflow_task(
     completed: LogicalTaskSeq,
     identity: WorkerIdentity,
 ) -> Result<Option<StartedWorkflowTask>> {
-    let started = state.pending_workflow_task.as_ref().is_some_and(|pending| {
-        pending.logical_seq != completed && pending.started_event_id.is_some()
-    });
-    if !started {
+    if started_after(state, completed).is_none() {
         return Ok(None);
     }
     let version = state.effective_deployment();

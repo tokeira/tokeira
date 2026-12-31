@@ -176,6 +176,32 @@ async fn an_update_that_comes_during_a_task_goes_with_the_next_one() {
     );
 }
 
+// v1.32.0 chooses what a task carries while it starts it and has the run
+// (`recordworkflowtaskstarted/api.go:220-232, 452-460`,
+// `respondworkflowtaskcompleted/api.go:784-792 @ v1.32.0`). So it makes no difference when the
+// answer for the worker is put together.
+#[tokio::test(start_paused = true)]
+async fn an_update_that_comes_after_the_start_of_a_task_never_goes_with_it() {
+    for inline in [false, true] {
+        let server = Server::new();
+        server.begin().await;
+        let mut task = server.task().await;
+        if inline {
+            let more = wants_the_next(server.more_time().await);
+            task = server.answer(more).await.unwrap().workflow_task.unwrap();
+        }
+        let update = server.updates("u1").await;
+        let carried = server.updates_of_task(&task.token).await.unwrap();
+        assert_eq!(carried, [], "inline {inline}");
+        // The worker hasn't seen the update, so it hasn't ignored it either.
+        server.complete(Vec::new()).await;
+        assert_eq!(server.next_updates().await, ["u1"], "inline {inline}");
+        server.does(&["u1"]).await;
+        let update = update.await.unwrap().unwrap();
+        assert!(is_done(&update, "done"), "{update:?}");
+    }
+}
+
 // `TestSpeculativeWorkflowTask_Heartbeat`; `update.go:551-592`,
 // `recordworkflowtaskstarted/api.go:452-457 @ v1.32.0`.
 #[tokio::test(start_paused = true)]

@@ -192,7 +192,10 @@ impl FastPath {
                     Ok(needed(decided(run, command, ctx))?.map_or(Step::Keep(None), Step::Commit))
                 },
                 |fast, transition| async move {
-                    fast.updates.send_again(transition.next_state.run_key);
+                    let state = &transition.next_state;
+                    if let Some(task) = &state.pending_workflow_task {
+                        fast.updates.send(state.run_key, task.logical_seq.0, true);
+                    }
                     fast.tell(&transition).await;
                     Some(transition.next_state)
                 },

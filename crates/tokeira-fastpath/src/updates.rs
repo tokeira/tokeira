@@ -15,21 +15,19 @@
 //!
 //! **It changes only under the lock of the run's workflow ID**, and after the change of the run
 //! is durable. So what it holds and what the run says fit together for everybody who has the
-//! lock. Only [`UpdateRegistry::leave`] and [`UpdateRegistry::take_to_send`] come without it.
+//! lock. Only [`UpdateRegistry::leave`] comes without it. The other uses without it only read.
 //!
-//! **Which task has a request is said by the task's sequence.** An entry has the workflow task on
-//! which it was last sent. A task that fails or times out is followed by one with another
-//! sequence. That one doesn't have the request yet, so nobody has to change the entry when a task
-//! ends. Each such task is a repeated attempt, and v1.32.0 sends its updates again on one
-//! (`includeAlreadySent`, `recordworkflowtaskstarted/api.go:452-457` @ v1.32.0).
+//! **What a workflow task carries is fixed when it starts** ([`UpdateRegistry::send`]), as in
+//! v1.32.0, which chooses it while it has the run (`recordworkflowtaskstarted/api.go:452-457` @
+//! v1.32.0). The answer for its worker is put together later, and an update that comes in between
+//! belongs to the next task. An entry has the sequence of the task whose worker has it. A task
+//! that fails or times out is followed by one with another sequence, so nobody has to change the
+//! entry when a task ends.
 //!
-//! **A heartbeat keeps an update sent.** It leaves the updates that the worker has neither
-//! accepted nor rejected with that worker, and in v1.32.0 an update that was sent never goes
-//! back to admitted. So the task that the heartbeat's own response starts doesn't carry it again
-//! (`update.go:551-591`, `recordworkflowtaskstarted/api.go:452-457` @ v1.32.0), and the worker
-//! answers it on a later task. [`UpdateRegistry::keep_across_heartbeat`] makes such an entry
-//! count as sent on every task from its own on, until a worker polls a task of the run
-//! ([`UpdateRegistry::send_again`]) or a repeated attempt sends it again.
+//! **A heartbeat leaves an update with its worker.** In v1.32.0 an update that was sent never goes
+//! back to admitted. So the task that the heartbeat's own response starts brings only new ones,
+//! and the worker answers the others on that task or a later one (`update.go:551-591` @ v1.32.0).
+//! A task that a worker polls brings all of them again, because it can be another worker.
 //!
 //! [`WorkflowRun::forget_volatile`]: crate::workflow::WorkflowRun::forget_volatile
 
@@ -97,18 +95,10 @@ struct Unanswered {
     /// The order of admission. The messages of a workflow task follow it (`registry.go:344-349`
     /// @ v1.32.0).
     admitted: u64,
-    /// The workflow task, by its logical sequence, on which it was last sent.
+    /// The workflow task, by its logical sequence, whose worker has it. `None` until one has.
     sent_on: Option<u64>,
-    /// Whether a heartbeat left it with the worker.
-    kept: bool,
-}
-
-impl Unanswered {
-    /// Whether the worker that has workflow task `logical_seq` has this request.
-    fn sent_for(&self, logical_seq: u64) -> bool {
-        self.sent_on
-            .is_some_and(|sent| sent == logical_seq || (self.kept && sent < logical_seq))
-    }
+    /// Whether that task has brought it. If not, the worker had it already.
+    brought: bool,
 }
 
 #[derive(Debug)]
@@ -121,9 +111,10 @@ struct Entry {
 }
 
 impl Entry {
-    fn sent_for(&self, logical_seq: u64) -> bool {
+    /// Whether the worker that has workflow task `logical_seq` has this request.
+    fn sent_on(&self, logical_seq: u64) -> bool {
         let unanswered = self.unanswered.as_ref();
-        unanswered.is_some_and(|request| request.sent_for(logical_seq))
+        unanswered.is_some_and(|request| request.sent_on == Some(logical_seq))
     }
 }
 
@@ -178,7 +169,7 @@ impl UpdateRegistry {
                 request_bytes,
                 admitted: held.admitted,
                 sent_on: None,
-                kept: false,
+                brought: false,
             }),
             waiters: Vec::new(),
         };
@@ -251,48 +242,30 @@ impl UpdateRegistry {
             .fold(0, u64::saturating_add)
     }
 
-    /// The requests that workflow task `logical_seq` is to carry, in the order of admission, and
-    /// marked as sent on it: those that are neither accepted nor sent for this task already.
-    /// With `include_sent` also the latter, because a repeated attempt sends them again
+    /// Workflow task `logical_seq` has started, so its worker has all requests of `run` from now
+    /// on. It brings those that no worker has had, and with `again` the others too
     /// (`update.go:551-591` @ v1.32.0).
-    pub(crate) fn take_to_send(
-        &self,
-        run: RunKey,
-        logical_seq: u64,
-        include_sent: bool,
-    ) -> Vec<AdmittedUpdateRequest> {
-        let mut held = self.held();
-        let mut chosen: Vec<_> = held
-            .all_unanswered(run)
-            .filter(|update| include_sent || !update.sent_for(logical_seq))
-            .map(|update| {
-                update.sent_on = Some(logical_seq);
-                update.kept = false;
-                (update.admitted, update.request.clone())
-            })
-            .collect();
-        chosen.sort_by_key(|(admitted, _)| *admitted);
-        chosen.into_iter().map(|(_, request)| request).collect()
-    }
-
-    /// Leave the updates that were sent on workflow task `logical_seq` with the worker, whose
-    /// completion of that task is a heartbeat. The tasks after it count them as sent.
     ///
-    /// This comes before anybody can start the next task or get its updates.
-    pub(crate) fn keep_across_heartbeat(&self, run: RunKey, logical_seq: u64) {
+    /// This comes before anybody else can change the run, so everybody knows which updates the
+    /// task has.
+    pub(crate) fn send(&self, run: RunKey, logical_seq: u64, again: bool) {
         for update in self.held().all_unanswered(run) {
-            update.kept |= update.sent_for(logical_seq);
+            update.brought = again || update.sent_on.is_none();
+            update.sent_on = Some(logical_seq);
         }
     }
 
-    /// Count what a heartbeat left with the worker as unsent again, because a worker has polled
-    /// the run's next workflow task and didn't get it in the heartbeat's own response. Only there
-    /// does v1.32.0 leave them out (`includeAlreadySent`, `recordworkflowtaskstarted/api.go:
-    /// 452-457` @ v1.32.0). This comes when the task has started, before its updates are chosen.
-    pub(crate) fn send_again(&self, run: RunKey) {
-        for update in self.held().all_unanswered(run) {
-            update.kept = false;
-        }
+    /// The requests that workflow task `logical_seq` has brought and nobody has answered, in the
+    /// order of admission.
+    pub(crate) fn brought_by(&self, run: RunKey, logical_seq: u64) -> Vec<AdmittedUpdateRequest> {
+        let mut held = self.held();
+        let mut brought: Vec<_> = held
+            .all_unanswered(run)
+            .filter(|update| update.brought && update.sent_on == Some(logical_seq))
+            .map(|update| (update.admitted, update.request.clone()))
+            .collect();
+        brought.sort_by_key(|(admitted, _)| *admitted);
+        brought.into_iter().map(|(_, request)| request).collect()
     }
 
     /// The updates that the worker with workflow task `logical_seq` has and hasn't answered. If
@@ -301,7 +274,7 @@ impl UpdateRegistry {
     pub(crate) fn delivered_on(&self, run: RunKey, logical_seq: u64) -> Vec<String> {
         self.held()
             .all_unanswered(run)
-            .filter(|update| update.sent_for(logical_seq))
+            .filter(|update| update.sent_on == Some(logical_seq))
             .map(|update| update.request.update_id.clone())
             .collect()
     }
@@ -327,14 +300,14 @@ impl UpdateRegistry {
     /// `respondworkflowtaskcompleted/api.go:1114-1127` @ v1.32.0).
     pub(crate) fn abort_sent(&self, run: RunKey, logical_seq: u64) {
         let resolution = UpdateResolution::AbortedByWorkflowTaskFailure;
-        self.end(run, |_, entry| entry.sent_for(logical_seq), &resolution);
+        self.end(run, |_, entry| entry.sent_on(logical_seq), &resolution);
     }
 
     /// Reject the updates on workflow task `logical_seq` that the worker has ignored
     /// (`rejectUnprocessedUpdates`, `workflow_task_completed_handler.go:226-275` @ v1.32.0).
     pub(crate) fn reject_unprocessed(&self, run: RunKey, logical_seq: u64) {
         let resolution = UpdateResolution::Completed(UpdateOutcome::RejectedUnprocessed);
-        self.end(run, |_, entry| entry.sent_for(logical_seq), &resolution);
+        self.end(run, |_, entry| entry.sent_on(logical_seq), &resolution);
     }
 
     /// Answer the callers of `update_ids`, which a completion has accepted or completed only after

@@ -25,29 +25,35 @@ fn ids(sent: Vec<AdmittedUpdateRequest>) -> Vec<String> {
     sent.into_iter().map(|update| update.update_id).collect()
 }
 
-// `update.go:551-591` @ v1.32.0. A polled task sends it again as well (`send_again`).
+// `update.go:551-591` @ v1.32.0.
 #[test]
-fn a_heartbeat_keeps_an_update_sent_until_a_retry() {
+fn a_task_brings_again_what_a_worker_has_had_only_if_it_is_told_to() {
     let registry = registry_with_one_update();
-    assert_eq!(ids(registry.take_to_send(run(), 1, false)), ["u1"]);
-    registry.keep_across_heartbeat(run(), 1);
-    assert!(registry.take_to_send(run(), 2, false).is_empty());
+    assert!(!registry.is_sent(run(), "u1"));
+    registry.send(run(), 1, false);
+    assert_eq!(ids(registry.brought_by(run(), 1)), ["u1"]);
+    registry.send(run(), 2, false);
+    assert!(registry.brought_by(run(), 2).is_empty());
     assert_eq!(registry.delivered_on(run(), 2), ["u1"]);
-    assert!(registry.take_to_send(run(), 3, false).is_empty());
-    assert_eq!(ids(registry.take_to_send(run(), 3, true)), ["u1"]);
+    registry.send(run(), 3, true);
+    assert_eq!(ids(registry.brought_by(run(), 3)), ["u1"]);
     assert_eq!(registry.delivered_on(run(), 3), ["u1"]);
-    assert!(registry.delivered_on(run(), 4).is_empty());
+    assert!(registry.is_sent(run(), "u1"));
 }
 
 #[test]
-fn without_a_heartbeat_an_update_counts_on_its_own_task_only() {
+fn to_ask_what_a_task_brings_changes_nothing() {
     let registry = registry_with_one_update();
-    assert!(!registry.is_sent(run(), "u1"));
-    assert_eq!(ids(registry.take_to_send(run(), 1, false)), ["u1"]);
-    assert!(registry.delivered_on(run(), 2).is_empty());
-    // The worker has had it all the same.
-    assert!(registry.is_sent(run(), "u1"));
-    assert_eq!(ids(registry.take_to_send(run(), 2, false)), ["u1"]);
+    registry.send(run(), 1, true);
+    hold(&registry, "u2");
+    registry.send(run(), 2, true);
+    hold(&registry, "u3");
+    // The one who asks about the first task is late, and the second one still has both.
+    assert!(registry.brought_by(run(), 1).is_empty());
+    assert!(registry.delivered_on(run(), 1).is_empty());
+    assert_eq!(ids(registry.brought_by(run(), 2)), ["u1", "u2"]);
+    assert_eq!(registry.delivered_on(run(), 2).len(), 2);
+    assert!(!registry.is_sent(run(), "u3"));
 }
 
 #[test]
@@ -58,7 +64,8 @@ fn updates_are_sent_in_the_order_of_their_admission() {
         hold(&registry, update_id);
     }
     assert_eq!(registry.held_request_bytes(run()), 200);
-    assert_eq!(ids(registry.take_to_send(run(), 1, false)), admitted);
+    registry.send(run(), 1, false);
+    assert_eq!(ids(registry.brought_by(run(), 1)), admitted);
 }
 
 // Whoever waits can go at any time, and what nobody needs any more goes with them.

@@ -130,11 +130,11 @@ impl FastPath {
         self.reached(joined, deadline).await
     }
 
-    /// The updates for the answer to the worker that has started the task `token`.
+    /// The updates for the answer to the worker that has started the task `token`: those that the
+    /// task has brought and that wait for the worker. To ask changes nothing.
     ///
     /// If the task has ended and another one has started by now, there are none, because the
-    /// worker of that one gets them. A repeated attempt gets those again that an earlier one had
-    /// (`recordworkflowtaskstarted/api.go:452-457 @ v1.32.0`).
+    /// worker of that one gets them.
     pub async fn updates_of_task(
         &self,
         token: &WorkflowTaskToken,
@@ -150,8 +150,7 @@ impl FastPath {
         if !runs {
             return Ok(Vec::new());
         }
-        let (run, task) = (token.run_key, token.logical_seq.0);
-        Ok(self.updates.take_to_send(run, task, token.attempt > 1))
+        Ok(self.updates.brought_by(token.run_key, token.logical_seq.0))
     }
 
     /// The request of an update that no worker has accepted yet. The edge completes a worker's

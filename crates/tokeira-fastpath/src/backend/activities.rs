@@ -13,7 +13,7 @@ use tokeira_runtime::{
 use tokeira_types::{ActivityTaskToken, Payload, Payloads, RequestContext, RunKey, WorkerIdentity};
 
 use super::{
-    Arc, FastPath, Step, WorkflowRun, decided, is_missing, open_state, rejection, state_of,
+    Arc, FastPath, Step, WorkflowRun, decided, is_missing, open_state, rejection, take_state,
 };
 use crate::workflow::FailOutcome;
 
@@ -55,9 +55,9 @@ impl Attempt {
     /// `respondactivitytaskfailed/api.go:61-85`,
     /// `respondactivitytaskcanceled/api.go:59-88 @ v1.32.0`).
     fn find(&self, run: &WorkflowRun) -> Result<ActivityState> {
-        let mut state = open_state(run)?;
+        let state = open_state(run)?;
         let run_key = state.run_key;
-        let activity = state.activities.remove(self.activity_id());
+        let activity = state.activities.get(self.activity_id()).cloned();
         match self {
             Self::Token(token) => {
                 let activity = activity.ok_or_else(|| not_found("activity not found"))?;
@@ -223,7 +223,7 @@ impl FastPath {
                     ctx,
                 );
                 let outcome = outcome.map_err(rejection)?;
-                Ok(Step::Commit((outcome, state_of(run)?)))
+                Ok(Step::Commit((outcome, take_state(run)?)))
             },
             |fast, (outcome, state)| async move {
                 // None of its events is about an update, and it doesn't close the run.

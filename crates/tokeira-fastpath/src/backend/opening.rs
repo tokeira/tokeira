@@ -18,7 +18,7 @@ use tokio::task::yield_now;
 use super::{
     Arc, FastPath,
     debts::{self, Debt},
-    is_workflow, load, state_of,
+    is_workflow, load, take_state,
 };
 use crate::{record::ROOT, residents::Stage, serving::Logs, workflow::nanos};
 
@@ -122,7 +122,7 @@ fn as_calls_see_it(logs: &Logs, log: u8, run: RunKey) -> Option<(ExecutionKey, R
         let root = resident.nodes().get(ROOT)?.clone();
         (resident.key()?.clone(), root, load(run, resident))
     };
-    match loaded.and_then(|loaded| Ok((state_of(&loaded.run)?, loaded.run))) {
+    match loaded.and_then(|mut loaded| Ok((take_state(&mut loaded.run)?, loaded.run))) {
         Ok((state, run)) => {
             root.data = Some(run.into_data().encode_to_vec());
             Some((key, Read { root, state }))

@@ -168,7 +168,7 @@ impl FastPath {
             .change(
                 key,
                 |run, ctx| {
-                    if sticky && sticky_of(&state_of(run)?).is_none() {
+                    if sticky && sticky_of(state_of(run)?).is_none() {
                         return Ok(Step::Keep(None));
                     }
                     let request = StartWorkflowTaskRequest {
@@ -314,7 +314,7 @@ impl FastPath {
         let reset = Command::ResetSticky(ResetStickyRequest { now: self.now() });
         self.apply_unless(&key, reset, |run| {
             let state = open_state(run)?;
-            Ok(sticky_of(&state).is_none().then_some(state))
+            Ok(sticky_of(state).is_none().then(|| state.clone()))
         })
         .await
         .map(drop)

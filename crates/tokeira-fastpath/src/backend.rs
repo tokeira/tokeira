@@ -518,18 +518,19 @@ impl FastPath {
         }
     }
 
-    /// The run `key`, for a call that only looks.
+    /// The run `key`, for a call that only looks. It gets a run of its own, so it can take out of
+    /// it what it wants to keep.
     async fn read<T>(
         &self,
         key: &ExecutionKey,
-        look: impl FnOnce(&WorkflowRun) -> Result<T>,
+        look: impl FnOnce(&mut WorkflowRun) -> Result<T>,
     ) -> Result<T> {
         self.ready().await?;
-        look(&self.loaded(key)?.run)
+        look(&mut self.loaded(key)?.run)
     }
 
     async fn state(&self, key: &ExecutionKey) -> Result<WorkflowState> {
-        self.read(key, state_of).await
+        self.read(key, take_state).await
     }
 
     /// Whose run `run_key` is. A key says that the run is on the fast path, but not in which log.
@@ -574,7 +575,7 @@ impl FastPath {
     pub async fn load_run(&self, run_key: RunKey) -> Result<Option<(WorkflowState, i64)>> {
         let found = async {
             let key = self.key_of(run_key).await?;
-            let look = |run: &WorkflowRun| Ok((state_of(run)?, bytes_of_history(run)?));
+            let look = |run: &mut WorkflowRun| Ok((take_state(run)?, bytes_of_history(run)?));
             let (mut state, bytes) = self.read(&key, look).await?;
             self.show_callbacks(&mut state)?;
             Ok((state, bytes))
@@ -673,14 +674,20 @@ fn execution_key(
     )
 }
 
-fn state_of(run: &WorkflowRun) -> Result<WorkflowState> {
+fn state_of(run: &WorkflowRun) -> Result<&WorkflowState> {
     run.state()?
+        .ok_or_else(|| KernelRejected(Reject::MissingRun).into())
+}
+
+/// [`state_of`] for a caller that keeps it, and is done with the run.
+fn take_state(run: &mut WorkflowRun) -> Result<WorkflowState> {
+    run.take_state()?
         .ok_or_else(|| KernelRejected(Reject::MissingRun).into())
 }
 
 /// The state of a run that hasn't closed. The kernel says so itself, but not everything that
 /// happens to a run is a command of the kernel.
-fn open_state(run: &WorkflowRun) -> Result<WorkflowState> {
+fn open_state(run: &WorkflowRun) -> Result<&WorkflowState> {
     let state = state_of(run)?;
     if state.is_open() {
         return Ok(state);

@@ -312,7 +312,7 @@ impl Workflow {
     /// The run is what `root` says.
     fn go_on(&mut self, run: RunKey, root: &[u8]) -> Result<()> {
         let mut now = WorkflowRun::from_data(WorkflowData::decode(root)?);
-        let state = now.state()?.context("a run begins with its start")?;
+        let state = now.state()?.context("a run begins with its start")?.clone();
         ensure!(
             now.run_key()? == run && state.run_key == run,
             "{run:?} believes that it is {:?}",
@@ -345,7 +345,7 @@ impl Workflow {
         let (closing, post_close) = (now.closing()?, now.post_close()?);
         now.forget_volatile()?;
         self.versions.push(Version {
-            recalled: now.state()?.context("it only forgets")?,
+            recalled: now.take_state()?.context("it only forgets")?,
             state,
             events: history.len(),
             closing,

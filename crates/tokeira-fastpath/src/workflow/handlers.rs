@@ -43,8 +43,8 @@ use crate::{
 /// @ v1.32.0). So these validators start here, and the close's own
 /// commit drops the tasks. Only what a close itself leaves owed stays
 /// ([`CrossRunHandler`]).
-fn current_state(c: &WorkflowRun) -> Option<WorkflowState> {
-    c.state().ok().flatten().filter(WorkflowState::is_open)
+fn current_state(c: &WorkflowRun) -> Option<&WorkflowState> {
+    c.state().ok().flatten().filter(|state| state.is_open())
 }
 
 /// Whether the child initiated at `initiated_event_id` is pending and not yet
@@ -181,9 +181,7 @@ impl SideEffectTaskHandler for ActivityDispatchHandler {
 
     fn validate(&self, c: &WorkflowRun, t: &ActivityDispatch, _: &dyn Context) -> TaskValidity {
         let activity = (t.activity_id.as_str(), t.scheduled_event_id);
-        validity(
-            current_state(c).is_some_and(|s| attempt_waiting(&s, activity, t.attempt, t.stamp)),
-        )
+        validity(current_state(c).is_some_and(|s| attempt_waiting(s, activity, t.attempt, t.stamp)))
     }
 
     fn on_outcome(
@@ -288,9 +286,7 @@ impl PureTaskHandler for NexusTimeoutHandler {
     type Task = NexusTimeout;
 
     fn validate(&self, c: &WorkflowRun, t: &NexusTimeout, _: &dyn Context) -> TaskValidity {
-        validity(
-            current_state(c).is_some_and(|s| pending_nexus(&s, t.scheduled_event_id).is_some()),
-        )
+        validity(current_state(c).is_some_and(|s| pending_nexus(s, t.scheduled_event_id).is_some()))
     }
 
     fn execute(
@@ -301,7 +297,7 @@ impl PureTaskHandler for NexusTimeoutHandler {
     ) -> Result<(), ChasmError> {
         let now = at(ctx.now_unix_nanos());
         let state = c.state()?.ok_or(ChasmError::ExecutionNotFound)?;
-        let Some(op) = pending_nexus(&state, t.scheduled_event_id).cloned() else {
+        let Some(op) = pending_nexus(state, t.scheduled_event_id).cloned() else {
             return Ok(());
         };
         match evaluate_nexus_timeout(&op, now) {
@@ -346,7 +342,7 @@ impl PureTaskHandler for NexusRetryDueHandler {
 
     fn validate(&self, c: &WorkflowRun, t: &NexusRetryDue, _: &dyn Context) -> TaskValidity {
         validity(current_state(c).is_some_and(|s| {
-            pending_nexus(&s, t.scheduled_event_id)
+            pending_nexus(s, t.scheduled_event_id)
                 .is_some_and(|op| op.attempt == t.attempt && op.next_attempt_at.is_some())
         }))
     }
@@ -359,7 +355,7 @@ impl PureTaskHandler for NexusRetryDueHandler {
     ) -> Result<(), ChasmError> {
         let now = at(ctx.now_unix_nanos());
         let state = c.state()?.ok_or(ChasmError::ExecutionNotFound)?;
-        let Some(op) = pending_nexus(&state, t.scheduled_event_id) else {
+        let Some(op) = pending_nexus(state, t.scheduled_event_id) else {
             return Ok(());
         };
         let command = Command::NexusOperationRetry(NexusOperationRetryRequest {
@@ -381,7 +377,7 @@ impl PureTaskHandler for NexusCancelRetryDueHandler {
 
     fn validate(&self, c: &WorkflowRun, t: &NexusCancelRetryDue, _: &dyn Context) -> TaskValidity {
         validity(current_state(c).is_some_and(|s| {
-            pending_nexus(&s, t.scheduled_event_id)
+            pending_nexus(s, t.scheduled_event_id)
                 .and_then(|op| op.cancellation.as_ref())
                 .is_some_and(|cancel| {
                     cancel.requested_event_id == t.requested_event_id
@@ -399,7 +395,7 @@ impl PureTaskHandler for NexusCancelRetryDueHandler {
     ) -> Result<(), ChasmError> {
         let now = at(ctx.now_unix_nanos());
         let state = c.state()?.ok_or(ChasmError::ExecutionNotFound)?;
-        let Some(op) = pending_nexus(&state, t.scheduled_event_id) else {
+        let Some(op) = pending_nexus(state, t.scheduled_event_id) else {
             return Ok(());
         };
         let command = Command::NexusCancellationRetry(NexusCancellationRetryRequest {
@@ -422,9 +418,7 @@ impl PureTaskHandler for ActivityRetryDueHandler {
 
     fn validate(&self, c: &WorkflowRun, t: &ActivityRetryDue, _: &dyn Context) -> TaskValidity {
         let activity = (t.activity_id.as_str(), t.scheduled_event_id);
-        validity(
-            current_state(c).is_some_and(|s| attempt_waiting(&s, activity, t.attempt, t.stamp)),
-        )
+        validity(current_state(c).is_some_and(|s| attempt_waiting(s, activity, t.attempt, t.stamp)))
     }
 
     fn execute(
@@ -567,7 +561,7 @@ impl PureTaskHandler for RunTimeoutHandler {
             let started = started_event_inputs(&first).map_err(internal("read the start event"))?;
             // The successor's run id is chosen here and committed with the
             // close; a timeout that does not commit chose nothing.
-            match timeout_continuation(&state, &started, now) {
+            match timeout_continuation(state, &started, now) {
                 Continuation::Retry => (RetryState::InProgress, Some(RunId(Uuid::new_v4()))),
                 Continuation::Cron { retry_state, .. } => {
                     (retry_state, Some(RunId(Uuid::new_v4())))
@@ -606,7 +600,7 @@ impl PureTaskHandler for ActivityTimeoutHandler {
 
     fn validate(&self, c: &WorkflowRun, t: &ActivityTimeout, _: &dyn Context) -> TaskValidity {
         validity(current_state(c).is_some_and(|s| {
-            let Some(activity) = scheduled(&s, &t.activity_id, t.scheduled_event_id) else {
+            let Some(activity) = scheduled(s, &t.activity_id, t.scheduled_event_id) else {
                 return false;
             };
             let same_attempt = activity.attempt == t.attempt && activity.stamp == t.stamp;
@@ -660,7 +654,7 @@ impl PureTaskHandler for ActivityTimeoutHandler {
             Retry::Again { attempt, backoff } => {
                 let dispatch_at = deadline_after(now, backoff);
                 let failure = retried_timeout_failure(kind.violation());
-                c.retry(state, activity, attempt, dispatch_at, failure, now, ctx)
+                c.retry(activity, attempt, dispatch_at, failure, now, ctx)
             }
             Retry::No(retry_state) => apply_from_task(
                 c,

@@ -262,7 +262,7 @@ impl FastPath {
         let speculative = state.pending_workflow_task.as_ref().is_some_and(|task| {
             task.logical_seq == token.logical_seq && task.task_type == WorkflowTaskType::Speculative
         });
-        if !speculative || !state.is_open() || sticky_of(&state).is_none() {
+        if !speculative || !state.is_open() || sticky_of(state).is_none() {
             return Err(error);
         }
         let reset = Command::ResetSticky(ResetStickyRequest { now: self.now() });
@@ -416,7 +416,7 @@ impl FastPath {
         // The kernel compares the task and its start, and nothing else has the attempt
         // (`respondworkflowtaskfailed/api.go:61-69 @ v1.32.0`).
         self.apply_unless(&key, command, |run| {
-            let pending = state_of(run)?.pending_workflow_task;
+            let pending = state_of(run)?.pending_workflow_task.as_ref();
             if pending.is_some_and(|task| task.attempt != token.attempt) {
                 return Err(KernelRejected(Reject::WorkflowTaskTokenMismatch).into());
             }
@@ -437,7 +437,7 @@ fn judge(
 ) -> Result<LoadedRun> {
     let state = state_of(run)?;
     let namespace_id = state.namespace_id;
-    let loaded = LoadedRun::Existing(state);
+    let loaded = LoadedRun::Existing(state.clone());
     validate_completion_version(&loaded, req, deployment)?;
     if let Err(refused) = refuse_commands(req, namespace_id) {
         validate_completion_task(loaded, req.clone())?;

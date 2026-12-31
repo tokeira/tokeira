@@ -2,17 +2,21 @@
 //! timer, the timeouts of runs, workflow tasks and activities, and an effect on another run
 //! committed with its pending entry.
 
-use std::sync::{
-    Arc, Mutex,
-    atomic::{AtomicI64, Ordering},
+use std::{
+    fmt::Debug,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicI64, Ordering},
+    },
 };
 
 use async_trait::async_trait;
 use prost::Message as _;
 use time::{Duration, OffsetDateTime};
 use tokeira_chasm::{
-    BusinessIdPolicy, ChasmError, Component, ComponentRef, ExecutionKey, LifecycleState, Registry,
-    ScheduledTask, Task, archetype_id_for_fqn,
+    BusinessIdPolicy, ChasmError, Component, ComponentRef, EngineComponent, ExecutionKey,
+    LifecycleState, MutableContext, Registry, ScheduledTask, Task, VersionedTransition,
+    archetype_id_for_fqn,
 };
 use tokeira_kernel::{
     ActivityResolution, ActivityResolvedRequest, ActivityStartMode, ActivityStartRequest,
@@ -24,7 +28,7 @@ use tokeira_runtime::{
     ActivityHeartbeatOutcome,
     chasm::{
         ChasmEngine, ChasmTimerSweeper, DispatchMultiplexer, NoopVisibilitySink,
-        SideEffectExecutor, TypedEngine,
+        SideEffectExecutor, TransitionContext, TypedEngine,
     },
     decisions::started_event_inputs,
     retry::ActivityFailure,
@@ -47,6 +51,8 @@ use crate::{
         schedule_activity, signal_request,
     },
 };
+
+mod component;
 
 const SECOND: i64 = 1_000_000_000;
 const T0: i64 = 1_700_000_000 * SECOND;
@@ -139,14 +145,28 @@ impl Stack {
         );
     }
 
-    async fn update(
+    /// Change the run. All is the same if it has its state decoded before the change, and if it
+    /// hasn't.
+    async fn update<R: Debug>(
         &self,
-        f: impl FnMut(
-            &mut WorkflowRun,
-            &mut dyn tokeira_chasm::MutableContext,
-        ) -> Result<(), ChasmError>,
-    ) -> Result<(), ChasmError> {
-        self.typed().update(&reference(), f).await.map(|_| ())
+        mut f: impl FnMut(&mut WorkflowRun, &mut dyn MutableContext) -> Result<R, ChasmError>,
+    ) -> Result<R, ChasmError> {
+        let as_stored = |run: &WorkflowRun| WorkflowRun::from_data(run.data().unwrap().clone());
+        let both = |run: &mut WorkflowRun, ctx: &mut dyn MutableContext| {
+            let mut other = as_stored(run);
+            let now = ctx.now_unix_nanos();
+            let mut its_own = TransitionContext::new(key(), VersionedTransition::default(), now);
+            let expected = f(&mut other, &mut its_own);
+
+            run.state().unwrap();
+            let given = f(run, ctx);
+            assert_eq!(format!("{given:?}"), format!("{expected:?}"));
+            assert_eq!(run.data().unwrap(), other.data().unwrap());
+            assert_eq!(run.state().unwrap(), as_stored(run).state().unwrap());
+            given
+        };
+        let changed = self.typed().update(&reference(), both).await;
+        changed.map(|(given, _)| given)
     }
 
     async fn read<R>(&self, f: impl FnOnce(&WorkflowRun) -> R) -> R {
@@ -219,16 +239,7 @@ async fn start_from(stack: &Stack, request: StartRequest) {
 
 /// Start the pending workflow task, as a worker's poll does.
 async fn start_workflow_task(stack: &Stack) {
-    let logical_seq = stack
-        .read(|c| {
-            c.state()
-                .unwrap()
-                .unwrap()
-                .pending_workflow_task
-                .unwrap()
-                .logical_seq
-        })
-        .await;
+    let logical_seq = pending(stack).await.unwrap().logical_seq;
     let now = stack.now();
     stack
         .apply(Command::WorkflowTaskStarted(StartWorkflowTaskRequest {
@@ -256,7 +267,7 @@ fn complete_request(
     commands: Vec<WorkflowCommand>,
 ) -> Command {
     let state = run.state().unwrap().unwrap();
-    Command::WorkflowTaskCompleted(completion(&state, commands, stack_now))
+    Command::WorkflowTaskCompleted(completion(state, commands, stack_now))
 }
 
 async fn complete_workflow_task(stack: &Stack, commands: Vec<WorkflowCommand>) {
@@ -314,9 +325,8 @@ async fn a_one_activity_workflow_with_a_retry_completes() {
 
     start_activity(&stack).await;
     let now = stack.now();
-    let (outcome, _) = stack
-        .typed()
-        .update(&reference(), |c, ctx| {
+    let outcome = stack
+        .update(|c, ctx| {
             Ok(c.fail_activity(
                 "a1",
                 Payload::new(b"boom".to_vec()),
@@ -456,17 +466,7 @@ async fn a_workflow_task_times_out_and_is_scheduled_again() {
         kinds[kinds.len() - 2..],
         ["WorkflowTaskStarted", "WorkflowTaskTimedOut"]
     );
-    let attempt = stack
-        .read(|c| {
-            c.state()
-                .unwrap()
-                .unwrap()
-                .pending_workflow_task
-                .unwrap()
-                .attempt
-        })
-        .await;
-    assert_eq!(attempt, 2);
+    assert_eq!(pending(&stack).await.unwrap().attempt, 2);
     assert_eq!(stack.workflow_tasks(), 2);
 }
 
@@ -651,7 +651,7 @@ fn update(stack: &Stack, update_id: &str) -> Command {
 
 async fn pending(stack: &Stack) -> Option<tokeira_kernel::PendingWorkflowTask> {
     stack
-        .read(|c| c.state().unwrap().unwrap().pending_workflow_task)
+        .read(|c| c.state().unwrap().unwrap().pending_workflow_task.clone())
         .await
 }
 
@@ -752,14 +752,12 @@ async fn heartbeat(
 ) -> Result<ActivityHeartbeatOutcome, WorkflowError> {
     let details = payloads(details);
     let identity = WorkerIdentity(identity.into());
-    let (outcome, _) = stack
-        .typed()
-        .update(&reference(), move |c, ctx| {
+    stack
+        .update(move |c, ctx| {
             Ok(c.record_heartbeat("a1", Some(details.clone()), Some(identity.clone()), ctx))
         })
         .await
-        .unwrap();
-    outcome
+        .unwrap()
 }
 
 /// Whether a failure payload's bytes contain `text`: a message, or the data of
@@ -1060,9 +1058,8 @@ async fn a_failure_saves_its_heartbeat_details_for_the_retry() {
 
     stack.advance(Duration::seconds(2));
     let now = stack.now();
-    let (outcome, _) = stack
-        .typed()
-        .update(&reference(), |c, ctx| {
+    let outcome = stack
+        .update(|c, ctx| {
             Ok(c.fail_activity(
                 "a1",
                 Payload::new(b"boom".to_vec()),
@@ -1179,7 +1176,7 @@ async fn the_next_run_starts_just_after_the_close() {
     let (state, started, close) = stack
         .read(|c| {
             (
-                c.state().unwrap().unwrap(),
+                c.state().unwrap().unwrap().clone(),
                 c.event(1).unwrap().unwrap(),
                 c.close_event().unwrap().unwrap(),
             )

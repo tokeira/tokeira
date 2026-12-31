@@ -38,7 +38,7 @@ pub(super) fn next_run(run: &WorkflowRun, now: i64) -> Result<Option<NewExecutio
     if continues(&close.kind) != Some(true) {
         return Ok(None);
     }
-    let Some(start) = successor_start(&state_of(run)?, started_with(run)?, &close)? else {
+    let Some(start) = successor_start(state_of(run)?, started_with(run)?, &close)? else {
         return Ok(None);
     };
     let request = &start.request;
@@ -108,7 +108,7 @@ pub(super) fn completion_command(
             // apply. For a run without a timeout it has a zero, as in v1.32.0
             // (`command_attr_validator.go:435-445 @ v1.32.0`).
             let (run, task) = resolve_continue_as_new_timeouts(
-                &state,
+                state,
                 *workflow_run_timeout,
                 *workflow_task_timeout,
             );
@@ -122,7 +122,7 @@ pub(super) fn completion_command(
     };
     let started = started_with(run)?;
     let new_run_id = RunId(Uuid::new_v4());
-    let retry_continuation = match close_continuation(&state, &started, failure.as_ref(), req.now) {
+    let retry_continuation = match close_continuation(state, &started, failure.as_ref(), req.now) {
         Continuation::Retry => RetryContinuation::Retry { new_run_id },
         Continuation::Cron {
             backoff,

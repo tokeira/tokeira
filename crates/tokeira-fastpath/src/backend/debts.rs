@@ -192,7 +192,7 @@ impl FastPath {
         &self,
         source: &ExecutionKey,
         effect: &CrossRunEffect,
-        look: impl FnOnce(&WorkflowRun) -> Result<T>,
+        look: impl FnOnce(&mut WorkflowRun) -> Result<T>,
     ) -> Result<Option<T>> {
         let found = self
             .read(source, |run| {

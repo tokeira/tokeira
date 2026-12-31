@@ -14,7 +14,7 @@ impl Server {
     }
 
     /// How many tasks wait in a queue.
-    fn waiting(&self, queue: &str, kind: TaskKind) -> usize {
+    pub(super) fn waiting(&self, queue: &str, kind: TaskKind) -> usize {
         let stats = self.task_queue_stats(&queue_of(queue, kind), false);
         stats.values().map(|band| band.count).sum()
     }

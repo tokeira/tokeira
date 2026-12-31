@@ -31,7 +31,7 @@ use super::{
     Arc, FastPath, IdGuard, WorkflowRun,
     clients::cancel_answered,
     debts::{Debt, begin},
-    execution_key, is_missing, state_of, unless_missing,
+    execution_key, is_missing, state_of, take_state, unless_missing,
 };
 use crate::{
     child::{child_run, start_request},
@@ -49,7 +49,7 @@ impl FastPath {
         effect: &CrossRunEffect,
         initiated: i64,
     ) -> Result<()> {
-        let look = |run: &WorkflowRun| Ok((state_of(run)?, run.event(initiated)?));
+        let look = |run: &mut WorkflowRun| Ok((take_state(run)?, run.event(initiated)?));
         let Some((state, event)) = self.owed(parent, effect, look).await? else {
             return Ok(());
         };
@@ -135,8 +135,8 @@ impl FastPath {
         effect: &CrossRunEffect,
         initiated: i64,
     ) -> Result<()> {
-        let look = |run: &WorkflowRun| {
-            let state = state_of(run)?;
+        let look = |run: &mut WorkflowRun| {
+            let state = take_state(run)?;
             let releases = state.outbound.as_ref().map(|it| &it.child_releases);
             let release = releases.and_then(|all| all.get(&initiated)).cloned();
             Ok((state, release))
@@ -178,7 +178,7 @@ impl FastPath {
                 .as_ref()
                 .and_then(|it| it.child_gate.as_ref());
             let waits = state.is_open() && gate.is_some_and(|gate| !gate.released);
-            Ok((!waits).then_some(state))
+            Ok((!waits).then(|| state.clone()))
         };
         let released = self.apply_locked(guard, child, release, goes_on).await;
         unless_missing(released).map(drop)
@@ -193,7 +193,7 @@ impl FastPath {
         child: &ExecutionKey,
         effect: &CrossRunEffect,
     ) -> Result<()> {
-        let look = |run: &WorkflowRun| Ok((state_of(run)?, run.close_event()?));
+        let look = |run: &mut WorkflowRun| Ok((take_state(run)?, run.close_event()?));
         let Some((state, Some(close))) = self.owed(child, effect, look).await? else {
             return Ok(());
         };
@@ -229,7 +229,7 @@ impl FastPath {
         else {
             bail!("{effect:?} is no close policy");
         };
-        let Some(parent) = self.owed(parent, effect, state_of).await? else {
+        let Some(parent) = self.owed(parent, effect, take_state).await? else {
             return Ok(());
         };
         let locked = self.lock_target(*namespace_id, child_workflow_id, None);

@@ -35,7 +35,7 @@ use tokio::time::timeout;
 use super::{
     Arc, FastPath,
     debts::{Next, Work, spawn},
-    place, refusal, state_of, unless_missing,
+    place, refusal, take_state, unless_missing,
 };
 use crate::{
     callback::{CallbackData, CallbackDelivery, delivery_archetype, delivery_key, is_owed},
@@ -78,7 +78,7 @@ impl FastPath {
     /// it yet.
     pub(super) async fn deliver_callbacks(self: &Arc<Self>, source: &ExecutionKey) -> Result<()> {
         let owed = self
-            .owed(source, &CrossRunEffect::DeliverCallbacks, state_of)
+            .owed(source, &CrossRunEffect::DeliverCallbacks, take_state)
             .await?;
         let Some(mut closed) = owed else {
             return Ok(());
@@ -121,7 +121,7 @@ impl FastPath {
         index: usize,
         unrecorded: &mut Option<CompletionCallbackAttemptedRequest>,
     ) -> Result<Option<OffsetDateTime>> {
-        let found = self.read(source, |run| Ok((state_of(run)?, run.close_event()?)));
+        let found = self.read(source, |run| Ok((take_state(run)?, run.close_event()?)));
         // Somebody can delete the workflow, and its callbacks with it.
         let Some((closed, event)) = unless_missing(found.await)? else {
             return Ok(None);

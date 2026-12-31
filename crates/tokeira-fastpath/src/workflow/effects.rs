@@ -15,9 +15,7 @@ use tokeira_runtime::{
     evaluate_activity_timeout,
     retry::ActivityFailure,
 };
-use tokeira_storage::codec::{
-    encode_history_events, encode_history_principals, encode_workflow_state,
-};
+use tokeira_storage::codec::{encode_history_events, encode_history_principals};
 use tokeira_types::{LogicalTaskSeq, RunKey, ShardId};
 
 use super::{
@@ -66,12 +64,10 @@ impl WorkflowRun {
         let state = &transition.next_state;
         let closing = self.data()?.lifecycle == 0 && !state.is_open();
         let mut post_close = Vec::new();
-        {
-            let data = self.data_mut()?;
-            data.state = encode_workflow_state(state).map_err(internal("encode workflow state"))?;
-            data.lifecycle = lifecycle_code(state.status);
-            data.batches.extend(batch(transition, signal_id)?);
-        }
+        self.set_state(state)?;
+        let data = self.data_mut()?;
+        data.lifecycle = lifecycle_code(state.status);
+        data.batches.extend(batch(transition, signal_id)?);
         for event in &transition.history_events {
             // The release waits for this event to be durable: one buffered
             // behind a started workflow task is written here once that task

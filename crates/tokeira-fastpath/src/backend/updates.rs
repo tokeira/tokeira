@@ -34,7 +34,7 @@ use tokio::{
 };
 
 use super::{
-    Arc, ExecutionKey, FastPath, IdGuard, Step, WorkflowRun,
+    Arc, ExecutionKey, FastPath, IdGuard, Loaded, Step, WorkflowRun,
     clients::{prepare_start, refuse_start, resolve_conflict},
     decided, execution_key, place, state_of,
 };
@@ -107,7 +107,7 @@ impl FastPath {
         let key = self.key_of(run_key).await?;
         let find = || {
             let run = self.loaded(&key)?.run;
-            let found = self.look_up_update(&run, &state_of(&run)?, update_id)?;
+            let found = self.look_up_update(&run, state_of(&run)?, update_id)?;
             found.ok_or_else(|| {
                 anyhow::Error::from(UpdateLifecycleError::UpdateNotFound {
                     run_key,
@@ -198,11 +198,8 @@ impl FastPath {
         self.ready().await?;
         let guard = self.lock(key).await?;
         let last = self.last_run(start.namespace_id, &start.workflow_id)?;
-        let last = match last {
-            Some((key, loaded)) => Some((key, state_of(&loaded.run)?, loaded.run)),
-            None => None,
-        };
-        if let Some((last, state, run)) = &last {
+        if let Some((last, Loaded { run, .. })) = &last {
+            let state = state_of(run)?;
             let result = |update, update_already_completed| MultiOperationResult {
                 run_key: state.run_key,
                 run_id: state.run_id,
@@ -259,8 +256,8 @@ impl FastPath {
         if call.callbacks_without_request_id {
             return Err(update_failed(false, UpdateCallbacksWithoutRequestId.into()));
         }
-        if let Some((_, state, run)) = &last {
-            match resolve_conflict(state, run.start_request_id()?, &start)? {
+        if let Some((_, Loaded { run, .. })) = &last {
+            match resolve_conflict(state_of(run)?, run.start_request_id()?, &start)? {
                 None => {}
                 Some(StartWorkflowResult::Rejected {
                     run_key,
@@ -348,9 +345,11 @@ impl FastPath {
         policy: UpdateWaitPolicy,
     ) -> Result<Step<Admission, Joined>> {
         let state = state_of(run)?;
-        refuse_update(&state, run.closing()?)?;
+        refuse_update(state, run.closing()?)?;
         let (update, run_key) = (call.update, state.run_key);
-        let Some(found) = self.look_up_update(run, &state, &update.update_id)? else {
+        let (is_open, before) = (state.is_open(), state.transition_seq);
+        let Some(found) = self.look_up_update(run, state, &update.update_id)? else {
+            let found = admitted(state, &update);
             let command = Command::Update(UpdateRequest {
                 update_id: update.update_id.clone(),
                 update_name: update.update_name.clone(),
@@ -366,11 +365,11 @@ impl FastPath {
             });
             return Ok(Step::Commit(Admission {
                 transition: decided(run, command, ctx).map_err(update_refusal)?,
-                found: admitted(&state, &update),
+                found,
                 admitted: Some(update),
             }));
         };
-        if call.callbacks_without_request_id && state.is_open() {
+        if call.callbacks_without_request_id && is_open {
             return Err(UpdateCallbacksWithoutRequestId.into());
         }
         // The callbacks of a repeated request count as well, unless the update is over
@@ -386,7 +385,7 @@ impl FastPath {
             };
             let transition = decided(run, command, ctx).map_err(update_refusal)?;
             // The kernel takes the same callbacks once.
-            if transition.next_state.transition_seq != state.transition_seq {
+            if transition.next_state.transition_seq != before {
                 return Ok(Step::Commit(Admission {
                     transition,
                     found,

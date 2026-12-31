@@ -23,7 +23,7 @@ use tokeira_types::{NamespaceId, RunKey, TaskKind, Uuid};
 use tokio_util::sync::CancellationToken;
 
 use super::{
-    Arc, FastPath, Step, WorkflowData, WorkflowRun, counted, state_of, workflow_archetype,
+    Arc, FastPath, Step, WorkflowData, WorkflowRun, counted, take_state, workflow_archetype,
 };
 use crate::{
     matching::{Entry, Matching},
@@ -136,7 +136,7 @@ impl FastPath {
                     ctx.resolve_task(task.id);
                 }
                 *run = WorkflowRun::from_data(WorkflowData::decode(&*data)?);
-                Ok(Step::Commit((state_of(run)?, run.close_event()?)))
+                Ok(Step::Commit((take_state(run)?, run.close_event()?)))
             },
             // Of all that a deadline can do, only a close concerns the callers of updates. That
             // it goes on in another run is in its event.

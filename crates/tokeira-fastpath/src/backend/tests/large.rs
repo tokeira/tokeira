@@ -21,7 +21,6 @@ use tokio::task::yield_now;
 
 use super::*;
 use crate::{
-    matching::queue_id,
     record::{Change, NodeChange, Record},
     testing::workflows::schedule_activity,
     workflow::Batch,
@@ -137,6 +136,14 @@ impl Stalls {
     fn take(&self) -> Duration {
         std::mem::take(&mut *self.longest.lock().unwrap())
     }
+
+    /// What `change` gives, how long it takes, and the longest one in that time.
+    async fn during<T>(&self, change: impl Future<Output = T>) -> (T, Duration, Duration) {
+        self.take();
+        let begun = Instant::now();
+        let given = change.await;
+        (given, begun.elapsed(), self.take())
+    }
 }
 
 impl Drop for Stalls {
@@ -151,6 +158,9 @@ impl Drop for Stalls {
 async fn a_change_of_a_run_with_a_large_history() {
     // The bytes of the history, in how many signals, and how many activities wait for a worker.
     let shapes = [
+        (1024, 1, 0),
+        (1024, 1, 100),
+        (1024, 1, 500),
         (1024 * 1024, 10, 0),
         (1024 * 1024, 10, 100),
         (HISTORY, 49, 0),
@@ -177,12 +187,11 @@ async fn a_change_of_a_run_with_a_large_history() {
         let (mut changes, mut longest) = (Vec::new(), Vec::new());
         for signal_id in 0..TIMES {
             let signal = signal_request(&format!("timed {signal_id}"), server.now());
-            stalls.take();
-            let begun = Instant::now();
-            let signalled = server.signal(run_key(WORKFLOW, RUN), signal).await;
-            changes.push(begun.elapsed());
-            longest.push(stalls.take());
+            let signal = server.signal(run_key(WORKFLOW, RUN), signal);
+            let (signalled, took, stall) = stalls.during(signal).await;
             signalled.unwrap();
+            changes.push(took);
+            longest.push(stall);
         }
         drop(stalls);
 
@@ -204,7 +213,7 @@ async fn a_change_of_a_run_with_a_large_history() {
         eprintln!(
             "{} KiB in {} batches, {} tasks\n  a signal          {}\n  its longest stall  {}\n  \
              decoding the data  {}\n  encoding it        {}\n  comparing it       {}\n  \
-             copying it         {}",
+             copying it         {}\n  decoding the state {}",
             had.len() / 1024,
             data.batches.len(),
             after.metadata.outbox.len(),
@@ -214,6 +223,58 @@ async fn a_change_of_a_run_with_a_large_history() {
             timed(|| data.encode_to_vec()),
             timed(|| NodeChange::new(&write, Some(&before)).unwrap()),
             timed(|| has.to_vec()),
+            timed(|| decode_workflow_state(run_key(WORKFLOW, RUN), &data.state).unwrap()),
+        );
+    }
+}
+
+/// A worker's start of an activity needs the event that has scheduled it, for the input. Here
+/// that is among the last ones.
+#[tokio::test]
+#[ignore = "a measurement for a release build, run by hand"]
+#[allow(clippy::print_stderr)] // What it measured, visible with `--no-capture`.
+async fn a_start_of_an_activity_late_in_a_large_history() {
+    for (bytes, signals) in [(1024 * 1024, 10), (HISTORY, 49), (HISTORY, 40_000)] {
+        let server = Server::new();
+        server.begin_and_wait().await;
+        server.grows(bytes, signals).await;
+
+        let (mut starts, mut longest) = (Vec::new(), Vec::new());
+        let mut scheduled = 0;
+        for _ in 0..TIMES {
+            server.task().await;
+            server.complete(vec![schedule_activity()]).await;
+            while server.waiting(QUEUE, TaskKind::Activity) == 0 {
+                yield_now().await;
+            }
+            // It would keep the server from what it does by itself.
+            let stalls = Stalls::new();
+            yield_now().await;
+            let (started, took, stall) = stalls.during(server.activity_task()).await;
+            drop(stalls);
+            starts.push(took);
+            longest.push(stall);
+
+            let token = started.unwrap().token;
+            scheduled = token.schedule_event_id;
+            let done = request("complete", server.now());
+            server
+                .complete_activity(Attempt::Token(token), payloads("done"), None, done)
+                .await
+                .unwrap();
+        }
+
+        let (_, root, _) = server.root().await;
+        let data = WorkflowData::decode(root.data.as_deref().unwrap()).unwrap();
+        let batches = data.batches.len();
+        let run = WorkflowRun::from_data(data);
+        eprintln!(
+            "{} KiB in {batches} batches\n  a start            {}\n  its longest stall  {}\n  \
+             finding the event  {}",
+            root.data.unwrap().len() / 1024,
+            figures(starts),
+            figures(longest),
+            timed(|| run.event(scheduled).unwrap().unwrap()),
         );
     }
 }
@@ -234,12 +295,7 @@ async fn a_start_with_a_large_number_of_workflows() {
     let server = server.restarted().await;
     server.logs().ready().await.unwrap();
     let serves = begun.elapsed();
-    let queue = queue_id(&queue_of(QUEUE, TaskKind::Workflow));
-    let waiting = || -> usize {
-        let stats = server.matching.stats(&queue, false);
-        stats.values().map(|band| band.count).sum()
-    };
-    while waiting() < WORKFLOWS {
+    while server.waiting(QUEUE, TaskKind::Workflow) < WORKFLOWS {
         yield_now().await;
     }
     let all = begun.elapsed();

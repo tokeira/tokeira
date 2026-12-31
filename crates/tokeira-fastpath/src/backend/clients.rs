@@ -49,7 +49,7 @@ impl FastPath {
         let guard = self.lock(&key).await?;
         if let Some((last, loaded)) = self.last_run(req.namespace_id, &req.workflow_id)? {
             let state = state_of(&loaded.run)?;
-            match resolve_conflict(&state, loaded.run.start_request_id()?, &req)? {
+            match resolve_conflict(state, loaded.run.start_request_id()?, &req)? {
                 None => {}
                 Some(result @ StartWorkflowResult::UsedExisting { .. }) => {
                     self.attach_on_conflict(guard, &last, &req, callback_limit)
@@ -65,7 +65,7 @@ impl FastPath {
                         ..
                     } = &mut result
                     {
-                        *eager_workflow_task = retried_eager_task(&state, &req)?;
+                        *eager_workflow_task = retried_eager_task(state, &req)?;
                     }
                     return Ok(result);
                 }
@@ -202,7 +202,7 @@ pub(super) fn signal_answered(
 ) -> Result<Option<WorkflowState>> {
     let state = state_of(run)?;
     if run.has_signal(request_id)? {
-        return Ok(Some(state));
+        return Ok(Some(state.clone()));
     }
     if state.signal_count < MAXIMUM_SIGNALS_PER_EXECUTION && run.closing()? {
         return Err(WorkflowClosing.into());
@@ -219,7 +219,7 @@ pub(super) fn cancel_answered(run: &WorkflowRun, chain: &str) -> Result<Option<W
     let state = state_of(run)?;
     let named = chain.is_empty() || chain == state.first_run().0.to_string();
     let repeats = !state.is_open() || (state.cancel_requested && named);
-    Ok(repeats.then_some(state))
+    Ok(repeats.then(|| state.clone()))
 }
 
 /// Refuse a start that the fast path can't carry out as v1.32.0 does, before anything is written.

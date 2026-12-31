@@ -20,7 +20,7 @@ use tokeira_types::{NamespaceId, RunId, Uuid, WorkflowId};
 use super::{
     Arc, FastPath, IdGuard, WorkflowRun,
     clients::{cancel_answered, signal_answered},
-    execution_key, state_of,
+    execution_key, state_of, take_state,
 };
 use crate::workflow::CrossRunEffect;
 
@@ -35,7 +35,7 @@ impl FastPath {
         effect: &CrossRunEffect,
         initiated: i64,
     ) -> Result<()> {
-        let look = |run: &WorkflowRun| Ok((state_of(run)?, run.event(initiated)?));
+        let look = |run: &mut WorkflowRun| Ok((take_state(run)?, run.event(initiated)?));
         let Some((sender, event)) = self.owed(source, effect, look).await? else {
             return Ok(());
         };

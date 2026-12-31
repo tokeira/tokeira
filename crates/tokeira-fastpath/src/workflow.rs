@@ -2,9 +2,10 @@
 //! inside.
 //!
 //! The component holds what the normal engine keeps in its run tables: the
-//! kernel's [`WorkflowState`] and the run's history. A transition decodes the
-//! state, applies one kernel [`Command`], and stores the kernel's next state and
-//! appended events. The kernel's derived effects become CHASM tasks:
+//! kernel's [`WorkflowState`](tokeira_kernel::WorkflowState) and the run's history.
+//! A transition decodes the state, applies one kernel [`Command`], and stores the
+//! kernel's next state and appended events. The kernel's derived effects become
+//! CHASM tasks:
 //!
 //! | Kernel effect | CHASM task |
 //! |---|---|
@@ -71,23 +72,19 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use time::OffsetDateTime;
 use tokeira_chasm::{
-    ChasmError, Context, ContextMetadata, EngineComponent, Field, Lifecycle, LifecycleState,
-    MutableContext, RootComponent, SearchAttributeProvider, SearchAttributes, Task,
-    TerminateReason, VisibilityContributor, VisibilitySnapshot, task_type_id_for_fqn,
+    ChasmError, Context, Lifecycle, LifecycleState, MutableContext, SearchAttributeProvider,
+    SearchAttributes, Task, VisibilityContributor, VisibilitySnapshot, task_type_id_for_fqn,
 };
-use tokeira_chasm_derive::Component;
 use tokeira_kernel::{
     ActivityResolution, ActivityResolvedRequest, ActivityStartRequest, ActivityState, BasicKernel,
     Command, HistoryEvent, Kernel as _, LoadedRun, NexusCancellationAttemptedRequest,
     NexusOperationCancellationState, NexusOperationResolvedRequest, NexusResolution, Reject,
-    RetryState, StartRequest, Transition, WorkflowState, deadline_after, forget_lost_updates,
+    RetryState, StartRequest, Transition, deadline_after, forget_lost_updates,
 };
 use tokeira_runtime::{
     ActivityHeartbeatOutcome, retained_activity_failure, retry::ActivityFailure, worker_stamp,
 };
-use tokeira_storage::codec::{
-    decode_history_events, decode_history_principals, decode_workflow_state, encode_workflow_state,
-};
+use tokeira_storage::codec::{decode_history_events, decode_history_principals};
 use tokeira_types::{
     EventPrincipal, ExecutionStatus, Payload, Payloads, RequestContext, RunKey, Uuid,
     WorkerIdentity,
@@ -95,12 +92,14 @@ use tokeira_types::{
 
 use crate::successor::{SuccessorStart, continues};
 
+mod component;
 mod effects;
 mod handlers;
 mod tasks;
 #[cfg(test)]
 mod tests;
 
+pub use component::WorkflowRun;
 use effects::{
     Before, Retry, close_attempt_after, retry_decision, stage_activity, stage_run_timeouts,
     stage_started_activity, started_task,
@@ -194,17 +193,6 @@ pub struct Batch {
     pub signal_id: String,
 }
 
-/// One workflow run on the fast path (archetype `"fastpath.workflow"`).
-#[derive(Component)]
-#[chasm(fqn = "fastpath.workflow")]
-#[derive(Debug)]
-pub struct WorkflowRun {
-    #[chasm(data)]
-    data: Field<WorkflowData>,
-    #[chasm(transient)]
-    meta: ContextMetadata,
-}
-
 /// A kernel refusal, or a CHASM error.
 #[derive(Debug)]
 pub enum WorkflowError {
@@ -256,6 +244,14 @@ fn decode_events(run_key: RunKey, batch: &Batch) -> Result<Vec<HistoryEvent>, Ch
     decode_history_events(run_key, &batch.events).map_err(internal("decode history"))
 }
 
+/// The ID of the first event in `batch`, without the rest of it. The storage codec begins a batch
+/// with its version and the number of events, and each event with its ID.
+fn first_event_id(batch: &Batch) -> Result<i64, ChasmError> {
+    let ((_, _, first), _) = postcard::take_from_bytes::<(u32, usize, i64)>(&batch.events)
+        .map_err(|e| ChasmError::Internal(format!("decode the front of a batch: {e}")))?;
+    Ok(first)
+}
+
 pub(crate) fn at(nanos: i64) -> OffsetDateTime {
     OffsetDateTime::from_unix_timestamp_nanos(i128::from(nanos))
         .unwrap_or(OffsetDateTime::UNIX_EPOCH)
@@ -283,18 +279,6 @@ pub(crate) fn stage<T: Task>(ctx: &mut dyn MutableContext, task: &T) -> Result<(
 }
 
 impl WorkflowRun {
-    fn data(&self) -> Result<&WorkflowData, ChasmError> {
-        self.data
-            .value()
-            .ok_or_else(|| ChasmError::Internal("workflow data not materialized".into()))
-    }
-
-    fn data_mut(&mut self) -> Result<&mut WorkflowData, ChasmError> {
-        self.data
-            .value_mut()
-            .ok_or_else(|| ChasmError::Internal("workflow data not materialized".into()))
-    }
-
     /// The data of the run that `request` starts, before the start is applied.
     pub fn initial(request: &StartRequest) -> WorkflowData {
         debug_assert!(
@@ -320,19 +304,9 @@ impl WorkflowRun {
         Ok(&self.data()?.start_request_id)
     }
 
-    /// The kernel state; `None` before the start transition.
-    pub fn state(&self) -> Result<Option<WorkflowState>, ChasmError> {
-        let data = self.data()?;
-        if data.state.is_empty() {
-            return Ok(None);
-        }
-        decode_workflow_state(self.run_key()?, &data.state)
-            .map(Some)
-            .map_err(internal("decode workflow state"))
-    }
-
-    fn loaded(&self) -> Result<LoadedRun, ChasmError> {
-        Ok(match self.state()? {
+    /// The run for the kernel, which makes the next state of it.
+    fn loaded(&mut self) -> Result<LoadedRun, ChasmError> {
+        Ok(match self.take_state()? {
             Some(state) => LoadedRun::Existing(state),
             None => LoadedRun::Absent,
         })
@@ -360,16 +334,28 @@ impl WorkflowRun {
         Ok(out)
     }
 
-    /// One history event, by id. Decodes no batch after the event's own.
+    /// One history event, by ID. This decodes only the batch that has it.
+    ///
+    /// The kernel gives each event the ID after the last one, so the batches ascend. An event that
+    /// it holds back while a worker has a task has no ID yet, and is in no batch.
     pub fn event(&self, event_id: i64) -> Result<Option<HistoryEvent>, ChasmError> {
-        let run_key = self.run_key()?;
-        for batch in self.data()?.batches.iter().filter(|b| !b.events.is_empty()) {
-            let events = decode_events(run_key, batch)?;
-            if let Some(event) = events.into_iter().find(|event| event.event_id == event_id) {
-                return Ok(Some(event));
+        // A change can leave a batch without events.
+        let batches = self.data()?.batches.iter();
+        let batches: Vec<_> = batches.filter(|it| !it.events.is_empty()).collect();
+        let (mut from, mut to) = (0, batches.len());
+        while from < to {
+            let middle = from.midpoint(to);
+            if first_event_id(batches[middle])? <= event_id {
+                from = middle + 1;
+            } else {
+                to = middle;
             }
         }
-        Ok(None)
+        let Some(last) = from.checked_sub(1) else {
+            return Ok(None);
+        };
+        let events = decode_events(self.run_key()?, batches[last])?;
+        Ok(events.into_iter().find(|event| event.event_id == event_id))
     }
 
     /// The event that closed the run; `None` while it is open. A closed run takes nothing
@@ -406,7 +392,7 @@ impl WorkflowRun {
                 .pending_external_cancels
                 .contains_key(initiated_event_id),
             CrossRunEffect::StartChild { initiated_event_id } => {
-                unstarted_child(&state, *initiated_event_id)
+                unstarted_child(state, *initiated_event_id)
             }
             CrossRunEffect::ReleaseChild { initiated_event_id } => state
                 .outbound
@@ -416,7 +402,7 @@ impl WorkflowRun {
             CrossRunEffect::NexusStart {
                 scheduled_event_id,
                 attempt,
-            } => pending_nexus(&state, *scheduled_event_id).is_some_and(|op| {
+            } => pending_nexus(state, *scheduled_event_id).is_some_and(|op| {
                 !op.started
                     && op.attempt == *attempt
                     && op.next_attempt_at.is_none()
@@ -426,7 +412,7 @@ impl WorkflowRun {
                 scheduled_event_id,
                 requested_event_id,
                 attempt,
-            } => pending_nexus(&state, *scheduled_event_id)
+            } => pending_nexus(state, *scheduled_event_id)
                 .filter(|op| !op.delivery_stopped)
                 .and_then(|op| op.cancellation.as_ref())
                 .is_some_and(|cancel| {
@@ -486,6 +472,7 @@ impl WorkflowRun {
             state.status.is_open()
                 && state
                     .pending_workflow_task
+                    .as_ref()
                     .is_some_and(|task| task.started_event_id.is_some())
         }))
     }
@@ -504,14 +491,17 @@ impl WorkflowRun {
             return Ok(());
         }
         self.forget_updates(|_| true)?;
-        self.data_mut()?.close_attempted = false;
+        // Nearly every run has nothing to forget. Then the decoded state stays for the reader.
+        if self.data()?.close_attempted {
+            self.data_mut()?.close_attempted = false;
+        }
         Ok(())
     }
 
     /// Forget those admitted updates that `lost` names. A speculative workflow task that no
     /// worker has started goes with them if no update is left for it. This writes no event.
     pub fn forget_updates(&mut self, lost: impl Fn(&str) -> bool) -> Result<(), ChasmError> {
-        let Some(mut state) = self.state()? else {
+        let Some(mut state) = self.state()?.cloned() else {
             return Ok(());
         };
         let (updates, task) = (
@@ -521,8 +511,7 @@ impl WorkflowRun {
         forget_lost_updates(&mut state, |update_id| !lost(update_id));
         if state.admitted_updates.len() != updates || state.pending_workflow_task.is_some() != task
         {
-            self.data_mut()?.state =
-                encode_workflow_state(&state).map_err(internal("encode workflow state"))?;
+            self.set_state(&state)?;
         }
         Ok(())
     }
@@ -750,9 +739,7 @@ impl WorkflowRun {
         ctx: &mut dyn MutableContext,
     ) -> Result<ActivityHeartbeatOutcome, WorkflowError> {
         let now = at(ctx.now_unix_nanos());
-        let mut state = self
-            .state()?
-            .ok_or(WorkflowError::Chasm(ChasmError::ExecutionNotFound))?;
+        let mut state = self.take_state()?.ok_or(ChasmError::ExecutionNotFound)?;
         if !state.is_open() {
             return Err(WorkflowError::Rejected(Reject::RunClosed(state.status)));
         }
@@ -774,8 +761,7 @@ impl WorkflowRun {
         state
             .activities
             .insert(activity.activity_id.clone(), activity);
-        let data = self.data_mut()?;
-        data.state = encode_workflow_state(&state).map_err(internal("encode workflow state"))?;
+        self.set_state(&state)?;
         ctx.mark_dirty()?;
         Ok(outcome)
     }
@@ -805,9 +791,7 @@ impl WorkflowRun {
         ctx: &mut dyn MutableContext,
     ) -> Result<FailOutcome, WorkflowError> {
         let now = at(ctx.now_unix_nanos());
-        let state = self
-            .state()?
-            .ok_or(WorkflowError::Chasm(ChasmError::ExecutionNotFound))?;
+        let state = self.state()?.ok_or(ChasmError::ExecutionNotFound)?;
         let mut activity =
             state.activities.get(activity_id).cloned().ok_or_else(|| {
                 ChasmError::FailedPrecondition(format!("no activity {activity_id}"))
@@ -824,7 +808,7 @@ impl WorkflowRun {
                 // one before it (`RecordLastActivityCompleteTime`,
                 // respondactivitytaskfailed/api.go:104 @ v1.32.0).
                 activity.last_attempt_complete_time = Some(now);
-                self.retry(state, activity, attempt, dispatch_at, failure, now, ctx)?;
+                self.retry(activity, attempt, dispatch_at, failure, now, ctx)?;
                 Ok(FailOutcome::Retrying {
                     attempt,
                     dispatch_at,
@@ -854,10 +838,8 @@ impl WorkflowRun {
     /// `commit_activity_retry` mutation, minus pause rules
     /// (`UpdateActivityInfoForRetries`, `service/history/workflow/activity.go:59-90
     /// @ v1.32.0`).
-    #[allow(clippy::too_many_arguments)]
     fn retry(
         &mut self,
-        mut state: WorkflowState,
         mut activity: ActivityState,
         attempt: u32,
         dispatch_at: OffsetDateTime,
@@ -865,6 +847,7 @@ impl WorkflowRun {
         now: OffsetDateTime,
         ctx: &mut dyn MutableContext,
     ) -> Result<(), ChasmError> {
+        let mut state = self.take_state()?.ok_or(ChasmError::ExecutionNotFound)?;
         state.transition_seq = state.transition_seq.next();
         state.activity_start_receipts.remove(&activity.activity_id);
         activity.attempt = attempt;
@@ -883,8 +866,7 @@ impl WorkflowRun {
         state
             .activities
             .insert(activity.activity_id.clone(), activity.clone());
-        let data = self.data_mut()?;
-        data.state = encode_workflow_state(&state).map_err(internal("encode workflow state"))?;
+        self.set_state(&state)?;
         stage_activity(ctx, &activity, dispatch_at, now)?;
         ctx.mark_dirty()
     }
@@ -892,7 +874,7 @@ impl WorkflowRun {
     /// The CHASM lifecycle, read from the stored code without decoding the state.
     /// It closes with the run.
     pub fn lifecycle(&self) -> LifecycleState {
-        match self.data.value().map_or(0, |d| d.lifecycle) {
+        match self.data().map_or(0, |d| d.lifecycle) {
             0 => LifecycleState::Running,
             1 => LifecycleState::Completed,
             _ => LifecycleState::Failed,
@@ -903,41 +885,6 @@ impl WorkflowRun {
 impl Lifecycle for WorkflowRun {
     fn lifecycle_state(&self, _ctx: &dyn Context) -> LifecycleState {
         self.lifecycle()
-    }
-}
-
-impl EngineComponent for WorkflowRun {
-    fn from_data(data: WorkflowData) -> Self {
-        Self {
-            data: Field::with_value(data),
-            meta: ContextMetadata::default(),
-        }
-    }
-
-    fn into_data(self) -> WorkflowData {
-        self.data.into_value().unwrap_or_default()
-    }
-}
-
-impl RootComponent for WorkflowRun {
-    // A run is terminated through the kernel's `Terminate` command, which writes
-    // v1.32.0's history for it. The engine's generic hook carries only a reason,
-    // with no identity, details or request, so it could not write that history,
-    // and nothing on the fast path calls it.
-    fn terminate(
-        &mut self,
-        _ctx: &mut dyn MutableContext,
-        _reason: &TerminateReason,
-    ) -> Result<(), ChasmError> {
-        Err(ChasmError::Unsupported(
-            "a fast-path run is terminated through its kernel command, not the engine's \
-             terminate"
-                .into(),
-        ))
-    }
-
-    fn context_metadata(&self) -> &ContextMetadata {
-        &self.meta
     }
 }
 

@@ -63,7 +63,7 @@ use tokio::time::Instant;
 use super::{
     FastPath, Step, WorkflowRun,
     debts::{Next, Work},
-    decided, refusal, rejection, state_of,
+    decided, refusal, rejection, state_of, take_state,
     timers::namespace_of,
 };
 use crate::{
@@ -290,7 +290,7 @@ impl Work for NexusCall {
             .await;
         }
         let owed = fast.owed(&self.source, &self.effect, |run| {
-            let state = state_of(run)?;
+            let state = take_state(run)?;
             let op = pending_nexus(&state, self.attempt.scheduled).cloned();
             Ok((state, op.context("an operation that is owed isn't there")?))
         });
@@ -388,7 +388,7 @@ impl FastPath {
                 request.resolution,
                 NexusResolution::CompletionReceived { .. }
             ) {
-                prepare_nexus_completion(&state_of(run)?, &mut request)?;
+                prepare_nexus_completion(state_of(run)?, &mut request)?;
             }
             run.resolve_nexus(request, ctx)
                 .map(Box::new)

@@ -714,7 +714,9 @@ impl PureTaskHandler for ActivityTimeoutHandler {
                     ..t.clone()
                 },
             )?;
-            return ctx.mark_dirty();
+            // v1.32.0 keeps that mark with the run, so it stores the run.
+            let state = c.take_state()?.ok_or(ChasmError::ExecutionNotFound)?;
+            return c.store(state, ctx);
         }
         let kind = fired_kind(t, state.run_key, &activity);
         let classification = ActivityFailure::Timeout(kind.proto());

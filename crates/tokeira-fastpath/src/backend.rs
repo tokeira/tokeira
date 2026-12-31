@@ -40,7 +40,9 @@ use tokeira_chasm::{
     MutableContext, Registry, VersionedTransition, archetype_id_for_fqn,
 };
 use tokeira_edge::HistoryWaitRegistry;
-use tokeira_kernel::{Command, DispatchOp, HistoryEvent, Reject, Transition, WorkflowState};
+use tokeira_kernel::{
+    Command, DispatchOp, HistoryEvent, Reject, Transition, WorkflowState, WorkflowTaskType,
+};
 use tokeira_runtime::{
     BufferedQueryRegistry, KernelRejected, NexusNamespaceResolver, QueryAnswers,
     chasm::{
@@ -209,6 +211,9 @@ struct Decided<C> {
     /// If the change closes the run and another one follows, that is this one, and it begins with
     /// the change.
     next: Option<NewExecution>,
+    /// If the change makes a speculative workflow task a normal one, the run with that. Not every
+    /// caller finds that out, but those who read the history want to know.
+    kept: Option<Box<WorkflowState>>,
     /// What the caller goes on with ([`Step::Commit`]).
     done: C,
 }
@@ -423,6 +428,14 @@ impl FastPath {
         let Loaded { mut run, version } = self.loaded(key)?;
         let mut ctx = TransitionContext::new(key.clone(), version, self.engine.now());
         let had_closed = run.is_closed()?;
+        let task_of = |run: &WorkflowRun, kind: WorkflowTaskType| -> Result<_> {
+            let task = run
+                .state()?
+                .and_then(|it| it.pending_workflow_task.as_ref());
+            let task = task.filter(|task| task.task_type == kind);
+            Ok(task.map(|task| task.logical_seq))
+        };
+        let speculative = task_of(&run, WorkflowTaskType::Speculative)?;
         let done = match decide(&mut run, &mut ctx)? {
             Step::Keep(answer) => return Ok(Some(Box::new(Step::Keep(answer)))),
             Step::Commit(done) => done,
@@ -437,6 +450,9 @@ impl FastPath {
             false => chains::next_run(self, &run)?,
             true => None,
         };
+        let is_kept =
+            speculative.is_some() && task_of(&run, WorkflowTaskType::Normal)? == speculative;
+        let kept = is_kept.then(|| run.take_state()).transpose()?.flatten();
         let request = UpdateRequest {
             key: key.clone(),
             expected_execution_vt: version,
@@ -451,6 +467,7 @@ impl FastPath {
             guard,
             request,
             next,
+            kept: kept.map(Box::new),
             done,
         }))))
     }
@@ -470,6 +487,7 @@ impl FastPath {
             guard,
             request,
             next,
+            kept,
             done,
         } = change;
         let fast = Arc::clone(self);
@@ -487,7 +505,17 @@ impl FastPath {
                 return Err(refusal(refused));
             }
             match outcome? {
-                CommitOutcome::Applied(_) => Ok(then(fast, done).await),
+                CommitOutcome::Applied(_) => {
+                    if let Some(state) = kept {
+                        fast.waits.notify(state.run_key, state.last_event_id).await;
+                        // v1.32.0 counts it here and not when the task ends.
+                        fast.count(&[DispatchOp::RecordSpeculativeOutcome {
+                            namespace_id: state.namespace_id,
+                            committed: true,
+                        }]);
+                    }
+                    Ok(then(fast, done).await)
+                }
                 CommitOutcome::Conflict => {
                     Err(anyhow!("a workflow has changed although its ID was locked"))
                 }

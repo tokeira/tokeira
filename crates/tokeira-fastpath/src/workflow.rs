@@ -44,10 +44,12 @@
 //!
 //! **What v1.32.0 keeps only in memory.** Two things v1.32.0 holds outside
 //! durable state, and so loses when it reloads a run, live in this component's
-//! data: admitted updates (with an idle speculative task to deliver them) and
+//! data: admitted updates (with a speculative task to deliver them) and
 //! the close-attempt record. [`WorkflowRun::forget_volatile`] drops both from a
 //! run that an earlier server has left, so a restart here forgets what a reload
-//! forgets there.
+//! forgets there. Any change that v1.32.0 stores makes the speculative task a
+//! normal one, in history like every other. So it does here, in the two places
+//! that store a change: one for the kernel's, one for those made by hand.
 //!
 //! **Two opinions on whether a task still holds.** Every pure task carries the
 //! identity of what it is for (a timer's id and start event, a workflow task's
@@ -491,10 +493,8 @@ impl WorkflowRun {
     /// whether or not a worker has started it, and a close attempt (`update/registry.go:189-215 @
     /// v1.32.0`: only updates that are in history or in the mutable state come back).
     ///
-    /// v1.32.0 makes a speculative task a normal one when it stores the run for another reason
-    /// (`mutable_state_impl.go:7832-7844 @ v1.32.0`). The kernel does that when the task ends. It
-    /// buffers events while a worker has the task, and those are such a reason, so a task with
-    /// buffered events stays.
+    /// Only a task that no change has been stored beside is still a speculative one. Every other
+    /// change makes it a normal task ([`Self::commit`]), and that stays.
     ///
     /// Whoever reads a run that this server hasn't changed yet does this first. So nothing has to
     /// go through all runs at a start, and the first change writes the run without them. It writes
@@ -505,8 +505,7 @@ impl WorkflowRun {
             return Ok(());
         };
         let task = state.pending_workflow_task.as_ref();
-        let speculative = task.is_some_and(|it| it.task_type == WorkflowTaskType::Speculative);
-        let loses_the_task = speculative && state.buffered_events.is_empty();
+        let loses_the_task = task.is_some_and(|it| it.task_type == WorkflowTaskType::Speculative);
         self.forget_updates()?;
         if loses_the_task && let Some(mut state) = self.take_state()? {
             state.pending_workflow_task = None;
@@ -560,10 +559,7 @@ impl WorkflowRun {
         refuse: impl FnOnce(&Transition) -> Result<(), WorkflowError>,
     ) -> Result<Transition, WorkflowError> {
         let loaded = self.loaded()?;
-        let before = match &loaded {
-            LoadedRun::Existing(state) => Before::Open(state.pending_workflow_task.clone()),
-            _ => Before::Absent,
-        };
+        let before = Before::of(&loaded, Some(&command));
         let close_attempt = close_attempt_after(&command);
         let signal_id = match &command {
             Command::Signal(request) => request.request.request_id.0.clone(),
@@ -575,7 +571,7 @@ impl WorkflowRun {
             .map_err(WorkflowError::Rejected)?;
         before.time_tasks(&mut transition.history_events);
         refuse(&transition)?;
-        self.record(&transition, &before, close_attempt, signal_id, ctx)?;
+        self.record(&mut transition, &before, close_attempt, signal_id, ctx)?;
         Ok(transition)
     }
 
@@ -585,14 +581,14 @@ impl WorkflowRun {
     /// command, and `signal_id` the request ID of the signal it brings.
     fn record(
         &mut self,
-        transition: &Transition,
+        transition: &mut Transition,
         before: &Before,
         close_attempt: Option<bool>,
         signal_id: String,
         ctx: &mut dyn MutableContext,
     ) -> Result<(), ChasmError> {
+        self.commit(transition, before, signal_id, ctx)?;
         let state = &transition.next_state;
-        self.commit(transition, signal_id, ctx)?;
         let started_before = started_task(before.task());
         let started = started_task(state.pending_workflow_task.as_ref());
         if state.closed_at.is_some() {
@@ -612,7 +608,7 @@ impl WorkflowRun {
         if started.is_some() && started != started_before {
             self.stage_workflow_task_timeout(state, before, ctx)?;
         }
-        if matches!(before, Before::Absent) {
+        if !before.exists {
             let recorded = transition
                 .history_events
                 .first()
@@ -643,10 +639,16 @@ impl WorkflowRun {
                 "a successor starts a run that exists".into(),
             )));
         }
-        let transition = BasicKernel
+        let mut transition = BasicKernel
             .start_successor(start.request, start.expiration)
             .map_err(WorkflowError::Rejected)?;
-        self.record(&transition, &Before::Absent, None, String::new(), ctx)?;
+        self.record(
+            &mut transition,
+            &Before::default(),
+            None,
+            String::new(),
+            ctx,
+        )?;
         Ok(transition)
     }
 
@@ -724,10 +726,12 @@ impl WorkflowRun {
         ctx: &mut dyn MutableContext,
     ) -> Result<Transition, WorkflowError> {
         let activity_id = request.activity_id.clone();
-        let transition = BasicKernel
-            .apply_activity_started(self.loaded()?, request)
+        let loaded = self.loaded()?;
+        let before = Before::of(&loaded, None);
+        let mut transition = BasicKernel
+            .apply_activity_started(loaded, request)
             .map_err(WorkflowError::Rejected)?;
-        self.commit(&transition, String::new(), ctx)?;
+        self.commit(&mut transition, &before, String::new(), ctx)?;
         if let Some(activity) = transition.next_state.activities.get(&activity_id) {
             stage_started_activity(ctx, activity)?;
         }
@@ -780,8 +784,7 @@ impl WorkflowRun {
         state
             .activities
             .insert(activity.activity_id.clone(), activity);
-        self.set_state(&state)?;
-        ctx.mark_dirty()?;
+        self.store(state, ctx)?;
         Ok(outcome)
     }
 
@@ -888,9 +891,8 @@ impl WorkflowRun {
         state
             .activities
             .insert(activity.activity_id.clone(), activity.clone());
-        self.set_state(&state)?;
-        stage_activity(ctx, &activity, dispatch_at, now)?;
-        ctx.mark_dirty()
+        self.store(state, ctx)?;
+        stage_activity(ctx, &activity, dispatch_at, now)
     }
 
     /// The CHASM lifecycle, read from the stored code without decoding the state.

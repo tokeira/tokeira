@@ -11,11 +11,16 @@ use tokeira_runtime::{
     SPECULATIVE_WFT_ROLLBACKS_TOTAL, UPDATE_WORKFLOW_TASK_FAILED, UPDATE_WORKFLOW_TASK_FAILING,
     UpdateAbortedByClosingWorkflow, UpdateAbortedByServer, UpdateLifecycleError,
     UpdateLifecycleSnapshot, UpdateLifecycleStage, UpdateOutcome, UpdateWaitPolicy,
-    WorkflowClosing, WorkflowNotReady,
+    WorkflowClosing, WorkflowNotReady, retry::ActivityFailure,
 };
 
 use super::*;
-use crate::testing::workflows::{accept, complete_workflow, payload, reject, respond, set, token};
+use crate::{
+    testing::workflows::{
+        accept, complete_workflow, payload, reject, respond, schedule_activity, set, token,
+    },
+    workflow::FailOutcome,
+};
 
 type Waiting = JoinHandle<Result<UpdateLifecycleSnapshot>>;
 
@@ -566,6 +571,114 @@ async fn a_restart_keeps_a_speculative_task_that_a_signal_has_made_a_normal_one(
     assert_eq!(events[events.len() - since.len()..], since);
 }
 
+/// [`WORKFLOW`] waits for an activity, which a worker has. It says every ten seconds that it is
+/// still there, and has done so after three. Six more have passed since then.
+async fn with_a_running_activity() -> (Server, Attempt) {
+    let server = Server::new();
+    server.begin().await;
+    server.task().await;
+    let mut command = schedule_activity();
+    if let WorkflowCommand::ScheduleActivity {
+        heartbeat_timeout, ..
+    } = &mut command
+    {
+        *heartbeat_timeout = Some(time::Duration::seconds(10));
+    }
+    server.complete(vec![command]).await;
+    let token = server.activity_task().await.unwrap().token;
+    let attempt = Attempt::Token(token);
+    time_passes(Duration::from_secs(3)).await;
+    let beat = server.record_heartbeat(attempt.clone(), None, None).await;
+    beat.unwrap();
+    time_passes(Duration::from_secs(6)).await;
+    (server, attempt)
+}
+
+/// The attempt `attempt` has failed, and the next one comes after a second.
+async fn fails(server: &Server, attempt: Attempt) {
+    let (failure, request) = (payload("boom"), request("fail", server.now()));
+    let failed = server.fail_activity(
+        attempt,
+        failure,
+        ActivityFailure::default(),
+        None,
+        None,
+        request,
+    );
+    let failed = failed.await.unwrap();
+    assert!(matches!(failed, FailOutcome::Retrying { .. }), "{failed:?}");
+}
+
+// Of a heartbeat, a retry and a deadline that moves nothing is in history. They are stored all the
+// same, and the task with them (`closeTransactionHandleSpeculativeWorkflowTask`,
+// `mutable_state_impl.go:7832-7844`, `timer_queue_active_task_executor.go:233-278 @ v1.32.0`).
+#[tokio::test(start_paused = true)]
+async fn whatever_is_stored_of_a_run_keeps_its_speculative_task() {
+    for started in [false, true] {
+        for what in ["heartbeat", "retry", "deadline", "signal"] {
+            let (server, attempt) = with_a_running_activity().await;
+            let run = run_key(WORKFLOW, RUN);
+            drop(server.updates("u1").await);
+            if started {
+                assert_eq!(server.next_updates().await, ["u1"]);
+            }
+            let speculative = Some(WorkflowTaskType::Speculative);
+            assert_eq!(server.task_type().await, speculative);
+            let events = server.kinds().await;
+            let last = i64::try_from(events.len()).unwrap();
+            let reader = server.waits.receiver(run, last).await;
+            match what {
+                "heartbeat" => {
+                    let beat = server.record_heartbeat(attempt, None, None).await;
+                    beat.unwrap();
+                }
+                "retry" => fails(&server, attempt).await,
+                "deadline" => time_passes(Duration::from_secs(1)).await,
+                _ => server.nudge("nudge").await,
+            }
+            let stored = server.kinds().await;
+            let mut since = vec!["WorkflowTaskScheduled"];
+            since.extend(started.then_some("WorkflowTaskStarted"));
+            since.extend((what == "signal" && !started).then_some("WorkflowExecutionSignaled"));
+            assert_eq!(stored[events.len()..], since, "{what} {started}");
+            let read = i64::try_from(stored.len()).unwrap();
+            assert_eq!(*reader.borrow(), read, "{what} {started}");
+            let normal = Some(WorkflowTaskType::Normal);
+            assert_eq!(server.task_type().await, normal, "{what} {started}");
+
+            let before = server.run().await.pending_workflow_task;
+            let server = server.restarted().await;
+            if started {
+                let after = server.run().await.pending_workflow_task;
+                assert_eq!(after, before, "{what}");
+            } else {
+                server.task().await;
+            }
+            server.complete(Vec::new()).await;
+        }
+    }
+}
+
+// v1.32.0 does these in memory only, or not to the run at all (`updateworkflow/api.go:178-228`,
+// `recordworkflowtaskstarted/api.go:180-191`, `timer_queue_active_task_executor.go:527-643 @
+// v1.32.0`).
+#[tokio::test(start_paused = true)]
+async fn what_is_not_stored_leaves_a_speculative_task_as_it_is() {
+    let (server, attempt) = with_a_running_activity().await;
+    fails(&server, attempt).await;
+    let events = server.kinds().await;
+    let _first = server.updates("u1").await;
+    let _second = server.updates("u2").await;
+    // The next attempt goes into its queue.
+    time_passes(Duration::from_secs(1)).await;
+    assert_eq!(server.waiting(QUEUE, TaskKind::Activity), 1);
+    assert_eq!(server.next_updates().await, ["u1", "u2"]);
+    let _third = server.updates("u3").await;
+    let speculative = Some(WorkflowTaskType::Speculative);
+    assert_eq!(server.task_type().await, speculative);
+    assert_eq!(server.kinds().await, events);
+}
+
 #[tokio::test(start_paused = true)]
 async fn an_accepted_update_is_waited_for_across_a_restart() {
     let server = Server::new();
@@ -694,4 +807,12 @@ async fn speculative_tasks_are_counted_once_they_are_durable() {
     server.task_after_its_timeout().await;
     assert_eq!(server.updates_of_the_task().await, ["u3"]);
     assert_eq!(counts().await, [1, 1, 1, 1]);
+    server.does(&["u3"]).await;
+    // It is durable before it ends, and then its end counts no more.
+    let _kept = server.updates("u4").await;
+    assert_eq!(server.next_updates().await, ["u4"]);
+    server.nudge("nudge").await;
+    assert_eq!(counts().await, [2, 1, 1, 1]);
+    server.complete(vec![reject("u4")]).await;
+    assert_eq!(counts().await, [2, 1, 1, 1]);
 }

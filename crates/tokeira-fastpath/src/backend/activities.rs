@@ -235,7 +235,7 @@ impl FastPath {
     }
 
     /// Take a heartbeat of an attempt ([`WorkflowRun::record_heartbeat`]). Nothing of it is in
-    /// history, so nobody who waits for that is woken.
+    /// history, so there is nobody to tell. [`Self::round`] sees whether it keeps a workflow task.
     pub async fn record_heartbeat(
         self: &Arc<Self>,
         attempt: Attempt,

@@ -4,9 +4,9 @@
 use time::{Duration, OffsetDateTime};
 use tokeira_chasm::{ChasmError, MutableContext};
 use tokeira_kernel::{
-    ActivityState, Command, DispatchOp, HistoryEvent, HistoryEventKind, ParentClosePolicy,
-    PendingWorkflowTask, RetryState, TimerOp, Transition, WorkflowState, WorkflowTaskFailedCause,
-    WorkflowTaskTimeoutType, deadline_after,
+    ActivityState, Command, DispatchOp, HistoryEvent, HistoryEventKind, LoadedRun,
+    ParentClosePolicy, PendingWorkflowTask, RetryState, TimerOp, Transition, WorkflowState,
+    WorkflowTaskFailedCause, WorkflowTaskTimeoutType, WorkflowTaskType, deadline_after,
 };
 use tokeira_runtime::{
     ActivityTrackingEntry, TimeoutViolation,
@@ -17,7 +17,7 @@ use tokeira_runtime::{
     retry::ActivityFailure,
 };
 use tokeira_storage::codec::{encode_history_events, encode_history_principals};
-use tokeira_types::{LogicalTaskSeq, RunKey, ShardId};
+use tokeira_types::{EventPrincipal, LogicalTaskSeq, RunKey, ShardId, WorkerIdentity};
 
 use super::{
     Batch, WorkflowRun, at,
@@ -31,16 +31,20 @@ use super::{
 };
 use crate::{child::child_run, successor::continues};
 
-/// What `transition` adds to the run for good, and `signal_id` with it; `None` if nothing.
-fn batch(transition: &Transition, signal_id: String) -> Result<Option<Batch>, ChasmError> {
-    let events = if transition.history_events.is_empty() {
+/// What a change adds to the run for good: `events`, who caused each of them, and `signal_id`.
+/// `None` if nothing.
+fn batch(
+    events: &[HistoryEvent],
+    principals: &[Option<EventPrincipal>],
+    signal_id: String,
+) -> Result<Option<Batch>, ChasmError> {
+    let events = if events.is_empty() {
         Vec::new()
     } else {
-        encode_history_events(&transition.history_events).map_err(internal("encode history"))?
+        encode_history_events(events).map_err(internal("encode history"))?
     };
-    let principals = if transition.event_principals.iter().any(Option::is_some) {
-        encode_history_principals(&transition.event_principals)
-            .map_err(internal("encode principals"))?
+    let principals = if principals.iter().any(Option::is_some) {
+        encode_history_principals(principals).map_err(internal("encode principals"))?
     } else {
         Vec::new()
     };
@@ -52,9 +56,88 @@ fn batch(transition: &Transition, signal_id: String) -> Result<Option<Batch>, Ch
     Ok((batch != Batch::default()).then_some(batch))
 }
 
+/// Make the workflow task of `state` a normal one if it is speculative, and give the events that
+/// this writes.
+///
+/// v1.32.0 does so with every change of an open run that it stores, because a speculative task
+/// ends in memory only (`closeTransactionHandleSpeculativeWorkflowTask`,
+/// `mutable_state_impl.go:7832-7844`, `convertSpeculativeWorkflowTaskToNormal`,
+/// `workflow_task_state_machine.go:1517-1581 @ v1.32.0`). From then on the task outlives a
+/// restart, and whatever its worker answers is in history. The events have the numbers that the
+/// worker knows already, and the deadlines of the task stay. The kernel does this itself where it
+/// has an event of another kind to put after them. What isn't known of the start any more it
+/// leaves out like the kernel, who was asked for the task among it.
+fn keep_speculative_task(state: &mut WorkflowState) -> Vec<HistoryEvent> {
+    let speculative = state.pending_workflow_task.clone();
+    let speculative = speculative.filter(|it| it.task_type == WorkflowTaskType::Speculative);
+    let (Some(mut task), true) = (speculative, state.is_open()) else {
+        return Vec::new();
+    };
+    let event = |event_id, happened_at, kind| HistoryEvent {
+        event_id,
+        happened_at,
+        kind,
+        event_group_markers: Vec::new(),
+        user_metadata: None,
+    };
+    let scheduled = state.last_event_id + 1;
+    let mut events = vec![event(
+        scheduled,
+        task.scheduled_at,
+        HistoryEventKind::WorkflowTaskScheduled {
+            logical_seq: task.logical_seq,
+            task_queue: state.current_workflow_task_queue().clone(),
+            workflow_task_timeout: state.workflow_task_timeout,
+            attempt: task.attempt,
+        },
+    )];
+    task.scheduled_event_id = scheduled;
+    if let Some(started_at) = task.started_at {
+        let advice = task.advice.clone();
+        let started = HistoryEventKind::WorkflowTaskStarted {
+            worker_version: None,
+            build_id_redirect_counter: state.workflow_task_redirect_counter,
+            logical_seq: task.logical_seq,
+            scheduled_event_id: scheduled,
+            attempt: task.attempt,
+            identity: WorkerIdentity(String::new()),
+            request_id: format!("transient-materialize-{}", task.logical_seq.0),
+            history_size_bytes: advice.history_size_bytes,
+            suggest_continue_as_new: advice.suggest_continue_as_new,
+            suggest_continue_as_new_reasons: advice.suggest_continue_as_new_reasons,
+            target_worker_deployment_version_changed: task.target_worker_deployment_version_changed,
+            target_version_changed_enabled: task.target_version_changed_enabled,
+            target_revision_number: task.target_revision_number,
+            target_deployment_version: task.target_deployment_version.clone(),
+        };
+        events.push(event(scheduled + 1, started_at, started));
+        task.started_event_id = Some(scheduled + 1);
+    }
+    task.task_type = WorkflowTaskType::Normal;
+    state.last_event_id = events.last().map_or(scheduled, |event| event.event_id);
+    state.pending_workflow_task = Some(task);
+    events
+}
+
 impl WorkflowRun {
-    /// Store a kernel transition, with the ID of the signal it brings, and stage the tasks
-    /// its effects call for.
+    /// Store `state`, which a change has made of the run that isn't one of the kernel's.
+    ///
+    /// Such a change writes no event of its own, and is stored in v1.32.0 all the same. So it
+    /// keeps a speculative workflow task like any other ([`keep_speculative_task`]).
+    pub(super) fn store(
+        &mut self,
+        mut state: WorkflowState,
+        ctx: &mut dyn MutableContext,
+    ) -> Result<(), ChasmError> {
+        let kept = keep_speculative_task(&mut state);
+        self.set_state(&state)?;
+        let kept = batch(&kept, &[], String::new())?;
+        self.data_mut()?.batches.extend(kept);
+        ctx.mark_dirty()
+    }
+
+    /// Store a kernel transition of the run as it was `before`, with the ID of the signal it
+    /// brings, and stage the tasks its effects call for.
     ///
     /// One command of a completion can take back what an earlier one asked for: it cancels an
     /// activity that no worker has, or closes the run. The kernel names the effects of both. So
@@ -62,11 +145,18 @@ impl WorkflowRun {
     /// tasks' validators use as well.
     pub(super) fn commit(
         &mut self,
-        transition: &Transition,
+        transition: &mut Transition,
+        before: &Before,
         signal_id: String,
         ctx: &mut dyn MutableContext,
     ) -> Result<(), ChasmError> {
         let now = at(ctx.now_unix_nanos());
+        if before.keeps_task_of(&transition.next_state) {
+            for kept in keep_speculative_task(&mut transition.next_state) {
+                transition.history_events.push(kept);
+                transition.event_principals.push(None);
+            }
+        }
         let state = &transition.next_state;
         let closing = self.data()?.lifecycle == 0 && !state.is_open();
         // What the run asks others for while it is open, and what its close leaves owed.
@@ -74,7 +164,11 @@ impl WorkflowRun {
         self.set_state(state)?;
         let data = self.data_mut()?;
         data.lifecycle = lifecycle_code(state.status);
-        data.batches.extend(batch(transition, signal_id)?);
+        data.batches.extend(batch(
+            &transition.history_events,
+            &transition.event_principals,
+            signal_id,
+        )?);
         for event in &transition.history_events {
             // The release waits for this event to be durable: one buffered
             // behind a started workflow task is written here once that task
@@ -321,20 +415,47 @@ impl WorkflowRun {
     }
 }
 
-/// The run as a transition found it.
-pub(super) enum Before {
-    /// The transition starts the run.
-    Absent,
-    /// The run existed, with this workflow task.
-    Open(Option<PendingWorkflowTask>),
+/// The run as a transition found it. By default the transition starts it.
+#[derive(Default)]
+pub(super) struct Before {
+    pub(super) exists: bool,
+    /// Its workflow task.
+    task: Option<PendingWorkflowTask>,
+    /// Whether v1.32.0 stores what the transition does.
+    stored: bool,
 }
 
 impl Before {
-    pub(super) fn task(&self) -> Option<&PendingWorkflowTask> {
-        match self {
-            Self::Absent => None,
-            Self::Open(task) => task.as_ref(),
+    /// `run`, which `command` is about to change, or a transition that isn't a command.
+    ///
+    /// v1.32.0 admits an update and ends a stickiness in memory only
+    /// (`updateworkflow/api.go:178-228`, `resetstickytaskqueue/api.go:34-45 @ v1.32.0`).
+    pub(super) fn of(run: &LoadedRun, command: Option<&Command>) -> Self {
+        let LoadedRun::Existing(state) = run else {
+            return Self::default();
+        };
+        Self {
+            exists: true,
+            task: state.pending_workflow_task.clone(),
+            stored: !matches!(command, Some(Command::Update(_) | Command::ResetSticky(_))),
         }
+    }
+
+    pub(super) fn task(&self) -> Option<&PendingWorkflowTask> {
+        self.task.as_ref()
+    }
+
+    /// Whether the transition keeps the workflow task that the run has `after` it, should that be
+    /// speculative ([`keep_speculative_task`]).
+    ///
+    /// It doesn't if the task is new or has only just started. v1.32.0 adds a speculative task
+    /// after it has stored a completion, and doesn't store its start
+    /// (`respondworkflowtaskcompleted/api.go:665-770`,
+    /// `recordworkflowtaskstarted/api.go:180-191 @ v1.32.0`).
+    fn keeps_task_of(&self, after: &WorkflowState) -> bool {
+        let incarnation = |task: &PendingWorkflowTask| (task.logical_seq, task.started_at);
+        let task = after.pending_workflow_task.as_ref().map(incarnation);
+        self.stored && task.is_some() && task == self.task().map(incarnation)
     }
 
     /// Which attempt the workflow task `logical_seq` was, if the run had it.

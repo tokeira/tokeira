@@ -7,13 +7,17 @@
 use std::collections::{BTreeMap, HashMap};
 
 use time::OffsetDateTime;
-use tokeira_kernel::{HistoryEventKind as Kind, ParentClosePolicy};
+use tokeira_kernel::{CallbackState, HistoryEventKind as Kind, ParentClosePolicy};
 use tokeira_types::{ExecutionStatus, RunKey};
 
-use super::{Reply, history::ends};
-use crate::testing::truth::{
-    Truth, Workflow,
-    causes::{child_of, signal_of},
+use super::{answers::Answers, history::ends};
+use crate::{
+    callback::Progress,
+    testing::truth::{
+        Truth, Workflow,
+        causes::{cancel_of, child_of, signal_of},
+    },
+    workflow::{Taken, nanos},
 };
 
 /// What clients and workers have sent, as far as others have to hear of it.
@@ -22,8 +26,20 @@ pub(super) struct Sent {
     /// Who wants to hear of the end of a workflow: the address, by the ID of the request that
     /// starts it.
     pub(super) to_hear: HashMap<String, String>,
-    /// What workers do with the updates that they have been given.
-    pub(super) updates: HashMap<String, Vec<Reply>>,
+    pub(super) answers: Answers,
+}
+
+/// The state of a callback that has the number `code` in the store. These numbers never change.
+pub(super) fn callback_state(code: u32) -> CallbackState {
+    match code {
+        0 => CallbackState::Standby,
+        1 => CallbackState::Scheduled,
+        2 => CallbackState::BackingOff,
+        3 => CallbackState::Failed,
+        4 => CallbackState::Succeeded,
+        5 => CallbackState::Blocked,
+        _ => panic!("a callback has the state {code}"),
+    }
 }
 
 impl Sent {
@@ -41,8 +57,8 @@ impl Sent {
 
 /// How often `url` has to be called until it takes what it hears. If it has an odd number, nobody
 /// has time at the first call.
-pub(super) fn calls_for(url: &str) -> u32 {
-    1 + u32::from(url.ends_with(['1', '3', '5', '7', '9']))
+pub(super) fn calls_for(url: &str) -> usize {
+    1 + usize::from(url.ends_with(['1', '3', '5', '7', '9']))
 }
 
 /// What a callback says of a workflow that has ended with `status`
@@ -163,10 +179,17 @@ pub(super) fn unsaid_calls(
             });
             return signal.map(|event| event.happened_at);
         }
+        let Some(child) = child_of(kind) else {
+            // It can be somewhere in the chain that its target has gone on in.
+            let mut events = truth.workflows().flat_map(|(_, target)| &target.history);
+            let own = Some((it.state().run_id, asked));
+            let cancel = events.find(|event| cancel_of(&event.kind) == own);
+            return cancel.map(|event| event.happened_at);
+        };
         if truth.child(it, asked).is_some() {
             return None;
         }
-        let mut children = truth.all_of(&child_of(kind)?).map(Workflow::state);
+        let mut children = truth.all_of(&child).map(Workflow::state);
         let child = children.find(|child| {
             child.parent_run_key == Some(run) && child.parent_initiated_event_id == asked
         });
@@ -178,17 +201,23 @@ pub(super) fn unsaid_calls(
     unsaid.collect()
 }
 
-/// What the server should have done for a run that has closed.
+/// What the server should have done for a run that has closed. `heard` says when each address was
+/// called.
 pub(super) fn late_after_close(
     truth: &Truth,
     sent: &Sent,
-    heard: &BTreeMap<String, u32>,
+    heard: &BTreeMap<String, Vec<OffsetDateTime>>,
     run: RunKey,
     it: &Workflow,
 ) -> Vec<String> {
     let mut late = Vec::new();
     for (asked, kind) in open_calls(it) {
-        let Some((policy, name)) = policy_of(kind).zip(child_of(kind)) else {
+        let Some(name) = child_of(kind) else {
+            continue;
+        };
+        // What counts is what the worker has asked for, and not what became of it.
+        let Some(policy) = sent.answers.policy(it, asked) else {
+            late.push(format!("a worker that has asked for event {asked}"));
             continue;
         };
         // One that has begun without its parent's knowledge is its child all the same.
@@ -205,16 +234,18 @@ pub(super) fn late_after_close(
             // The request goes once, to the run that the child has at that moment, and stays with
             // that run (`transfer_queue_active_task_executor.go:1967-1994`,
             // `requestcancelworkflow/api.go:31-95`, `mutable_state_impl.go:5010` @ v1.32.0). A
-            // worker may continue it as a new run all the same, and nobody asks the new one. One
-            // that was over before its parent hasn't been asked on its behalf.
+            // worker may continue it as a new run all the same, and nobody asks the new one. If a
+            // client has asked the child before, the request changes nothing else, and only the
+            // child's note says that it came.
             ParentClosePolicy::RequestCancel => {
                 let is_open = |child: &Workflow| child.state().is_open();
+                let note = Taken::new(run, asked);
                 !children.clone().any(is_open)
                     || children.any(|child| {
-                        let ran = child
-                            .closed_in()
-                            .is_none_or(|end| Some(end) > it.closed_in());
-                        child.state().cancel_requested && ran
+                        let mut versions = child.versions.iter();
+                        versions.any(|version| {
+                            version.taken.contains(&note) && version.state.cancel_requested
+                        })
                     })
             }
             ParentClosePolicy::Terminate => !children.any(|child| child.state().is_open()),
@@ -224,38 +255,42 @@ pub(super) fn late_after_close(
         }
     }
     if let Some(url) = sent.address(truth, it).filter(|_| it.ends_for_good()) {
-        let calls = heard.get(url).copied().unwrap_or_default();
-        if calls < calls_for(url) {
+        let calls = heard.get(url).map_or(&[][..], Vec::as_slice);
+        if calls.len() < calls_for(url) {
             late.push(format!("the callback {url}"));
         }
-        // The last attempt that is recorded is the one that was taken, and no other follows.
-        let last = truth.deliveries_of(it).last();
-        let last = last.and_then(|last| last.callbacks.first());
-        let is_recorded = last.is_some_and(|last| {
-            // A client whose request was sent again can have started a second workflow with it.
-            // That one has the same address, and nobody is busy there any more.
-            last.failure.is_none()
-                && last.next_attempt_at.is_none()
-                && (1..=calls).contains(&last.attempts)
-        });
-        if !is_recorded {
-            late.push(format!("the record of the callback {url}, {last:?}"));
+        let records = truth.deliveries_of(it).iter().map(|it| &it.callbacks[0]);
+        let records: Vec<_> = records.collect();
+        if !are_whole(&records, url, calls) {
+            late.push(format!("the records of the callback {url}, {records:?}"));
         }
     }
     late
 }
 
-/// What is to become of the child that `kind` asks for when its parent closes.
-fn policy_of(kind: &Kind) -> Option<ParentClosePolicy> {
-    match kind {
-        Kind::StartChildWorkflowExecutionInitiated {
-            parent_close_policy,
-            ..
-        }
-        | Kind::StartChildWorkflowExecutionInitiatedV2 {
-            parent_close_policy,
-            ..
-        } => Some(*parent_close_policy),
-        _ => None,
-    }
+/// Whether `records` say how the callback to `url` went, whose far side was called at `calls`: one
+/// attempt after the other, each when it was made. Nobody had time for the ones before the last,
+/// and the last one was taken. A client whose request was sent again can have started a second
+/// workflow with it. That one has the same address, and nobody is busy there any more.
+fn are_whole(records: &[&Progress], url: &str, calls: &[OffsetDateTime]) -> bool {
+    let Some((last, earlier)) = records.split_last() else {
+        return false;
+    };
+    let was_made = |it: &Progress| {
+        calls
+            .iter()
+            .any(|call| it.attempted_at == Some(nanos(*call)))
+    };
+    let mut numbers = records.iter().map(|it| it.attempts).zip(1..);
+    numbers.all(|(attempts, nth)| attempts == nth)
+        && records.iter().all(|it| was_made(it))
+        && earlier.len() < calls_for(url)
+        && earlier.iter().all(|it| {
+            callback_state(it.state) == CallbackState::BackingOff
+                && it.failure.is_some()
+                && it.next_attempt_at > it.attempted_at
+        })
+        && callback_state(last.state) == CallbackState::Succeeded
+        && last.failure.is_none()
+        && last.next_attempt_at.is_none()
 }

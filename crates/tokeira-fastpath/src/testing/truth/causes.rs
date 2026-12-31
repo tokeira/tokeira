@@ -6,10 +6,10 @@
 //! the caller says was delivered, and a child has begun or ended as its parent says.
 
 use anyhow::{Result, ensure};
-use tokeira_kernel::{ExternalWorkflowExecution, HistoryEventKind as Kind};
+use tokeira_kernel::{ExternalWorkflowExecution, HistoryEventKind as Kind, ParentClosePolicy};
 use tokeira_types::{ExecutionStatus, NamespaceId, RunId, RunKey, WorkflowId};
 
-use super::{Name, Truth, Workflow};
+use super::{Name, Truth, Version, Workflow};
 
 /// How the name of a signal begins that a workflow sends. The rest is different for each.
 pub(crate) const CALL: &str = "call-";
@@ -57,19 +57,19 @@ impl Truth {
                 external_workflow_execution: Some(caller),
                 external_initiated_event_id: asked,
                 ..
-            } => self.run_of(caller).is_some_and(|caller| match asked {
+            } => match asked {
                 // The close policy of its parent names no event.
-                0 => {
-                    let is_parent = |kind: &Kind| child_of(kind) == Some(own.clone());
-                    !caller.state().is_open() && caller.has(caller.now(), is_parent)
+                0 => self.is_left_with(it, ParentClosePolicy::RequestCancel, Some(caller)),
+                asked => {
+                    let caller = self.run_of(caller);
+                    let asked = caller.and_then(|caller| caller.event(*asked));
+                    asked.and_then(cancelled_by) == Some(own)
                 }
-                asked => caller.event(*asked).and_then(cancelled_by) == Some(own),
-            }),
+            },
             Kind::WorkflowExecutionTerminated { reason, .. }
                 if reason == "by parent close policy" =>
             {
-                let parent = self.parent_of(it);
-                parent.is_some_and(|parent| !parent.state().is_open())
+                self.is_left_with(it, ParentClosePolicy::Terminate, None)
             }
             Kind::ExternalWorkflowExecutionSignaled {
                 initiated_event_id: asked,
@@ -89,7 +89,8 @@ impl Truth {
                         })
                     })
                 }),
-            // One that has closed, or has been asked before, grants it without a change.
+            // One that has closed, or has been asked before, grants it without a change. But it has
+            // to be the one that was there while the caller waited.
             Kind::ExternalWorkflowExecutionCancelRequested {
                 initiated_event_id: asked,
                 ..
@@ -97,9 +98,54 @@ impl Truth {
                 .event(*asked)
                 .and_then(cancelled_by)
                 .is_some_and(|target| {
-                    let mut target = self.all_of(&target).map(Workflow::state);
-                    target.any(|target| target.cancel_requested || !target.is_open())
+                    let mut runs = self.all_of(&target);
+                    let has_it = |kind: &Kind| cancel_of(kind) == Some((it.state().run_id, *asked));
+                    runs.any(|target| target.has(target.now(), has_it))
+                        || self.was(&target, it, *asked, |last| {
+                            last.is_some_and(|(last, version)| {
+                                version.state.cancel_requested || last.is_over(version)
+                            })
+                        })
                 }),
+            // A workflow can't call itself. Otherwise there was nobody.
+            Kind::RequestCancelExternalWorkflowExecutionFailed {
+                initiated_event_id: asked,
+                ..
+            }
+            | Kind::RequestCancelExternalWorkflowExecutionFailedV2 {
+                initiated_event_id: asked,
+                ..
+            } => it
+                .event(*asked)
+                .and_then(cancelled_by)
+                .is_some_and(|target| {
+                    target == own || self.was(&target, it, *asked, |last| last.is_none())
+                }),
+            // A signal is no use to one that has closed either.
+            Kind::SignalExternalWorkflowExecutionFailed {
+                initiated_event_id: asked,
+                ..
+            }
+            | Kind::SignalExternalWorkflowExecutionFailedV2 {
+                initiated_event_id: asked,
+                ..
+            } => it
+                .event(*asked)
+                .and_then(signal_of)
+                .is_some_and(|(target, _)| {
+                    let is_gone = |last: Option<(&Workflow, &Version)>| {
+                        last.is_none_or(|(last, version)| last.is_over(version))
+                    };
+                    target == own || self.was(&target, it, *asked, is_gone)
+                }),
+            Kind::StartChildWorkflowExecutionFailed {
+                initiated_event_id: asked,
+                ..
+            } => it.event(*asked).and_then(child_of).is_some_and(|child| {
+                self.was(&child, it, *asked, |last| {
+                    last.is_some_and(|(_, version)| version.state.is_open())
+                })
+            }),
             Kind::ChildWorkflowExecutionStarted {
                 child_run_id,
                 initiated_event_id,
@@ -124,6 +170,54 @@ impl Truth {
                 })
             }),
         }
+    }
+
+    /// Whether the last run of the workflow `name` was so at any moment since `it` has had its event
+    /// `asked`. There may have been no run at all.
+    fn was(
+        &self,
+        name: &Name,
+        it: &Workflow,
+        asked: i64,
+        is_so: impl Fn(Option<(&Workflow, &Version)>) -> bool,
+    ) -> bool {
+        let events = usize::try_from(asked).expect("it is a number of an event");
+        let mut versions = it.versions.iter();
+        let since = versions.find(|version| version.events >= events);
+        let since = since.expect("it has this event").order;
+        let begins = |run: &Workflow| run.versions[0].order;
+        let mut runs = self.all_of(name).peekable();
+        let nobody_yet = runs.peek().is_none_or(|first| begins(first) > since);
+        if nobody_yet && is_so(None) {
+            return true;
+        }
+        while let Some(run) = runs.next() {
+            // Each version is there until the next one, and the last one until there is a new run.
+            let next = runs.peek().map_or(usize::MAX, |next| begins(next));
+            let ends = run.versions.iter().skip(1).map(|version| version.order);
+            let ends = ends.chain([next]);
+            let mut lasting = run.versions.iter().zip(ends);
+            if lasting.any(|(version, end)| end > since && is_so(Some((run, version)))) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Whether the parent of `it` has closed, and has asked for this policy when it started `it`.
+    /// It is the run `parent`, if that is given.
+    fn is_left_with(
+        &self,
+        it: &Workflow,
+        policy: ParentClosePolicy,
+        parent: Option<&ExternalWorkflowExecution>,
+    ) -> bool {
+        let asked = it.state().parent_initiated_event_id;
+        self.parent_of(it).is_some_and(|is| {
+            !is.state().is_open()
+                && parent.is_none_or(|parent| parent.run_id == is.state().run_id)
+                && is.event(asked).and_then(policy_of) == Some(policy)
+        })
     }
 
     /// The runs of the child that `it` has asked for with its event `asked`, the last one first.
@@ -206,6 +300,34 @@ fn cancelled_by(kind: &Kind) -> Option<Name> {
             target_workflow_id,
             ..
         } => Some(name(*namespace_id, target_workflow_id)),
+        _ => None,
+    }
+}
+
+/// If `kind` is the request of another run to cancel: which run that is, and its event that asks for
+/// it. A parent's close policy names no event but 0.
+pub(crate) fn cancel_of(kind: &Kind) -> Option<(RunId, i64)> {
+    match kind {
+        Kind::WorkflowExecutionCancelRequested {
+            external_workflow_execution: Some(caller),
+            external_initiated_event_id: asked,
+            ..
+        } => Some((caller.run_id, *asked)),
+        _ => None,
+    }
+}
+
+/// What is to become of the child that `kind` asks for when its parent closes.
+pub(crate) fn policy_of(kind: &Kind) -> Option<ParentClosePolicy> {
+    match kind {
+        Kind::StartChildWorkflowExecutionInitiated {
+            parent_close_policy,
+            ..
+        }
+        | Kind::StartChildWorkflowExecutionInitiatedV2 {
+            parent_close_policy,
+            ..
+        } => Some(*parent_close_policy),
         _ => None,
     }
 }

@@ -8,13 +8,14 @@
 //! **The model is what the store holds** ([`Truth`](super::truth::Truth)), as it was at each
 //! change. An answer is checked when it comes: whatever it says has to be durable by then. It may
 //! not be older than what anybody has been told before the call was sent. A refusal has to be
-//! right for a state that the run has had since then, and an `UNAVAILABLE` needs an outage. After
+//! right for a state that the run has had since then, and an `UNAVAILABLE` needs an outage. If a
+//! refusal comes from what a worker has said, a worker has to have sent that ([`answers`]). After
 //! each start of a server, its memory has to be exactly what the store holds.
 //!
 //! **What has to come of it is what was sent.** A worker's commands have to be in the history, in
-//! their order. What one run says of another has to be in the store ([`causes`](
-//! super::truth::causes)), and what a server owes ([`duties`]) comes from the calls and from the
-//! histories, never from what the fast path has noted for itself.
+//! their order, and no task is done without a worker's word. What one run says of another has to be
+//! in the store ([`causes`](super::truth::causes)), and what a server owes ([`duties`]) comes from
+//! the calls and from the histories, never from what the fast path has noted for itself.
 //!
 //! **In the end everything is done.** The store works again, and nobody works for a minute. Then
 //! nothing may be overdue: no timer, no message to another workflow, no child, no callback. Then
@@ -33,6 +34,7 @@ use tokio::time::{sleep, timeout};
 
 pub(crate) use world::{Mishap, World};
 
+mod answers;
 mod calls;
 mod duties;
 mod history;

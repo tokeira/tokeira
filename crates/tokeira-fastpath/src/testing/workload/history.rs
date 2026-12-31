@@ -1,6 +1,9 @@
 //! What the history of a run says, in the events' older and newer forms.
 
-use std::{collections::BTreeSet, time::Duration};
+use std::{
+    collections::{BTreeSet, HashSet},
+    time::Duration,
+};
 
 use time::OffsetDateTime;
 use tokeira_kernel::{
@@ -8,9 +11,13 @@ use tokeira_kernel::{
     WorkflowState, WorkflowTaskType,
 };
 use tokeira_runtime::UpdateOutcome;
-use tokeira_types::{RunKey, WorkflowTaskToken};
+use tokeira_types::{LogicalTaskSeq, Payloads, RunKey, WorkflowTaskToken};
 
-use crate::testing::truth::{Version, Workflow, causes::child_of};
+use super::answers::Answers;
+use crate::testing::truth::{
+    Version, Workflow,
+    causes::{child_of, policy_of},
+};
 
 /// The end of the update `update_id`, if a worker has taken it on and has said something since.
 pub(super) fn outcome_of(
@@ -18,33 +25,38 @@ pub(super) fn outcome_of(
     version: &Version,
     update_id: &str,
 ) -> Option<UpdateOutcome> {
-    let mut events = it.history[..version.events].iter();
-    events.find_map(|event| match &event.kind {
+    let events = it.history[..version.events].iter();
+    let mut ends = events.filter_map(|event| completed(&event.kind));
+    let (_, accepted_event_id, result) = ends.find(|(id, ..)| *id == update_id)?;
+    Some(UpdateOutcome::Completed {
+        accepted_event_id,
+        result: result.clone(),
+    })
+}
+
+/// The update that `kind` says a worker has done, the event with which it was taken on, and its
+/// result.
+fn completed(kind: &Kind) -> Option<(&String, i64, &Payloads)> {
+    match kind {
         Kind::WorkflowExecutionUpdateCompleted {
-            update_id: id,
+            update_id,
             result,
             accepted_event_id,
-        } if id == update_id => Some(UpdateOutcome::Completed {
-            accepted_event_id: *accepted_event_id,
-            result: result.clone(),
-        }),
-        Kind::WorkflowExecutionUpdateCompletedV2 {
-            update_id: id,
+        }
+        | Kind::WorkflowExecutionUpdateCompletedV2 {
+            update_id,
             accepted_event_id,
             outcome: UpdateEventOutcome::Success(result),
             ..
         }
         | Kind::WorkflowExecutionUpdateCompletedV3 {
-            update_id: id,
+            update_id,
             accepted_event_id,
             outcome: UpdateEventOutcome::Success(result),
             ..
-        } if id == update_id => Some(UpdateOutcome::Completed {
-            accepted_event_id: *accepted_event_id,
-            result: result.clone(),
-        }),
+        } => Some((update_id, *accepted_event_id, result)),
         _ => None,
-    })
+    }
 }
 
 /// The update that `kind` says a worker has taken on.
@@ -72,10 +84,14 @@ pub(super) fn has_done(
 ) -> bool {
     let since = usize::try_from(token.started_event_id).expect("it is a number of an event");
     let events = it.history.get(since..version.events).unwrap_or_default();
-    let mut events = events.iter().map(|event| &event.kind);
+    // What comes after the start of the next task is no longer of this one.
+    let events = events.iter().map(|event| &event.kind);
+    let mut events = events.take_while(|kind| !matches!(kind, Kind::WorkflowTaskStarted { .. }));
     let mut commands = commands.iter().filter(|it| !is_refusal(it)).peekable();
-    let is_over = matches!(events.next(), Some(Kind::WorkflowTaskCompleted { started_event_id, .. })
-        if *started_event_id == token.started_event_id);
+    // A task that has left nothing doesn't keep the numbers of its events. The next one can have the
+    // same.
+    let is_over = matches!(events.next(), Some(Kind::WorkflowTaskCompleted { logical_seq, .. })
+        if *logical_seq == token.logical_seq);
     if !is_over {
         // A task that was only there for an update, and whose worker has refused that, leaves
         // nothing (`skipWorkflowTaskCompletedEvent`, `workflow_task_state_machine.go:687-749`
@@ -116,8 +132,12 @@ fn shows(kind: &Kind, command: &WorkflowCommand) -> bool {
         WorkflowCommand::StartChildWorkflow {
             child_workflow_id,
             namespace_id,
+            parent_close_policy,
             ..
-        } => child_of(kind) == Some((*namespace_id, child_workflow_id.0.clone())),
+        } => {
+            child_of(kind) == Some((*namespace_id, child_workflow_id.0.clone()))
+                && policy_of(kind) == Some(*parent_close_policy)
+        }
         WorkflowCommand::SignalExternalWorkflowExecution {
             target_workflow_id,
             signal_name,
@@ -143,12 +163,9 @@ fn shows(kind: &Kind, command: &WorkflowCommand) -> bool {
         }
         WorkflowCommand::ProtocolMessage { body, .. } => match body {
             UpdateProtocolBody::Accepted { update_id, .. } => accepted(kind) == Some(update_id),
-            UpdateProtocolBody::Completed { update_id, .. } => {
-                matches!(kind, Kind::WorkflowExecutionUpdateCompleted { update_id: id, .. }
-                    | Kind::WorkflowExecutionUpdateCompletedV2 { update_id: id, .. }
-                    | Kind::WorkflowExecutionUpdateCompletedV3 { update_id: id, .. }
-                    if id == update_id)
-            }
+            UpdateProtocolBody::Completed {
+                update_id, result, ..
+            } => completed(kind).is_some_and(|(id, _, is)| id == update_id && is == result),
             body => panic!("no worker of a workload sends {body:?}"),
         },
         WorkflowCommand::CompleteWorkflow { .. } => {
@@ -165,12 +182,91 @@ fn shows(kind: &Kind, command: &WorkflowCommand) -> bool {
     }
 }
 
+/// Which task of `it` has asked for a child with the event `asked`, and how many children the task
+/// has asked for before this one.
+pub(super) fn task_of_child(it: &Workflow, asked: i64) -> Option<(LogicalTaskSeq, usize)> {
+    let task = |kind: &Kind| match kind {
+        Kind::StartChildWorkflowExecutionInitiated {
+            workflow_task_completed_event_id,
+            ..
+        }
+        | Kind::StartChildWorkflowExecutionInitiatedV2 {
+            workflow_task_completed_event_id,
+            ..
+        } => Some(*workflow_task_completed_event_id),
+        _ => None,
+    };
+    let end = it.event(asked).and_then(task)?;
+    let Kind::WorkflowTaskCompleted { logical_seq, .. } = it.event(end)? else {
+        return None;
+    };
+    let before = it.history.iter().filter(|event| event.event_id < asked);
+    let before = before
+        .filter(|event| task(&event.kind) == Some(end))
+        .count();
+    Some((*logical_seq, before))
+}
+
+/// How the server begins to say why it doesn't take `commands` for the task `token` of `it`, if it
+/// doesn't. A worker of a workload can have named something that isn't there after the commands
+/// before it. Or it has ended the workflow without having seen every event that has come
+/// (`workflow_task_completed_handler.go:801,856,1047` @ v1.32.0).
+pub(super) fn mistake_of(
+    it: &Workflow,
+    token: &WorkflowTaskToken,
+    commands: &[WorkflowCommand],
+) -> Option<&'static str> {
+    let ends = commands.last().is_some_and(|last| {
+        matches!(
+            last,
+            WorkflowCommand::CompleteWorkflow { .. }
+                | WorkflowCommand::FailWorkflow { .. }
+                | WorkflowCommand::ContinueAsNew { .. }
+        )
+    });
+    let mut versions = it.versions.iter();
+    let mut overlooks = || {
+        versions
+            .any(|version| runs(&version.state, token) && !version.state.buffered_events.is_empty())
+    };
+    first_mistake(commands).or_else(|| (ends && overlooks()).then_some(OVERLOOKS))
+}
+
+/// What the server says to a worker that hasn't seen every event.
+pub(super) const OVERLOOKS: &str = "UnhandledCommand";
+
+/// How the server begins to say why the first of `commands` can't be done that can't be done after
+/// those before it.
+fn first_mistake(commands: &[WorkflowCommand]) -> Option<&'static str> {
+    let (mut started, mut cancelled) = (HashSet::new(), HashSet::new());
+    commands.iter().find_map(|command| match command {
+        WorkflowCommand::StartChildWorkflow {
+            child_workflow_id, ..
+        } => {
+            started.insert(child_workflow_id);
+            None
+        }
+        // `command_attr_validator.go:291-296` @ v1.32.0.
+        WorkflowCommand::RequestCancelExternalWorkflowExecution {
+            target_workflow_id, ..
+        } if started.contains(target_workflow_id) => {
+            Some("BadRequestCancelExternalWorkflowExecutionAttributes: Start and RequestCancel")
+        }
+        // `mutable_state_impl.go:5489-5508` @ v1.32.0.
+        WorkflowCommand::CancelTimer { timer_id } => {
+            let is_there = cancelled.insert(timer_id);
+            (!is_there).then_some("BadCancelTimerAttributes: ")
+        }
+        _ => None,
+    })
+}
+
 /// Whether the task `token` has failed at `version` of `it`. Only a first attempt leaves an event of
 /// that (`workflow_task_state_machine.go:326-332,930-943` @ v1.32.0).
 pub(super) fn has_failed(it: &Workflow, version: &Version, token: &WorkflowTaskToken) -> bool {
     let has_an_event = it.has(version, |kind| {
-        matches!(kind, Kind::WorkflowTaskFailed { started_event_id, .. }
-            if *started_event_id == token.started_event_id)
+        matches!(kind, Kind::WorkflowTaskFailed { logical_seq, .. }
+            if *logical_seq == token.logical_seq)
     });
     !runs(&version.state, token) && (has_an_event || token.attempt > 1)
 }
@@ -298,14 +394,17 @@ pub(super) fn ends(kind: &Kind) -> Option<i64> {
     })
 }
 
-/// Check that whatever has happened to `run` has happened once: no signal is there twice, nothing
-/// has ended twice or was never asked for, and no timer has fired early. One may only be late if
-/// there `was_trouble` between the time at which it was due and the one at which it fired.
-/// `signals` are those that other runs have had. None of them may come here as well.
-pub(super) fn adds_up<'a>(
+/// Check that whatever has happened to `run` has happened once: no signal and no request to cancel
+/// is there twice, nothing has ended twice or was never asked for, and no timer has fired early.
+/// One may only be late if there `was_trouble` between the time at which it was due and the one at
+/// which it fired. Each task that is done is done as a worker has said in one of the `answers`.
+///
+/// `came` is what other runs have been sent. None of that may come here as well.
+pub(super) fn adds_up(
     run: RunKey,
-    it: &'a Workflow,
-    signals: &mut BTreeSet<&'a str>,
+    it: &Workflow,
+    answers: &Answers,
+    came: &mut BTreeSet<String>,
     was_trouble: impl Fn(OffsetDateTime, OffsetDateTime) -> bool,
 ) {
     let mut open = BTreeSet::new();
@@ -318,9 +417,27 @@ pub(super) fn adds_up<'a>(
         }
         match &event.kind {
             Kind::WorkflowExecutionSignaled { request_id, .. } => {
-                let is_new = signals.insert(request_id);
+                let is_new = came.insert(format!("signal {request_id}"));
                 assert!(is_new, "{run:?}: {event:?} is there twice");
             }
+            Kind::WorkflowExecutionCancelRequested {
+                external_workflow_execution: Some(caller),
+                external_initiated_event_id: asked,
+                ..
+            } => {
+                // The close policy of a parent names no event, but it is for one child.
+                let child = it.state().parent_initiated_event_id;
+                let call = match asked {
+                    0 => format!("the policy for child {child}"),
+                    asked => format!("event {asked}"),
+                };
+                let is_new = came.insert(format!("{call} of run {:?}", caller.run_id));
+                assert!(is_new, "{run:?}: {event:?} is there twice");
+            }
+            Kind::WorkflowTaskCompleted { logical_seq, .. } => assert!(
+                answers.explain(it, *logical_seq),
+                "{run:?}: no worker has said that {event:?} comes to this"
+            ),
             Kind::TimerFired {
                 started_event_id, ..
             } => {

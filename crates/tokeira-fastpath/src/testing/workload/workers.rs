@@ -1,6 +1,6 @@
 //! What workers are given, and what they do with it.
 
-use std::{collections::HashSet, sync::Arc, time::Duration};
+use std::{sync::Arc, time::Duration};
 
 use tokeira_kernel::{
     HistoryEventKind, WorkflowCommand, WorkflowState, WorkflowTaskCompletedRequest,
@@ -18,7 +18,7 @@ use tokio::time::{Instant, sleep};
 
 use super::{
     Doing, End, IDS, NAMESPACES, Plan, Reply, Want,
-    history::{has_done, has_failed, runs},
+    history::{OVERLOOKS, has_done, has_failed, mistake_of, runs},
     world::{Known, World, namespace_id},
 };
 use crate::{
@@ -54,31 +54,6 @@ fn is_done(state: &WorkflowState, token: &ActivityTaskToken) -> bool {
         it.schedule_event_id == token.schedule_event_id
             && it.attempt == token.attempt
             && it.started_at.is_some()
-    })
-}
-
-/// What the server says of the first of `commands` that can't be done after those before it.
-fn first_mistake(commands: &[WorkflowCommand]) -> Option<&'static str> {
-    let (mut started, mut cancelled) = (HashSet::new(), HashSet::new());
-    commands.iter().find_map(|command| match command {
-        WorkflowCommand::StartChildWorkflow {
-            child_workflow_id, ..
-        } => {
-            started.insert(child_workflow_id);
-            None
-        }
-        // `command_attr_validator.go:291-296` @ v1.32.0.
-        WorkflowCommand::RequestCancelExternalWorkflowExecution {
-            target_workflow_id, ..
-        } if started.contains(target_workflow_id) => {
-            Some("BadRequestCancelExternalWorkflowExecutionAttributes: Start and RequestCancel")
-        }
-        // `mutable_state_impl.go:5489-5508` @ v1.32.0.
-        WorkflowCommand::CancelTimer { timer_id } => {
-            let is_there = cancelled.insert(timer_id);
-            (!is_there).then_some("BadCancelTimerAttributes: ")
-        }
-        _ => None,
     })
 }
 
@@ -136,13 +111,17 @@ impl World {
             })
             .await;
         // Whoever has lost the task in the meantime gets none.
-        let updates = answer.what.unwrap_or_default();
+        let updates = answer.what.unwrap_or_else(|error| {
+            self.is_over(&answer.known, token, &error);
+            Vec::new()
+        });
         for update in &updates {
             self.finds(&answer.known, run, &updates, |_, version| {
                 version.state.admitted_updates.contains(&update.update_id)
             });
-            self.gives(&update.update_id, plan.updates);
         }
+        let given = updates.iter().map(|update| update.update_id.clone());
+        let given: Vec<_> = given.collect();
 
         sleep(plan.thinks).await;
         let mut commands = Vec::new();
@@ -188,7 +167,7 @@ impl World {
             End::Waits | End::CompletesOnceIdle => {}
         }
         let done = completion(&state, commands, now);
-        self.answers(token, done).await;
+        self.answers(token, &given, done).await;
         true
     }
 
@@ -263,10 +242,16 @@ impl World {
         vec![one]
     }
 
-    /// The worker answers the task `token` with `done`.
-    async fn answers(&self, token: &WorkflowTaskToken, done: WorkflowTaskCompletedRequest) {
+    /// The worker answers the task `token`, with which it was `given` these updates, with `done`.
+    async fn answers(
+        &self,
+        token: &WorkflowTaskToken,
+        given: &[String],
+        done: WorkflowTaskCompletedRequest,
+    ) {
         let answer = self
             .ask(|fast| {
+                self.is_answered(token, given, &done.commands);
                 let done = done.clone();
                 async move {
                     let (deployment, nobody) = (CompletionDeployment::None, QueryAnswers::new());
@@ -290,38 +275,23 @@ impl World {
         }
     }
 
-    /// The server has refused `commands`, with which a worker has answered the task `token`. A
-    /// worker of a workload can have made a [`first_mistake`]. The server fails a first attempt
-    /// for that, and leaves a repeated one to its timeout. Or it has ended the workflow without
-    /// having seen every event that has come. That fails any attempt
-    /// (`respondworkflowtaskcompleted/api.go:382,510`,
-    /// `workflow_task_completed_handler.go:801,856,1047` @ v1.32.0).
+    /// The server has refused `commands`, with which a worker has answered the task `token`. For a
+    /// mistake it fails a first attempt, and leaves a repeated one to its timeout. A worker that
+    /// hasn't seen every event has failed at any attempt
+    /// (`respondworkflowtaskcompleted/api.go:382,510` @ v1.32.0).
     fn may_fail(
         &self,
         token: &WorkflowTaskToken,
         commands: &[WorkflowCommand],
         failed: &InvalidWorkflowCommand,
     ) {
-        let ends = commands.last().is_some_and(|last| {
-            matches!(
-                last,
-                WorkflowCommand::CompleteWorkflow { .. }
-                    | WorkflowCommand::FailWorkflow { .. }
-                    | WorkflowCommand::ContinueAsNew { .. }
-            )
-        });
         let truth = self.truth();
         let it = truth.workflow(token.run_key).expect("it had a task");
-        let mut versions = it.versions.iter();
-        let overlooks = versions.any(|version| {
-            runs(&version.state, token) && !version.state.buffered_events.is_empty()
+        let mistake = mistake_of(it, token, commands);
+        let is_right = mistake.is_some_and(|mistake| {
+            failed.message.starts_with(mistake)
+                && failed.task_failed == (token.attempt == 1 || mistake == OVERLOOKS)
         });
-        let is_right = match first_mistake(commands) {
-            Some(mistake) => {
-                failed.message.starts_with(mistake) && failed.task_failed == (token.attempt == 1)
-            }
-            None => failed.message == "UnhandledCommand" && failed.task_failed && ends && overlooks,
-        };
         assert!(
             is_right && (!failed.task_failed || has_failed(it, it.now(), token)),
             "{failed:?} for {commands:?} of {token:?}"

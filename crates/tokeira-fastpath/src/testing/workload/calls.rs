@@ -4,20 +4,23 @@ use std::{sync::Arc, time::Duration};
 
 use anyhow::Error;
 use tokeira_kernel::{
-    CancelRequest, HistoryEventKind, Reject, StartRequest, TerminateRequest,
-    WorkflowIdConflictPolicy, WorkflowState,
+    CancelRequest, CompletionCallback, HistoryEventKind, Reject, StartRequest, TerminateRequest,
+    UpdateProtocolBody, WorkflowIdConflictPolicy, WorkflowState,
 };
+use tokeira_proto::conversions::common::payload_to_failure;
 use tokeira_runtime::{
     KernelRejected, MultiOperationError, NewRunRefusals, StartWorkflowResult,
+    UPDATE_WORKFLOW_TASK_FAILED, UPDATE_WORKFLOW_TASK_FAILING, UpdateAbortedByClosingWorkflow,
     UpdateLifecycleSnapshot, UpdateLifecycleStage, UpdateOutcome, UpdateWaitPolicy,
     WorkflowClosing, WorkflowNotReady,
 };
 use tokeira_types::{EventPrincipal, RunId, RunKey, Uuid, WorkflowId};
 
 use super::{
-    Reply, Start,
+    Start,
+    duties::callback_state,
     history::{is_accepted, outcome_of},
-    world::{Known, World, name},
+    world::{Answer, Known, World, name},
 };
 use crate::{
     backend::UpdateCall,
@@ -32,35 +35,31 @@ use crate::{
 /// How long a client waits for an update before it asks again.
 const PATIENCE: Duration = Duration::from_secs(5);
 
-/// Whether `state` is what a reader may be shown for `version`. `found` says that the server has
-/// found the run so at its start. `deliveries` say how far the callbacks were, which is kept
-/// elsewhere once the run has closed.
-fn shows(
-    state: &WorkflowState,
-    version: &Version,
-    found: bool,
-    deliveries: &[CallbackData],
+/// Whether `state` is what a caller may be shown for `version`. `found` says that the server has
+/// found the run so at its start.
+fn shows(state: &WorkflowState, version: &Version, found: bool) -> bool {
+    *state == version.state || found && *state == version.recalled
+}
+
+/// Whether `callbacks` are those of the closed run `as_closed` after the attempts that `record`
+/// holds.
+fn are_so_far(
+    callbacks: &[CompletionCallback],
+    as_closed: &[CompletionCallback],
+    record: &CallbackData,
 ) -> bool {
-    let mut state = state.clone();
-    let callbacks = std::mem::take(&mut state.completion_callbacks);
-    let same = |version: &WorkflowState, state: &mut WorkflowState| {
-        state
-            .completion_callbacks
-            .clone_from(&version.completion_callbacks);
-        state == version
-    };
-    let is_so_far = |of: &CallbackData| {
-        let mut all = of.callbacks.iter().zip(&callbacks);
-        of.callbacks.len() == callbacks.len()
-            && all.all(|(is, shown)| {
-                is.attempts == shown.attempt
-                    && is.next_attempt_at == shown.next_attempt_at.map(nanos)
-                    && is.attempted_at == shown.last_attempt_complete_time.map(nanos)
-            })
-    };
-    (same(&version.state, &mut state) || found && same(&version.recalled, &mut state))
-        && (callbacks == version.state.completion_callbacks
-            || !state.is_open() && deliveries.iter().any(is_so_far))
+    let mut all = callbacks.iter().zip(as_closed).zip(&record.callbacks);
+    callbacks.len() == as_closed.len()
+        && callbacks.len() == record.callbacks.len()
+        && all.all(|((shown, closed), is)| {
+            let failure = shown.last_attempt_failure.as_ref();
+            shown.spec == closed.spec
+                && shown.state == callback_state(is.state)
+                && shown.attempt == is.attempts
+                && shown.next_attempt_at.map(nanos) == is.next_attempt_at
+                && shown.last_attempt_complete_time.map(nanos) == is.attempted_at
+                && failure.map(|failure| payload_to_failure(failure).message) == is.failure
+        })
 }
 
 /// Who sends the start number `made`.
@@ -121,11 +120,12 @@ impl World {
             Ok(StartWorkflowResult::Started { run_key, .. }) => {
                 self.finds(known, *run_key, what, |it, _| own(it));
             }
+            // Only a request that was sent before can find its own run.
             Ok(StartWorkflowResult::Deduped {
                 run_key,
                 execution_status,
                 ..
-            }) => self.finds(known, *run_key, what, |it, version| {
+            }) if answer.again => self.finds(known, *run_key, what, |it, version| {
                 own(it) && version.state.status == *execution_status
             }),
             Ok(StartWorkflowResult::UsedExisting { run_key, .. }) if start.uses_existing => {
@@ -194,7 +194,7 @@ impl World {
         };
         match what {
             Ok(state) => self.finds_read(known, run, what, |it, version, found| {
-                shows(state, version, found, &[]) && it.has(version, is_it)
+                shows(state, version, found) && it.has(version, is_it)
             }),
             Err(error) if is_closed(error) => {
                 self.finds(known, run, what, |_, version| !version.state.is_open());
@@ -230,7 +230,7 @@ impl World {
         let state = what.as_ref().unwrap_or_else(|_| panic!("{id}: {what:?}"));
         self.finds_read(known, run, what, |_, version, found| {
             let done = version.state.cancel_requested || !version.state.is_open();
-            shows(state, version, found, &[]) && done
+            shows(state, version, found) && done
         });
     }
 
@@ -261,7 +261,7 @@ impl World {
         };
         match what {
             Ok(state) => self.finds_read(known, run, what, |it, version, found| {
-                shows(state, version, found, &[]) && it.has(version, is_it)
+                shows(state, version, found) && it.has(version, is_it)
             }),
             Err(error) if is_closed(error) => {
                 self.finds(known, run, what, |_, version| !version.state.is_open());
@@ -291,36 +291,41 @@ impl World {
                 return;
             };
             let answer = self
-                .ask(|fast| {
+                .asks_for_an_update(Some((&name, &id)), |fast| {
                     let call = self.update_of(&id, policy.clone());
                     async move { fast.update(run, call).await }
                 })
                 .await;
-            let (known, what) = (&answer.known, &answer.what);
-            let Ok(reached) = what else {
-                let refused = what.as_ref().unwrap_err();
-                return self.may_refuse_the_update(known, run, refused);
+            let reached = match &answer.what {
+                Ok(reached) => reached,
+                Err(refused) => {
+                    return self.finds(&answer.known, run, refused, |it, version| {
+                        self.may_be_refused(it, version, answer.by, &id, refused)
+                    });
+                }
             };
-            self.may_have_come_so_far(known, run, &id, reached);
+            self.may_have_come_so_far(&answer, run, &id, reached);
             if reached.stage >= UpdateLifecycleStage::Completed {
                 return;
             }
         }
     }
 
-    /// The update `id` of `run` is as far as `reached` says.
-    fn may_have_come_so_far(
+    /// The update `id` of `run` is as far as `reached` says, which is in `answer`.
+    fn may_have_come_so_far<T>(
         &self,
-        known: &Known,
+        answer: &Answer<T>,
         run: RunKey,
         id: &str,
         reached: &UpdateLifecycleSnapshot,
     ) {
         assert_eq!(reached.update_id, id);
-        self.finds(known, run, reached, |it, version| {
+        self.finds(&answer.known, run, reached, |it, version| {
             if reached.workflow_execution.run_id != Some(version.state.run_id) {
                 return false;
             }
+            let sent = self.sent();
+            let answers = &sent.answers;
             let accepted = is_accepted(it, version, id);
             match (reached.stage, &reached.outcome) {
                 (UpdateLifecycleStage::Admitted, None) => {
@@ -328,19 +333,27 @@ impl World {
                 }
                 (UpdateLifecycleStage::Accepted, None) => accepted,
                 (UpdateLifecycleStage::Completed, Some(outcome)) => match outcome {
-                    UpdateOutcome::Completed { .. } => {
+                    UpdateOutcome::Completed { result, .. } => {
+                        let is_so = |body: &UpdateProtocolBody| {
+                            matches!(body, UpdateProtocolBody::Completed { result: is, .. }
+                                if is == result)
+                        };
                         outcome_of(it, version, id).as_ref() == Some(outcome)
+                            && answers.has_ended(run, id, is_so)
                     }
-                    UpdateOutcome::AcceptedRunClosed => accepted && !version.state.is_open(),
-                    UpdateOutcome::Rejected { .. } => {
-                        !accepted
-                            && self.was_given(id, Reply::Rejects)
-                            && has_come_back(it, version, id)
+                    UpdateOutcome::AcceptedRunClosed => {
+                        let is_done = outcome_of(it, version, id).is_some();
+                        accepted && !is_done && !version.state.is_open()
+                    }
+                    UpdateOutcome::Rejected { failure, .. } => {
+                        let is_so = |body: &UpdateProtocolBody| {
+                            matches!(body, UpdateProtocolBody::Rejected { failure: is, .. }
+                                if is == failure)
+                        };
+                        !accepted && answers.has_refused((it, version), answer.by, id, is_so)
                     }
                     UpdateOutcome::RejectedUnprocessed => {
-                        !accepted
-                            && self.was_given(id, Reply::Ignores)
-                            && has_come_back(it, version, id)
+                        !accepted && answers.has_ignored((it, version), answer.by, id)
                     }
                     UpdateOutcome::CompletedEmpty { .. } => false,
                 },
@@ -349,10 +362,35 @@ impl World {
         });
     }
 
-    fn may_refuse_the_update(&self, known: &Known, run: RunKey, refused: &Error) {
-        self.finds(known, run, refused, |it, version| {
-            may_be_refused(it, version, known.state(run), refused)
-        });
+    /// Whether `refused` is what the server `by` may have said at `version` of `it` to a client
+    /// that has asked for the update `id`.
+    fn may_be_refused(
+        &self,
+        it: &Workflow,
+        version: &Version,
+        by: u64,
+        id: &str,
+        refused: &Error,
+    ) -> bool {
+        let state = &version.state;
+        if let Some(refused) = refused.downcast_ref::<WorkflowNotReady>() {
+            return match refused.message {
+                // `updateworkflow/api.go:33-34,132-142` @ v1.32.0.
+                UPDATE_WORKFLOW_TASK_FAILING => state.workflow_task_attempt >= 3,
+                UPDATE_WORKFLOW_TASK_FAILED => self.sent().answers.has_let_go(it, by, id, true),
+                _ => false,
+            };
+        }
+        // Who waits for an update that no worker has taken on hears of the end of the run, and is
+        // to try again if another one goes on for it (`update/abort_reason.go:52-83` @ v1.32.0).
+        if refused.is::<WorkflowClosing>() {
+            return version.closing || !state.is_open() && !it.ends_for_good();
+        }
+        !state.is_open()
+            && (is_closed(refused)
+                || refused.is::<UpdateAbortedByClosingWorkflow>()
+                    && it.ends_for_good()
+                    && !is_accepted(it, version, id))
     }
 
     pub(super) async fn starts_and_updates(self: Arc<Self>, number: usize) {
@@ -364,9 +402,9 @@ impl World {
             runs_at_most: None,
             has_callback: false,
         };
-        let id = format!("update-{made}");
+        let (id, name) = (format!("update-{made}"), name(number));
         let answer = self
-            .ask(|fast| {
+            .asks_for_an_update(Some((&name, &id)), |fast| {
                 let sent = self.start_of(&start, made);
                 let call = self.update_of(&id, UpdateWaitPolicy::Accepted);
                 let refusals = NewRunRefusals::default();
@@ -385,30 +423,41 @@ impl World {
         match what {
             Ok(both) => {
                 let status = both.execution_status;
-                // The status is that of the moment when the update came to the run. A repeated
-                // request finds its own run and says that it hasn't started one
+                // The status is that of the moment when the update came to the run. Only a repeated
+                // request can find its own run and say that it hasn't started one
                 // (`service/history/api/multioperation/api.go:192-212,333-339 @ v1.32.0`).
                 self.finds(known, both.run_key, what, |it, version| {
-                    (own(it) || !both.started) && version.state.status == status
+                    let is_right = match both.started {
+                        true => own(it),
+                        false => !own(it) || answer.again,
+                    };
+                    is_right && version.state.status == status
                 });
-                self.may_have_come_so_far(known, both.run_key, &id, &both.update);
+                self.may_have_come_so_far(&answer, both.run_key, &id, &both.update);
             }
             // It doesn't say of which run it speaks. That is the last one of that time, or one
             // that has come since then, also by this very request.
             Err(refused) => {
+                let is_deduped = matches!(
+                    refused.downcast_ref(),
+                    Some(MultiOperationError::StartDeduped)
+                );
+                let fits = |it: &Workflow, version: &Version| match is_deduped {
+                    true => own(it) && answer.again && !version.state.is_open(),
+                    false => self.may_be_refused(it, version, answer.by, &id, refused),
+                };
                 let run = {
                     let truth = self.truth();
-                    let runs = truth.runs_of(&name(number)).iter().copied();
-                    let mut runs = runs.skip(known.runs(&name(number)).saturating_sub(1));
+                    let runs = truth.runs_of(&name).iter().copied();
+                    let mut runs = runs.skip(known.runs(&name).saturating_sub(1));
                     runs.find(|run| {
                         let it = truth.workflow(*run).expect("it has this run");
-                        let known = known.state(*run);
-                        let mut versions = it.versions[known..].iter();
-                        versions.any(|version| may_be_refused(it, version, known, refused))
+                        let mut versions = it.versions[known.state(*run)..].iter();
+                        versions.any(|version| fits(it, version))
                     })
                 };
                 let run = run.unwrap_or_else(|| panic!("{id}: {refused:?} for no reason"));
-                self.may_refuse_the_update(known, run, refused);
+                self.finds(known, run, refused, fits);
             }
         }
     }
@@ -416,18 +465,54 @@ impl World {
     /// Read everything of the last run. It is that of one durable state.
     pub(super) async fn looks(self: Arc<Self>, number: usize) {
         let name = name(number);
-        let Some(run) = self.finds_the_last(&name).await else {
-            return;
+        if let Some(run) = self.finds_the_last(&name).await {
+            self.reads(run).await;
+        }
+    }
+
+    /// The closed run `run` is shown with `callbacks`. That is how far they were after one of the
+    /// recorded attempts, and not one that comes before those which somebody has been told of.
+    fn finds_attempts(&self, known: &Known, run: RunKey, callbacks: &[CompletionCallback]) {
+        let records = self.deliveries_of(run);
+        let as_closed = {
+            let truth = self.truth();
+            let it = truth.workflow(run).expect("it was just there");
+            it.state().completion_callbacks.clone()
         };
+        let told = known.attempts(run);
+        if told == 0 && callbacks == as_closed {
+            return;
+        }
+        let nth = records
+            .iter()
+            .rposition(|it| are_so_far(callbacks, &as_closed, it));
+        let number = nth.map_or(0, |nth| nth + 1);
+        assert!(
+            number >= told.max(1),
+            "{run:?} is shown with {callbacks:?}, and {told} of {records:?} are known"
+        );
+        self.shows_attempts(run, number);
+    }
+
+    /// Read everything of `run`.
+    pub(super) async fn reads(&self, run: RunKey) {
         let answer = self
             .ask(|fast| async move { fast.load_run(run).await })
             .await;
         let what = answer.what.expect("a run can always be read");
         let (state, _) = what.expect("a run that anybody has heard of is there");
-        let deliveries = self.deliveries_of(run);
         self.finds_read(&answer.known, run, &state, |_, version, found| {
-            shows(&state, version, found, &deliveries)
+            // Once a run has closed, it says no more how far its callbacks are.
+            let mut state = state.clone();
+            if !state.is_open() {
+                let as_closed = &version.state.completion_callbacks;
+                state.completion_callbacks.clone_from(as_closed);
+            }
+            shows(&state, version, found)
         });
+        if !state.is_open() {
+            self.finds_attempts(&answer.known, run, &state.completion_callbacks);
+        }
 
         let answer = self
             .ask(|fast| async move { fast.history(run, 0, usize::MAX).await })
@@ -439,32 +524,4 @@ impl World {
             it.history[until] == events && it.principals[until] == principals
         });
     }
-}
-
-/// Whether `refused` is a right answer to an update of `it` at `version`. It was sent when everybody
-/// knew of the state `known`.
-fn may_be_refused(it: &Workflow, version: &Version, known: usize, refused: &Error) -> bool {
-    if refused.is::<WorkflowNotReady>() {
-        // One comes to a run whose tasks fail again and again (`updateworkflow/api.go:132` @
-        // v1.32.0). Another is forgotten when a task fails that has come to nothing since then
-        // (`respondworkflowtaskcompleted/api.go:492`, `update/abort_reason.go:86-103` @ v1.32.0).
-        let number = it.number(version);
-        return version.state.workflow_task_attempt >= 3
-            || number > known && it.gives_a_task_up(number);
-    }
-    !version.state.is_open() || refused.is::<WorkflowClosing>() && version.closing
-}
-
-/// Whether a worker has had the update `id` before `version`, and has given its task back by then.
-/// If it has refused the update, history can be without a trace of the task as well
-/// (`skipWorkflowTaskCompletedEvent`, `workflow_task_state_machine.go:687-749` @ v1.32.0).
-fn has_come_back(it: &Workflow, version: &Version, id: &str) -> bool {
-    let earlier = it.versions.iter();
-    let mut earlier = earlier.take_while(|earlier| !std::ptr::eq(*earlier, version));
-    let was_out = earlier.any(|earlier| {
-        let task = earlier.state.pending_workflow_task.as_ref();
-        let is_out = task.is_some_and(|task| task.started_event_id.is_some());
-        is_out && earlier.state.admitted_updates.contains(id)
-    });
-    was_out && !version.state.admitted_updates.contains(id)
 }

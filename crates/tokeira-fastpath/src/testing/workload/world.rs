@@ -16,7 +16,7 @@ use anyhow::Result;
 use async_trait::async_trait;
 use time::OffsetDateTime;
 use tokeira_edge::HistoryWaitRegistry;
-use tokeira_kernel::Link;
+use tokeira_kernel::{Link, WorkflowCommand};
 use tokeira_runtime::{
     CompletionDeliveryOutcome, NexusCompletion, NexusCompletionClient, NexusNamespaceResolver,
     UpdateAbortedByServer,
@@ -24,7 +24,7 @@ use tokeira_runtime::{
 use tokeira_storage::fast_path::{
     Call, FastPathStore as _, Fault, InMemoryFastPathStore, LOGS, Step as At,
 };
-use tokeira_types::{NamespaceId, RunKey, Uuid};
+use tokeira_types::{NamespaceId, RunKey, Uuid, WorkflowTaskToken};
 use tokio::{
     sync::watch,
     task::JoinHandle,
@@ -33,7 +33,7 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 
 use super::{
-    Act, Afterwards, IDS, NAMESPACES, Reply, Trouble,
+    Act, Afterwards, IDS, NAMESPACES, Trouble,
     duties::{Sent, calls_for, late_after_close, late_while_open, outcome, unsaid_calls},
     history::adds_up,
 };
@@ -45,6 +45,7 @@ use crate::{
         NoCopies, Script, State, Turn, states_of,
         truth::{Name, Truth, Version, Workflow},
     },
+    workflow::nanos,
     writer::WriteError,
 };
 
@@ -73,8 +74,8 @@ pub(crate) struct World {
     calls: AtomicU64,
     /// What clients and workers have sent.
     sent: Mutex<Sent>,
-    /// How often somebody was called at each address.
-    heard: Mutex<BTreeMap<String, u32>>,
+    /// When somebody was called at each address.
+    heard: Mutex<BTreeMap<String, Vec<OffsetDateTime>>>,
     /// The tasks that workers have got.
     handed_out: Mutex<HashSet<String>>,
     /// What was wrong where nobody hears a panic.
@@ -84,6 +85,8 @@ pub(crate) struct World {
 
 /// A server and who can reach it.
 pub(super) struct Server {
+    /// No other one has this number.
+    number: u64,
     pub(super) fast: Arc<FastPath>,
     reach: Arc<Reach>,
 }
@@ -154,12 +157,14 @@ impl Mishap {
     }
 }
 
-/// What somebody has been told: of each run the number of a state, and of each workflow how many
-/// runs it has had. Everybody has to hear of these or of later ones from then on.
+/// What somebody has been told: of each run the number of a state, of each workflow how many runs
+/// it has had, and of each run that has closed how many attempts at its callbacks were recorded.
+/// Everybody has to hear of these or of later ones from then on.
 #[derive(Clone, Debug, Default)]
 pub(super) struct Known {
     states: HashMap<RunKey, usize>,
     runs: HashMap<Name, usize>,
+    attempts: HashMap<RunKey, usize>,
 }
 
 impl Known {
@@ -169,6 +174,16 @@ impl Known {
 
     pub(super) fn runs(&self, name: &Name) -> usize {
         self.runs.get(name).copied().unwrap_or_default()
+    }
+
+    pub(super) fn attempts(&self, run: RunKey) -> usize {
+        self.attempts.get(&run).copied().unwrap_or_default()
+    }
+
+    /// `number` attempts at the callbacks of `run` were recorded.
+    fn learn_of_attempts(&mut self, run: RunKey, number: usize) {
+        let attempts = self.attempts.entry(run).or_default();
+        *attempts = number.max(*attempts);
     }
 
     /// The run `run` has come to its state `number`.
@@ -188,6 +203,10 @@ impl Known {
 pub(super) struct Answer<T> {
     /// What everybody had been told when it was sent.
     pub(super) known: Known,
+    /// The number of the server that has given it.
+    pub(super) by: u64,
+    /// Whether the call was sent before, and nobody knows what has come of that.
+    pub(super) again: bool,
     pub(super) what: Result<T>,
 }
 
@@ -236,6 +255,7 @@ impl Server {
         let fast = FastPath::new(logs.clone(), config, HistoryWaitRegistry::default());
         logs.open();
         Arc::new(Self {
+            number: world.makes(),
             fast: fast.expect("the fast path has its components"),
             reach,
         })
@@ -386,9 +406,9 @@ impl NexusCompletionClient for Receiver {
             ));
         }
         let mut heard = lock(&world.heard);
-        let times = heard.entry(url.to_owned()).or_default();
-        *times += 1;
-        Ok(match *times < calls_for(url) {
+        let calls = heard.entry(url.to_owned()).or_default();
+        calls.push(world.now());
+        Ok(match calls.len() < calls_for(url) {
             true => CompletionDeliveryOutcome::RetryableError {
                 detail: "busy".into(),
             },
@@ -500,6 +520,7 @@ impl World {
         for (run, it) in truth.workflows() {
             let number = it.versions.len() - 1;
             known.learn(&truth, run, number);
+            known.learn_of_attempts(run, truth.deliveries_of(it).len());
             found.insert(run, number);
         }
     }
@@ -519,16 +540,23 @@ impl World {
         lock(&self.sent).to_hear.insert(request_id.to_owned(), url);
     }
 
-    /// A worker has got the update `id` and does this with it.
-    pub(super) fn gives(&self, id: &str, reply: Reply) {
-        let mut sent = lock(&self.sent);
-        sent.updates.entry(id.to_owned()).or_default().push(reply);
+    /// A worker that was given the updates `given` with the task `token` sends the server at hand
+    /// these `commands`.
+    pub(super) fn is_answered(
+        &self,
+        token: &WorkflowTaskToken,
+        given: &[String],
+        commands: &[WorkflowCommand],
+    ) {
+        let server = self.server.borrow();
+        let to = server.as_ref().expect("there was one from the beginning");
+        let answers = &mut lock(&self.sent).answers;
+        answers.add(to.number, token, given, commands);
     }
 
-    /// Whether a worker has got the update `id` and has meant to do this with it.
-    pub(super) fn was_given(&self, id: &str, reply: Reply) -> bool {
-        let sent = lock(&self.sent);
-        sent.updates.get(id).is_some_and(|it| it.contains(&reply))
+    /// What clients and workers have sent.
+    pub(super) fn sent(&self) -> MutexGuard<'_, Sent> {
+        lock(&self.sent)
     }
 
     /// How far the callbacks of `run` were after each attempt that is recorded.
@@ -536,6 +564,11 @@ impl World {
         let truth = lock(&self.truth);
         let it = truth.workflow(run);
         it.map_or(Vec::new(), |it| truth.deliveries_of(it).to_vec())
+    }
+
+    /// Somebody has been shown the callbacks of `run` as they were after `number` attempts.
+    pub(super) fn shows_attempts(&self, run: RunKey, number: usize) {
+        lock(&self.known).learn_of_attempts(run, number);
     }
 
     /// The workflows whose end `url` has to hear of now: when each has ended, and how.
@@ -551,6 +584,16 @@ impl World {
             })
             .collect();
         ended.into_iter()
+    }
+
+    /// When the attempts at the callback to `url` were made that are recorded, in Unix nanoseconds.
+    fn recorded_calls(&self, url: &str) -> HashSet<i64> {
+        let (truth, sent) = (lock(&self.truth), lock(&self.sent));
+        let ended = truth.workflows().map(|(_, it)| it);
+        let ended = ended.filter(|it| sent.address(&truth, it) == Some(url));
+        let records = ended.flat_map(|it| truth.deliveries_of(it));
+        let callbacks = records.flat_map(|record| &record.callbacks);
+        callbacks.filter_map(|it| it.attempted_at).collect()
     }
 
     /// Nothing was wrong until now.
@@ -596,16 +639,6 @@ impl World {
         happened.any(|(what, time)| which(*what) && *time + HANGOVER >= due && *time <= at)
     }
 
-    /// Whether some workflow has had a task since `known` that has come to nothing.
-    fn has_given_a_task_up(&self, known: &Known) -> bool {
-        let truth = lock(&self.truth);
-        let mut workflows = truth.workflows();
-        workflows.any(|(run, it)| {
-            let mut new = known.state(run) + 1..it.versions.len();
-            new.any(|number| it.gives_a_task_up(number))
-        })
-    }
-
     /// What a server answers. As a client does it, `call` is sent again if the server is gone or
     /// if it can't answer because of an outage. If the store has refused the change, it is sent
     /// again as well. It won't be refused for ever.
@@ -613,6 +646,28 @@ impl World {
     where
         F: Future<Output = Result<T>>,
     {
+        self.asks_for_an_update(None, call).await
+    }
+
+    /// [`Self::ask`]. If `call` brings the workflow of this name the update with this ID, the
+    /// server can have forgotten that while no worker had seen it, and it is sent again. It only
+    /// does so if it couldn't take what a worker of that workflow has said meanwhile.
+    pub(super) async fn asks_for_an_update<T, F>(
+        &self,
+        update: Option<(&Name, &str)>,
+        call: impl Fn(Arc<FastPath>) -> F,
+    ) -> Answer<T>
+    where
+        F: Future<Output = Result<T>>,
+    {
+        let is_forgotten = |by| {
+            update.is_some_and(|(name, id)| {
+                let truth = lock(&self.truth);
+                let mut runs = truth.all_of(name);
+                runs.any(|it| self.sent().answers.has_let_go(it, by, id, false))
+            })
+        };
+        let mut again = false;
         loop {
             let known = lock(&self.known).clone();
             let server = self.server.borrow().clone();
@@ -623,18 +678,23 @@ impl World {
                 answer = call(server.fast.clone()) => Some(answer),
             };
             match answer {
-                // A server that fails the task of a worker forgets the updates that the worker hasn't
-                // seen, and the client sends its own again (`respondworkflowtaskcompleted/api.go:492`,
-                // `update/abort_reason.go:86-103` @ v1.32.0).
                 Some(Err(error))
-                    if error.is::<UpdateAbortedByServer>() && self.has_given_a_task_up(&known) => {}
+                    if error.is::<UpdateAbortedByServer>() && is_forgotten(server.number) => {}
                 Some(Err(error)) if is_outage(&error) => {
                     let now = self.now();
                     assert!(self.had_trouble(now, now), "{error:?} although all is well");
                 }
-                Some(what) => return Answer { known, what },
+                Some(what) => {
+                    return Answer {
+                        known,
+                        by: server.number,
+                        again,
+                        what,
+                    };
+                }
                 None => {}
             }
+            again = true;
             sleep(Duration::from_secs(1)).await;
         }
     }
@@ -784,9 +844,10 @@ impl World {
     pub(super) async fn rests(self: &Arc<Self>) {
         assert_eq!(self.open(), []);
         {
-            let (truth, mut signals) = (lock(&self.truth), BTreeSet::new());
+            let (truth, sent, mut came) = (lock(&self.truth), lock(&self.sent), BTreeSet::new());
             for (run, it) in truth.workflows() {
-                adds_up(run, it, &mut signals, |due, at| self.had_trouble(due, at));
+                let was_trouble = |due, at| self.had_trouble(due, at);
+                adds_up(run, it, &sent.answers, &mut came, was_trouble);
                 let closed_at = it.state().closed_at.expect("it has ended");
                 for (call, arrived_at) in unsaid_calls(&truth, run, it) {
                     let was_replaced = self.had(arrived_at, closed_at, Mishap::ends_a_server);
@@ -794,16 +855,19 @@ impl World {
                 }
             }
         }
-        // Somebody who took a call is only called again if the server couldn't record that.
+        // Somebody who took a call is only called again if the server was replaced before it could
+        // record that.
         let heard = lock(&self.heard).clone();
         for (url, calls) in &heard {
-            let ended: Vec<_> = self.those_that_call(url).map(|(at, _)| at).collect();
-            let first = *ended.iter().min().expect("nobody is called too early");
-            let more = *calls as usize > calls_for(url) as usize + ended.len() - 1;
-            assert!(
-                !more || self.had_trouble(first, self.now()),
-                "{url} was called {calls} times"
-            );
+            let recorded = self.recorded_calls(url);
+            for (nth, call) in calls.iter().enumerate() {
+                let next = calls.get(nth + 1).copied().unwrap_or(self.now());
+                assert!(
+                    recorded.contains(&nanos(*call))
+                        || self.had(*call, next, Mishap::ends_a_server),
+                    "nobody has recorded call {nth} of {calls:?} to {url}, only {recorded:?}"
+                );
+            }
         }
 
         let mut servers = self.server.subscribe();
@@ -812,6 +876,11 @@ impl World {
         let changed = servers.changed().await;
         assert!(changed.is_ok(), "the world has the sender");
         self.check();
+        // It has read all of the store, so it has to show how everything has ended.
+        let runs: Vec<_> = self.truth().workflows().map(|(run, _)| run).collect();
+        for run in runs {
+            self.reads(run).await;
+        }
         let calls = self.calls.load(Ordering::Relaxed);
         sleep(Duration::from_secs(3600)).await;
         let more = self.calls.load(Ordering::Relaxed) - calls;

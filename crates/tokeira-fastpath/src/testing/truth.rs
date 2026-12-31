@@ -30,7 +30,7 @@ use crate::{
     nodes::place,
     record::{Change, Create, NodeChange, Nodes, ROOT, Record},
     successor::continues,
-    workflow::{WorkflowData, WorkflowRun},
+    workflow::{Taken, WorkflowData, WorkflowRun},
 };
 
 pub(crate) mod causes;
@@ -92,6 +92,8 @@ pub(crate) struct Version {
     pub(crate) closing: bool,
     /// How many changes the store had with it, those of all other runs among them.
     pub(crate) order: usize,
+    /// The calls of other runs that it has noted as taken.
+    pub(crate) taken: Vec<Taken>,
 }
 
 impl Workflow {
@@ -109,11 +111,9 @@ impl Workflow {
         !self.state().is_open() && last.is_some_and(|kind| continues(kind) == Some(false))
     }
 
-    /// With which change of the store it has closed ([`Version::order`]).
-    pub(crate) fn closed_in(&self) -> Option<usize> {
-        let mut versions = self.versions.iter();
-        let closed = versions.find(|version| !version.state.is_open());
-        closed.map(|version| version.order)
+    /// Whether it had closed at `version`, and no other run goes on for it.
+    pub(crate) fn is_over(&self, version: &Version) -> bool {
+        !version.state.is_open() && self.ends_for_good()
     }
 
     /// Whether one of its events up to `version` is so, or one that waits for its workflow task
@@ -139,35 +139,6 @@ impl Workflow {
     pub(crate) fn name(&self) -> Name {
         let state = self.state();
         (state.namespace_id, state.workflow_id.0.clone())
-    }
-
-    /// Which of its versions `version` is.
-    pub(crate) fn number(&self, version: &Version) -> usize {
-        let mut versions = self.versions.iter();
-        let number = versions.position(|it| std::ptr::eq(it, version));
-        number.expect("it is one of its versions")
-    }
-
-    /// Whether a worker had a task before the version `number`, and that change has given it up.
-    /// Only the first attempt at a task leaves an event of that.
-    pub(crate) fn gives_a_task_up(&self, number: usize) -> bool {
-        let Some(before) = number.checked_sub(1).map(|before| &self.versions[before]) else {
-            return false;
-        };
-        let version = &self.versions[number];
-        let task = |version: &Version| {
-            let task = version.state.pending_workflow_task.as_ref()?;
-            Some((task.logical_seq, task.attempt, task.started_event_id?))
-        };
-        let had = task(before).filter(|had| task(version) != Some(*had));
-        let Some(had) = had.filter(|_| version.state.is_open()) else {
-            return false;
-        };
-        let new = &self.history[before.events..version.events];
-        !new.iter().any(|event| {
-            matches!(event.kind, HistoryEventKind::WorkflowTaskCompleted { started_event_id, .. }
-                if started_event_id == had.2)
-        })
     }
 }
 
@@ -447,6 +418,7 @@ impl Workflow {
             "{run:?} has another start request"
         );
         let closing = now.closing()?;
+        let taken = now.taken()?.to_vec();
         now.forget_volatile()?;
         self.versions.push(Version {
             recalled: now.take_state()?.context("it only forgets")?,
@@ -454,6 +426,7 @@ impl Workflow {
             events: history.len(),
             closing,
             order,
+            taken,
         });
         self.history = history;
         self.principals = principals;

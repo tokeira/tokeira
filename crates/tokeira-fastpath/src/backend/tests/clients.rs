@@ -1,3 +1,6 @@
+//! What clients ask of a workflow: to start, to take a signal, to cancel, to end. A call that is
+//! sent again changes nothing a second time.
+
 use tokeira_kernel::{
     CancelRequest, HistoryEventKind, OnConflictOptions, VersioningOverride,
     WorkflowIdConflictPolicy,

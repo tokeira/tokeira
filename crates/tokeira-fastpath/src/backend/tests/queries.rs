@@ -1,3 +1,6 @@
+//! Queries. They live only in memory and write nothing, so they are answered during an outage as
+//! well.
+
 use tokeira_runtime::{
     BufferedQueryCleared, NoRecentQueryPoller, QueryTask, QueryTimedOut, WorkflowNotReady,
 };

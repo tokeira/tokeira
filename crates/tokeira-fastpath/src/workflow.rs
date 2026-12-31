@@ -798,7 +798,10 @@ impl WorkflowRun {
     /// can pause the activity instead of retrying it (`RetryActivity`,
     /// `mutable_state_impl.go:6799-6843 @ v1.32.0`). The fast path pauses no
     /// activity and reads no rules.
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "these are the parts of the worker's request"
+    )]
     pub fn fail_activity(
         &mut self,
         activity_id: &str,

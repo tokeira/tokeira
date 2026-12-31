@@ -164,11 +164,10 @@ pub struct SuccessorStart {
 /// The start of the run that `close` names, for the closed run `state` that was
 /// started with `started`; `None` when `close` names no run.
 ///
-/// The builders are the normal engine's, with one difference. That engine
-/// copies the completion callbacks into a cron chain's next run as well; v1.32.0 copies
-/// them only into a retry (`service/history/workflow/retry.go:191-197` @
-/// v1.32.0), because a cron run's own close delivered them. They are cleared
-/// here.
+/// The builders are the normal engine's. They give the completion callbacks to a
+/// retry and to no run of a cron's, as v1.32.0 does
+/// (`service/history/workflow/retry.go:191-197` @ v1.32.0), because the close of
+/// a cron's run has delivered them.
 ///
 /// The next run starts when the close happened, as in v1.32.0, and later by as many
 /// nanoseconds as the close's event ID says. The edge makes an event's task ID of its time
@@ -266,9 +265,6 @@ pub fn successor_start(
         bail!("event {} names no next run to start", close.event_id);
     };
     request.run_key = request.run_key.on_fast_path();
-    if matches!(plan, SuccessorPlan::Cron { .. }) {
-        request.completion_callbacks.clear();
-    }
     Ok(Some(SuccessorStart {
         request,
         expiration: state.execution_expiration(plan.recorded_expiration()),

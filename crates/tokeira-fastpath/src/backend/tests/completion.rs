@@ -1,3 +1,6 @@
+//! The end of a workflow task: its worker completes or fails it, the server refuses what the worker
+//! has sent, or nobody answers in time. The next attempt depends on which of them it was.
+
 use tokeira_kernel::{
     CommandPayloadSizes, HistoryEventKind, ParentClosePolicy, VersioningOverride,
     WorkflowIdReusePolicy, WorkflowTaskFailedCause, WorkflowTaskHeartbeat,

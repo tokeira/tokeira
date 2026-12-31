@@ -1,3 +1,5 @@
+//! Activities, from the workflow's command to the answer of a worker or a client.
+
 use tokeira_kernel::HistoryEventKind;
 use tokeira_runtime::{
     ActivityHeartbeatOutcome, ActivityTaskNotFound,

@@ -1,3 +1,6 @@
+//! Updates, and the speculative tasks that bring them to a worker. Until a worker has accepted an
+//! update, only memory knows of it.
+
 use std::collections::HashMap;
 
 use metrics_util::debugging::{DebugValue, DebuggingRecorder};

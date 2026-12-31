@@ -64,20 +64,26 @@ impl Fleet {
         }
     }
 
-    /// How long after it could have been found a piece of work is found at the latest, by a
-    /// loop that never rests, and also by one that does if no wake-up is lost.
-    fn found_within(self, work: Work) -> Duration {
-        match work {
+    /// How long after it could have been found `wait`, one of the `waits` of its run, is found at
+    /// the latest, by a loop that never rests, and also by one that does if no wake-up is lost.
+    fn found_within(self, wait: &Wait, waits: &[Wait]) -> Duration {
+        match wait.work {
             // The scanner knows when it is due.
             Work::Timer => Duration::ZERO,
             // A round visits 16 streams, and a shard has eight. The place where a shard begins
             // moves, which can cost six visits more. At rest the driver looks at once. But if
             // the commit isn't answered it hears of the work with the next telling, and if
-            // others have work it waits for the next round, or for the stream's turn. And if a
-            // scan of the stream is under way, that turn only ends it, and one more finds what
-            // was written since.
+            // others have work it waits for the next round, or for the stream's turn.
             Work::ChildStart | Work::ChildResult => {
-                2 * ROUND * (self.shards() * 8 + 6).div_ceil(16)
+                let turn = ROUND * (self.shards() * 8 + 6).div_ceil(16);
+                // The turn after one that found a row only ends that scan of the stream. What
+                // was written meanwhile is found one turn later.
+                let scan_under_way = waits.iter().any(|other| {
+                    let of_stream = (other.work, other.shards[0]) == (wait.work, wait.shards[0]);
+                    let under_way = other.from <= wait.from && wait.from <= other.until + turn;
+                    other.errand != wait.errand && of_stream && under_way
+                });
+                turn * (1 + u32::from(scan_under_way))
             }
             // At rest the sweep looks as soon as the task is old enough. But two looks are a
             // second apart, and one that comes just before finds the task too young.
@@ -140,13 +146,17 @@ fn nothing_is_later(fleet: Fleet, errands: &[Errand]) {
         fleet.drive(run, errands, Vec::new())
     });
     assert_eq!(never.len(), rests.len());
-    for (never, rests) in never.iter().zip(&rests) {
+    let most = [&never, &rests].map(|waits| {
+        let most = |it: &Wait| fleet.found_within(it, waits) + fleet.messages(it.work);
+        waits.iter().map(most).collect::<Vec<_>>()
+    });
+    for (index, (never, rests)) in never.iter().zip(&rests).enumerate() {
         let (errand, work) = (never.errand, never.work);
         assert_eq!((errand, work), (rests.errand, rests.work));
-        let most = fleet.found_within(work) + fleet.messages(work);
+        let most = most.each_ref().map(|most| most[index]);
         let [never, rests] = [never.time(), rests.time()];
         assert!(
-            never.max(rests) <= most,
+            never <= most[0] && rests <= most[1],
             "{work:?} of {errand} waited {never:?} for a loop that never rests, and {rests:?} \
              for one that does, of at most {most:?}:\n{steady}\n{quiet}"
         );
@@ -238,7 +248,7 @@ fn a_new_owner_looks_at_everything(fleet: Fleet) {
     let mut found_by_new_owners = BTreeSet::new();
     for wait in &waits {
         let [home, goes_to] = wait.shards.map(|shard| taken(shard, wait));
-        let found = fleet.found_within(wait.work);
+        let found = fleet.found_within(wait, &waits);
         let mut most = found + fleet.messages(wait.work) + AFTER_AN_END;
         if home < wait.made {
             // The owner that committed the work found it as well, with a later look.
@@ -258,7 +268,7 @@ fn a_new_owner_looks_at_everything(fleet: Fleet) {
 /// Every piece of work was found, with the next safety look at the latest.
 fn found_by_a_safety_look(fleet: Fleet, trace: &Trace, waits: &[Wait]) {
     for wait in waits {
-        let found = LONGEST_REST + fleet.found_within(wait.work);
+        let found = LONGEST_REST + fleet.found_within(wait, waits);
         took_at_most(
             trace,
             wait,
@@ -360,7 +370,7 @@ fn loops_that_never_rest_need_no_wake_up() {
     run.gate_wakes(Unreliable::never(run.trace_handle()));
     let (trace, waits) = fleet.drive(run, &errands, Vec::new());
     for wait in &waits {
-        let found = fleet.found_within(wait.work);
+        let found = fleet.found_within(wait, &waits);
         took_at_most(&trace, wait, Duration::ZERO, found);
     }
 }

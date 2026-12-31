@@ -202,13 +202,13 @@ have found it. Each kind of work has its own bound:
 | Work | Could be found | Has to be found | Messages on two nodes |
 |---|---|---|---|
 | Timer | When it is due | At once | None, history has the time of the look |
-| Child, its result | When it is in the store | Within 200 ms, on two nodes 600 | Up to 300 ms |
+| Child, its result | When it is in the store | Within 100 ms, on two nodes 300 | Up to 300 ms |
 | Sticky task | When it is a second old | Within a second | Up to 600 ms |
 
 The bounds are the same whether loops rest or not. A sweep that rests mostly looks just when
 the task is a second old. But two looks are a second apart, and one that comes shortly before
-finds the task too young. A child's bound is two turns of its stream, because the first may
-only end a scan that began before the row was there.
+finds the task too young. A child's bound is one turn of its stream. It is two if the same
+stream had a row just before, because the first turn then only ends the scan that found it.
 
 - **Nothing is later than with loops that never rest.** The same errands are carried out
   twice, once by loops that never rest and once by loops that do. The two runs are compared
@@ -259,8 +259,7 @@ These scenarios can't see everything:
   before it. So the child starts with the answer, whether loops rest or not.
   `outbound/driver_rest_tests.rs` checks when the driver finds such a row.
 - **A delay that is within the bound**, such as a sticky task that a home at rest offers half a
-  second late, or a child on two nodes that is found 0.8 seconds late. The tests of the loops
-  see that too.
+  second late. The tests of the loops see that too.
 - **A sticky queue that keeps its task for two seconds.** A loop that never rests can miss
   that by itself, so there is nothing to compare with. `workflow_delivery/sweep_rest_tests.rs`
   has such a queue.

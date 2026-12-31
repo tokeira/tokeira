@@ -102,12 +102,15 @@ impl FastPath {
             return Ok(started);
         }
         match self.start(start, None, None).await? {
-            StartWorkflowResult::Started { .. } | StartWorkflowResult::Deduped { .. } => {
-                Ok(started)
-            }
+            StartWorkflowResult::Started { .. } => Ok(started),
+            // Another attempt has been faster.
+            StartWorkflowResult::Rejected {
+                first_execution_run_id,
+                ..
+            } if first_execution_run_id == child => Ok(started),
             StartWorkflowResult::Rejected { .. } => failed("WORKFLOW_ALREADY_EXISTS"),
-            StartWorkflowResult::UsedExisting { .. } => {
-                bail!("the start of a child has used a workflow that runs")
+            StartWorkflowResult::UsedExisting { .. } | StartWorkflowResult::Deduped { .. } => {
+                bail!("the start of a child has found another workflow and taken it")
             }
         }
     }

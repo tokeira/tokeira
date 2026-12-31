@@ -160,6 +160,42 @@ async fn a_child_whose_id_is_taken_does_not_start() {
     assert!(server.load_run(child()).await.unwrap().is_none());
 }
 
+// The request ID of a child's start is made from what every client can know
+// (`mutable_state_impl.go:6381-6384 @ v1.32.0`).
+#[tokio::test(start_paused = true)]
+async fn a_workflow_that_a_client_has_started_is_never_taken_for_the_child() {
+    for has_closed in [false, true] {
+        let server = Server::new();
+        let parent = run_key(WORKFLOW, RUN);
+        let run_id = server.start_request().run_id.0;
+        let same = format!("{run_id}:{INITIATED}:0");
+        let taken = StartRequest {
+            request: request(&same, server.now()),
+            ..start_request(CHILD, 4, server.now())
+        };
+        server.send(taken).await.unwrap();
+        let taken = run_key(CHILD, 4);
+        server.complete_run(taken, Vec::new()).await;
+        if has_closed {
+            server.terminates(taken).await;
+        }
+        server
+            .asks_for_a_child(ParentClosePolicy::Terminate, |_| {})
+            .await;
+        // An ID whose workflow has closed is free for a child.
+        let (runs, causes) = match has_closed {
+            true => (vec![parent, child()], vec![]),
+            false => (vec![parent], vec!["WORKFLOW_ALREADY_EXISTS"]),
+        };
+        server.tasks_go_to(runs).await;
+        assert_eq!(server.causes().await, causes);
+        if has_closed {
+            let started = server.state_of(child()).await.request_id_infos;
+            assert!(started.contains_key(&same), "{started:?}");
+        }
+    }
+}
+
 // `transfer_queue_active_task_executor.go:1854-1999 @ v1.32.0`.
 #[tokio::test(start_paused = true)]
 async fn a_closing_parent_decides_what_its_child_does() {

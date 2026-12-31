@@ -1,10 +1,11 @@
 //! What the start of a child workflow is made from.
 //!
-//! v1.32.0 draws the request ID of a child's start when the parent asks for the child, and keeps
-//! it with the parent, so that a repeated start finds the child that it has started. The normal
-//! engine keeps the child's run ID there as well. Here both follow from the parent's run and the
-//! event that asks for the child ([`child_run`]). So nothing has to be written before the first
-//! attempt, and whoever has only the parent knows where its child would be.
+//! In v1.32.0 a repeated start finds the child that it has started by its request ID. That one
+//! follows from the parent's run and the event that asks for the child, and a describe of the
+//! child shows it, so it is the same here. But a client can start another workflow with it. So
+//! here the child's run ID follows from the parent's run and that event as well ([`child_run`]),
+//! and only a run with that ID is the child. Nothing has to be written before the first attempt,
+//! and whoever has only the parent knows where its child would be.
 
 use anyhow::{Context as _, Result, bail};
 use time::OffsetDateTime;
@@ -43,10 +44,9 @@ pub(crate) fn start_request(
     };
     let seed = ChildStartSeed {
         child_run_id: child_run(parent.run_key, event.event_id),
-        request_id: RequestId(format!(
-            "child-start:{}:{}",
-            parent.run_key.0, event.event_id
-        )),
+        // `generateChildWorkflowRequestID`, `mutable_state_impl.go:6381-6384 @ v1.32.0`. The last
+        // number is the event's version, which is 0 without replication.
+        request_id: RequestId(format!("{}:{}:0", parent.run_id.0, event.event_id)),
         prepared_at: now,
         parent_namespace_name: namespace,
         root_workflow_id: Some(

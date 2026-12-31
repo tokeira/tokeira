@@ -259,14 +259,18 @@ pub(super) fn prepare_start(req: &mut StartRequest, answers_eagerly: bool) -> Re
 /// `start_request_id` the request that began that one. `None` means that it begins a new run.
 ///
 /// A request ID that the run knows is a repetition, whether or not the run is open and whatever
-/// the policies say (`startworkflow/api.go:338-359 @ v1.32.0`).
+/// the policies say (`startworkflow/api.go:338-359 @ v1.32.0`). Not so for the start of a child,
+/// which its parent knows by its run ID. A client can have used the request ID for something else.
 pub(super) fn resolve_conflict(
     state: &WorkflowState,
     start_request_id: &str,
     req: &StartRequest,
 ) -> Result<Option<StartWorkflowResult>> {
     let request_id = &req.request.request_id.0;
-    if let Some(started_by_request) = recorded_request(state, start_request_id, request_id, None) {
+    if req.parent_run_key.is_none()
+        && let Some(started_by_request) =
+            recorded_request(state, start_request_id, request_id, None)
+    {
         return Ok(Some(StartWorkflowResult::Deduped {
             run_key: state.run_key,
             run_id: state.run_id,

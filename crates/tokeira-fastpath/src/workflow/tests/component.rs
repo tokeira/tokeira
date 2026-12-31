@@ -25,14 +25,8 @@ async fn has_forgotten(stack: &Stack) {
 async fn an_update_that_is_forgotten_is_gone_from_the_decoded_state_too() {
     let stack = Stack::new();
     admitted(&stack).await;
-    let nobody = |c: &mut WorkflowRun, _: &mut dyn MutableContext| {
-        c.forget_updates(|update_id| update_id != "u1")
-    };
-    stack.update(nobody).await.unwrap();
-    assert!(pending(&stack).await.is_some());
-
     let forget = |c: &mut WorkflowRun, ctx: &mut dyn MutableContext| {
-        c.forget_updates(|update_id| update_id == "u1")?;
+        c.forget_updates()?;
         ctx.mark_dirty()
     };
     stack.update(forget).await.unwrap();

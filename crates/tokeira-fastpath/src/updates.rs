@@ -68,6 +68,9 @@ pub(crate) enum UpdateResolution {
     /// (`AbortReasonWorkflowTaskFailed`, `abort_reason.go:86-103`, `errors_failures.go:14` @
     /// v1.32.0).
     AbortedByWorkflowTaskFailure,
+    /// The server failed a workflow task before a worker saw it. The client can send it again
+    /// (`registryClearedErr`, `abort_reason.go:86-92`, `update.go:234-240` @ v1.32.0).
+    AbortedByServer,
 }
 
 /// A caller who waits for an update.
@@ -294,13 +297,16 @@ impl UpdateRegistry {
         );
     }
 
-    /// The server has failed workflow task `logical_seq`. Whoever waits for an update that was
-    /// sent on it is told, and the update is forgotten. v1.32.0 repeats the task and not the
-    /// updates (`abort_reason.go:86-91`, `failWorkflowTask`,
-    /// `respondworkflowtaskcompleted/api.go:1114-1127` @ v1.32.0).
-    pub(crate) fn abort_sent(&self, run: RunKey, logical_seq: u64) {
+    /// The server has failed the workflow task of `run`. It repeats the task and not the updates,
+    /// so those that no worker has accepted are forgotten. Whoever waits for one is told, and who
+    /// waits for one that no worker has seen can ask again. Accepted ones are in history, and
+    /// nothing changes for them (`abort_reason.go:86-103` @ v1.32.0).
+    pub(crate) fn abort_unaccepted(&self, run: RunKey) {
+        let seen = |entry: &Entry| Some(entry.unanswered.as_ref()?.sent_on.is_some());
         let resolution = UpdateResolution::AbortedByWorkflowTaskFailure;
-        self.end(run, |_, entry| entry.sent_on(logical_seq), &resolution);
+        self.end(run, |_, entry| seen(entry) == Some(true), &resolution);
+        let resolution = UpdateResolution::AbortedByServer;
+        self.end(run, |_, entry| seen(entry) == Some(false), &resolution);
     }
 
     /// Reject the updates on workflow task `logical_seq` that the worker has ignored

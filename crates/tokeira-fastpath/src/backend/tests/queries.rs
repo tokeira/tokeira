@@ -1,4 +1,4 @@
-use tokeira_runtime::{NoRecentQueryPoller, QueryTask, WorkflowNotReady};
+use tokeira_runtime::{BufferedQueryCleared, NoRecentQueryPoller, QueryTask, WorkflowNotReady};
 
 use super::*;
 use crate::testing::workflows::complete_workflow;
@@ -40,20 +40,22 @@ async fn a_query_waits_while_a_worker_has_a_task() {
     answered(query_of(server.poll().await), asked).await;
 }
 
-// A worker can answer the query with its task. The answer counts also if the task fails.
+// A worker can answer the query with its task. If the server fails the task, it has thrown away the
+// run with its queries by then, and finds none that the answer is for. The client asks again
+// (`failWorkflowTask`, `respondworkflowtaskcompleted/api.go:515, 768, 1114-1127`,
+// `workflow/context.go:145-151`, `workflow/query_registry.go:154-165 @ v1.32.0`).
 #[tokio::test(start_paused = true)]
-async fn a_worker_answers_a_query_together_with_its_task() {
-    for fails in [false, true] {
+async fn a_worker_answers_a_query_together_with_its_task_unless_that_fails() {
+    for (fails, answers_it) in [(false, true), (true, true), (true, false)] {
         let server = Server::new();
         server.begin().await;
         server.task().await;
         let asked = server.ask().await;
-        let run = run_key(WORKFLOW, RUN);
-        let waiting = server.queries.snapshot(run);
-        let query_id = waiting[0].query_id.clone();
+        let waiting = server.queries.snapshot(run_key(WORKFLOW, RUN));
         let result = payloads("with the task");
         let answer = QueryResult::Completed { result };
-        let answers = QueryAnswers::from([(query_id, answer.clone())]);
+        let answers = [(waiting[0].query_id.clone(), answer.clone())];
+        let answers = answers.into_iter().filter(|_| answers_it).collect();
         let timer_id = "never-started".into();
         let commands = match fails {
             true => vec![WorkflowCommand::CancelTimer { timer_id }],
@@ -64,7 +66,13 @@ async fn a_worker_answers_a_query_together_with_its_task() {
             .complete_workflow_task(completion, CompletionDeployment::None, None, answers)
             .await;
         assert_eq!(completed.is_err(), fails);
-        assert_eq!(asked.await.unwrap().unwrap(), answer);
+        turns().await;
+        assert!(asked.is_finished(), "answers it: {answers_it}");
+        match asked.await.unwrap() {
+            Ok(got) => assert_eq!((got, fails), (answer, false)),
+            Err(error) => assert!(fails && error.is::<BufferedQueryCleared>(), "{error:?}"),
+        }
+        assert!(!server.waits_in_the_buffer());
     }
 }
 

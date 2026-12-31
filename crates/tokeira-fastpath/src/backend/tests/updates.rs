@@ -301,22 +301,33 @@ async fn a_call_is_answered_when_its_time_is_over() {
     assert_eq!(update.stage, UpdateLifecycleStage::Accepted);
 }
 
-// The task is repeated, and the update isn't, or its answer would fail one task after the other
-// (`respondworkflowtaskcompleted/api.go:487-515, 776-779, 1114-1127`,
-// `abort_reason.go:86-103 @ v1.32.0`).
+// The task is repeated, and the updates aren't, or their answers would fail one task after the
+// other. A client whose update no worker has seen is told to send it again, and the update of one
+// that has gone is lost (`respondworkflowtaskcompleted/api.go:487-515, 776-779, 1114-1127`,
+// `abort_reason.go:86-103`, `update.go:234-240 @ v1.32.0`).
 #[tokio::test(start_paused = true)]
-async fn a_task_that_the_server_fails_takes_its_updates_with_it() {
+async fn a_task_that_the_server_fails_takes_the_updates_with_it() {
     let server = Server::new();
     server.begin_and_wait().await;
+    let accepted = server.updates("accepted").await;
+    assert_eq!(server.next_updates().await, ["accepted"]);
+    let accept = server.accept("accepted").await;
+    server.complete(vec![accept]).await;
     let sent = server.updates("sent").await;
     assert_eq!(server.next_updates().await, ["sent"]);
     let new = server.updates("new").await;
+    let gone = server.updates("gone").await;
+    gone.abort();
+    assert!(gone.await.unwrap_err().is_cancelled());
     let error = server.try_complete(vec![cancel_a_timer_that_never_was()]);
     let error = error.await.unwrap_err();
     assert!(error.is::<InvalidWorkflowCommand>(), "{error:?}");
     let error = sent.await.unwrap().unwrap_err();
     let failed = error.downcast_ref::<WorkflowNotReady>().unwrap();
     assert_eq!(failed.message, UPDATE_WORKFLOW_TASK_FAILED);
+    let error = new.await.unwrap().unwrap_err();
+    assert!(error.is::<UpdateAbortedByServer>(), "{error:?}");
+    assert!(server.run().await.admitted_updates.is_empty());
     // The speculative task is written because it has failed.
     let events = [
         "WorkflowTaskScheduled",
@@ -326,15 +337,20 @@ async fn a_task_that_the_server_fails_takes_its_updates_with_it() {
     let kinds = server.kinds().await;
     assert_eq!(kinds[kinds.len() - 3..], events);
 
-    // What the worker hasn't seen goes with the repeated task, and the client can send the
-    // other one again.
-    let again = server.updates("sent").await;
+    // Either can be sent again.
+    let again = [server.updates("new").await, server.updates("sent").await];
     assert_eq!(server.next_updates().await, ["new", "sent"]);
     server.does(&["new", "sent"]).await;
-    for update in [new, again] {
+    for update in again {
         let update = update.await.unwrap().unwrap();
         assert!(is_done(&update, "done"), "{update:?}");
     }
+    // The run knows the accepted one, and its client still waits.
+    server.nudge("nudge").await;
+    server.task().await;
+    server.complete(vec![respond("accepted", "done")]).await;
+    let update = accepted.await.unwrap().unwrap();
+    assert!(is_done(&update, "done"), "{update:?}");
 }
 
 // The worker says itself that its task has failed, and v1.32.0 sends the updates again then

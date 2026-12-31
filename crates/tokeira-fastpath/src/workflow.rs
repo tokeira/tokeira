@@ -459,7 +459,7 @@ impl WorkflowRun {
         let task = state.pending_workflow_task.as_ref();
         let speculative = task.is_some_and(|it| it.task_type == WorkflowTaskType::Speculative);
         let loses_the_task = speculative && state.buffered_events.is_empty();
-        self.forget_updates(|_| true)?;
+        self.forget_updates()?;
         if loses_the_task && let Some(mut state) = self.take_state()? {
             state.pending_workflow_task = None;
             self.set_state(&state)?;
@@ -471,9 +471,9 @@ impl WorkflowRun {
         Ok(())
     }
 
-    /// Forget those admitted updates that `lost` names. A speculative workflow task that no
-    /// worker has started goes with them if no update is left for it. This writes no event.
-    pub fn forget_updates(&mut self, lost: impl Fn(&str) -> bool) -> Result<(), ChasmError> {
+    /// Forget the updates that no worker has accepted, and with them a speculative workflow task
+    /// that no worker has started. This writes no event.
+    pub fn forget_updates(&mut self) -> Result<(), ChasmError> {
         let Some(mut state) = self.state()?.cloned() else {
             return Ok(());
         };
@@ -481,7 +481,7 @@ impl WorkflowRun {
             state.admitted_updates.len(),
             state.pending_workflow_task.is_some(),
         );
-        forget_lost_updates(&mut state, |update_id| !lost(update_id));
+        forget_lost_updates(&mut state, |_| false);
         if state.admitted_updates.len() != updates || state.pending_workflow_task.is_some() != task
         {
             self.set_state(&state)?;

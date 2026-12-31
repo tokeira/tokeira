@@ -455,6 +455,7 @@ impl FastPath {
                 }
                 .into());
             }
+            Some(UpdateResolution::AbortedByServer) => return Err(UpdateAbortedByServer.into()),
             None if self.updates.leave(run_key, &reached.update_id) => {
                 reached.stage = UpdateLifecycleStage::Accepted;
             }

@@ -3,7 +3,10 @@ use tokeira_kernel::{
     WorkflowTaskFailedCause, WorkflowTaskHeartbeat,
     limits::{BLOB_SIZE_LIMIT_ERROR, SYSTEM_NEXUS_ENDPOINT},
 };
-use tokeira_runtime::{InvalidWorkflowCommand, WorkflowTaskHeartbeatTimedOut};
+use tokeira_runtime::{
+    BufferedQueryCleared, InvalidWorkflowCommand, UpdateAbortedByServer,
+    WorkflowTaskHeartbeatTimedOut,
+};
 use tokeira_types::Uuid;
 
 use super::{nexus::schedule_operation, *};
@@ -143,10 +146,8 @@ async fn a_command_that_cant_be_carried_out_fails_the_task() {
 }
 
 /// The first workflow task of a run has failed, and a worker has the second attempt. Somebody has
-/// asked the run something, and the answers are the worker's, who says `answer`.
-async fn at_the_second_attempt(
-    answer: &str,
-) -> (Server, JoinHandle<Result<QueryResult>>, QueryAnswers) {
+/// asked the run something, and the answers are the worker's.
+async fn at_the_second_attempt() -> (Server, JoinHandle<Result<QueryResult>>, QueryAnswers) {
     let server = Server::new();
     server.begin().await;
     server.task().await;
@@ -156,10 +157,18 @@ async fn at_the_second_attempt(
     assert_eq!(server.task().await.token.attempt, 2);
     let asked = server.ask().await;
     let waiting = server.queries.snapshot(run_key(WORKFLOW, RUN));
-    let result = payloads(answer);
+    let result = payloads("with the task");
     let answer = QueryResult::Completed { result };
     let answers = QueryAnswers::from([(waiting[0].query_id.clone(), answer)]);
     (server, asked, answers)
+}
+
+/// The query was let go of at once, so its client asks again.
+async fn is_let_go(asked: JoinHandle<Result<QueryResult>>) {
+    turns().await;
+    assert!(asked.is_finished());
+    let error = asked.await.unwrap().unwrap_err();
+    assert!(error.is::<BufferedQueryCleared>(), "{error:?}");
 }
 
 impl Server {
@@ -182,7 +191,7 @@ impl Server {
 // `workflow_task_state_machine.go:326-332,930-943 @ v1.32.0`).
 #[tokio::test(start_paused = true)]
 async fn a_repeated_attempt_that_overlooks_a_signal_fails_without_an_event() {
-    let (server, asked, answers) = at_the_second_attempt("with the task").await;
+    let (server, asked, answers) = at_the_second_attempt().await;
     let events = server.kinds().await;
     server.nudge("signal-1").await;
 
@@ -190,9 +199,7 @@ async fn a_repeated_attempt_that_overlooks_a_signal_fails_without_an_event() {
     let failed = server.fails(closes, answers).await;
     assert_eq!(failed.message, "UnhandledCommand");
     assert!(failed.task_failed);
-    let result = payloads("with the task");
-    let answer = QueryResult::Completed { result };
-    assert_eq!(asked.await.unwrap().unwrap(), answer);
+    is_let_go(asked).await;
     let more = ["WorkflowExecutionSignaled", "WorkflowTaskScheduled"];
     assert_eq!(server.kinds().await[events.len()..], more);
 
@@ -203,11 +210,14 @@ async fn a_repeated_attempt_that_overlooks_a_signal_fails_without_an_event() {
 }
 
 // A repeated attempt that fails so again records nothing, also if one of its commands is over a
-// limit, which ends the run at a first attempt. Its task runs out, and the worker's answers to
-// queries wait for the next one (`respondworkflowtaskcompleted/api.go:510-532 @ v1.32.0`).
+// limit, which ends the run at a first attempt. Its task runs out. What v1.32.0 has only in memory
+// goes all the same, because the request ends with an error
+// (`respondworkflowtaskcompleted/api.go:510-513`, `makeReleaseFunc`,
+// `workflow/cache/cache.go:380-384 @ v1.32.0`).
 #[tokio::test(start_paused = true)]
-async fn a_repeated_attempt_that_fails_again_changes_nothing() {
-    let (server, asked, answers) = at_the_second_attempt("too early").await;
+async fn a_repeated_attempt_that_fails_again_is_left_to_its_timeout() {
+    let (server, asked, answers) = at_the_second_attempt().await;
+    let new = server.updates("new").await;
     let events = server.kinds().await;
 
     // The edge measures what a command brings.
@@ -223,9 +233,12 @@ async fn a_repeated_attempt_that_fails_again_changes_nothing() {
     assert!(!failed.task_failed);
     assert_eq!(server.kinds().await, events);
     assert_eq!(server.status().await, ExecutionStatus::Running);
-    assert!(!asked.is_finished(), "nobody has an answer");
+    is_let_go(asked).await;
+    let error = new.await.unwrap().unwrap_err();
+    assert!(error.is::<UpdateAbortedByServer>(), "{error:?}");
 
     assert_eq!(server.task_after_its_timeout().await.token.attempt, 3);
+    assert!(server.updates_of_the_task().await.is_empty());
     server.complete(vec![complete_workflow()]).await;
     assert_eq!(server.status().await, ExecutionStatus::Completed);
 }

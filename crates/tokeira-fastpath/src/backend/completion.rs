@@ -212,11 +212,12 @@ impl FastPath {
         let Some(failure) = CompletionFailure::of(&error) else {
             return Err(error);
         };
-        // The task is repeated, and the updates that it had aren't. An update whose answer the
-        // server can't take would otherwise fail one task after the other (`failWorkflowTask`
-        // drops the registry, `respondworkflowtaskcompleted/api.go:1114-1127 @ v1.32.0`). Those
-        // who wait for one are told when this is durable.
-        run.forget_updates(|update_id| delivered.iter().any(|it| it == update_id))?;
+        // The task is repeated, and the updates that no worker has accepted aren't. An update
+        // whose answer the server can't take would otherwise fail one task after the other
+        // (`failWorkflowTask` drops the registry,
+        // `respondworkflowtaskcompleted/api.go:1114-1127 @ v1.32.0`). Those who wait for one are
+        // told when this is durable.
+        run.forget_updates()?;
         match decided(
             run,
             failure.command(&token, identity, request, self.now()),
@@ -300,7 +301,8 @@ impl FastPath {
         } = settling;
         let (run, task) = (token.run_key, token.logical_seq.0);
         let state = &transition.next_state;
-        let mut answers = Some(answers);
+        // The answers of a refused completion come again.
+        let mut counts = None;
         match &end {
             End::Completed(completed) => {
                 for (update_id, failure) in &completed.rejected {
@@ -310,20 +312,19 @@ impl FastPath {
                     self.updates
                         .abort_answered_after_close(run, &completed.answered_after_close);
                 }
+                counts = Some(&answers);
             }
-            End::Failed(_) => self.updates.abort_sent(run, task),
-            // The worker sends its answers again.
-            End::Refused(_) => answers = None,
+            // v1.32.0 has thrown away its copy of the run by now, and with it the updates that no
+            // worker has accepted and the queries. So nobody gets an answer of this worker, and
+            // the clients ask again (`respondworkflowtaskcompleted/api.go:487-515, 1123`,
+            // `workflow/context.go:145-157 @ v1.32.0`).
+            End::Failed(_) => {
+                self.updates.abort_unaccepted(run);
+                self.queries.drain_all(run);
+            }
+            End::Refused(_) => {}
         }
-        // The answers count even if the task has failed. Only if it is still the worker's, the
-        // worker sends them again.
-        let still_runs = state.pending_workflow_task.as_ref().is_some_and(|pending| {
-            pending.logical_seq == token.logical_seq && pending.started_event_id.is_some()
-        });
-        if still_runs {
-            answers = None;
-        }
-        self.tell_events(state, &transition.history_events, answers.as_ref())
+        self.tell_events(state, &transition.history_events, counts)
             .await;
         // A heartbeat leaves the updates that its task had with the worker. After every other
         // completion of an open run, those that the worker has ignored are rejected and never sent
@@ -342,7 +343,13 @@ impl FastPath {
         self.count(&transition.dispatch_ops);
         let completed = match end {
             End::Completed(completed) => completed,
-            End::Failed(failure) => return Err(failure.answer(!still_runs)),
+            End::Failed(failure) => {
+                let task = transition.next_state.pending_workflow_task.as_ref();
+                let still_runs = task.is_some_and(|task| {
+                    task.logical_seq == token.logical_seq && task.started_event_id.is_some()
+                });
+                return Err(failure.answer(!still_runs));
+            }
             End::Refused(error) => return Err(error),
         };
         // The kernel has timed the task out, because its worker had sent nothing but heartbeats

@@ -716,6 +716,16 @@ is the epoch. For a run with a waiting task it is the time at which the task was
 timer. So the runs that need a worker or whose timer is overdue come first, and tasks get back into their queues in the
 order in which they were added. A run that a call has loaded meanwhile is skipped.
 
+The runs that a start has whole from the tail are in memory when the server serves. What they owe goes out in the
+background as well. For each log the runs with tasks have their turn one after the other, and beside them the runs with
+a deadline, the earliest first. A run's place among those with tasks is where in the log its oldest task was added, and
+it comes first if a stored run covers that change. So the tasks of a log get back into their queues in the order in which
+their segments were written. There is no order between logs. The places are kept while the tail is read, so nothing waits
+until all runs are looked through.
+
+A start or the loader hands out what a run owed at the version at which it was found, once. A change that comes after
+that hands out its own tasks. So each task goes out once, whichever of the two comes first.
+
 Overdue deadlines are carried out side by side, up to 32 at once, through the CHASM engine's timer sweeper. Each is a
 change, so many of them share an append.
 

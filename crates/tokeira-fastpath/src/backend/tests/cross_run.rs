@@ -377,7 +377,6 @@ async fn a_crash_between_the_two_changes_repeats_no_call() {
         let server = server.replaced();
         server.ready().await.unwrap();
         assert_eq!(server.count_of(target, arrives).await, 1);
-        assert_eq!(server.count_of(source, recorded).await, 0);
         sleep(Duration::from_secs(1)).await;
         assert_eq!(server.count_of(target, arrives).await, 1);
         assert_eq!(server.count_of(source, recorded).await, 1);

@@ -36,8 +36,8 @@ use anyhow::{Context as _, Result, anyhow, ensure};
 use prost::Message as _;
 use time::OffsetDateTime;
 use tokeira_chasm::{
-    BusinessIdPolicy, ChasmError, Component, Context as _, EngineComponent as _, ExecutionKey,
-    MutableContext, Registry, VersionedTransition, archetype_id_for_fqn,
+    BusinessIdPolicy, ChasmError, ChasmNode, Component, Context as _, EngineComponent as _,
+    ExecutionKey, MutableContext, Registry, VersionedTransition, archetype_id_for_fqn,
 };
 use tokeira_edge::HistoryWaitRegistry;
 use tokeira_kernel::{Command, DispatchOp, HistoryEvent, Reject, Transition, WorkflowState};
@@ -671,16 +671,22 @@ fn load(run: RunKey, resident: &Resident) -> Result<Loaded> {
         .into());
     }
     let root = resident.nodes().get(ROOT).ok_or_else(|| not_loaded(run))?;
+    Ok(Loaded {
+        run: read_root(run, root, resident.inherited())?,
+        version: root.metadata.versioned_transition,
+    })
+}
+
+/// What `root` says of the workflow's run `run`. If it is `inherited`, that is without what
+/// v1.32.0 would have forgotten.
+fn read_root(run: RunKey, root: &ChasmNode, inherited: bool) -> Result<WorkflowRun> {
     let data = WorkflowData::decode(root.data.as_deref().unwrap_or_default())
         .with_context(|| format!("run {} is damaged in memory", run.0))?;
     let mut run = WorkflowRun::from_data(data);
-    if resident.inherited() {
+    if inherited {
         run.forget_volatile()?;
     }
-    Ok(Loaded {
-        run,
-        version: root.metadata.versioned_transition,
-    })
+    Ok(run)
 }
 
 /// Memory knows that the run exists, and nothing else of it yet.

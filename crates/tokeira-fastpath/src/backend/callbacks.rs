@@ -50,13 +50,26 @@ use crate::{
 const ATTEMPT_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Telling a callback of a closed run how that ended.
-struct Delivery {
+pub(super) struct Delivery {
     /// The run.
     source: ExecutionKey,
     /// Which of its callbacks.
     index: usize,
     /// An attempt that was made and couldn't be recorded. Then only that is tried again.
-    unrecorded: Option<CompletionCallbackAttemptedRequest>,
+    unrecorded: Option<Attempted>,
+}
+
+/// An attempt at a callback: how many there were before it, and how it went.
+type Attempted = (u32, CompletionCallbackAttemptedRequest);
+
+impl Delivery {
+    pub(super) fn new(source: ExecutionKey, index: usize) -> Self {
+        Self {
+            source,
+            index,
+            unrecorded: None,
+        }
+    }
 }
 
 #[async_trait]
@@ -86,12 +99,7 @@ impl FastPath {
         self.show_callbacks(&mut closed)?;
         for (index, callback) in closed.completion_callbacks.iter().enumerate() {
             if is_owed(callback) {
-                let delivery = Delivery {
-                    source: source.clone(),
-                    index,
-                    unrecorded: None,
-                };
-                spawn(Arc::downgrade(self), delivery);
+                spawn(Arc::downgrade(self), Delivery::new(source.clone(), index));
             }
         }
         Ok(())
@@ -119,7 +127,7 @@ impl FastPath {
         &self,
         source: &ExecutionKey,
         index: usize,
-        unrecorded: &mut Option<CompletionCallbackAttemptedRequest>,
+        unrecorded: &mut Option<Attempted>,
     ) -> Result<Option<OffsetDateTime>> {
         let found = self.read(source, |run| Ok((take_state(run)?, run.close_event()?)));
         // Somebody can delete the workflow, and its callbacks with it.
@@ -140,15 +148,19 @@ impl FastPath {
         {
             return Ok(Some(due));
         }
-        let attempted = match unrecorded {
+        // If somebody else has recorded an attempt since, the answer to this one says nothing about
+        // the next.
+        unrecorded.take_if(|(attempts, _)| *attempts != callback.attempt);
+        let (attempts, attempted) = match unrecorded {
             Some(attempted) => attempted,
             None => {
                 let event = event.ok_or_else(|| anyhow!("a closed run has no last event"))?;
-                unrecorded.insert(self.call_back(source, &shown, &event, index).await?)
+                let attempted = self.call_back(source, &shown, &event, index).await?;
+                unrecorded.insert((callback.attempt, attempted))
             }
         };
         let recorded = self
-            .record_attempt(&closed, callback.attempt, attempted.clone())
+            .record_attempt(&closed, *attempts, attempted.clone())
             .await?;
         *unrecorded = None;
         Ok(match recorded {

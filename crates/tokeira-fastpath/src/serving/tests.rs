@@ -162,7 +162,7 @@ fn tables(logs: &Logs) -> Vec<Table> {
     let table = |log| {
         let mut table = logs.residents().table(log).clone();
         table.tail = Default::default();
-        table.inherit();
+        table.is_as_found();
         table
     };
     (0..LOGS).map(table).collect()

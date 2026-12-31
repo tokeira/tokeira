@@ -69,12 +69,15 @@ use crate::record::{
 };
 
 mod calls;
+mod found;
 mod last_runs;
 #[cfg(test)]
 mod tests;
 
 use calls::Calls;
 pub use calls::Hold;
+use found::{Found, Places};
+pub(crate) use found::{Order, version_of};
 pub use last_runs::{LastRuns, StoreUnavailable};
 
 /// How many locks the workflow IDs of one log share. At high rates some 1,800 are held at any
@@ -318,7 +321,10 @@ pub struct Resident {
     /// when it was still the last one.
     followed: bool,
     stage: Stage,
-    inherited: bool,
+    /// The version that this server has found it with. `None` if it began here.
+    found: Option<u64>,
+    /// Whether nobody has handed out yet what it owed then ([`Table::hand_out`]).
+    has_to_go_out: bool,
     /// The bytes of its data.
     bytes: usize,
     /// Shared with everybody who has pinned the run. New shares are only made under the lock of
@@ -338,7 +344,8 @@ impl Resident {
             loose_parts: Vec::new(),
             followed: false,
             stage,
-            inherited: false,
+            found: None,
+            has_to_go_out: false,
             bytes: 0,
             pins: Arc::default(),
         }
@@ -378,7 +385,13 @@ impl Resident {
     /// has left. Then its data can have what only that server's memory had the rest of.
     #[must_use]
     pub fn inherited(&self) -> bool {
-        self.inherited
+        self.found == Some(self.version)
+    }
+
+    /// This server has found it as it is.
+    fn is_found(&mut self) {
+        self.found = Some(self.version);
+        self.has_to_go_out = true;
     }
 
     /// Its newest copy in the store. Nobody knows of one that lies before the tail until it is
@@ -545,18 +558,16 @@ pub struct Table {
     named: HashMap<RunKey, IdHash>,
     /// The runs that the log is still needed for, by where.
     needed: BTreeSet<(u64, RunKey)>,
+    /// Those that a start has found and that still have something to hand out. Only a start needs
+    /// it, and it is empty afterwards.
+    found: Found,
+    /// Whether a start is still reading the log.
+    reads: bool,
     /// How much the log holds.
     pub tail: Tail,
 }
 
 impl Table {
-    /// Say that everything in here is from earlier servers ([`Resident::inherited`]).
-    pub(crate) fn inherit(&mut self) {
-        for resident in self.runs.values_mut() {
-            resident.inherited = true;
-        }
-    }
-
     /// What is known of `run`. `None` doesn't say that there is no such run.
     #[must_use]
     pub fn get(&self, run: RunKey) -> Option<&Resident> {
@@ -733,7 +744,7 @@ impl Table {
             };
             resident.change(change)?;
         }
-        resident.inherited = true;
+        resident.is_found();
         if was_last
             && let Some(id) = id_of(&resident)
             && !self.ids.contains_key(&id)
@@ -761,10 +772,10 @@ impl Table {
     /// record any more that says it was owed.
     pub fn visibility_written(&mut self, run: RunKey) {
         if let Some(resident) = self.runs.get_mut(&run) {
-            let before = resident.needed_from();
+            let before = resident.places(self.reads);
             resident.visibility_owed = None;
-            let after = resident.needed_from();
-            self.move_needed(run, before, after);
+            let after = resident.places(self.reads);
+            self.move_places(run, before, after);
         }
     }
 
@@ -783,15 +794,13 @@ impl Table {
         change: Change<'_>,
     ) -> Result<(), Mismatch> {
         let (run, version) = (change.run, change.version);
-        let before = version.saturating_sub(1);
+        let last = version.saturating_sub(1);
         // A tail that begins after the start of a run says no more than its changes.
-        let resident = self
-            .runs
-            .entry(run)
-            .or_insert_with(|| Resident::cut(before));
-        if resident.had(run, before).is_err() || resident.version >= version {
+        let resident = self.runs.entry(run).or_insert_with(|| Resident::cut(last));
+        if resident.had(run, last).is_err() || resident.version >= version {
             return Err(resident.other_than(run, version));
         }
+        let before = resident.places(self.reads);
         if let Stage::Cut { changes } = &mut resident.stage {
             changes.push(frame.clone());
             resident.bytes += frame.len();
@@ -799,12 +808,12 @@ impl Table {
             resident.change(change)?;
         }
         resident.version = version;
-        resident.inherited = false;
         resident.uncovered.push_back(Uncovered { from, bytes });
-        // A run that needed the log already does so from where it did.
-        if resident.uncovered.len() == 1 && resident.visibility_owed.is_none() {
-            self.needed.insert((from, run));
+        if self.reads {
+            resident.is_found();
         }
+        let after = resident.places(self.reads);
+        self.move_places(run, before, after);
         Ok(())
     }
 
@@ -832,7 +841,8 @@ impl Table {
             }
             resident.pins = known.pins.clone();
             resident.followed = known.followed;
-            resident.inherited = known.inherited;
+            resident.found = known.found;
+            resident.has_to_go_out = known.has_to_go_out;
         }
         resident.put(run, whole.nodes)?;
         resident.uncovered.push_back(Uncovered { from, bytes });
@@ -926,18 +936,21 @@ impl Table {
             .entry(run)
             .or_insert_with(|| Resident::cut(version));
         resident.had(run, version)?;
-        let before = resident.needed_from();
+        let before = resident.places(self.reads);
         change(resident);
-        let after = resident.needed_from();
-        self.move_needed(run, before, after);
+        let after = resident.places(self.reads);
+        self.move_places(run, before, after);
         Ok(())
     }
 
-    fn replace(&mut self, run: RunKey, resident: Resident) {
-        let after = resident.needed_from();
+    fn replace(&mut self, run: RunKey, mut resident: Resident) {
+        if self.reads {
+            resident.is_found();
+        }
+        let after = resident.places(self.reads);
         let before = self.runs.insert(run, resident);
-        let before = before.and_then(|before| before.needed_from());
-        self.move_needed(run, before, after);
+        let before = before.map(|before| before.places(self.reads));
+        self.move_places(run, before.unwrap_or_default(), after);
     }
 
     /// `run` isn't in memory any more. If it was the last one of its workflow ID, memory doesn't
@@ -946,20 +959,11 @@ impl Table {
         let Some(resident) = self.runs.remove(&run) else {
             return;
         };
-        self.move_needed(run, resident.needed_from(), None);
+        self.move_places(run, resident.places(self.reads), Places::default());
         if let Some(id) = id_of(&resident)
             && self.last_run(id).is_some_and(|last| last.run == run)
         {
             self.know(id, None);
-        }
-    }
-
-    fn move_needed(&mut self, run: RunKey, before: Option<u64>, after: Option<u64>) {
-        if before != after {
-            if let Some(from) = before {
-                self.needed.remove(&(from, run));
-            }
-            self.needed.extend(after.map(|from| (from, run)));
         }
     }
 }

@@ -342,12 +342,13 @@ async fn a_crash_after_the_start_of_a_child_starts_no_second_one() {
         .await;
     server.loses_an_answer.store(true, Ordering::Relaxed);
     sleep(Duration::from_secs(1)).await;
-    let server = server.replaced();
-    server.ready().await.unwrap();
     let parent = run_key(WORKFLOW, RUN);
     let asked = ["StartChildWorkflowExecutionInitiatedV2"];
     server.ends_with(parent, &asked).await;
-    assert_eq!(server.kinds_in(child()).await.len(), 1);
+    let crashed_at = server.now();
+    let server = server.replaced();
+    server.ready().await.unwrap();
+    assert!(server.state_of(child()).await.started_at < crashed_at);
     server.tasks_go_to(vec![parent, child()]).await;
     assert!(server.causes().await.is_empty());
 }

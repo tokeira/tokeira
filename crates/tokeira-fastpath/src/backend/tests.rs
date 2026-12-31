@@ -56,6 +56,9 @@ const RUN: u128 = 2;
 /// The queue that the one worker has for itself.
 const STICKY: &str = "worker-sticky-queue";
 
+/// The queue of workflows that are only there to be many.
+const OTHERS: &str = "others-queue";
+
 /// The log of a workflow ID.
 fn log_of(workflow_id: &str) -> u8 {
     log_for(&NAMESPACE_ID.0.to_string(), workflow_id)
@@ -354,6 +357,21 @@ impl Server {
             ..self.completion(Vec::new()).await
         };
         self.answer(req).await.unwrap();
+    }
+
+    /// Start `count` workflows in `log`, which wait for a worker in a queue of their own and end in
+    /// `timeout`. Gives their runs.
+    async fn begin_others(&self, log: u8, count: usize, timeout: time::Duration) -> Vec<RunKey> {
+        let ids = ids_in(log, count);
+        for id in &ids {
+            let start = StartRequest {
+                workflow_run_timeout: Some(timeout),
+                task_queue: TaskQueueName(OTHERS.into()),
+                ..workflows::start_request(id, RUN, self.now())
+            };
+            self.send(start).await.unwrap();
+        }
+        ids.iter().map(|id| run_key(id, RUN)).collect()
     }
 
     /// [`WORKFLOW`] runs, and nobody has a task of it.

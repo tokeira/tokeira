@@ -174,7 +174,7 @@ impl OneLog {
         let taken = Instant::now();
         let mut read = Read {
             frames: FrameReader::default(),
-            table: Table::default(),
+            table: Table::that_reads(),
             next: row.first_segment,
             claimed: false,
         };

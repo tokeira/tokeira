@@ -14,7 +14,10 @@ use tokeira_runtime::{
 };
 use tokeira_types::Uuid;
 
-use super::*;
+use super::{
+    super::{callbacks::Delivery, debts::Work as _},
+    *,
+};
 use crate::{
     callback::delivery_key,
     testing::workflows::{
@@ -300,6 +303,72 @@ async fn a_restart_goes_on_with_the_callbacks_where_they_were() {
         ]
     );
     assert_eq!(next.urls(), [SILENT, BUSY]);
+}
+
+// The start still has others to see to when the workflow closes. The close calls back itself, and the
+// receiver takes its time, so that nothing yet says that it has been called.
+#[tokio::test(start_paused = true)]
+async fn a_callback_hears_once_of_a_close_that_comes_before_the_start_gets_to_the_workflow() {
+    let receiver = Receiver::silent_at(URL);
+    let server = Server::told(&receiver);
+    // Some have closed, and the others end sooner than the task of this one.
+    let (log, soon) = (log_of(WORKFLOW), time::Duration::seconds(8));
+    for run in server.begin_others(log - 1, 200, soon).await {
+        let terminate = server.terminate_request("terminate");
+        server.terminate(run, terminate).await.unwrap();
+    }
+    server.begin_others(log, 200, soon).await;
+    server.begins_with(&[URL]).await;
+
+    let server = server.restarted_with(receiver.hears()).await;
+    server.complete(vec![complete_workflow()]).await;
+    let handed_out = || server.waiting(OTHERS, TaskKind::Workflow);
+    assert!(handed_out() < 200, "the start is through already");
+    while handed_out() < 200 {
+        turns().await;
+    }
+    turns().await;
+    assert_eq!(server.progress().await, [(CallbackState::Scheduled, 0)]);
+    assert_eq!(receiver.urls(), [URL]);
+}
+
+// The receiver has heard the call, but the store refuses the record of that. By the next attempt to
+// record it, another call has been made and recorded, and the one after that is due. The answer to
+// the first call says nothing about that one.
+#[tokio::test(start_paused = true)]
+async fn an_answer_that_was_not_recorded_never_counts_for_a_later_call() {
+    let receiver = Receiver::answers([busy(), busy()]);
+    let (names, answers) = watch::channel(false);
+    let store = InMemoryFastPathStore::default();
+    let server = Server::with(store, clock(), |config| {
+        receiver.hears()(config);
+        config.namespace_names = Some(Arc::new(LostNames(answers)));
+    });
+    server.begins_with(&[URL]).await;
+    // The server's own delivery asks for a name and hears nothing for a while.
+    server.complete(vec![complete_workflow()]).await;
+    turns().await;
+    names.send(true).unwrap();
+    let run_id = RunId(Uuid::from_u128(RUN));
+    let source = execution_key(NAMESPACE_ID, &WorkflowId(WORKFLOW.into()), run_id);
+    let mut other = Delivery::new(source, 0);
+    server.refuses.store(1, Ordering::Relaxed);
+    assert!(other.attempt(&server.fast).await.is_err());
+    assert_eq!(receiver.urls(), [URL]);
+
+    let first = [(CallbackState::BackingOff, 1)];
+    while server.progress().await != first {
+        sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(receiver.urls(), [URL, URL]);
+    names.send(false).unwrap();
+    let due = server.callbacks().await[0].next_attempt_at.unwrap() - server.now();
+    sleep(Duration::try_from(due).unwrap() + Duration::from_millis(1)).await;
+    turns().await;
+    names.send(true).unwrap();
+    other.attempt(&server.fast).await.unwrap();
+    assert_eq!(server.progress().await, [(CallbackState::Succeeded, 2)]);
+    assert_eq!(receiver.urls(), [URL, URL, URL]);
 }
 
 // The receiver took each call. Only the records of that are missing: one is in the append whose

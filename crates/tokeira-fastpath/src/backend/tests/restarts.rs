@@ -24,13 +24,8 @@ impl Server {
         self.send(start).await.unwrap();
     }
 
-    /// Start `others` workflows that wait for a worker, and then [`WORKFLOW`], which waits for
-    /// nothing but its end in `timeout`.
-    async fn begin_after_others(&self, others: usize, timeout: time::Duration) {
-        for n in 0..others {
-            let start = start_request(&format!("workflow-{n}"), RUN, self.now());
-            self.send(start).await.unwrap();
-        }
+    /// Start [`WORKFLOW`], which waits for nothing but its end in `timeout`.
+    async fn begin_with_an_end(&self, timeout: time::Duration) {
         let start = StartRequest {
             workflow_run_timeout: Some(timeout),
             task_queue: TaskQueueName(OWN_QUEUE.into()),
@@ -102,16 +97,19 @@ async fn a_timer_can_have_the_name_of_the_start_delay() {
     assert_eq!(server.kinds().await[5..], fired);
 }
 
-// Many tasks can wait at a start, and the oldest ones have waited the longest.
+// Many tasks can wait at a start, and the oldest ones of a log have waited the longest.
 #[tokio::test(start_paused = true)]
 async fn the_tasks_that_have_waited_the_longest_come_first_after_a_restart() {
     let server = Server::new();
-    let ids: Vec<_> = (0..20).map(|n| format!("workflow-{n}")).collect();
+    let ids = ids_in(log_of(WORKFLOW), 20);
     for id in &ids {
         let start = start_request(id, RUN, server.now());
         server.send(start).await.unwrap();
         sleep(Duration::from_millis(100)).await;
     }
+    // Its task is still the oldest.
+    let signal = signal_request("late", server.now());
+    server.signal(run_key(&ids[0], RUN), signal).await.unwrap();
     let server = server.restarted().await;
     for id in &ids {
         assert_eq!(server.task().await.workflow_id.0, *id);
@@ -122,22 +120,55 @@ async fn the_tasks_that_have_waited_the_longest_come_first_after_a_restart() {
 #[tokio::test(start_paused = true)]
 async fn a_deadline_that_passed_while_no_server_ran_is_done_at_once() {
     let server = Server::new();
-    server
-        .begin_after_others(400, time::Duration::seconds(5))
-        .await;
+    let day = time::Duration::days(1);
+    server.begin_others(log_of(WORKFLOW), 200, day).await;
+    server.begin_with_an_end(time::Duration::seconds(5)).await;
     let run = run_key(WORKFLOW, RUN);
     server.logs().shut_down().await;
     let Server { store, clock, .. } = server;
-    sleep(Duration::from_secs(3600)).await;
+    tokio::time::advance(Duration::from_secs(3600)).await;
 
     let server = Server::on(store, clock);
     let mut history = server.waits.receiver(run, 4).await;
     server.ready().await.unwrap();
     let began = Instant::now();
-    assert_eq!(server.status().await, ExecutionStatus::Running);
     history.changed().await.unwrap();
     assert_eq!(server.status().await, ExecutionStatus::TimedOut);
     assert_eq!(began.elapsed(), Duration::ZERO);
+}
+
+// How soon the first deadline is done doesn't depend on how many others there are. The clock stands
+// still meanwhile, so this counts how often everybody else had a turn.
+#[tokio::test(start_paused = true)]
+async fn the_first_deadline_and_the_first_task_wait_for_no_other_workflow() {
+    for others in [10, 200] {
+        let server = Server::new();
+        let waits = start_request("waits-for-a-worker", RUN, server.now());
+        server.send(waits).await.unwrap();
+        let soon = time::Duration::seconds(5);
+        server.begin_with_an_end(soon).await;
+        for log in 0..LOGS {
+            let day = time::Duration::days(1);
+            server.begin_others(log, others, day).await;
+        }
+        server.logs().shut_down().await;
+        let Server { store, clock, .. } = server;
+        tokio::time::advance(Duration::from_secs(3600)).await;
+
+        let server = Server::on(store, clock);
+        server.ready().await.unwrap();
+        let has_a_task = || server.waiting(QUEUE, TaskKind::Workflow) == 1;
+        let mut waited = 0;
+        while server.status().await == ExecutionStatus::Running || !has_a_task() {
+            waited += 1;
+            assert!(waited < 100, "{others} others in each log were first");
+            yield_now().await;
+        }
+        if others > 100 {
+            let through = server.waiting(OTHERS, TaskKind::Workflow);
+            assert!(through < others * usize::from(LOGS));
+        }
+    }
 }
 
 // A start doesn't wait until all runs have their deadlines and tasks back, so a call can come
@@ -145,9 +176,10 @@ async fn a_deadline_that_passed_while_no_server_ran_is_done_at_once() {
 #[tokio::test(start_paused = true)]
 async fn a_run_answers_before_it_is_back_as_it_does_afterwards() {
     let server = Server::new();
-    server
-        .begin_after_others(400, time::Duration::seconds(60))
-        .await;
+    // Sooner than anything that this one waits for.
+    let sooner = time::Duration::seconds(4);
+    server.begin_others(log_of(WORKFLOW), 200, sooner).await;
+    server.begin_with_an_end(time::Duration::seconds(60)).await;
     let run = run_key(WORKFLOW, RUN);
     let admits = async |update_id| {
         let call = UpdateCall {

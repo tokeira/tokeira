@@ -307,7 +307,7 @@ impl Logs {
         let mut writers = JoinSet::new();
         for (log, mut read) in (0..).zip(opened.logs) {
             report_tail(&log.to_string(), read.table.tail);
-            read.table.inherit();
+            read.table.serves();
             *self.residents.table(log) = read.table;
             let writer = Writer {
                 store: self.store.clone(),

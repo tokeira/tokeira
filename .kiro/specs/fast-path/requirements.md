@@ -374,8 +374,8 @@ ran, so that a small machine can serve for months.
    still be true when the new run becomes durable.
 5. THE fast path SHALL read the store at most once to decide such a call, and only when the workflow ID isn't in memory.
    It MAY read the last run as well while that run isn't loaded after a restart, or if the run took very many request
-   IDs. Calls that wait at the same time SHALL share a read. No other call or task of a run in memory SHALL read the
-   store.
+   IDs, or if it has taken calls of other runs that may come again. Calls that wait at the same time SHALL share a read.
+   No other call or task of a run in memory SHALL read the store.
 6. WHILE a finished run still owes work, THE fast path SHALL keep that work durable and SHALL carry it out as in
    Requirement 6.6.
 7. WHILE a workflow runs, THE fast path SHALL keep it in memory once it is loaded. Requirement 13 bounds their number.

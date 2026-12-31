@@ -26,7 +26,7 @@ use tokeira_types::{Payload, Payloads, Uuid};
 use tokio::sync::watch;
 
 use super::{callbacks::Named, *};
-use crate::testing::workflows::complete_workflow;
+use crate::testing::workflows::{complete_workflow, schedule_activity};
 
 /// The endpoint whose calls go to workers, and their queue.
 const WORKERS: &str = "workers";
@@ -757,6 +757,39 @@ async fn a_restart_makes_an_open_call_again() {
     let op = server.operation().await;
     assert_eq!(op.attempt, 0);
     assert!(server.resolve(&op, Some(0), started()).await.unwrap());
+}
+
+// The start has many others to see to first, and a worker completes its task before this workflow has
+// its turn. The start hands out the activity that has waited for longer, and nobody else does that.
+// The completion's own call is the completion's to make, and the start doesn't repeat it.
+#[tokio::test(start_paused = true)]
+async fn work_goes_out_once_if_a_workflow_goes_on_before_the_start_gets_to_it() {
+    let deps = workers_only().await;
+    let server = Server::new();
+    // Sooner than the task of this one times out.
+    let soon = time::Duration::seconds(8);
+    server.begin_others(log_of(WORKFLOW), 200, soon).await;
+    server.begin().await;
+    server.task().await;
+    server.complete(vec![schedule_activity()]).await;
+    server.nudge("nudge").await;
+    server.task().await;
+    let server = server.restarted_with(uses(&deps)).await;
+    let asks = schedule_operation(WORKERS, None);
+    server.complete(vec![asks]).await;
+    let handed_out = || server.waiting(OTHERS, TaskKind::Workflow);
+    assert!(handed_out() < 200, "the start is through already");
+    assert_eq!(server.waiting(QUEUE, TaskKind::Activity), 0);
+    while handed_out() < 200 {
+        turns().await;
+    }
+    turns().await;
+    assert_eq!(server.waiting(QUEUE, TaskKind::Activity), 1);
+    nexus_task(&deps.tasks).await;
+    let queue = TaskQueueName(NEXUS_QUEUE.into());
+    let second = deps.tasks.poll(NAMESPACE_ID, queue, Duration::from_secs(1));
+    let second = second.await;
+    assert!(second.is_none(), "{second:?}");
 }
 
 // A handler outside gets the address and the token for its callback, and the link to the event that

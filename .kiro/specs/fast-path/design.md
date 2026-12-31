@@ -1157,20 +1157,23 @@ test. They compare one state of the code with another and say nothing of what a 
 
 | The run | Whole change | Longest hold of the thread |
 |---|---|---|
-| 1 MiB of history, 1 open task | 0.6 to 0.7 ms | 0.4 ms |
-| 1 MiB of history, 101 open tasks | 22 ms | 22 ms |
-| 49 MiB in 74 batches of events, 1 open task | 16 to 18 ms | 12 to 13 ms |
-| 49 MiB in 74 batches, 101 open tasks | 280 to 310 ms | 270 to 300 ms |
-| 49 MiB of events in 40,025 batches, 1 open task | 31 to 33 ms | 18 to 20 ms |
+| 1 KiB of history, 1 open task | 0.05 to 0.06 ms | 0.03 ms |
+| 3 KiB, 11 open tasks | 0.08 ms | 0.04 ms |
+| 21 KiB, 101 open tasks | 0.28 to 0.30 ms | 0.15 to 0.16 ms |
+| 1 MiB, 1 open task | 0.6 ms | 0.3 ms |
+| 1 MiB, 101 open tasks | 0.9 to 1.0 ms | 0.6 ms |
+| 49 MiB in 74 batches of events, 1 open task | 13 to 14 ms | 10 ms |
+| 49 MiB in 74 batches, 101 open tasks | 16 ms | 12 to 13 ms |
+| 49 MiB of events in 40,025 batches, 1 open task | 28 to 29 ms | 16 to 17 ms |
 
-An open task is one that the run still has in its CHASM node, here an activity that waits for a worker. So a change near
-50 MiB holds a thread for longer than ten milliseconds, and so does a change of a much smaller run with many open tasks.
-Of the 49 MiB, the encoding takes 1.2 to 1.5 ms in 74 batches and 4 ms in 40,025. The comparison with what was there
-before takes 1.8 to 2.6 ms in both. The rest is mostly two other things:
+An open task is one that the run still has in its CHASM node, here an activity that waits for a worker. CHASM asks each
+of them at each change whether it still counts, and decodes the run once for all tasks of one type. So a short workflow
+pays little for many open activities. The first three rows are what the fast path is for.
 
-- **The whole run is decoded again for each open task**, for 2.4 to 2.9 ms in 74 batches and 6.6 ms in 40,025. CHASM asks
-  each task at each change whether it still counts, and decodes the component for every one of them.
-- **The bytes are copied five times** on their way through CHASM, for 1.2 to 1.6 ms each.
+A change near 50 MiB holds a thread for longer than ten milliseconds. Of those 49 MiB, each time that the run is decoded
+takes 2.4 ms in 74 batches and 6.3 ms in 40,025. The encoding takes 1.2 and 3.5 ms, and the comparison with what was
+there before 1.7 to 2.1 ms in both. The bytes are also copied five times on their way through CHASM, for 1.2 ms each.
+Nothing is done about that, because so large a run isn't what the fast path is for.
 
 A start with 10,000 open workflows answered calls after 21 to 25 ms, and the last of their tasks was back after 0.12 to
 0.13 seconds, on the same thread and the same store.

@@ -102,7 +102,7 @@ async fn work_off(fast: Weak<FastPath>, mut work: impl Work) {
 
 /// Whether nobody needs to hear that work has failed with `error`. The writer says itself that the
 /// store takes nothing, and a target that is about to close is nothing special.
-fn passes(error: &anyhow::Error) -> bool {
+pub(super) fn passes(error: &anyhow::Error) -> bool {
     error.is::<WorkflowClosing>()
         || error
             .downcast_ref::<tonic::Status>()

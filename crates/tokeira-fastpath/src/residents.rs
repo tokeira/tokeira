@@ -175,6 +175,11 @@ impl Residents {
         self.calls.whole(id).await
     }
 
+    /// [`Self::closing`] for somebody who has other work if he would have to wait. `None` then.
+    pub(crate) fn closing_now(&self, id: IdHash) -> Option<Hold> {
+        self.calls.whole_now(id)
+    }
+
     /// Keep a run in memory for as long as the answer lives. `None` if memory doesn't know it.
     #[must_use]
     pub fn pin(&self, log: u8, run: RunKey) -> Option<Pinned> {

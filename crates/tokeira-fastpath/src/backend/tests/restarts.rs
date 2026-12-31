@@ -5,11 +5,14 @@ use tokeira_runtime::{UpdateWaitPolicy, WorkflowClosing};
 use tokeira_types::Uuid;
 use tokio::{
     task::{JoinSet, yield_now},
-    time::sleep,
+    time::{sleep, timeout},
 };
 
 use super::*;
-use crate::testing::workflows::{complete_workflow, schedule_activity, start_request};
+use crate::{
+    record::log_for,
+    testing::workflows::{complete_workflow, schedule_activity, signal, start_request},
+};
 
 /// The queue of a workflow whose tasks don't stand behind those of others.
 const OWN_QUEUE: &str = "own-queue";
@@ -280,6 +283,84 @@ async fn deadlines_that_fall_due_while_the_store_is_away_are_done_after_that() {
     }
     assert!(history.has_changed().unwrap());
     assert_eq!(in_doubt.join_all().await.len(), ids.len());
+}
+
+/// `count` workflow IDs whose runs are all in `log`.
+fn ids_in(log: u8, count: usize) -> Vec<String> {
+    let ids = (0..).map(|n| format!("workflow-{n}"));
+    let namespace = NAMESPACE_ID.0.to_string();
+    ids.filter(|id| log_for(&namespace, id) == log)
+        .take(count)
+        .collect()
+}
+
+impl Server {
+    /// The run of `workflow_id` ends because its time is over, and that is known within ten
+    /// seconds.
+    async fn times_out(&self, workflow_id: &str) {
+        let run = run_key(workflow_id, RUN);
+        let ends = async {
+            loop {
+                let state = self.state_of(run).await;
+                if !state.is_open() {
+                    return state.status;
+                }
+                let mut history = self.waits.receiver(run, state.last_event_id).await;
+                history.changed().await.unwrap();
+            }
+        };
+        let status = timeout(Duration::from_secs(10), ends).await;
+        let status = status.expect("nobody has heard of the end");
+        assert_eq!(status, ExecutionStatus::TimedOut, "{workflow_id}");
+    }
+}
+
+// The answer to the first append gets lost, and the log can't be read either. So nobody knows for
+// how long the deadlines in it wait. There are more of them than are done at once.
+#[tokio::test(start_paused = true)]
+async fn a_deadline_that_is_in_doubt_holds_up_none_of_another_log() {
+    let server = Server::new();
+    let (away, there) = (ids_in(0, 40), ids_in(1, 1));
+    for id in &away {
+        server.begin_with_a_second(id).await;
+    }
+    sleep(Duration::from_millis(500)).await;
+    server.begin_with_a_second(&there[0]).await;
+    server.log_down.store(0, Ordering::Relaxed);
+    server.times_out(&there[0]).await;
+    for id in &away {
+        let status = server.state_of(run_key(id, RUN)).await.status;
+        assert_eq!(status, ExecutionStatus::Running);
+    }
+    server.log_down.store(LOGS, Ordering::Relaxed);
+    server.times_out(away.last().unwrap()).await;
+}
+
+// These runs have called others, and don't end before they know how that went. The runs that they
+// have called are in a log that is away.
+#[tokio::test(start_paused = true)]
+async fn a_run_that_can_not_end_yet_holds_up_no_deadline_of_its_own_log() {
+    let server = Server::new();
+    let (target, callers) = (ids_in(0, 1), ids_in(1, 41));
+    let (last, callers) = callers.split_last().unwrap();
+    let start = start_request(&target[0], RUN, server.now());
+    server.send(start).await.unwrap();
+    server.task().await;
+    server.log_down.store(0, Ordering::Relaxed);
+    for id in callers {
+        server.begin_with_a_second(id).await;
+        let run = run_key(id, RUN);
+        server
+            .complete_run(run, vec![signal(&target[0], None, false)])
+            .await;
+    }
+    sleep(Duration::from_millis(500)).await;
+    server.begin_with_a_second(last).await;
+    server.times_out(last).await;
+    let status = server.state_of(run_key(&callers[0], RUN)).await.status;
+    assert_eq!(status, ExecutionStatus::Running);
+    server.log_down.store(LOGS, Ordering::Relaxed);
+    server.times_out(&callers[0]).await;
 }
 
 // The store has the change, and its answer gets lost. The writer reads the log, finds what it has

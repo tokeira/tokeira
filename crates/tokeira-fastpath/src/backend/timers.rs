@@ -1,9 +1,12 @@
 //! What the tasks of a run do: the deadlines when they are due, and the hand-over of work to
 //! matching once the change that brought it is durable.
 //!
-//! The CHASM engine keeps the deadlines of all runs and sleeps until the next one. Its sweeper
-//! runs up to 32 side by side, and those that are due at once share their appends. What a due
-//! deadline does to its run is a change like any other ([`FastPath::change`]).
+//! The CHASM engine keeps the deadlines of all runs and sleeps until the next one. Its sweeper then
+//! says which runs have something due. That is done here, for some runs at a time ([`Turns`]).
+//! What a due deadline does to its run is a change like any other ([`FastPath::change`]).
+//!
+//! **A log that takes nothing holds up no other one.** A deadline whose append is in doubt waits,
+//! and those of the other logs go on.
 
 use std::{sync::Weak, time::Duration};
 
@@ -19,11 +22,15 @@ use tokeira_runtime::{
     chasm::{ChasmTimerSweeper, SideEffectExecutor, TimeoutEvaluator},
     record_speculative_timer_fired,
 };
+use tokeira_storage::fast_path::LOGS;
 use tokeira_types::{NamespaceId, RunKey, TaskKind, Uuid};
+use tokio::sync::{Semaphore, SemaphorePermit};
 use tokio_util::sync::CancellationToken;
 
 use super::{
-    Arc, FastPath, Step, WorkflowData, WorkflowRun, counted, take_state, workflow_archetype,
+    Arc, FastPath, Step, WorkflowData, WorkflowRun, at, counted,
+    debts::{Next, Work, passes, spawn},
+    id_of, take_state, workflow_archetype,
 };
 use crate::{
     matching::{Entry, Matching},
@@ -53,7 +60,33 @@ pub(super) fn run(fast: &Arc<FastPath>, cancel: CancellationToken) {
     });
 }
 
-/// Does what is due in a run. The sweeper calls it.
+/// How many deadlines are carried out at once, in all logs together. After a restart thousands can
+/// be due, and each of them has its run in memory twice until it is durable. Those at once share
+/// their appends.
+const AT_ONCE: usize = 32;
+
+/// Whose turn it is among the runs that something is due in, the first one that has asked first.
+/// Each log has its share for itself, so one that takes nothing holds up no other.
+pub(super) struct Turns([Semaphore; LOGS as usize]);
+
+impl Default for Turns {
+    fn default() -> Self {
+        let share = || Semaphore::new(AT_ONCE / usize::from(LOGS));
+        Self(std::array::from_fn(|_| share()))
+    }
+}
+
+impl Turns {
+    async fn next(&self, log: u8) -> SemaphorePermit<'_> {
+        let turn = self.0[usize::from(log)].acquire().await;
+        turn.expect("nobody closes the semaphore")
+    }
+}
+
+/// Has done what is due in a run. The sweeper calls it, and looks for the next deadlines only when
+/// everything that was due is done. But an append can be in doubt for as long as its log is away,
+/// and then no deadline of the other logs would come. So this begins the work and waits for none
+/// of it.
 struct Deadlines(Weak<FastPath>);
 
 #[async_trait]
@@ -63,42 +96,61 @@ impl TimeoutEvaluator for Deadlines {
         key: &ExecutionKey,
         _: i64,
     ) -> Result<Option<(VersionedTransition, Option<i64>)>> {
-        match self.0.upgrade() {
-            Some(fast) => fast.run_deadlines(key).await,
-            None => Ok(None),
+        let Some(fast) = self.0.upgrade() else {
+            return Ok(None);
+        };
+        let (log, run) = place(key)?;
+        let Some((version, _)) = fast.next_deadline(log, run) else {
+            return Ok(None);
+        };
+        let due = Due {
+            key: key.clone(),
+            log,
+            run,
+            version,
+        };
+        spawn(self.0.clone(), due);
+        // This version of the run needs no other timer. The change that is to come sets one for
+        // the next version.
+        Ok(Some((version, None)))
+    }
+}
+
+/// What is due in a run.
+struct Due {
+    key: ExecutionKey,
+    log: u8,
+    run: RunKey,
+    /// The version of the run that has the deadline.
+    version: VersionedTransition,
+}
+
+#[async_trait]
+impl Work for Due {
+    async fn attempt(&mut self, fast: &Arc<FastPath>) -> Result<Next> {
+        if let Err(error) = fast.do_what_is_due(&self.key, self.log, self.run).await {
+            if !passes(&error) {
+                tracing::warn!(key = ?self.key, %error, "a deadline of a workflow has failed. It is tried again");
+            }
+            // It differs from run to run, so that they don't come back all at once. It doesn't get
+            // longer, because thousands can wait for the end of an outage, and it is over for all
+            // of them at the same time.
+            let pause = 1_000 + self.run.0.as_u128() % 4_000;
+            return Ok(Next::After(Duration::from_millis(pause as u64)));
         }
+        Ok(match fast.next_deadline(self.log, self.run) {
+            // Nothing has changed the run, so nothing has set a timer either.
+            Some((version, Some(next))) if version == self.version => fast.at(at(next)),
+            _ => Next::Done,
+        })
+    }
+
+    fn name(&self) -> String {
+        format!("a deadline of {:?}", self.key)
     }
 }
 
 impl FastPath {
-    /// Do what is due in the run `key`, and say when it needs that next, and by which version.
-    /// `None` if there is no such run.
-    ///
-    /// If it can't be done now, for example because the store takes no changes, it is due again
-    /// after a pause. That is not the same for all runs, so that they don't come back all at once.
-    async fn run_deadlines(
-        self: &Arc<Self>,
-        key: &ExecutionKey,
-    ) -> Result<Option<(VersionedTransition, Option<i64>)>> {
-        let (log, run) = place(key)?;
-        let done = self.do_what_is_due(key, log, run).await;
-        let Some((version, mut next)) = self.next_deadline(log, run) else {
-            return Ok(None);
-        };
-        if let Err(error) = done {
-            let pause = 1_000 + run.0.as_u128() % 4_000;
-            next = Some(self.engine.now() + pause as i64 * 1_000_000);
-            // The writer says itself that the store takes nothing.
-            let passes = error
-                .downcast_ref::<tonic::Status>()
-                .is_some_and(|status| status.code() == tonic::Code::Unavailable);
-            if !passes {
-                tracing::warn!(?key, %error, "a deadline of a workflow has failed. It is tried again");
-            }
-        }
-        Ok(Some((version, next)))
-    }
-
     /// The version of a run and its earliest deadline. A run that has closed has none.
     fn next_deadline(&self, log: u8, run: RunKey) -> Option<(VersionedTransition, Option<i64>)> {
         let table = self.logs.residents().table(log);
@@ -116,9 +168,21 @@ impl FastPath {
         run: RunKey,
     ) -> Result<()> {
         let closes = self.due_tasks(log, run).iter().any(times_the_run_out);
-        let guard = match closes {
-            true => self.lock_to_close(key).await?,
-            false => self.lock(key).await?,
+        let (residents, id) = (self.logs.residents(), id_of(key));
+        let mut turn = self.turns.next(log).await;
+        let mut closing = closes.then(|| residents.closing_now(id)).flatten();
+        if closes && closing.is_none() {
+            // The run waits for one of its calls to others, and that one can be in a log that is
+            // away. Meanwhile the others have their turn.
+            drop(turn);
+            closing = Some(residents.closing(id).await);
+            turn = self.turns.next(log).await;
+        }
+        let _until_done = turn;
+        let guard = self.lock(key).await?;
+        let guard = match closing {
+            Some(closing) => guard.closes_with(closing),
+            None => guard,
         };
         let mut due = self.due_tasks(log, run);
         // The end of the run can have come during the wait. It stays due, and is the next to be
@@ -127,7 +191,8 @@ impl FastPath {
         if due.is_empty() {
             return Ok(());
         }
-        self.change_locked(
+        // Those that wait for their turn have none of this yet, and there can be thousands.
+        let change = self.change_locked(
             guard,
             key,
             |run, ctx| {
@@ -151,8 +216,8 @@ impl FastPath {
             |fast, (state, close)| async move {
                 fast.tell_events(&state, close.as_slice(), None).await;
             },
-        )
-        .await
+        );
+        Box::pin(change).await
     }
 
     /// The tasks of a run whose time has come, the earliest first.

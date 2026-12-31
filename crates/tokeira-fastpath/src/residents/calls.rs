@@ -49,14 +49,25 @@ impl Calls {
         self.hold(id, WHOLE).await
     }
 
-    async fn hold(&self, id: IdHash, shares: u32) -> Hold {
-        // It is there before the wait, so that it also cleans up if the caller stops waiting.
-        let mut hold = Hold {
+    /// [`Self::whole`] if nobody has a share of it or waits for one.
+    pub(super) fn whole_now(&self, id: IdHash) -> Option<Hold> {
+        let mut hold = self.nothing(id);
+        hold.held = Some(hold.shares.clone().try_acquire_many_owned(WHOLE).ok()?);
+        Some(hold)
+    }
+
+    fn nothing(&self, id: IdHash) -> Hold {
+        Hold {
             id,
             calls: self.clone(),
             shares: self.shares(id),
             held: None,
-        };
+        }
+    }
+
+    async fn hold(&self, id: IdHash, shares: u32) -> Hold {
+        // It is there before the wait, so that it also cleans up if the caller stops waiting.
+        let mut hold = self.nothing(id);
         let held = hold.shares.clone().acquire_many_owned(shares).await;
         hold.held = Some(held.expect("nobody closes the semaphore"));
         hold

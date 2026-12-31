@@ -170,6 +170,7 @@ pub struct FastPath {
     names: Option<Arc<dyn NexusNamespaceResolver>>,
     eager_activities: bool,
     nexus: NexusDeps,
+    turns: timers::Turns,
     _stops_timers: DropGuard,
 }
 
@@ -248,6 +249,7 @@ impl FastPath {
             names,
             eager_activities: config.eager_activities,
             nexus: config.nexus,
+            turns: timers::Turns::default(),
             _stops_timers: stop_timers.clone().drop_guard(),
         });
         fast.dispatch

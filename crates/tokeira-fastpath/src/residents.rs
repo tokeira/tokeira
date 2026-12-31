@@ -300,6 +300,14 @@ struct Uncovered {
     from: u64,
     /// How many bytes it takes there.
     bytes: usize,
+    /// How many bytes of its data the root still begins with ([`NodeChange::keep`]).
+    keep: u32,
+}
+
+/// How much of its data the root keeps with `changes`, each of which is a change of a run.
+fn kept(changes: &[NodeChange<'_>]) -> u32 {
+    let root = changes.iter().find(|change| change.path == ROOT);
+    root.map_or(0, |root| root.keep)
 }
 
 /// What a run takes in memory beside the bytes of its data: its keys, its maps, its timers and
@@ -437,6 +445,13 @@ impl Resident {
     #[must_use]
     pub fn uncovered_bytes(&self) -> usize {
         self.uncovered.iter().map(|change| change.bytes).sum()
+    }
+
+    /// How many bytes at the beginning of the root's data are the same as in the run's last copy.
+    /// More than there are if nothing has changed since. The history is there, and only grows.
+    pub(crate) fn unchanged(&self) -> usize {
+        let kept = self.uncovered.iter().map(|change| change.keep as usize);
+        kept.min().unwrap_or(usize::MAX)
     }
 
     /// The bytes of its data. The change that ends the run says how many there were before it.
@@ -809,6 +824,7 @@ impl Table {
             return Err(resident.other_than(run, version));
         }
         let before = resident.places(self.reads);
+        let keep = kept(&change.nodes);
         if let Stage::Cut { changes } = &mut resident.stage {
             changes.push(frame.clone());
             resident.bytes += frame.len();
@@ -816,7 +832,8 @@ impl Table {
             resident.change(change)?;
         }
         resident.version = version;
-        resident.uncovered.push_back(Uncovered { from, bytes });
+        let change = Uncovered { from, bytes, keep };
+        resident.uncovered.push_back(change);
         if self.reads {
             resident.is_found();
         }
@@ -832,7 +849,10 @@ impl Table {
         }
         let mut resident = Resident::new(1, Stage::Running);
         resident.put(run, create.nodes)?;
-        resident.uncovered.push_back(Uncovered { from, bytes });
+        let keep = 0;
+        resident
+            .uncovered
+            .push_back(Uncovered { from, bytes, keep });
         resident.key = Some(create.key.into_owned());
         self.begin(run, &resident, create.last_run_row);
         self.replace(run, resident);
@@ -853,7 +873,11 @@ impl Table {
             resident.has_to_go_out = known.has_to_go_out;
         }
         resident.put(run, whole.nodes)?;
-        resident.uncovered.push_back(Uncovered { from, bytes });
+        // The changes since the copy are gone from the log, and nobody knows what they kept.
+        let keep = 0;
+        resident
+            .uncovered
+            .push_back(Uncovered { from, bytes, keep });
         resident.key = Some(whole.key.into_owned());
         resident.copy = whole.copy;
         resident.loose_parts = whole.loose_parts;

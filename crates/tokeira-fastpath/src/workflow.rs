@@ -102,6 +102,7 @@ mod tasks;
 mod tests;
 
 pub use component::WorkflowRun;
+pub(crate) use component::workflow_archetype;
 pub(crate) use effects::time_for_attempt;
 use effects::{
     Before, Retry, close_attempt_after, retry_decision, stage_activity, stage_run_timeouts,
@@ -179,6 +180,10 @@ pub struct WorkflowData {
     /// hands these on to the next one. Nearly every run has none.
     #[prost(message, repeated, tag = "8")]
     pub taken: Vec<Taken>,
+    /// When the store may let go of the run, in Unix nanoseconds, for one that has closed. It
+    /// stays what it was at the close, whatever becomes of the namespace's retention.
+    #[prost(int64, tag = "9")]
+    pub delete_at: i64,
 }
 
 /// A signal, a request to cancel or a close policy that a run has sent to another one.

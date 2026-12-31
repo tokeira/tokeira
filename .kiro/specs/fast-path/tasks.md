@@ -119,7 +119,7 @@ The order follows two risks:
   known, and the bar passes.
 
 - [ ] 6. Finished runs leave memory and the log stays short
-  - [ ] 6.1 Write the stored form of a run, whole and in parts, and rebuild a run from it with the code that rebuilds it
+  - [x] 6.1 Write the stored form of a run, whole and in parts, and rebuild a run from it with the code that rebuilds it
     from the log. A state that doesn't fit the row goes into parts too, after those of the history. Keep recorded files
     of the form. Test with random runs that each comes back as it was, also one with 8 MiB of state, and that a new copy
     leaves the full parts of the history alone.

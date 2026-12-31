@@ -36,8 +36,8 @@ use anyhow::{Context as _, Result, anyhow, bail};
 use prost::Message as _;
 use time::OffsetDateTime;
 use tokeira_chasm::{
-    BusinessIdPolicy, ChasmError, ChasmNode, Component, EngineComponent as _, ExecutionKey,
-    MutableContext, Registry, VersionedTransition, archetype_id_for_fqn,
+    BusinessIdPolicy, ChasmError, ChasmNode, EngineComponent as _, ExecutionKey, MutableContext,
+    Registry, VersionedTransition,
 };
 use tokeira_edge::HistoryWaitRegistry;
 use tokeira_kernel::{
@@ -63,7 +63,7 @@ use crate::{
     residents::{Hold, IdGuard, Resident, Stage, Table, id_hash},
     serving::{Logs, StopReason},
     updates::UpdateRegistry,
-    workflow::{FastPathLibrary, WorkflowData, WorkflowError, WorkflowRun, at},
+    workflow::{FastPathLibrary, WorkflowData, WorkflowError, WorkflowRun, at, workflow_archetype},
     writer::WriteError,
 };
 
@@ -94,11 +94,6 @@ pub use updates::UpdateCall;
 /// The epoch that each token has. One server has all logs, and a log that another one takes over
 /// stops this one, so there is no shard that could change hands.
 const EPOCH: ShardEpoch = ShardEpoch::ZERO;
-
-/// The kind of execution that a workflow's run is.
-fn workflow_archetype() -> u32 {
-    archetype_id_for_fqn(WorkflowRun::FQN)
-}
 
 /// The run `run` if it is a workflow's. The deliveries of its callbacks lie in the same table, and
 /// a client that asks for them by their key doesn't find them.

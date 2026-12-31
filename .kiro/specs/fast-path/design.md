@@ -662,14 +662,18 @@ few seconds reach about 6,000 a second on four logs with ease, and 8,000 at the 
 state that needs a copy each time is possible about 700 times a second on one log. The test on DSQL measures the full
 append with its commit.
 
-**Large runs.** A run over 960 KiB is stored in parts of at most that size, over several appends. The row holds the
-run's state and the list of its parts. The parts hold its history in order, each as much as fits. v1.32.0 allows 8 MiB
-of state beside 50 MiB of history (`crates/tokeira-kernel/src/limits.rs`). A state that doesn't fit the row goes into
-parts too, after those of the history, and the row then holds only the list.
+**Large runs.** A run over 960 KiB is stored in parts of at most that size, over several appends. The parts hold the
+data of the run's root as it is, which is the history in order and then the state, each part as much as fits. The row
+holds the list of the parts and everything else of the run: its other nodes, and of all nodes what CHASM keeps with
+them, such as the tasks that still wait. v1.32.0 allows 8 MiB of state beside 50 MiB of history
+(`crates/tokeira-kernel/src/limits.rs`). If even the rest is too much for the row, it goes into parts too, after those
+of the data, and the row then holds only the list.
 
 History only grows, so a full part of it never changes. A new copy writes the last part of the history, what came after
 it, and all parts of the state anew. So a copy of the largest run writes at most about 9 MiB beside new history, over
-two appends. Otherwise a running workflow of 50 MiB would be written whole at each turn of the tail.
+two appends. Otherwise a running workflow of 50 MiB would be written whole at each turn of the tail. Nobody has to look
+into the data for this. The record of each change says how many bytes at the beginning of the root's data it leaves as
+they were. The smallest such number since the last copy says which of that copy's parts are still right.
 
 The final `Stored` record makes the parts count, and parts that the new list doesn't name, such as those of the older
 state, are deleted with it. If the server dies before the final record, the `StoredPart` records tell the next owner
@@ -1045,8 +1049,9 @@ CREATE TABLE fast_path_finished_run (    -- finished and owing nothing
 );
 -- index (log, delete_at, run_key); index (namespace_id, run_key)
 
-CREATE TABLE fast_path_run_part (        -- a copy over 960 KiB: its history, in order, and
-                                         -- then its state if the row can't hold that
+CREATE TABLE fast_path_run_part (        -- a copy over 960 KiB: the data of its root, which is its
+                                         -- history in order and then its state, and after those
+                                         -- its nodes if the row can't hold them
     run_key  UUID     NOT NULL,
     part     SMALLINT NOT NULL,
     version  BIGINT   NOT NULL,          -- of the copy that wrote it
@@ -1073,26 +1078,23 @@ noticed.
 ### A stored run
 
 ```rust
-struct StoredRun {
+/// What the row of a run has.
+struct Row {
     key: ExecutionKey,
-    archetype: u32,
-    version: u64,
-    /// Every node with its metadata, which carries the tasks that still wait. The history of
-    /// a run in parts isn't here. If the state is in parts too, this is empty.
-    nodes: Vec<StoredNode>,
-    /// The parts, each with the version that wrote it: first those of the history, then those
-    /// of the state. Empty for a run that fits into its row.
-    parts: Vec<PartRef>,
-    /// How many of them hold the state. None if the row has it.
-    state_parts: u16,
-
-    delete_at: Option<OffsetDateTime>,
+    /// For each part the version that wrote it. Empty for a run that fits into its row.
+    parts: Vec<u64>,
+    /// How many of them, from the last one back, have the nodes in place of `nodes`.
+    with_nodes: u16,
+    /// Every node with its metadata, which carries the tasks that still wait. If the run is in
+    /// parts, those have the root's data.
+    nodes: Vec<NodeChange>,
 }
 ```
 
 It is written as one format byte and the bytes of the nodes, not compressed. It is about 2 KB for a one-activity
-workflow. It is the same data that the log's records build up, so a run is rebuilt by one piece of code however it comes
-back.
+workflow. A node has the form that it has in the log's records, so a run is rebuilt by one piece of code however it
+comes back. The version and the table are columns of the row. The time at which the run is to be deleted is in its data,
+and a column repeats it for the index.
 
 `WorkflowRun` gains two fields: `delete_at`, set by the change that closes it, and `delete_requested`, set by a deletion
 of a running workflow.

@@ -6,8 +6,8 @@
 use std::sync::OnceLock;
 
 use tokeira_chasm::{
-    ChasmError, ContextMetadata, EngineComponent, Field, MutableContext, RootComponent,
-    TerminateReason,
+    ChasmError, Component, ContextMetadata, EngineComponent, Field, MutableContext, RootComponent,
+    TerminateReason, archetype_id_for_fqn,
 };
 use tokeira_chasm_derive::Component;
 use tokeira_kernel::WorkflowState;
@@ -30,6 +30,11 @@ pub struct WorkflowRun {
     state: OnceLock<Box<WorkflowState>>,
     #[chasm(transient)]
     meta: ContextMetadata,
+}
+
+/// The kind of execution that a workflow's run is.
+pub(crate) fn workflow_archetype() -> u32 {
+    archetype_id_for_fqn(WorkflowRun::FQN)
 }
 
 fn no_data() -> ChasmError {

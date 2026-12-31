@@ -30,6 +30,7 @@ mod pauses;
 pub mod record;
 pub mod residents;
 pub mod serving;
+pub mod stored;
 pub mod successor;
 #[cfg(test)]
 mod testing;

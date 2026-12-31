@@ -65,8 +65,8 @@ mod tests;
 /// The bytes of a frame that say how many follow.
 const LENGTH_BYTES: usize = 4;
 
-/// The form of the records that this release writes, as a frame says it.
-const FORM: u8 = {
+/// The form of the records and of the stored runs that this release writes, as each says it.
+pub(crate) const FORM: u8 = {
     assert!(
         FORMAT <= u8::MAX as u16,
         "a frame has one byte for its form"
@@ -168,6 +168,10 @@ pub enum Record<'a> {
         /// of the deletion is written once more, that one keeps the namespace.
         visibility_in: Option<NamespaceId>,
     },
+    // The next number is 7. It is kept for the changes of a run whose copy can't be read: all of
+    // them as they are in the log, in one record at its end, with the version of the copy that they
+    // come after. Without it such a run holds the log's beginning until somebody repairs it.
+    // Nothing writes it yet.
 }
 
 /// What became of a run.
@@ -503,6 +507,16 @@ pub enum RecordError {
         was: Option<u32>,
         /// The bytes of the node's data in memory. `None` if there is no such node.
         found: Option<usize>,
+    },
+    /// The row of a stored run names a part that the store doesn't have.
+    #[error("the row of run {} names part {part} of version {version}, which isn't there", .run.0)]
+    NoPart {
+        /// The run.
+        run: RunKey,
+        /// The part's number.
+        part: u16,
+        /// The version that wrote it.
+        version: u64,
     },
     /// A segment goes on with a frame that no segment before it began.
     #[error("segment {0} goes on with a record that has no beginning")]

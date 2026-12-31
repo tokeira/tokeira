@@ -56,6 +56,24 @@ pub(crate) fn task_waiting(
     task.filter(|task| task.logical_seq == logical_seq && task.started_event_id.is_none())
 }
 
+impl WorkflowTaskDispatch {
+    /// When this task of the run in `state` was added, if it waits for a worker.
+    pub(crate) fn waits_since(&self, state: &WorkflowState) -> Option<OffsetDateTime> {
+        let task = task_waiting(state, LogicalTaskSeq(self.logical_seq));
+        task.map(|task| task.scheduled_at)
+    }
+}
+
+impl ActivityDispatch {
+    /// When this attempt of an activity of the run in `state` was added, if it waits for a worker.
+    pub(crate) fn waits_since(&self, state: &WorkflowState) -> Option<OffsetDateTime> {
+        let activity = (self.activity_id.as_str(), self.scheduled_event_id);
+        let activity = attempt_waiting(state, activity, self.attempt, self.stamp)?;
+        let of_attempt = activity.current_attempt_scheduled_at;
+        Some(of_attempt.unwrap_or(activity.scheduled_at))
+    }
+}
+
 /// Whether the timer `timer_id` runs that `started_event_id` has started. Another timer can have
 /// had the same ID before it.
 pub(super) fn timer_runs(state: &WorkflowState, timer_id: &str, started_event_id: i64) -> bool {

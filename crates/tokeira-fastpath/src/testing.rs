@@ -103,6 +103,26 @@ impl World {
 
     pub(crate) fn change(&mut self, run: RunKey, before: &State, step: Step) -> Frame {
         let writes = self.write(Some(before), step);
+        self.changed(run, before, writes)
+    }
+
+    /// A change after which the root has the data `root`, and the second node `child`.
+    pub(crate) fn change_to(
+        &mut self,
+        run: RunKey,
+        before: &State,
+        root: Vec<u8>,
+        child: Option<Vec<u8>>,
+    ) -> Frame {
+        self.made += 1;
+        let made = self.made;
+        let runs = Some(LifecycleState::Running);
+        let mut writes = vec![node_write(b"", metadata(made, runs), Some(root))];
+        writes.extend(child.map(|data| node_write(b"child", metadata(made, None), Some(data))));
+        self.changed(run, before, writes)
+    }
+
+    fn changed(&mut self, run: RunKey, before: &State, writes: Vec<NodeWrite>) -> Frame {
         let frame = Record::Change(change(run, before, &writes))
             .frame()
             .unwrap();

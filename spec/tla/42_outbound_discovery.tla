@@ -41,7 +41,9 @@ home visit begins after another home or after all kinds of the same home were
 seen. Wait counters begin on a stream's first visit and saturate one beyond
 WaitBound so liveness-only checks still have a finite state space. They count
 places of the order, also those where a full home or a resting stream isn't read,
-so the bound is about turns and not about time or about attempts. Passing over a
+so the bound is about turns and not about time or about attempts. In the driver a
+round can also begin before the next tick, once a stream that lacked places can have
+one. That is a Tick here too, as nothing says when one comes. Passing over a
 stream resets its counter only while it rests and isn't woken. Fair visits
 and rotating leaders do not reserve admission for a pending row. The observers
 leader, seenKinds and wait keep value-level IF expressions; protocol outcomes

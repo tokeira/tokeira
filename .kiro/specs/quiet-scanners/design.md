@@ -316,14 +316,21 @@ A renewed claim or lease and a change on the fast path write none of these rows,
 - Each stream gets a `LookTimes` next to its place in the scan. A round goes through the streams in today's order,
   passes over those that aren't due, and visits at most 16, each of them once. A visit can read a second page, as today.
 - Rounds have one clock. The next one begins 100 ms after the start of the last, whatever led to that one and however
-  long it took. So the order goes on at one speed, and a stream with work comes to its turn once in a full circle over
+  long it took, unless a point below brings it forward. A stream with work comes to its turn once in a full circle over
   all streams, which takes 1.6 s with 256.
+- A stream can have more rows than there are places for their attempts. Its next rows don't wait for the clock. Once an
+  attempt has settled and left a place that the stream can take, the rounds follow each other 10 ms apart until the
+  stream has had its turn. The order stays, and the streams at rest that it passes over cost no statement, so the circle
+  only turns faster. Other streams with work are read more often then too, as they are today in the rounds after
+  commits. The distance keeps quick attempts from starting one round after the other. An attempt that failed brings no
+  round forward, and neither does a stream that couldn't be read. So work whose peer or whose store doesn't answer
+  causes no rounds of its own.
 - A stream rests after a scan from its start to its end has found no row. The scan begins with a statement that asks for
   the last row. It becomes a plain one, and a transaction is opened only if there is a row. So an empty stream takes one
   statement instead of three. The last row only says how far the scan goes, and later pages are read in transactions of
   their own already.
 - A row whose call failed waits in the store for its next attempt. It keeps its stream at today's pace, so Requirement
-  3.1 holds without a rule of its own. However many such rows there are, a stream sends no more than today.
+  3.1 holds without a rule of its own. However many such rows there are, they cause no more rounds than today.
 - What a commit announces is still tried at once and without a read. Retries, circuit breakers and moved shards work as
   today. The next three points are about rows that aren't announced, such as those of a commit whose answer was lost.
 - If every stream rests, the streams that a commit names are visited at once, also shortly after the last round. A
@@ -344,8 +351,8 @@ A renewed claim or lease and a change on the fast path write none of these rows,
   server with one or two shards has no more than 16, so it reads a new row at once. From now on it can take up to 100 ms
   longer while a stream has work. A server with more shards reads the row at its stream's turn today. From now on it
   reads it with the next round if the stream rests and there is room, and otherwise at its turn. Today the rounds after
-  commits bring that turn forward when there are many of them, below the 1.6 s with 32 shards. From now on nothing does.
-  In return no commit starts a round that reads what nobody has written.
+  commits bring that turn forward when there are many of them, below the 1.6 s with 32 shards. From now on only a stream
+  with more rows than places does. In return no commit starts a round that reads what nobody has written.
 
 The model of the driver's order (`spec/tla/42_outbound_discovery.tla`) gets resting streams and wake-ups. It must show
 that a row in a resting stream always has a wake-up under way, and that the longest wait of a busy stream stays the

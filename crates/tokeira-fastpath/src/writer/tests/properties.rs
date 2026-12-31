@@ -123,15 +123,36 @@ enum Fate {
     ComesLate,
 }
 
-fn fates() -> impl Strategy<Value = Vec<Fate>> {
-    let fate = prop_oneof![
-        8 => Just(Fate::Lost),
-        1 => Just(Fate::Unheard),
-        2 => Just(Fate::Hangs),
-        1 => Just(Fate::HangsWhenDone),
-        1 => Just(Fate::ComesLate),
+/// What becomes of an append, and of each attempt to find out about it. The writer always asks
+/// after an append that has failed, until it gets an answer.
+type Fates = (Fate, Vec<Fate>);
+
+fn fates() -> impl Strategy<Value = Vec<Fates>> {
+    let fate = |late| {
+        prop_oneof![
+            8 => Just(Fate::Lost),
+            1 => Just(Fate::Unheard),
+            2 => Just(Fate::Hangs),
+            1 => Just(Fate::HangsWhenDone),
+            late => Just(Fate::ComesLate),
+        ]
+    };
+    let reads = prop_oneof![
+        3 => Just(Vec::new()),
+        1 => prop::collection::vec(fate(0), 1..4),
     ];
-    prop::collection::vec(fate, 0..30)
+    let all = prop::collection::vec((fate(1), reads), 0..20);
+    all.prop_map(|mut all: Vec<Fates>| {
+        for index in 1..all.len() {
+            // The store doesn't do an append after which a late one gets there first.
+            if all[index - 1].0 == Fate::ComesLate
+                && matches!(all[index].0, Fate::Unheard | Fate::HangsWhenDone)
+            {
+                all[index].0 = Fate::Lost;
+            }
+        }
+        all
+    })
 }
 
 /// The calls of the store, for appends and to find out what became of them.
@@ -144,6 +165,8 @@ struct Called {
     /// The number of its first segment. All that is done for one append has the same one.
     first: u64,
     sent: Instant,
+    /// What went wrong, once it has.
+    fate: Option<Fate>,
     /// When the writer had an answer, or gave it up.
     ended: Instant,
 }
@@ -166,15 +189,17 @@ impl Calls {
     /// of them, the store works.
     fn script(
         &self,
-        fates: Arc<Mutex<Vec<Fate>>>,
+        fates: Vec<Fates>,
         clean: InMemoryFastPathStore,
     ) -> impl Fn(Call<'_>, At) -> Turn + Send + Sync + 'static {
         let (calls, fate) = (self.clone(), Mutex::new(None));
+        let (fates, reads) = (Mutex::new(fates.into_iter()), Mutex::new(Vec::new()));
         let late = Mutex::new(None::<Attempt>);
         move |call, at| {
-            let (is_append, first) = match call {
-                Call::Append(append) => (true, append.first),
-                Call::Segments { from, .. } => (false, from),
+            // A call can fail before the store has done it, and after that.
+            let (is_append, first, done) = match call {
+                Call::Append(append) => (true, append.first, At::Written),
+                Call::Segments { from, .. } => (false, from, At::Read),
                 _ => return now(None),
             };
             let mut fate = fate.lock().unwrap();
@@ -185,9 +210,18 @@ impl Calls {
                     is_append,
                     first,
                     sent,
+                    fate: None,
                     ended,
                 });
-                *fate = fates.lock().unwrap().pop();
+                let mut reads = reads.lock().unwrap();
+                *fate = match is_append {
+                    true => fates.lock().unwrap().next().map(|(fate, next)| {
+                        *reads = next;
+                        reads.reverse();
+                        fate
+                    }),
+                    false => reads.pop(),
+                };
                 if let Call::Append(append) = call {
                     let mut late = late.lock().unwrap();
                     arrives = late.take();
@@ -195,20 +229,41 @@ impl Calls {
                 }
             }
             let (fate, ends, clean) = (*fate, Ends(calls.clone()), clean.clone());
+            let calls = calls.clone();
             Box::pin(async move {
                 let _ends = ends;
                 if let Some(late) = arrives {
                     // If another attempt was there before it, the store doesn't take it.
                     let _ = late.arrive(&clean).await;
                 }
-                match (fate?, at) {
-                    (Fate::Lost, At::Sent) | (Fate::Unheard, At::Written) => Some(Fault::NoAnswer),
-                    (Fate::Hangs | Fate::ComesLate, At::Sent)
-                    | (Fate::HangsWhenDone, At::Written) => never().await,
-                    _ => None,
+                let fate = fate?;
+                let step = match fate {
+                    Fate::Lost | Fate::Hangs | Fate::ComesLate => At::Sent,
+                    Fate::Unheard | Fate::HangsWhenDone => done,
+                };
+                if at != step {
+                    return None;
+                }
+                calls.0.lock().unwrap().last_mut().unwrap().fate = Some(fate);
+                match fate {
+                    Fate::Lost | Fate::Unheard => Some(Fault::NoAnswer),
+                    Fate::Hangs | Fate::ComesLate | Fate::HangsWhenDone => never().await,
                 }
             })
         }
+    }
+
+    /// What has gone wrong until now.
+    fn fates(&self) -> Vec<Fates> {
+        let calls = self.0.lock().unwrap();
+        let mut fates = Vec::<Fates>::new();
+        for (call, fate) in calls.iter().filter_map(|call| Some((call, call.fate?))) {
+            match call.is_append {
+                true => fates.push((fate, Vec::new())),
+                false => fates.last_mut().unwrap().1.push(fate),
+            }
+        }
+        fates
     }
 
     /// What was done for each append.
@@ -350,8 +405,7 @@ proptest! {
     ) {
         on_a_paused_clock(async {
             let (calls, store) = (Calls::default(), InMemoryFastPathStore::default());
-            let left = Arc::new(Mutex::new(fates));
-            let script = calls.script(left.clone(), store.clone());
+            let script = calls.script(fates.clone(), store.clone());
             let faulty = store.with_faults(Arc::new(Script(script)));
             let mut bench = Bench::with(store, faulty).await;
             let whole = async {
@@ -363,9 +417,10 @@ proptest! {
                 for client in clients {
                     answered.push(client.await.unwrap());
                 }
-                // Others come until one of them finds a store that works.
+                // Others come until everything has gone wrong that is to, and one of them finds a
+                // store that works.
                 loop {
-                    let works = left.lock().unwrap().is_empty();
+                    let works = calls.fates() == fates;
                     let workflow_id = format!("late {}", answered.len());
                     let late = begins(&mut bench, &workflow_id).await.unwrap();
                     let is_over = works && late.answer.is_ok();
@@ -439,9 +494,10 @@ proptest! {
             *copies.0.lock().unwrap() = runs.clone();
             let counted = [runs.len(), runs.len() + changes.len()];
             counts.set((bench.residents.clone(), counted)).unwrap();
-            let mut sent = Vec::new();
+            let (mut frames, mut sent) = (bench.frames().await, Vec::new());
             for (index, bytes) in changes.into_iter().enumerate() {
                 let (_, frame) = bench.world.create(&format!("new {index}"), step(bytes), None);
+                frames.push(Bytes::clone(&frame));
                 let queue = bench.queue.clone();
                 // All of them are there before the writer has a turn.
                 sent.push(tokio::spawn(async move { queue.write(entry(frame)).await }));
@@ -459,6 +515,11 @@ proptest! {
                 }
             };
             timeout(LONG, whole).await.expect("it never gets through");
+            let mut log = bench.frames().await;
+            log.retain(|frame| matches!(Record::read(frame), Ok(Record::Create(_))));
+            // They are too large to be shown.
+            assert!(log == frames, "the log has something else");
+            assert_eq!(bench.residents.table(LOG).runs().count(), counted[1]);
             bench.agrees().await;
         });
     }

@@ -1,5 +1,9 @@
+//! How a poll gets a task, and that no task is lost if its worker goes away, if its start is refused
+//! or if the store doesn't answer.
+
 use tokeira_runtime::scope_poll_match;
 use tokeira_types::{BuildId, DeploymentId};
+use tokio::task::yield_now;
 
 use super::*;
 use crate::testing::workflows::{schedule_activity, start_request};
@@ -17,6 +21,20 @@ impl Server {
     pub(super) fn waiting(&self, queue: &str, kind: TaskKind) -> usize {
         let stats = self.task_queue_stats(&queue_of(queue, kind), false);
         stats.values().map(|band| band.count).sum()
+    }
+
+    /// Give the server turns until so many tasks wait in a queue. That takes it no step of the
+    /// store and no time of a paused clock, so only real time can end this if some are lost.
+    pub(super) async fn hands_out(&self, queue: &str, kind: TaskKind, tasks: usize) {
+        let begun = std::time::Instant::now();
+        while self.waiting(queue, kind) < tasks {
+            assert!(
+                begun.elapsed() < Duration::from_secs(60),
+                "{} of {tasks} tasks never come",
+                tasks - self.waiting(queue, kind)
+            );
+            yield_now().await;
+        }
     }
 }
 
@@ -55,6 +73,23 @@ async fn without_a_sticky_worker_the_task_goes_to_the_normal_queue() {
     assert!(server.is_sticky().await, "until a worker starts the task");
     assert!(!server.task().await.is_sticky_match);
     assert!(!server.is_sticky().await);
+}
+
+// The task was in the queue of the sticky worker. The next server knows of no poll there, so another
+// worker gets the task at once and not only when its time in that queue is over
+// (`matching_engine.go:597-603`, `transfer_queue_active_task_executor.go:347-370 @ v1.32.0`).
+#[tokio::test(start_paused = true)]
+async fn the_task_of_a_sticky_run_goes_to_the_normal_queue_after_a_restart() {
+    let server = Server::new();
+    server.begin_sticky(Duration::from_secs(60)).await;
+    server.nudge("nudge").await;
+    server.hands_out(STICKY, TaskKind::Workflow, 1).await;
+    let server = server.restarted().await;
+    assert!(server.is_sticky().await);
+    assert!(!server.task().await.is_sticky_match);
+    assert!(!server.is_sticky().await);
+    let timed_out = server.count_of(run_key(WORKFLOW, RUN), "WorkflowTaskTimedOut");
+    assert_eq!(timed_out.await, 0);
 }
 
 // `ObsoleteMatchingTask`, `recordworkflowtaskstarted/api.go:138-149 @ v1.32.0`.

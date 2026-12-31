@@ -1150,9 +1150,13 @@ ms. How fast DSQL reads tens of MiB of segments hasn't been measured yet.
 - **Workflow pause:** `PauseWorkflowExecution` is refused, so no run on the fast path is ever paused.
 - **Activity pause:** `PauseActivity`, `UnpauseActivity`, `ResetActivity` and `UpdateActivityOptions` are refused, and
   v1.32.0 refuses workflow rules by default. So no activity is ever paused.
-- **Sticky queues:** A run's sticky queue is part of its state and survives storing and a restart. After a restart its
-  task is offered on the sticky queue first and goes to the normal queue when its time there runs out, as in v1.32.0. A
-  worker that has lost its cache gets the full history.
+- **Sticky queues:** A run's sticky queue is part of its state and survives storing and a restart. A task is offered
+  there only if a worker is known to poll that queue, and otherwise at once on the normal queue. After a restart no poll
+  is known yet, so the task goes to the normal queue unless the sticky worker has come back first. A task that nobody
+  takes from the sticky queue goes to the normal queue when its time there runs out. v1.32.0 does the same when its
+  matching service restarts (`service/matching/matching_engine.go:597-603`,
+  `service/history/transfer_queue_active_task_executor.go:347-370`). A worker that has lost its cache gets the full
+  history.
 - **Transient and speculative workflow tasks:** The attempt count of a transient task is state, so it survives. A
   speculative task lives in memory only, as in v1.32.0. A restart forgets it and writes nothing, and the update's caller
   tries again. A run with one is running and is never dropped from memory. Storing it leaves the speculative task out.

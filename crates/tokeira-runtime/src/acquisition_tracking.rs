@@ -344,6 +344,11 @@ impl<K: Clone + Eq + Hash, V: Clone> AcquisitionEntries<K, V> {
         self.upsert(key, home, |_| value);
     }
 
+    /// As [`Self::insert`], unless this acquisition tracks the key already.
+    pub(crate) fn insert_missing(&self, key: K, home: ShardId, value: V) {
+        self.upsert_if(key, home, |held| held.is_none().then_some(value));
+    }
+
     pub(crate) fn upsert(&self, key: K, home: ShardId, make: impl FnOnce(Option<V>) -> V) {
         self.upsert_if(key, home, |previous| Some(make(previous)));
     }

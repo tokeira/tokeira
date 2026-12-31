@@ -173,6 +173,18 @@ impl ActivityEligibility {
                             && activity.current_attempt_scheduled_at.is_some()
                     }))
         });
+        self.record_unstarted(state, home, recorded_at);
+    }
+
+    /// Record each activity of `state` that nobody has started. Unlike [`Self::refresh`] it
+    /// forgets none, so a state that was read before a later commit doesn't take away what that
+    /// commit has scheduled.
+    pub(crate) fn record_unstarted(
+        &self,
+        state: &WorkflowState,
+        home: ShardId,
+        recorded_at: OffsetDateTime,
+    ) {
         if state.status != ExecutionStatus::Running {
             return;
         }

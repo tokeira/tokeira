@@ -176,6 +176,27 @@ impl WftTimeoutTrackingState {
     /// Track this task only under the current local acquisition. Recovery uses
     /// a captured acquisition; committed transitions use the current one.
     pub fn insert(&self, entry: WftTimeoutEntry) {
+        self.insert_unless(entry, |_| false);
+    }
+
+    /// As [`Self::insert`], unless this acquisition tracks a later deadline of the run already.
+    /// For an entry from a stored state: a commit that came after it can be tracked by now.
+    ///
+    /// The later deadline is the one of the later task, or of the same task in its later phase.
+    /// A start keeps the number that the task got when it was scheduled, so with the number
+    /// alone the deadline of a sticky task would keep out the one of its start. The attempt is
+    /// in there too: each new one gets a new number, except where the start itself makes the
+    /// task a first attempt again.
+    pub(crate) fn insert_later(&self, entry: WftTimeoutEntry) {
+        let order = |entry: &WftTimeoutEntry| {
+            let started = entry.kind == WftTimeoutKind::StartToClose;
+            (entry.logical_seq, started)
+        };
+        let new = order(&entry);
+        self.insert_unless(entry, |held| order(held) >= new);
+    }
+
+    fn insert_unless(&self, entry: WftTimeoutEntry, keep: impl FnOnce(&WftTimeoutEntry) -> bool) {
         let owner = self
             .owner
             .get()
@@ -196,6 +217,12 @@ impl WftTimeoutTrackingState {
         // Ownership read lock precedes the tracking lock everywhere, including
         // cleanup. Replacement cannot interleave validation with installation.
         let mut inner = self.inner.lock().expect("inner lock poisoned");
+        let generation = |of: &Option<ShardAcquisition>| of.as_ref().map(|it| it.generation);
+        if inner.entries.get(&entry.run_key).is_some_and(|held| {
+            generation(&held.acquisition) == generation(&acquisition) && keep(&held.entry)
+        }) {
+            return;
+        }
         inner.revision = inner
             .revision
             .checked_add(1)

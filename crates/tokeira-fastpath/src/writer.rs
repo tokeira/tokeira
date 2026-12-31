@@ -318,15 +318,19 @@ impl Queue {
         }
     }
 
-    /// Wait before something that this log hasn't taken is tried again. That is `pause`, but if
-    /// changes are refused now, it ends once they aren't any more.
-    pub async fn pause(&self, pause: Duration) {
+    /// Comes to its end once this log takes changes again, if it refuses them now or at any time
+    /// after this call. Whoever sends a change calls this first. If the log has recovered between
+    /// the refusal and the first look at this, it ends at once.
+    pub fn takes_again(&self) -> impl Future<Output = ()> + Send + use<> {
         let mut trouble = self.trouble.clone();
-        if trouble.borrow().is_none() {
-            return sleep(pause).await;
+        let refuses = trouble.borrow_and_update().is_some();
+        async move {
+            // If the writer has ended, the stop says so.
+            if !refuses {
+                let _ = trouble.changed().await;
+            }
+            let _ = trouble.wait_for(Option::is_none).await;
         }
-        // If the writer has ended, the stop says so.
-        let _ = timeout(pause, trouble.wait_for(Option::is_none)).await;
     }
 }
 
@@ -781,7 +785,9 @@ impl Task {
     /// The store has answered, so there is no reason any more to refuse anybody.
     fn works(&mut self) {
         self.newest_error = None;
-        if self.trouble.send_replace(None).is_some() {
+        // Only what changes counts as news ([`Queue::takes_again`]).
+        let was_refusing = |trouble: &mut Option<_>| trouble.take().is_some();
+        if self.trouble.send_if_modified(was_refusing) {
             tracing::info!(
                 log = self.writer.log,
                 "the log of the fast path takes changes again"

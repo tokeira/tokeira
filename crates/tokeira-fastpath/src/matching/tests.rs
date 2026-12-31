@@ -23,7 +23,7 @@ impl Matching {
         let queues = || queues.by_id.values();
         [
             queues()
-                .map(|it| it.entries.lock().unwrap().queued.len())
+                .map(|it| it.entries.lock().unwrap().all().count())
                 .sum(),
             queues().map(|it| it.queries.lock().unwrap().len()).sum(),
         ]
@@ -32,11 +32,11 @@ impl Matching {
     /// Each task in a queue is known as one of its run, and nothing else is.
     fn agrees(&self) {
         let queues = self.queues.lock().unwrap();
-        let queued: BTreeSet<Place> = queues
-            .by_id
-            .values()
-            .flat_map(|it| Vec::from_iter(it.entries.lock().unwrap().queued.keys().copied()))
-            .collect();
+        let places = |queue: &Arc<Queue>| {
+            let entries = queue.entries.lock().unwrap();
+            Vec::from_iter(entries.all().map(|queued| queued.place))
+        };
+        let queued: BTreeSet<Place> = queues.by_id.values().flat_map(places).collect();
         let offers = self.offers.lock().unwrap();
         let known: BTreeSet<Place> = offers
             .values()
@@ -462,10 +462,14 @@ fn a_run_knows_where_its_tasks_are_whatever_comes_at_once() {
             runs().block_on(async {
                 for n in 0..20_000 {
                     let taken = matching.pop(&id, None).await;
-                    if let Some(Popped::Task(queued, _)) = taken
-                        && n % 2 == 0
-                    {
-                        matching.unpop(&id, *queued);
+                    let Some(Popped::Task(queued, _)) = taken else {
+                        continue;
+                    };
+                    match n % 4 {
+                        0 => matching.unpop(&id, *queued),
+                        1 => matching.put_aside(&id, *queued).ends(),
+                        2 => drop(matching.put_aside(&id, *queued)),
+                        _ => {}
                     }
                 }
             });

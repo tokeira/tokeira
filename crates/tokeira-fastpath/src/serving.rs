@@ -282,16 +282,33 @@ impl Logs {
         work.await
     }
 
-    /// Wait before something that `log` hasn't taken is tried again ([`Queue::pause`]).
+    /// [`Queue::takes_again`] of `log`. One that isn't open yet has refused nothing.
+    pub(crate) fn takes_again(&self, log: u8) -> impl Future<Output = ()> + Send + use<> {
+        let queues = self.queues.get();
+        let takes_again = queues.map(|queues| queues[usize::from(log)].takes_again());
+        async move {
+            match takes_again {
+                Some(takes_again) => takes_again.await,
+                None => std::future::pending().await,
+            }
+        }
+    }
+
+    /// Wait before something that a log hasn't taken is tried again. That is `pause`, or less if
+    /// the log [takes changes again](Self::takes_again).
     ///
     /// # Errors
     ///
     /// If the fast path stops before that.
-    pub(crate) async fn pause(&self, log: u8, pause: Duration) -> Result<(), WriteError> {
-        let queue = self.queue(log).await?;
+    pub(crate) async fn pause(
+        &self,
+        pause: Duration,
+        takes_again: impl Future<Output = ()>,
+    ) -> Result<(), WriteError> {
         tokio::select! {
+            biased;
             stopped = self.until_stopped() => Err(stopped.into()),
-            () = queue.pause(pause) => Ok(()),
+            _ = timeout(pause, takes_again) => Ok(()),
         }
     }
 

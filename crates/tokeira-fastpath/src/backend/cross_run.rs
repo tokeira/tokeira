@@ -236,14 +236,17 @@ impl FastPath {
         let (log, _) = place(source)?;
         let mut recorded = pin!(async {
             let mut pauses = Pauses::default();
-            while let Err(error) = self.record(source, outcome(self.now())).await {
+            loop {
+                let takes_again = self.logs.takes_again(log);
+                let Err(error) = self.record(source, outcome(self.now())).await else {
+                    return Ok(());
+                };
                 if !passes(&error) {
                     tracing::warn!(run = ?source, %error, "a workflow can't record how one of its calls went. That is tried again");
                 }
-                let pause = self.logs.pause(log, pauses.next());
+                let pause = self.logs.pause(pauses.next(), takes_again);
                 pause.await.map_err(refusal)?;
             }
-            Ok(())
         });
         if let Ok(recorded) = timeout(PATIENCE, &mut recorded).await {
             return recorded;

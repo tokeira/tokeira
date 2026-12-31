@@ -1076,6 +1076,7 @@ async fn who_waits_for_a_workflow_id_is_refused_with_all_others() {
     logs.ready().await.unwrap();
     let log = log_for(NAMESPACE, "a");
     let id = id_hash(NAMESPACE, ARCHETYPE, "a");
+    let before = logs.takes_again(log);
     down.store(true, Ordering::Relaxed);
     let world = Arc::new(Mutex::default());
     let (theirs, made) = (logs.clone(), world.clone());
@@ -1089,9 +1090,20 @@ async fn who_waits_for_a_workflow_id_is_refused_with_all_others() {
     // One that is free can be had, because a call may only want to look.
     let free = id_hash(NAMESPACE, ARCHETYPE, "another");
     logs.lock(log, &[free]).await.unwrap();
+    let during = logs.takes_again(log);
     down.store(false, Ordering::Relaxed);
     assert_eq!(in_doubt.await.unwrap().unwrap().1, Ok(()));
     logs.lock(log, &[id]).await.unwrap();
+    // Nobody has looked at the two so far. Whoever was refused goes on at once, and whatever comes
+    // after that has nothing to go by.
+    let begun = Instant::now();
+    logs.pause(PATIENCE, before).await.unwrap();
+    logs.pause(PATIENCE, during).await.unwrap();
+    assert_eq!(begun.elapsed(), Duration::ZERO);
+    let pause = logs.pause(PATIENCE, logs.takes_again(log));
+    let (paused, changed) = tokio::join!(pause, act(&logs, &world, "a", Act::Change(SMALL)));
+    assert_eq!((paused, changed.unwrap().1), (Ok(()), Ok(())));
+    assert_eq!(begun.elapsed(), PATIENCE);
 }
 
 #[tokio::test(start_paused = true)]

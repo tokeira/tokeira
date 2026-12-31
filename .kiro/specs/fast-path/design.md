@@ -736,7 +736,9 @@ Each task goes back to its old place in its queue, by the time at which it was a
 come before what this server adds, and `DescribeTaskQueue` shows them with their real age. While a start still hands
 out, a worker can get a later task before an earlier one that hasn't had its turn. That lasts as long as the handing
 out, which was 0.13 seconds at most with 10,000 open workflows, and it grows with their number. After that the order is
-the one from before, except among tasks that were added in the same moment.
+the one from before, except among tasks that were added in the same moment. It is the same with tasks that wait aside
+because their log refuses changes. Once it takes them again, each comes back to its old place, but a worker that polls
+before all are back can get a later one first.
 
 A start or the loader hands out what a run owed at the version at which it was found, once. A change that comes after
 that hands out its own tasks. So each task goes out once, whichever of the two comes first.

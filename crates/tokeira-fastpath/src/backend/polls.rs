@@ -220,6 +220,7 @@ impl FastPath {
             return Ok(None);
         };
         let advice_policy = continue_as_new_advice_policy();
+        let log_is_back = self.logs.takes_again(place(key)?.0);
         let started = self
             .change(
                 key,
@@ -262,7 +263,7 @@ impl FastPath {
                 },
             )
             .await;
-        let Some((state, attempt)) = self.or_back(queue, queued, started)? else {
+        let Some((state, attempt)) = self.or_back(queue, queued, started, log_is_back)? else {
             return Ok(None);
         };
         let mut task = started_workflow_task(&state, identity, queue)?;
@@ -289,6 +290,7 @@ impl FastPath {
         else {
             return Ok(None);
         };
+        let log_is_back = self.logs.takes_again(place(key)?.0);
         let started = self
             .change(
                 key,
@@ -322,7 +324,7 @@ impl FastPath {
             .await;
         // The entry says which activity, and it may go back into its queue.
         let activity_id = activity_id.clone();
-        match self.or_back(queue, queued, started)? {
+        match self.or_back(queue, queued, started, log_is_back)? {
             Some((state, schedule)) => {
                 started_activity_task(&state, &activity_id, schedule, queue).map(Some)
             }
@@ -339,11 +341,16 @@ impl FastPath {
     /// A start that fails because the run is damaged will always fail. In its queue, the task
     /// would stand in front of all others, so it is dropped (`nonRetryableErrorsDropTask`,
     /// `matching_engine.go:785-792 @ v1.32.0`). The next start of the server brings it again.
+    ///
+    /// `log_is_back` is of before the start ([`Logs::takes_again`]).
+    ///
+    /// [`Logs::takes_again`]: crate::serving::Logs::takes_again
     fn or_back<T>(
-        self: &Arc<Self>,
+        &self,
         queue: &QueueKey,
         queued: Box<Queued>,
         started: Result<Option<T>>,
+        log_is_back: impl Future<Output = ()> + Send + 'static,
     ) -> Result<Option<T>> {
         let error = match started {
             Err(error) if is_missing(&error) => return Ok(None),
@@ -356,57 +363,53 @@ impl FastPath {
         match status.map_or(tonic::Code::Internal, tonic::Status::code) {
             // The worker has gone before the start was on its way.
             tonic::Code::Cancelled => {
-                self.back(&queue_id(queue), *queued);
+                let key = queued.entry.key().clone();
+                self.matching.unpop(&queue_id(queue), *queued);
+                self.keep_needed(&key);
                 return Err(error);
             }
             tonic::Code::Internal | tonic::Code::DataLoss => {
                 tracing::error!(?task, why, "dropped a task, because it can't be started");
             }
             // The writer says itself that it takes nothing.
-            tonic::Code::Unavailable => self.back_later(queue_id(queue), queued),
+            tonic::Code::Unavailable => self.back_later(queue, queued, log_is_back),
             _ => {
                 tracing::warn!(
                     ?task,
                     why,
                     "the start of a task was refused. It is tried again"
                 );
-                self.back_later(queue_id(queue), queued);
+                self.back_later(queue, queued, log_is_back);
             }
         }
         Ok(None)
     }
 
-    /// Put a task back into its queue that a poll has taken and nobody has started.
-    fn back(&self, id: &QueueId, queued: Queued) {
-        let key = queued.entry.key().clone();
-        self.matching.unpop(id, queued);
-        // The change that has made it needless can have come before it was there again.
+    /// Put a task back into its queue whose next start is likely to be refused as well. It waits
+    /// aside there, longer each time, but if the log of its run takes nothing, at most until it
+    /// does again.
+    fn back_later(
+        &self,
+        queue: &QueueKey,
+        mut queued: Box<Queued>,
+        log_is_back: impl Future<Output = ()> + Send + 'static,
+    ) {
+        let (key, pause) = (queued.entry.key().clone(), queued.pauses.next());
+        let aside = self.matching.put_aside(&queue_id(queue), *queued);
         self.keep_needed(&key);
-    }
-
-    /// [`Self::back`] for a task whose next start is likely to be refused as well. That waits
-    /// longer each time, but if the log of its run takes nothing, at most until it does again.
-    fn back_later(self: &Arc<Self>, id: QueueId, mut queued: Box<Queued>) {
-        let Ok((log, _)) = place(queued.entry.key()) else {
-            return;
-        };
-        let pause = queued.pauses.next();
-        let counts = self.matching.aside(&id, &queued);
         // The pause can take seconds, and doesn't keep the fast path from going.
-        let (fast, logs) = (Arc::downgrade(self), self.logs.clone());
+        let logs = self.logs.clone();
         tokio::spawn(async move {
             // After a stop, the next server finds the task in the run.
-            if logs.pause(log, pause).await.is_ok()
-                && let Some(fast) = fast.upgrade()
-            {
-                fast.back(&id, *queued);
+            if logs.pause(pause, log_is_back).await.is_ok() {
+                aside.ends();
             }
-            drop(counts);
         });
     }
 
     /// Take the tasks of the run `key` out of their queues that it doesn't need any more, by what
-    /// memory has. That is for tasks that somebody else than the run's latest change has queued.
+    /// memory has. That is for tasks that somebody else than the run's latest change has queued:
+    /// the change that has made one needless can have come before it was there.
     pub(super) fn keep_needed(&self, key: &ExecutionKey) {
         let Ok((_, run)) = place(key) else {
             return;

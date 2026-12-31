@@ -138,7 +138,7 @@ pub(crate) struct Queued {
     /// poll, so it marks the entry that poll will take as not backlog, and as
     /// backlog after all if the poll leaves first ([`Entries::withdraw`]).
     spooled: bool,
-    /// How long it waits aside each time that its start is refused ([`Matching::aside`]).
+    /// How long it waits aside each time that its start is refused ([`Matching::put_aside`]).
     pub(crate) pauses: Pauses,
 }
 
@@ -200,8 +200,6 @@ impl Scaling {
 /// A backlog task a poll took and is starting: it stays in the backlog until
 /// this is dropped, when the start ends however it ends (a failed start puts
 /// the entry back in the queue, where it counts again) or the poll goes away.
-/// A task whose start was refused has one of these until it is back in the
-/// queue.
 #[derive(Debug)]
 pub(crate) struct Starting {
     queue: Arc<Queue>,
@@ -227,9 +225,37 @@ struct Entries {
     /// Entries that are not backlog: each is meant for a poll waiting now.
     offered: usize,
     spooled: usize,
+    /// Backlog that no poll may take for now ([`Matching::put_aside`]).
+    aside: BTreeMap<Place, Queued>,
+}
+
+/// A task that waits aside in its queue ([`Matching::put_aside`]).
+#[derive(Debug)]
+pub(crate) struct Aside {
+    queue: Weak<Queue>,
+    place: Place,
+}
+
+impl Aside {
+    /// The polls can take the task again, unless it has left its queue meanwhile.
+    pub(crate) fn ends(self) {
+        let Some(queue) = self.queue.upgrade() else {
+            return;
+        };
+        let mut entries = queue.entries.lock().expect("queue lock poisoned");
+        if let Some(queued) = entries.aside.remove(&self.place) {
+            entries.insert(queued);
+            queue.ready.notify_one();
+        }
+    }
 }
 
 impl Entries {
+    /// All that wait here, whether or not a poll may take them now.
+    fn all(&self) -> impl Iterator<Item = &Queued> {
+        self.queued.values().chain(self.aside.values())
+    }
+
     fn insert(&mut self, queued: Queued) {
         if queued.spooled {
             self.spooled += 1;
@@ -263,7 +289,9 @@ impl Entries {
             .values()
             .find(|queued| queued.spooled)
             .map(|queued| queued.place.added);
-        (self.spooled, oldest)
+        let aside = self.aside.keys().next().map(|place| place.added);
+        let oldest = [oldest, aside].into_iter().flatten().min();
+        (self.spooled + self.aside.len(), oldest)
     }
 
     /// Make offered entries backlog until no more are offered than `waiting`
@@ -413,7 +441,7 @@ impl Queue {
         let queries = self.queries.lock().expect("queue lock poisoned");
         self.waiting.load(Ordering::Relaxed) == 0
             && last_poll.is_none_or(|began| began.elapsed() > IDLE)
-            && entries.queued.values().all(|queued| queued.entry.may_go())
+            && entries.all().all(|queued| queued.entry.may_go())
             && queries.is_empty()
     }
 }
@@ -528,9 +556,14 @@ impl Matching {
             };
             let mut entries = queue.entries.lock().expect("queue lock poisoned");
             // If a poll has just taken it, that can bring it back.
-            let entry = &entries.queued.get(&place)?.entry;
-            let goes = !needs(&state, entry);
-            goes.then(|| entries.remove(place))?.map(|gone| gone.place)
+            let waits = entries.queued.get(&place);
+            let entry = &waits.or_else(|| entries.aside.get(&place))?.entry;
+            if needs(&state, entry) {
+                return None;
+            }
+            let gone = entries.remove(place);
+            gone.or_else(|| entries.aside.remove(&place))
+                .map(|gone| gone.place)
         };
         let gone: Vec<Place> = of_run.into_iter().filter_map(goes).collect();
         for some in gone.chunks(AT_ONCE) {
@@ -649,14 +682,20 @@ impl Matching {
         queue.put_back(queued);
     }
 
-    /// Count `queued`, whose start has ended, as backlog of queue `id` for as long as the answer
-    /// lives. It waits aside meanwhile, and doesn't keep the polls from the others in the queue.
-    pub(crate) fn aside(&self, id: &QueueId, queued: &Queued) -> Starting {
-        let (queue, added) = (self.queue(id), queued.place.added);
-        let mut scaling = queue.scaling.lock().expect("scaling lock poisoned");
-        scaling.starting.push(added);
-        drop(scaling);
-        Starting { queue, added }
+    /// [`Self::unpop`] for an entry whose next start is likely to fail as well. It is backlog of
+    /// queue `id`, but doesn't keep the polls from the others until its time aside
+    /// [ends](Aside::ends).
+    pub(crate) fn put_aside(&self, id: &QueueId, mut queued: Queued) -> Aside {
+        let (queue, place) = (self.queue(id), queued.place);
+        self.is_offered(queued.run, &queue, place);
+        queued.spooled = true;
+        let mut entries = queue.entries.lock().expect("queue lock poisoned");
+        entries.aside.insert(place, queued);
+        drop(entries);
+        Aside {
+            queue: Arc::downgrade(&queue),
+            place,
+        }
     }
 
     /// The poller-scaling decision for a poll on queue `id` that matched as

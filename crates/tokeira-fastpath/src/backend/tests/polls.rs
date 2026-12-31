@@ -439,6 +439,26 @@ async fn a_task_whose_start_is_refused_is_tried_again_after_a_pause() {
     assert_eq!(server.waiting(QUEUE, TaskKind::Activity), 0);
 }
 
+// The task waits aside until its start may be tried again. If the run closes before that, nobody
+// needs it any more, and the queue doesn't count it for the rest of the pause.
+#[tokio::test(start_paused = true)]
+async fn a_task_that_waits_aside_goes_with_its_run() {
+    let server = Server::new();
+    server.begin().await;
+    server.refuses.store(1, Ordering::Relaxed);
+    let polled = server.poll_at(QUEUE, Duration::from_millis(1)).await;
+    assert!(polled.is_none(), "{polled:?}");
+    assert_eq!(server.waiting(QUEUE, TaskKind::Workflow), 1);
+    let before = Instant::now();
+    let request = server.terminate_request("terminate");
+    let run = run_key(WORKFLOW, RUN);
+    server.terminate(run, request).await.unwrap();
+    assert_eq!(before.elapsed(), Duration::ZERO);
+    assert_eq!(server.waiting(QUEUE, TaskKind::Workflow), 0);
+    nothing_follows().await;
+    assert_eq!(server.waiting(QUEUE, TaskKind::Workflow), 0);
+}
+
 // Two workflows wait for a worker in one queue, and the log of the first takes nothing any more.
 // Its task waits aside, so the worker gets the other one with the same poll (`default` in
 // `matching_engine.go:848-857 @ v1.32.0`). Once the log is back, the first is the first again.

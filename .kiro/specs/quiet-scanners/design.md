@@ -324,8 +324,8 @@ A renewed claim or lease and a change on the fast path write none of these rows,
 - A stream can have more rows than there are places for their attempts. Its next rows don't wait for the clock. Once an
   attempt has settled and left a place that the stream can take, the rounds follow each other 10 ms apart until the
   stream has had its turn. The order stays, and the streams at rest that it passes over cost no statement, so the circle
-  only turns faster. Other streams with work are read more often then too, as they are today in the rounds after
-  commits. The distance keeps quick attempts from starting one round after the other. An attempt that failed brings no
+  only turns faster. The turns of other streams with work come sooner then too, up to ten times as often, as they do
+  today in the rounds after commits. The distance keeps quick attempts from starting one round after the other. An attempt that failed brings no
   round forward, and neither does a stream that couldn't be read. So work whose peer or whose store doesn't answer
   causes no rounds of its own.
 - A stream rests after a scan from its start to its end has found no row. The scan begins with a statement that asks for
@@ -361,9 +361,14 @@ A renewed claim or lease and a change on the fast path write none of these rows,
   that isn't visited stays. A later round visits it, at its turn at the latest, which comes within a full circle.
 - In a stream with work the new row can lie on any page. As today, a scan ends at what was the last row as it began, so
   the one under way may not have the new row, and only the next one is sure to have it. After a commit the stream is
-  therefore visited in each round until a scan that began after the commit has ended. So one commit costs at most the
+  therefore visited in each round until a scan that began after the commit has ended. So one wake-up costs at most the
   pages of two scans, spread over as many rounds. If 40 rows wait in the stream, that is 11 visits in 1.1 seconds. With
   its turns alone, 11 visits take 18 seconds on a server with 256 streams.
+- A commit that is answered in time gives one wake-up. One without an answer gives one every 100 ms until it is over,
+  and each round counts it as well. So its streams are visited in every round until then, ten times a second at most,
+  and after that until two more scans have ended. If all rows of a stream fit on one page, each of these visits is a
+  whole scan: an answer that takes 900 ms costs ten of them. A page with rows takes three statements, and the first of
+  a scan one more. A row that nobody can read yet is looked for in the same way.
 - If commits write into a stream all the time, each asks for a scan of its own. The stream is then visited once in each
   round and no more. There are ten such visits a second at most, also while the rounds follow each other faster for
   another stream. Of all that wait for a visit before their turn, the one comes first that has waited longest since the

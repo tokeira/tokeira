@@ -833,9 +833,10 @@ impl StreamScan {
     /// of turn. `pace` is how far apart the rounds are.
     ///
     /// A stream with work has its turn for the rows that it had. In between it is read only
-    /// after a commit, until a scan that began after the commit has ended. So one commit costs
-    /// the pages of two scans at most. There is no more than one visit in each `pace`, also
-    /// while rounds follow each other faster for a backlog.
+    /// after a commit, until a scan that began after the commit has ended. So one wake-up costs
+    /// the pages of two scans at most. A commit without an answer counts as another one in each
+    /// round, so until it is over the stream is visited in each of them. There is no more than
+    /// one visit in each `pace`, also while rounds follow each other faster for a backlog.
     ///
     /// After a failure the stream has only its turns until one of them reads it. The scan then
     /// goes on where it was, so nothing that a commit asked for is lost.

@@ -3,10 +3,7 @@
 use tokeira_kernel::WORKFLOW_START_DELAY_TIMER_ID;
 use tokeira_runtime::{UpdateWaitPolicy, WorkflowClosing};
 use tokeira_types::Uuid;
-use tokio::{
-    task::{JoinSet, yield_now},
-    time::{sleep, timeout},
-};
+use tokio::task::{JoinSet, yield_now};
 
 use super::*;
 use crate::testing::workflows::{complete_workflow, schedule_activity, signal, start_request};
@@ -72,7 +69,7 @@ async fn a_restart_changes_nothing_and_brings_back_what_waits() {
     server.terminate(runs[1], terminate).await.unwrap();
     assert_eq!(server.activity_task().await.unwrap().run_key, runs[0]);
     // The timer that was set before the restart.
-    sleep(Duration::from_secs(60)).await;
+    time_passes(Duration::from_secs(60)).await;
     assert_eq!(server.task().await.run_key, runs[0]);
     let events = server.kinds().await;
     assert!(events.iter().any(|it| it == "TimerFired"), "{events:?}");
@@ -105,7 +102,7 @@ async fn the_tasks_that_have_waited_the_longest_come_first_after_a_restart() {
     for id in &ids {
         let start = start_request(id, RUN, server.now());
         server.send(start).await.unwrap();
-        sleep(Duration::from_millis(100)).await;
+        time_passes(Duration::from_millis(100)).await;
     }
     // Its task is still the oldest.
     let signal = signal_request("late", server.now());
@@ -230,7 +227,7 @@ async fn a_run_answers_before_it_is_back_as_it_does_afterwards() {
     assert!(answered.pending_workflow_task.is_some());
     server.own_task().await;
     // No time has passed until now.
-    sleep(Duration::from_millis(60_001)).await;
+    time_passes(Duration::from_millis(60_001)).await;
     assert_eq!(server.status().await, ExecutionStatus::TimedOut);
 }
 
@@ -270,7 +267,7 @@ async fn an_idle_fast_path_doesnt_call_the_store() {
     server.ready().await.unwrap();
     turns().await;
     let calls = server.calls.load(Ordering::Relaxed);
-    sleep(Duration::from_secs(12 * 60 * 60)).await;
+    time_passes(Duration::from_secs(12 * 60 * 60)).await;
     assert_eq!(server.calls.load(Ordering::Relaxed), calls);
     server.nudge("nudge").await;
     // An append is one call.
@@ -295,7 +292,7 @@ async fn deadlines_that_fall_due_while_the_store_is_away_are_done_after_that() {
         let fast = server.fast.clone();
         in_doubt.spawn(async move { fast.start(start, None, None).await.unwrap() });
     }
-    sleep(Duration::from_secs(600)).await;
+    time_passes(Duration::from_secs(600)).await;
     assert!(in_doubt.try_join_next().is_none());
     for id in &ids {
         let status = server.state_of(run_key(id, RUN)).await.status;
@@ -305,11 +302,13 @@ async fn deadlines_that_fall_due_while_the_store_is_away_are_done_after_that() {
 
     server.down.store(false, Ordering::Relaxed);
     // The longest pause of a deadline is five seconds, and so is the one of the writer.
-    sleep(Duration::from_secs(11)).await;
-    for id in &ids {
-        let status = server.state_of(run_key(id, RUN)).await.status;
-        assert_eq!(status, ExecutionStatus::TimedOut, "{id}");
-    }
+    let all = async {
+        for id in &ids {
+            server.times_out(id).await;
+        }
+    };
+    let in_time = timeout(Duration::from_secs(11), all).await;
+    assert!(in_time.is_ok(), "some have waited for too long");
     assert!(history.has_changed().unwrap());
     assert_eq!(in_doubt.join_all().await.len(), ids.len());
 }
@@ -344,7 +343,7 @@ async fn a_deadline_that_is_in_doubt_holds_up_none_of_another_log() {
     for id in &away {
         server.begin_with_a_second(id).await;
     }
-    sleep(Duration::from_millis(500)).await;
+    time_passes(Duration::from_millis(500)).await;
     server.begin_with_a_second(&there[0]).await;
     server.log_down.store(0, Ordering::Relaxed);
     server.times_out(&there[0]).await;
@@ -374,7 +373,7 @@ async fn a_run_that_can_not_end_yet_holds_up_no_deadline_of_its_own_log() {
             .complete_run(run, vec![signal(&target[0], None, false)])
             .await;
     }
-    sleep(Duration::from_millis(500)).await;
+    time_passes(Duration::from_millis(500)).await;
     server.begin_with_a_second(last).await;
     server.times_out(last).await;
     let status = server.state_of(run_key(&callers[0], RUN)).await.status;
@@ -398,10 +397,10 @@ async fn a_deadline_that_was_stored_without_an_answer_is_kept() {
         assert_eq!(server.calls.load(Ordering::Relaxed), calls + 2);
     };
     // The event that the deadline has brought came at that time.
-    let came = async |server: &Server, kind: &str, began: OffsetDateTime, after: i64| {
+    let comes = async |server: &Server, kind: &str, began: OffsetDateTime, after: i64| {
+        server.has(run_key(WORKFLOW, RUN), kind).await;
         let kinds = server.kinds().await;
-        let found = kinds.iter().rposition(|it| it == kind);
-        let found = found.unwrap_or_else(|| panic!("no {kind} in {kinds:?}"));
+        let found = kinds.iter().rposition(|it| it == kind).unwrap();
         let event = server.event(run_key(WORKFLOW, RUN), found as i64 + 1).await;
         let late = event.happened_at - began - time::Duration::seconds(after);
         assert!(
@@ -417,8 +416,7 @@ async fn a_deadline_that_was_stored_without_an_answer_is_kept() {
     server.task().await;
     has_read_the_log(&server, calls);
     let began = server.now();
-    sleep(Duration::from_secs(11)).await;
-    came(&server, "WorkflowTaskTimedOut", began, 10).await;
+    comes(&server, "WorkflowTaskTimedOut", began, 10).await;
 
     // The start of an activity, which has thirty seconds and one attempt.
     let server = Server::new();
@@ -433,8 +431,7 @@ async fn a_deadline_that_was_stored_without_an_answer_is_kept() {
     server.activity_task().await.unwrap();
     has_read_the_log(&server, calls);
     let began = server.now();
-    sleep(Duration::from_secs(31)).await;
-    came(&server, "ActivityTaskTimedOut", began, 30).await;
+    comes(&server, "ActivityTaskTimedOut", began, 30).await;
 
     // A new workflow, which has a second.
     let server = Server::new();
@@ -443,8 +440,7 @@ async fn a_deadline_that_was_stored_without_an_answer_is_kept() {
     server.begin_with_a_second(WORKFLOW).await;
     has_read_the_log(&server, calls);
     let began = server.now();
-    sleep(Duration::from_secs(2)).await;
-    came(&server, "WorkflowExecutionTimedOut", began, 1).await;
+    comes(&server, "WorkflowExecutionTimedOut", began, 1).await;
 }
 
 // The client goes away while its start is on its way to the store. The start counts all the same,

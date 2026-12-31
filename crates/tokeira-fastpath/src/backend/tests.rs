@@ -21,7 +21,7 @@ use tokeira_types::{ExecutionStatus, QueueKey, TaskKind, TaskQueueName};
 use tokio::{
     sync::watch,
     task::JoinHandle,
-    time::{Instant, sleep},
+    time::{Instant, sleep, timeout},
 };
 
 use super::*;
@@ -81,6 +81,20 @@ fn clock() -> Clock {
     })
 }
 
+/// Let `time` pass. The clock goes on to the next deadline only once nobody has anything left to do,
+/// so all that is due by then happens at its own time. Whoever waits for something that the server
+/// does on its own uses [`Server::until`].
+async fn time_passes(time: Duration) {
+    sleep(time).await;
+    turns().await;
+}
+
+/// What has happened should not happen again. Pass the time of the longest pause before another
+/// attempt, which is five seconds, and more, so that a second one would have come.
+async fn nothing_follows() {
+    time_passes(Duration::from_secs(20)).await;
+}
+
 /// A registry of namespaces that answers only while it is told to.
 struct SlowNames(watch::Receiver<bool>);
 
@@ -123,6 +137,8 @@ struct Server {
     refuses: Arc<AtomicUsize>,
     /// How often this server has called it.
     calls: Arc<AtomicUsize>,
+    /// Changes whenever a call of this server gets on.
+    steps: Arc<watch::Sender<()>>,
     clock: Clock,
     queries: BufferedQueryRegistry,
     waits: HistoryWaitRegistry,
@@ -164,7 +180,10 @@ impl Server {
         let to_refuse = refuses.clone();
         let log_down = Arc::new(AtomicU8::new(LOGS));
         let down_log = log_down.clone();
+        let steps = Arc::new(watch::Sender::new(()));
+        let gets_on = steps.clone();
         let faults = Script(move |call: Call<'_>, step| -> Turn {
+            gets_on.send_replace(());
             if step == At::Sent {
                 count.fetch_add(1, Ordering::Relaxed);
             }
@@ -218,10 +237,37 @@ impl Server {
             takes_time,
             refuses,
             calls,
+            steps,
             clock,
             queries,
             waits,
         }
+    }
+
+    /// Wait until `holds`, but not for ever. `what` says what that is.
+    ///
+    /// Nothing that a server does counts before the store has it. So this looks after each step of
+    /// a call, once everybody has had a turn with what it brings.
+    async fn until(&self, what: &str, holds: impl AsyncFn() -> bool) {
+        let mut steps = self.steps.subscribe();
+        let looks = async {
+            loop {
+                turns().await;
+                if holds().await {
+                    return;
+                }
+                steps.changed().await.expect("the server has the sender");
+            }
+        };
+        let comes = timeout(Duration::from_secs(60), looks).await;
+        assert!(comes.is_ok(), "{what} never comes");
+    }
+
+    /// Wait until the store has written something and the server hasn't heard of it, as
+    /// `loses_an_answer` wants it.
+    async fn breaks_off(&self) {
+        let is_down = async || self.down.load(Ordering::Relaxed);
+        self.until("the end of the connection", is_down).await;
     }
 
     /// This server hangs, and another one takes its store over.

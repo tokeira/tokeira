@@ -1,7 +1,6 @@
 //! Parents and their children, and what a crash between them does.
 
 use tokeira_kernel::{ContinueAsNewInitiator, HistoryEventKind, ParentClosePolicy, RetryState};
-use tokio::time::timeout;
 
 use super::*;
 use crate::{
@@ -55,9 +54,27 @@ impl Server {
         self.answer(answer).await.unwrap();
     }
 
+    /// The parent has closed, and its `policy` has got to the child. That leaves a child alone
+    /// which goes on without its parent, so then there is nothing to see.
+    async fn policy_arrives(&self, policy: ParentClosePolicy) {
+        let is_so = async || {
+            let child = self.state_of(child()).await;
+            match policy {
+                ParentClosePolicy::Terminate => !child.is_open(),
+                ParentClosePolicy::RequestCancel => child.cancel_requested,
+                ParentClosePolicy::Abandon => true,
+            }
+        };
+        self.until("the policy of the parent", is_so).await;
+        if policy == ParentClosePolicy::Abandon {
+            time_passes(Duration::from_secs(1)).await;
+        }
+    }
+
     /// The parent has closed, and the child is as `policy` has it. If that lets it go on, it gets
     /// a worker for its first task, unless it `has_a_worker`, and ends by itself.
     async fn child_follows(&self, policy: ParentClosePolicy, has_a_worker: bool) {
+        self.policy_arrives(policy).await;
         let state = self.state_of(child()).await;
         if policy == ParentClosePolicy::Terminate {
             assert_eq!(state.status, ExecutionStatus::Terminated);
@@ -205,10 +222,9 @@ async fn a_closing_parent_decides_what_its_child_does() {
         let parent = run_key(WORKFLOW, RUN);
         server.nudge("nudge").await;
         server.complete_run(parent, vec![complete_workflow()]).await;
-        sleep(Duration::from_secs(1)).await;
         let before = server.kinds().await;
         server.child_follows(policy, true).await;
-        sleep(Duration::from_secs(1)).await;
+        time_passes(Duration::from_secs(1)).await;
         assert!(!server.state_of(child()).await.is_open(), "{policy:?}");
         // The parent has closed, so it doesn't hear how the child has ended.
         assert_eq!(server.kinds().await, before);
@@ -229,12 +245,11 @@ async fn a_child_whose_start_waits_behind_a_task_gets_the_policy_too() {
         let next = wants_the_next(server.completion(asks).await);
         let answer = server.answer(next).await.unwrap();
         assert!(answer.workflow_task.is_some());
-        sleep(Duration::from_secs(1)).await;
+        let waits = async || !server.run().await.buffered_events.is_empty();
+        server.until("the start of the child", waits).await;
         server.ends_with(parent, &["WorkflowTaskStarted"]).await;
-        assert!(server.load_run(child()).await.unwrap().is_some());
 
         server.terminates(parent).await;
-        sleep(Duration::from_secs(1)).await;
         let kinds = server.kinds().await;
         let recorded = kinds.iter().any(|it| it == "ChildWorkflowExecutionStarted");
         assert!(recorded, "{kinds:?}");
@@ -251,7 +266,7 @@ async fn a_parent_that_closes_at_once_starts_no_child() {
         server.task().await;
         let commands = vec![start_child(policy, |_| {}), complete_workflow()];
         server.complete(commands).await;
-        sleep(Duration::from_secs(1)).await;
+        time_passes(Duration::from_secs(1)).await;
         assert_eq!(server.status().await, ExecutionStatus::Completed);
         assert!(server.load_run(child()).await.unwrap().is_none());
     }
@@ -271,7 +286,6 @@ async fn a_parent_that_closes_while_its_child_starts_records_the_start_first() {
             "WorkflowExecutionTerminated",
         ];
         server.ends_with(parent, &last).await;
-        sleep(Duration::from_secs(1)).await;
         server.child_follows(policy, false).await;
     }
 }
@@ -285,26 +299,24 @@ async fn a_parent_that_closes_after_a_crash_leaves_no_child_behind() {
         server.takes_time.store(true, Ordering::Relaxed);
         server.asks_for_a_child(policy, |_| {}).await;
         server.loses_an_answer.store(true, Ordering::Relaxed);
-        sleep(Duration::from_secs(1)).await;
-        server.down.store(true, Ordering::Relaxed);
+        server.breaks_off().await;
         // The next server can't make that good before the parent closes.
         let (answers, names) = watch::channel(false);
         let server = Server::with(server.store, server.clock, |config| {
             config.namespace_names = Some(Arc::new(SlowNames(names)));
         });
         server.ready().await.unwrap();
-        sleep(Duration::from_secs(1)).await;
+        time_passes(Duration::from_secs(1)).await;
         let begun = server.state_of(child()).await;
         assert_eq!(begun.status, ExecutionStatus::Running);
         server.terminates(run_key(WORKFLOW, RUN)).await;
-        sleep(Duration::from_secs(1)).await;
         let kinds = server.kinds().await;
         let recorded = kinds.iter().any(|it| it == "ChildWorkflowExecutionStarted");
         assert!(!recorded, "the parent has closed too late: {kinds:?}");
         server.child_follows(policy, false).await;
         let before = server.kinds_in(child()).await;
         answers.send(true).unwrap();
-        sleep(Duration::from_secs(60)).await;
+        time_passes(Duration::from_secs(60)).await;
         assert_eq!(server.kinds_in(child()).await, before);
     }
 }
@@ -325,10 +337,9 @@ async fn a_parent_that_closes_before_its_child_starts_gets_none() {
         server.complete(vec![start_child(policy, |_| {})]).await;
         turns().await;
         server.terminates(run_key(WORKFLOW, RUN)).await;
-        sleep(Duration::from_secs(1)).await;
         assert!(server.load_run(child()).await.unwrap().is_none());
         answers.send(true).unwrap();
-        sleep(Duration::from_secs(60)).await;
+        time_passes(Duration::from_secs(60)).await;
         assert!(server.load_run(child()).await.unwrap().is_none());
     }
 }
@@ -341,7 +352,7 @@ async fn a_crash_after_the_start_of_a_child_starts_no_second_one() {
         .asks_for_a_child(ParentClosePolicy::Terminate, |_| {})
         .await;
     server.loses_an_answer.store(true, Ordering::Relaxed);
-    sleep(Duration::from_secs(1)).await;
+    server.breaks_off().await;
     let parent = run_key(WORKFLOW, RUN);
     let asked = ["StartChildWorkflowExecutionInitiatedV2"];
     server.ends_with(parent, &asked).await;
@@ -361,7 +372,7 @@ async fn restart_changes_nothing(server: Server, runs: &[RunKey]) {
     }
     let server = server.restarted().await;
     server.ready().await.unwrap();
-    sleep(Duration::from_secs(5)).await;
+    time_passes(Duration::from_secs(5)).await;
     for (run, before) in runs.iter().zip(before) {
         assert_eq!(server.kinds_in(*run).await, before);
     }
@@ -374,16 +385,16 @@ async fn a_restart_repeats_nothing_that_a_closed_run_has_done() {
     for policy in POLICIES {
         let server = Server::parent_and_child(policy).await;
         server.terminates(runs[0]).await;
-        sleep(Duration::from_secs(1)).await;
+        server.policy_arrives(policy).await;
         restart_changes_nothing(server, &runs).await;
     }
     let server = Server::parent_and_child(ParentClosePolicy::Terminate).await;
     server.terminates(runs[1]).await;
-    sleep(Duration::from_secs(1)).await;
     let told = [
         "ChildWorkflowExecutionTerminatedV2",
         "WorkflowTaskScheduled",
     ];
+    server.has(runs[0], told[0]).await;
     server.ends_with(runs[0], &told).await;
     restart_changes_nothing(server, &runs).await;
 }
@@ -393,9 +404,10 @@ async fn a_restart_repeats_nothing_that_a_closed_run_has_done() {
 async fn a_child_that_goes_on_after_a_request_to_cancel_gets_no_second_one() {
     let server = Server::parent_and_child(ParentClosePolicy::RequestCancel).await;
     server.terminates(run_key(WORKFLOW, RUN)).await;
-    sleep(Duration::from_secs(1)).await;
+    server
+        .policy_arrives(ParentClosePolicy::RequestCancel)
+        .await;
     let asked = server.state_of(child()).await;
-    assert!(asked.cancel_requested);
     let sees_it = completion(&asked, Vec::new(), server.now());
     server.answer(sees_it).await.unwrap();
     let goes_on = vec![continue_as_new(None)];
@@ -440,9 +452,9 @@ async fn a_client_that_has_asked_a_child_to_cancel_does_not_stand_for_its_parent
     timeout(Duration::from_secs(1), closes).await.unwrap_err();
     let server = server.replaced();
     server.ready().await.unwrap();
-    sleep(Duration::from_secs(1)).await;
     assert_eq!(server.status().await, ExecutionStatus::Terminated);
-    assert!(server.state_of(next).await.cancel_requested);
+    let is_asked = async || server.state_of(next).await.cancel_requested;
+    server.until("the request to cancel", is_asked).await;
 }
 
 // The child was asked already, so the policy changes nothing in it. After a restart it is still
@@ -452,7 +464,8 @@ async fn a_policy_for_a_child_that_was_asked_already_is_not_repeated_either() {
     let server = Server::parent_and_child(ParentClosePolicy::RequestCancel).await;
     server.a_client_asks_the_child().await;
     server.terminates(run_key(WORKFLOW, RUN)).await;
-    sleep(Duration::from_secs(1)).await;
+    let is_noted = async || server.notes(child()).await == 1;
+    server.until("the policy of the parent", is_noted).await;
     let next = server.child_goes_on().await;
     assert!(!server.state_of(next).await.cancel_requested);
     restart_changes_nothing(server, &[child(), next]).await;

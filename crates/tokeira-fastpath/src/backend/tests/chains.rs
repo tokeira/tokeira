@@ -8,7 +8,6 @@ use tokeira_runtime::{
     ContinueAsNewError, InvalidWorkflowCommand, StartRejectReason, WorkflowClosing,
 };
 use tokeira_types::{Memo, SearchAttributes, Uuid, WorkflowType};
-use tokio::time::sleep;
 
 use super::*;
 use crate::testing::workflows::{
@@ -252,7 +251,7 @@ async fn a_run_that_times_out_is_tried_again() {
     server.complete(Vec::new()).await;
     let update = server.updates("u1").await;
     let calls = server.calls.load(Ordering::Relaxed);
-    sleep(Duration::from_millis(1_001)).await;
+    time_passes(Duration::from_millis(1_001)).await;
     let error = update.await.unwrap().unwrap_err();
     assert!(error.is::<WorkflowClosing>(), "{error:?}");
     assert_eq!(server.calls.load(Ordering::Relaxed), calls + 1);
@@ -307,7 +306,7 @@ async fn the_timeout_of_an_execution_ends_its_chain() {
     server.complete_run(next, Vec::new()).await;
     // The second attempt began a second after the first, and the chain's end is the first one's.
     let server = server.restarted().await;
-    sleep(Duration::from_millis(4_001)).await;
+    time_passes(Duration::from_millis(4_001)).await;
     let HistoryEventKind::WorkflowExecutionTimedOut {
         retry_state,
         new_execution_run_id,

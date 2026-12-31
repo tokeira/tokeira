@@ -148,6 +148,12 @@ impl Server {
         let callbacks = self.callbacks().await.into_iter();
         callbacks.map(|it| (it.state, it.attempt)).collect()
     }
+
+    /// Wait until they are so far.
+    async fn gets_to(&self, progress: &[(CallbackState, u32)]) {
+        let is_there = async || self.progress().await == progress;
+        self.until("the record of a callback", is_there).await;
+    }
 }
 
 // `chasm/lib/callback/invocable_outbound.go` and `GetNexusCompletion`,
@@ -175,7 +181,7 @@ async fn a_callback_hears_the_result_and_which_workflow_it_was() {
     );
     // The first attempt costs no more than one append beside the close.
     let calls = server.calls.load(Ordering::Relaxed);
-    sleep(Duration::from_secs(86_400)).await;
+    time_passes(Duration::from_secs(86_400)).await;
     assert_eq!(server.calls.load(Ordering::Relaxed), calls);
 }
 
@@ -196,10 +202,9 @@ async fn a_callback_that_is_busy_is_tried_again_after_a_pause() {
         let due = callbacks[0].next_attempt_at.unwrap() - server.now();
         waited.push(due);
         let due = Duration::try_from(due).unwrap();
-        sleep(due - Duration::from_millis(1)).await;
+        time_passes(due - Duration::from_millis(1)).await;
         assert_eq!(receiver.urls().len(), attempt as usize);
-        sleep(Duration::from_millis(2)).await;
-        turns().await;
+        time_passes(Duration::from_millis(2)).await;
         assert_eq!(receiver.urls().len(), attempt as usize + 1);
     }
     assert!(waited[0] < waited[1], "{waited:?}");
@@ -218,10 +223,10 @@ async fn a_callback_does_not_wait_for_ever_for_the_name_of_its_namespace() {
     });
     server.begins_with(&[URL]).await;
     server.complete(vec![complete_workflow()]).await;
-    sleep(Duration::from_secs(1)).await;
+    time_passes(Duration::from_secs(1)).await;
     is_back.send(true).unwrap();
-    sleep(Duration::from_secs(3)).await;
-    assert_eq!(server.progress().await, [(CallbackState::Succeeded, 1)]);
+    server.gets_to(&[(CallbackState::Succeeded, 1)]).await;
+    nothing_follows().await;
     assert_eq!(receiver.urls(), [URL]);
 }
 
@@ -236,7 +241,7 @@ async fn a_callback_that_refuses_is_left_alone() {
     server.begins_with(&[URL]).await;
     server.complete(vec![complete_workflow()]).await;
     assert_eq!(server.progress().await, [(CallbackState::Failed, 1)]);
-    sleep(Duration::from_secs(86_400)).await;
+    time_passes(Duration::from_secs(86_400)).await;
     assert_eq!(receiver.urls(), [URL]);
     let server = server.restarted_with(receiver.hears()).await;
     assert_eq!(server.progress().await, [(CallbackState::Failed, 1)]);
@@ -254,7 +259,7 @@ async fn a_callback_that_never_answers_holds_up_no_other_and_is_tried_again() {
         server.progress().await,
         [(CallbackState::Scheduled, 0), (CallbackState::Succeeded, 1)]
     );
-    sleep(Duration::from_millis(10_001)).await;
+    time_passes(Duration::from_millis(10_001)).await;
     assert_eq!(
         server.progress().await,
         [
@@ -293,15 +298,9 @@ async fn a_restart_goes_on_with_the_callbacks_where_they_were() {
     turns().await;
     assert_eq!(next.urls(), [SILENT]);
     assert_eq!(server.callbacks().await[1..], before[1..]);
-    sleep(Duration::from_secs(2)).await;
-    assert_eq!(
-        server.progress().await,
-        [
-            (CallbackState::Succeeded, 1),
-            (CallbackState::Succeeded, 2),
-            (CallbackState::Succeeded, 1)
-        ]
-    );
+    let done = [1, 2, 1].map(|attempts| (CallbackState::Succeeded, attempts));
+    server.gets_to(&done).await;
+    nothing_follows().await;
     assert_eq!(next.urls(), [SILENT, BUSY]);
 }
 
@@ -322,11 +321,9 @@ async fn a_callback_hears_once_of_a_close_that_comes_before_the_start_gets_to_th
 
     let server = server.restarted_with(receiver.hears()).await;
     server.complete(vec![complete_workflow()]).await;
-    let handed_out = || server.waiting(OTHERS, TaskKind::Workflow);
-    assert!(handed_out() < 200, "the start is through already");
-    while handed_out() < 200 {
-        turns().await;
-    }
+    let through = server.waiting(OTHERS, TaskKind::Workflow);
+    assert!(through < 200, "the start is through already");
+    server.hands_out(OTHERS, TaskKind::Workflow, 200).await;
     turns().await;
     assert_eq!(server.progress().await, [(CallbackState::Scheduled, 0)]);
     assert_eq!(receiver.urls(), [URL]);
@@ -356,15 +353,11 @@ async fn an_answer_that_was_not_recorded_never_counts_for_a_later_call() {
     assert!(other.attempt(&server.fast).await.is_err());
     assert_eq!(receiver.urls(), [URL]);
 
-    let first = [(CallbackState::BackingOff, 1)];
-    while server.progress().await != first {
-        sleep(Duration::from_millis(100)).await;
-    }
+    server.gets_to(&[(CallbackState::BackingOff, 1)]).await;
     assert_eq!(receiver.urls(), [URL, URL]);
     names.send(false).unwrap();
     let due = server.callbacks().await[0].next_attempt_at.unwrap() - server.now();
-    sleep(Duration::try_from(due).unwrap() + Duration::from_millis(1)).await;
-    turns().await;
+    time_passes(Duration::try_from(due).unwrap() + Duration::from_millis(1)).await;
     names.send(true).unwrap();
     other.attempt(&server.fast).await.unwrap();
     assert_eq!(server.progress().await, [(CallbackState::Succeeded, 2)]);
@@ -383,14 +376,14 @@ async fn an_outage_makes_no_callback_come_twice() {
     server.takes_time.store(true, Ordering::Relaxed);
     server.complete(vec![complete_workflow()]).await;
     server.down.store(true, Ordering::Relaxed);
-    sleep(Duration::from_secs(120)).await;
+    time_passes(Duration::from_secs(120)).await;
     assert_eq!(receiver.urls(), [URL, SECOND]);
     let owed = (CallbackState::Scheduled, 0);
     assert_eq!(server.progress().await, [owed.clone(), owed]);
     server.down.store(false, Ordering::Relaxed);
-    sleep(Duration::from_secs(20)).await;
     let done = (CallbackState::Succeeded, 1);
-    assert_eq!(server.progress().await, [done.clone(), done]);
+    server.gets_to(&[done.clone(), done]).await;
+    nothing_follows().await;
     assert_eq!(receiver.urls(), [URL, SECOND]);
 }
 
@@ -414,13 +407,13 @@ async fn each_run_of_a_workflow_id_has_its_own_callbacks() {
     let of_next = async || server.state_of(next).await.completion_callbacks[0].clone();
     assert_eq!(of_next().await.state, CallbackState::BackingOff);
     let server = server.restarted_with(receiver.hears()).await;
-    sleep(Duration::from_secs(5)).await;
-    assert_eq!(server.progress().await, [(CallbackState::Succeeded, 2)]);
-    let of_next = server.state_of(next).await.completion_callbacks[0].clone();
-    assert_eq!(
-        (of_next.state, of_next.attempt),
-        (CallbackState::Succeeded, 2)
-    );
+    server.gets_to(&[(CallbackState::Succeeded, 2)]).await;
+    let is_done = async || {
+        let of_next = server.state_of(next).await.completion_callbacks[0].clone();
+        (of_next.state, of_next.attempt) == (CallbackState::Succeeded, 2)
+    };
+    server.until("the callback of the next run", is_done).await;
+    nothing_follows().await;
     assert_eq!(receiver.urls().len(), 4);
 }
 

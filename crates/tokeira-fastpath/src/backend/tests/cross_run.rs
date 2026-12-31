@@ -1,8 +1,7 @@
 //! Workflows that signal and cancel others, and what an outage does to that.
 
 use async_trait::async_trait;
-use tokeira_kernel::{HistoryEventKind, ParentClosePolicy};
-use tokio::time::sleep;
+use tokeira_kernel::{HistoryEventKind as Kind, ParentClosePolicy};
 
 use super::*;
 use crate::testing::workflows::{
@@ -14,6 +13,16 @@ pub(super) const TARGET: &str = "target-workflow";
 pub(super) const TARGET_RUN: u128 = 4;
 
 const NOT_FOUND: &str = "EXTERNAL_WORKFLOW_EXECUTION_NOT_FOUND";
+
+/// The events that say how a call to another workflow went.
+const HOW_IT_WENT: [&str; 6] = [
+    "ExternalWorkflowExecutionSignaledV2",
+    "SignalExternalWorkflowExecutionFailedV2",
+    "ExternalWorkflowExecutionCancelRequested",
+    "RequestCancelExternalWorkflowExecutionFailedV2",
+    "ChildWorkflowExecutionStarted",
+    "StartChildWorkflowExecutionFailed",
+];
 
 /// A registry in which no namespace is left.
 struct NoNames;
@@ -70,9 +79,31 @@ impl Server {
         kinds.iter().filter(|it| *it == kind).count()
     }
 
+    /// Wait until `run` has an event of this kind.
+    pub(super) async fn has(&self, run: RunKey, kind: &str) {
+        let is_there = async || self.count_of(run, kind).await > 0;
+        self.until(kind, is_there).await;
+    }
+
+    /// Wait until the history of `run` says of so many calls to others how they went.
+    pub(super) async fn knows_of(&self, run: RunKey, calls: usize) {
+        let are_over = async || {
+            let kinds = self.kinds_in(run).await;
+            let over = kinds.iter().filter(|kind| HOW_IT_WENT.contains(&&***kind));
+            over.count() == calls
+        };
+        self.until("the outcome of its calls", are_over).await;
+    }
+
+    /// How many calls `run` has noted as taken.
+    pub(super) async fn notes(&self, run: RunKey) -> usize {
+        let key = self.fast.key_of(run).await.unwrap();
+        let look = |run: &mut WorkflowRun| Ok(run.taken()?.len());
+        self.fast.read(&key, look).await.unwrap()
+    }
+
     /// Why what [`WORKFLOW`] has asked of others has failed.
     pub(super) async fn causes(&self) -> Vec<String> {
-        use HistoryEventKind as Kind;
         let history = self.history(run_key(WORKFLOW, RUN), 0, usize::MAX).await;
         let causes = history
             .unwrap()
@@ -115,7 +146,7 @@ async fn a_cancel_request_reaches_another_workflow_with_its_reason() {
     assert!(server.state_of(target).await.cancel_requested);
     let events = server.kinds_in(target).await;
     let asked = i64::try_from(events.len()).unwrap() - 2;
-    let HistoryEventKind::WorkflowExecutionCancelRequested {
+    let Kind::WorkflowExecutionCancelRequested {
         reason,
         external_workflow_execution: Some(by),
         external_initiated_event_id,
@@ -153,7 +184,7 @@ async fn a_call_that_finds_nobody_fails() {
     }
     let calls = commands.len();
     server.complete(commands).await;
-    sleep(Duration::from_secs(1)).await;
+    server.knows_of(run_key(WORKFLOW, RUN), calls).await;
     assert_eq!(server.causes().await, vec![NOT_FOUND; calls]);
     assert_eq!(server.kinds_in(target).await, before);
 }
@@ -174,10 +205,10 @@ async fn a_name_that_does_not_come_is_looked_up_again() {
         start_child(ParentClosePolicy::Terminate, |_| {}),
     ];
     server.complete(commands).await;
-    sleep(Duration::from_secs(1)).await;
+    time_passes(Duration::from_secs(1)).await;
     is_back.send(true).unwrap();
-    sleep(Duration::from_secs(3)).await;
     let source = run_key(WORKFLOW, RUN);
+    server.knows_of(source, 3).await;
     for (run, kind) in [
         (target, "WorkflowExecutionSignaled"),
         (target, "WorkflowExecutionCancelRequested"),
@@ -203,7 +234,7 @@ async fn a_call_into_a_namespace_that_is_gone_fails() {
         start_child(ParentClosePolicy::Terminate, |_| {}),
     ];
     server.complete(commands).await;
-    sleep(Duration::from_secs(1)).await;
+    server.knows_of(run_key(WORKFLOW, RUN), 3).await;
     assert_eq!(server.causes().await, ["NAMESPACE_NOT_FOUND"; 3]);
 }
 
@@ -221,7 +252,7 @@ async fn whether_a_target_has_closed_is_asked_before_whose_child_it_is() {
         let before = server.kinds_in(target).await;
         let commands = vec![signal(TARGET, None, true), cancel(TARGET, None, true)];
         server.complete(commands).await;
-        sleep(Duration::from_secs(1)).await;
+        server.knows_of(run_key(WORKFLOW, RUN), 2).await;
         let failed = if closed { 1 } else { 2 };
         assert_eq!(server.causes().await, vec![NOT_FOUND; failed]);
         assert_eq!(server.kinds_in(target).await, before);
@@ -245,7 +276,7 @@ async fn a_run_that_is_named_is_meant_although_another_one_follows() {
         cancel(TARGET, Some(TARGET_RUN), false),
     ];
     server.complete(commands).await;
-    sleep(Duration::from_secs(1)).await;
+    server.knows_of(run_key(WORKFLOW, RUN), 2).await;
     assert_eq!(server.causes().await, [NOT_FOUND]);
     assert_eq!(server.kinds_in(later).await, before);
 }
@@ -271,12 +302,12 @@ async fn a_signal_waits_while_its_target_is_about_to_close() {
 
     let source = run_key(WORKFLOW, RUN);
     server.complete(vec![signal(TARGET, None, false)]).await;
-    sleep(Duration::from_secs(3)).await;
+    time_passes(Duration::from_secs(3)).await;
     let waits = ["SignalExternalWorkflowExecutionInitiated"];
     server.ends_with(source, &waits).await;
     let closes = completion(&server.state_of(target).await, commands, server.now());
     server.answer(closes).await.unwrap();
-    sleep(Duration::from_secs(10)).await;
+    server.knows_of(source, 1).await;
     let next = run_key(TARGET, NEXT);
     assert_eq!(server.count_of(next, "WorkflowExecutionSignaled").await, 1);
     let recorded = [
@@ -299,13 +330,10 @@ async fn two_workflows_can_signal_each_other_at_once() {
     let (back, there) = tokio::join!(server.answer(back), server.answer(there));
     back.unwrap();
     there.unwrap();
-    sleep(Duration::from_secs(1)).await;
     for run in [run_key(WORKFLOW, RUN), target] {
-        let kinds = server.kinds_in(run).await;
-        let recorded = kinds
-            .iter()
-            .filter(|kind| *kind == "ExternalWorkflowExecutionSignaledV2");
-        assert_eq!(recorded.count(), 1, "{kinds:?}");
+        server.knows_of(run, 1).await;
+        let recorded = "ExternalWorkflowExecutionSignaledV2";
+        assert_eq!(server.count_of(run, recorded).await, 1);
     }
     assert_eq!(
         server.count_of(target, "WorkflowExecutionSignaled").await,
@@ -343,20 +371,21 @@ async fn a_call_is_made_once_the_store_can_be_reached_again() {
             let fast = server.fast.clone();
             let first = tokio::spawn(async move {
                 if comes_behind {
-                    sleep(Duration::from_millis(5)).await;
+                    time_passes(Duration::from_millis(5)).await;
                     fast.start(start, None, None).await.unwrap();
                 }
             });
             server.complete(vec![command.clone()]).await;
             server.down.store(true, Ordering::Relaxed);
-            sleep(Duration::from_secs(60)).await;
+            time_passes(Duration::from_secs(60)).await;
             assert_eq!(server.count_of(target, arrives).await, 0);
             assert_eq!(first.is_finished(), !comes_behind);
             server.down.store(false, Ordering::Relaxed);
-            sleep(Duration::from_secs(20)).await;
+            let source = run_key(WORKFLOW, RUN);
+            server.knows_of(source, 1).await;
+            nothing_follows().await;
             first.await.unwrap();
             assert_eq!(server.count_of(target, arrives).await, 1);
-            let source = run_key(WORKFLOW, RUN);
             assert_eq!(server.count_of(source, recorded).await, 1);
         }
     }
@@ -372,12 +401,13 @@ async fn a_crash_between_the_two_changes_repeats_no_call() {
         server.takes_time.store(true, Ordering::Relaxed);
         server.complete(vec![command]).await;
         server.loses_an_answer.store(true, Ordering::Relaxed);
-        sleep(Duration::from_secs(1)).await;
+        server.breaks_off().await;
         assert_eq!(server.count_of(source, recorded).await, 0);
         let server = server.replaced();
         server.ready().await.unwrap();
         assert_eq!(server.count_of(target, arrives).await, 1);
-        sleep(Duration::from_secs(1)).await;
+        server.knows_of(source, 1).await;
+        nothing_follows().await;
         assert_eq!(server.count_of(target, arrives).await, 1);
         assert_eq!(server.count_of(source, recorded).await, 1);
     }
@@ -391,8 +421,7 @@ impl Server {
         server.takes_time.store(true, Ordering::Relaxed);
         server.complete(vec![command]).await;
         server.loses_an_answer.store(true, Ordering::Relaxed);
-        sleep(Duration::from_secs(1)).await;
-        server.down.store(true, Ordering::Relaxed);
+        server.breaks_off().await;
         let (goes_on, names) = watch::channel(false);
         let server = Self::with(server.store, server.clock, |config| {
             config.namespace_names = Some(Arc::new(SlowNames(names)));
@@ -426,9 +455,12 @@ async fn a_repeated_call_changes_nothing_if_its_target_has_gone_on_in_another_ru
                 server.send(start).await.unwrap();
                 run_key(TARGET, 5)
             };
+            // A workflow that goes on within its first second gets a task only after that.
+            time_passes(Duration::from_secs(1)).await;
             let before = server.kinds_in(next).await;
             goes_on.send(true).unwrap();
-            sleep(Duration::from_secs(20)).await;
+            server.knows_of(source, 1).await;
+            nothing_follows().await;
             assert_eq!(server.kinds_in(next).await, before);
             assert_eq!(server.count_of(target, arrives).await, 1);
             assert_eq!(server.count_of(source, recorded).await, 1);
@@ -442,11 +474,6 @@ async fn a_repeated_call_changes_nothing_if_its_target_has_gone_on_in_another_ru
 async fn a_caller_that_is_gone_leaves_no_note() {
     const CALLERS: u128 = 20;
     let (server, target) = Server::with_a_target().await;
-    let id = async |run| server.fast.key_of(run).await.unwrap();
-    let notes = async |run| {
-        let look = |run: &mut WorkflowRun| Ok(run.taken()?.len());
-        server.fast.read(&id(run).await, look).await.unwrap()
-    };
     for caller in 0..CALLERS {
         let name = format!("caller-{caller}");
         let start = start_request(&name, RUN, server.now());
@@ -457,16 +484,14 @@ async fn a_caller_that_is_gone_leaves_no_note() {
                 break;
             }
         };
-        task().await;
         for command in [signal(TARGET, None, false), complete_workflow()] {
+            task().await;
             let done = completion(&server.state_of(run).await, vec![command], server.now());
             server.answer(done).await.unwrap();
-            sleep(Duration::from_secs(1)).await;
-            if server.state_of(run).await.is_open() {
-                assert_eq!(notes(target).await, 1);
-                task().await;
-            }
+            server.knows_of(run, 1).await;
+            assert_eq!(server.notes(target).await, 1);
         }
+        assert!(!server.state_of(run).await.is_open());
     }
     // Some wait for the end of the task that a worker has, so they aren't in the history yet.
     let arrived = server.state_of(target).await.signal_count;
@@ -478,7 +503,7 @@ async fn a_caller_that_is_gone_leaves_no_note() {
         ..start_request(TARGET, 5, server.now())
     };
     server.send(start).await.unwrap();
-    assert_eq!(notes(run_key(TARGET, 5)).await, 0);
+    assert_eq!(server.notes(run_key(TARGET, 5)).await, 0);
 }
 
 // The request ID of such a signal can be guessed. v1.32.0 draws it, and has it in the event
@@ -495,9 +520,9 @@ async fn a_client_that_uses_the_request_id_of_a_call_takes_nothing_from_it() {
         .unwrap();
     assert_eq!(signals().await, 1);
     server.complete(vec![signal(TARGET, None, false)]).await;
-    sleep(Duration::from_secs(1)).await;
-    let recorded = "ExternalWorkflowExecutionSignaledV2";
-    assert_eq!(server.count_of(source, recorded).await, 1);
+    server
+        .has(source, "ExternalWorkflowExecutionSignaledV2")
+        .await;
     assert_eq!(signals().await, 2);
     server
         .signal(target, signal_request(&same, server.now()))
@@ -515,7 +540,7 @@ async fn a_workflow_that_closes_at_once_calls_nobody() {
     let mut commands: Vec<_> = calls().into_iter().map(|(command, ..)| command).collect();
     commands.push(complete_workflow());
     server.complete(commands).await;
-    sleep(Duration::from_secs(1)).await;
+    time_passes(Duration::from_secs(1)).await;
     assert_eq!(server.kinds_in(target).await, before);
 }
 

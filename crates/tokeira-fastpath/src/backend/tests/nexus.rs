@@ -556,7 +556,7 @@ async fn a_cancel_that_nobody_answers_is_tried_again() {
     nexus_task(&deps.tasks).await;
     let id = deps.endpoints.resolve(WORKERS).await.unwrap().unwrap().id;
     deps.endpoints.delete(&id).await.unwrap();
-    sleep(Duration::from_millis(9_100)).await;
+    time_passes(Duration::from_millis(9_100)).await;
     let cancellation = server.operation().await.cancellation.unwrap();
     assert_eq!(cancellation.attempt, 1);
     let failure = payload_to_failure(&cancellation.last_attempt_failure.unwrap());
@@ -577,7 +577,7 @@ async fn an_operation_without_an_answer_times_out() {
     let limit = Duration::from_secs(3);
     let server = Server::that_calls(&deps, vec![schedule_operation(WORKERS, limit)]).await;
     nexus_task(&deps.tasks).await;
-    sleep(limit).await;
+    time_passes(limit).await;
     server.task().await;
     let kinds = server.nexus_kinds().await;
     assert_eq!(kinds, [SCHEDULED, "NexusOperationTimedOut"]);
@@ -612,7 +612,7 @@ async fn a_call_has_the_time_that_is_left_after_the_look_for_a_name() {
     let deps = endpoints(handler.clone()).await;
     let limit = Duration::from_secs(6);
     let (server, names) = Server::that_calls_without_names(&deps, OUTSIDE, limit).await;
-    sleep(Duration::from_secs(2)).await;
+    time_passes(Duration::from_secs(2)).await;
     names.send(true).unwrap();
     server.task().await;
     assert_eq!(server.nexus_kinds().await, [SCHEDULED, COMPLETED]);
@@ -636,7 +636,7 @@ async fn nobody_is_called_for_an_operation_that_ended_during_the_look_for_a_name
         let deps = endpoints(handler.clone()).await;
         let limit = Duration::from_secs(2);
         let (server, names) = Server::that_calls_without_names(&deps, endpoint, limit).await;
-        sleep(Duration::from_millis(2_500)).await;
+        time_passes(Duration::from_millis(2_500)).await;
         let ended = [SCHEDULED, "NexusOperationTimedOut"];
         assert_eq!(server.nexus_kinds().await, ended);
         nobody_is_called(&deps, &handler, &names).await;
@@ -651,7 +651,7 @@ async fn a_server_that_was_replaced_during_the_look_for_a_name_calls_nobody() {
         let handler = Handler::answers([]);
         let deps = endpoints(handler.clone()).await;
         let (server, names) = Server::that_calls_without_names(&deps, endpoint, None).await;
-        sleep(Duration::from_secs(1)).await;
+        time_passes(Duration::from_secs(1)).await;
         let next = workers_only().await;
         let (_next_names, away) = watch::channel(false);
         let server = server.restarted_with(|config| {
@@ -676,7 +676,7 @@ async fn a_call_does_not_wait_for_ever_for_the_name_of_its_namespace() {
     server.task().await;
     let asks = schedule_operation(WORKERS, None);
     server.complete(vec![asks]).await;
-    sleep(Duration::from_secs(1)).await;
+    time_passes(Duration::from_secs(1)).await;
     names.send(true).unwrap();
     let began = Instant::now();
     nexus_task(&deps.tasks).await;
@@ -712,7 +712,7 @@ async fn a_start_that_no_worker_answers_is_made_again() {
     let server = Server::that_calls(&deps, vec![schedule_operation(WORKERS, None)]).await;
     let began = Instant::now();
     let first = nexus_task(&deps.tasks).await;
-    sleep(Duration::from_millis(9_050)).await;
+    time_passes(Duration::from_millis(9_050)).await;
     let op = server.operation().await;
     assert_eq!(op.attempt, 1);
     let failure = payload_to_failure(&op.last_attempt_failure.unwrap());
@@ -777,12 +777,10 @@ async fn work_goes_out_once_if_a_workflow_goes_on_before_the_start_gets_to_it() 
     let server = server.restarted_with(uses(&deps)).await;
     let asks = schedule_operation(WORKERS, None);
     server.complete(vec![asks]).await;
-    let handed_out = || server.waiting(OTHERS, TaskKind::Workflow);
-    assert!(handed_out() < 200, "the start is through already");
+    let through = server.waiting(OTHERS, TaskKind::Workflow);
+    assert!(through < 200, "the start is through already");
     assert_eq!(server.waiting(QUEUE, TaskKind::Activity), 0);
-    while handed_out() < 200 {
-        turns().await;
-    }
+    server.hands_out(OTHERS, TaskKind::Workflow, 200).await;
     turns().await;
     assert_eq!(server.waiting(QUEUE, TaskKind::Activity), 1);
     nexus_task(&deps.tasks).await;
@@ -846,9 +844,8 @@ async fn a_busy_handler_is_called_again_after_a_restart() {
     ]);
     let deps = endpoints(handler.clone()).await;
     let server = Server::that_calls(&deps, vec![schedule_operation(OUTSIDE, None)]).await;
-    sleep(Duration::from_millis(100)).await;
-    let op = server.operation().await;
-    assert!(op.next_attempt_at.is_some(), "{op:?}");
+    let pauses = async || server.operation().await.next_attempt_at.is_some();
+    server.until("the pause before the next call", pauses).await;
     let server = server.restarted_with(uses(&deps)).await;
     assert_eq!(handler.calls().len(), 1);
     server.task().await;
@@ -874,12 +871,13 @@ async fn an_outage_makes_no_call_twice() {
     assert_eq!(handler.calls().len(), 2);
     server.down.store(true, Ordering::Relaxed);
     handler.awake.send_replace(true);
-    sleep(Duration::from_secs(30)).await;
+    time_passes(Duration::from_secs(30)).await;
     server.down.store(false, Ordering::Relaxed);
-    sleep(Duration::from_secs(30)).await;
+    let done = [SCHEDULED, SCHEDULED, COMPLETED, COMPLETED];
+    let are_there = async || server.nexus_kinds().await == done;
+    server.until("the result of both", are_there).await;
+    nothing_follows().await;
     assert_eq!(handler.calls().len(), 2);
-    let kinds = server.nexus_kinds().await;
-    assert_eq!(kinds, [SCHEDULED, SCHEDULED, COMPLETED, COMPLETED]);
 }
 
 // A handler whose answers can't be written to history is called 70 times. After that nobody is
@@ -895,14 +893,14 @@ async fn a_handler_whose_answers_cannot_be_written_is_left_alone() {
     let server = Server::that_calls(&deps, vec![schedule_operation(OUTSIDE, None)]).await;
     let calls = || u32::try_from(handler.calls().len()).unwrap();
     let hours = Duration::from_secs(4 * 3_600);
-    sleep(hours).await;
+    time_passes(hours).await;
     assert_eq!(calls(), MAX_CONVERSION_FAILURES);
     let op = server.operation().await;
     assert!(op.delivery_stopped);
     assert_eq!(op.attempt, 0);
 
     let server = server.restarted_with(uses(&deps)).await;
-    sleep(hours).await;
+    time_passes(hours).await;
     assert_eq!(calls(), MAX_CONVERSION_FAILURES);
     let done = callback_of(WORKFLOW, succeeds());
     assert!(server.resolve(&op, None, done).await.unwrap());

@@ -3,7 +3,6 @@
 //! calls nobody (`transfer_queue_active_task_executor.go:511-1177 @ v1.32.0`).
 
 use tokeira_kernel::{ParentClosePolicy, WorkflowTaskFailedCause};
-use tokio::time::timeout;
 
 use super::{
     cross_run::{TARGET, TARGET_RUN, calls},
@@ -84,7 +83,7 @@ async fn a_workflow_closes_only_once_its_history_says_how_its_calls_went() {
                 fast.fail_workflow_task(token, too_large, None, worker(), request)
                     .await
             });
-            sleep(Duration::from_secs(3)).await;
+            time_passes(Duration::from_secs(3)).await;
             assert_eq!(server.status().await, ExecutionStatus::Running);
             server.reaches_all_logs();
             closes.await.unwrap().unwrap();
@@ -110,10 +109,10 @@ async fn a_run_times_out_only_once_its_history_says_how_its_calls_went() {
     server
         .complete_run(run, vec![signal(TARGET, None, false)])
         .await;
-    sleep(Duration::from_secs(5)).await;
+    time_passes(Duration::from_secs(5)).await;
     assert!(server.state_of(run).await.is_open());
     server.reaches_all_logs();
-    sleep(Duration::from_secs(20)).await;
+    server.has(run, "WorkflowExecutionTimedOut").await;
     assert_eq!(
         server.count_of(target, "WorkflowExecutionSignaled").await,
         1
@@ -140,16 +139,17 @@ async fn a_child_is_terminated_only_once_its_history_says_how_its_calls_went() {
     server.goes_on_with(child.run_key, calls).await;
     let request = server.terminate_request("terminate");
     server.terminate(parent, request).await.unwrap();
-    sleep(Duration::from_secs(3)).await;
+    time_passes(Duration::from_secs(3)).await;
     assert!(server.state_of(child.run_key).await.is_open());
     server.reaches_all_logs();
-    sleep(Duration::from_secs(20)).await;
+    let closes = "WorkflowExecutionTerminated";
+    server.has(child.run_key, closes).await;
     let kinds = server.kinds_in(child.run_key).await;
     let recorded = kinds
         .iter()
         .any(|kind| kind == "ExternalWorkflowExecutionSignaledV2");
     assert!(recorded, "{kinds:?}");
-    assert_eq!(kinds.last().unwrap(), "WorkflowExecutionTerminated");
+    assert_eq!(kinds.last().unwrap(), closes);
 }
 
 // What the worker didn't know when it decided to close comes first
@@ -164,7 +164,8 @@ async fn a_worker_hears_how_its_calls_went_before_it_can_close_the_run() {
         fast.complete_workflow_task(done, deployment, None, QueryAnswers::new())
             .await
     });
-    sleep(Duration::from_secs(3)).await;
+    time_passes(Duration::from_secs(3)).await;
+    assert!(!closes.is_finished());
     server.reaches_all_logs();
     closes.await.unwrap().unwrap_err();
     assert_eq!(server.status().await, ExecutionStatus::Running);
@@ -186,7 +187,8 @@ async fn a_client_that_gives_up_waiting_for_a_call_closes_nothing() {
         let gives_up = timeout(Duration::from_secs(3), server.terminate(run, request));
         assert!(gives_up.await.is_err(), "the call is in doubt");
         server.reaches_all_logs();
-        sleep(Duration::from_secs(20)).await;
+        server.has(run, recorded).await;
+        nothing_follows().await;
         assert_eq!(server.status().await, ExecutionStatus::Running);
         assert_eq!(server.count_of(target, arrives).await, 1);
         assert_eq!(server.count_of(run, recorded).await, 1);
@@ -208,12 +210,12 @@ async fn a_close_that_waits_comes_before_later_calls() {
     let start = start_request(&later, TARGET_RUN, server.now());
     server.send(start).await.unwrap();
     server.complete(vec![signal(&later, None, false)]).await;
-    sleep(Duration::from_secs(1)).await;
+    time_passes(Duration::from_secs(1)).await;
     let later = run_key(&later, TARGET_RUN);
     let before = server.kinds_in(later).await;
     server.reaches_all_logs();
     closes.await.unwrap().unwrap();
-    sleep(Duration::from_secs(20)).await;
+    nothing_follows().await;
     assert_eq!(
         server.count_of(target, "WorkflowExecutionSignaled").await,
         1
@@ -242,7 +244,7 @@ async fn a_call_that_comes_after_the_close_of_its_caller_is_not_made() {
         let start = start_request(TARGET, TARGET_RUN, server.now());
         server.send(start).await.unwrap();
         answers.send(true).unwrap();
-        sleep(Duration::from_secs(60)).await;
+        time_passes(Duration::from_secs(60)).await;
         let target = run_key(TARGET, TARGET_RUN);
         let begun = ["WorkflowExecutionStartedV2", "WorkflowTaskScheduled"];
         assert_eq!(server.kinds_in(target).await, begun);

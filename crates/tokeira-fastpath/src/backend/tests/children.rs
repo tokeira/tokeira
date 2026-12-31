@@ -335,7 +335,7 @@ async fn a_parent_that_closes_before_its_child_starts_gets_none() {
         server.task().await;
         answers.send(false).unwrap();
         server.complete(vec![start_child(policy, |_| {})]).await;
-        turns().await;
+        looks_for_a_name(&answers).await;
         server.terminates(run_key(WORKFLOW, RUN)).await;
         assert!(server.load_run(child()).await.unwrap().is_none());
         answers.send(true).unwrap();

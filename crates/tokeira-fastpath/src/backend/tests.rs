@@ -20,7 +20,7 @@ use tokeira_storage::fast_path::{Append, Call, Fault, InMemoryFastPathStore, Ste
 use tokeira_types::{ExecutionStatus, QueueKey, TaskKind, TaskQueueName};
 use tokio::{
     sync::watch,
-    task::JoinHandle,
+    task::{JoinHandle, yield_now},
     time::{Instant, sleep, timeout},
 };
 
@@ -64,6 +64,12 @@ fn log_of(workflow_id: &str) -> u8 {
     log_for(&NAMESPACE_ID.0.to_string(), workflow_id)
 }
 
+/// What memory calls a workflow ID.
+fn hash_of(workflow_id: &str) -> IdHash {
+    let namespace = NAMESPACE_ID.0.to_string();
+    id_hash(&namespace, workflow_archetype(), workflow_id)
+}
+
 /// `count` workflow IDs whose runs are all in `log`.
 fn ids_in(log: u8, count: usize) -> Vec<String> {
     let ids = (0..).map(|n| format!("workflow-{n}"));
@@ -90,9 +96,29 @@ async fn time_passes(time: Duration) {
 }
 
 /// What has happened should not happen again. Pass the time of the longest pause before another
-/// attempt, which is five seconds, and more, so that a second one would have come.
+/// attempt, which is ten seconds ([`Pauses`]), and more, so that a second one would have come.
+///
+/// [`Pauses`]: crate::pauses::Pauses
 async fn nothing_follows() {
     time_passes(Duration::from_secs(20)).await;
+}
+
+/// Let everybody go on until `holds`, and no time pass. `what` says what that is. This is for what
+/// a server does without a call to its store, which [`Server::until`] looks after.
+async fn soon(what: &str, holds: impl Fn() -> bool) {
+    for _ in 0..10_000 {
+        if holds() {
+            return;
+        }
+        yield_now().await;
+    }
+    panic!("{what} never comes");
+}
+
+/// Wait until somebody waits for a name that [`SlowNames`] with the receiver of `names` doesn't
+/// give yet.
+async fn looks_for_a_name(names: &watch::Sender<bool>) {
+    soon("the look for a name", || names.receiver_count() > 1).await;
 }
 
 /// A registry of namespaces that answers only while it is told to.
@@ -278,6 +304,23 @@ impl Server {
         };
         let comes = timeout(Duration::from_secs(60), looks).await;
         assert!(comes.is_ok(), "{what} never comes");
+    }
+
+    /// Wait until `count` calls and closes of `workflow_id` are under way or wait for each other.
+    async fn has_under_way(&self, workflow_id: &str, count: usize) {
+        let under_way = || self.logs().residents().under_way(hash_of(workflow_id)) == count;
+        soon("a call or a close", under_way).await;
+    }
+
+    /// Wait until the writer of `log` gets a change, after it has had `changes`.
+    async fn sends_after(&self, log: u8, changes: usize) {
+        soon("a change", || self.logs().sent(log) > changes).await;
+    }
+
+    /// Wait until this server calls its store again, after `calls` times.
+    async fn calls_after(&self, calls: usize) {
+        let calls_again = || self.calls.load(Ordering::Relaxed) > calls;
+        soon("a call to the store", calls_again).await;
     }
 
     /// Wait until the store has written something and the server hasn't heard of it, as

@@ -266,6 +266,9 @@ pub struct Queue {
     copies_wanted: Arc<Notify>,
     trouble: watch::Receiver<Option<Arc<str>>>,
     state: Arc<State>,
+    /// How many entries this has got so far, so that a test can wait for one.
+    #[cfg(test)]
+    pub(crate) sent: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl Queue {
@@ -293,6 +296,8 @@ impl Queue {
         let (answer, answered) = oneshot::channel();
         // If there is no writer any more, the entry is dropped, and that ends the wait below.
         let _ = self.entries.send(Waiting { entry, answer });
+        #[cfg(test)]
+        self.sent.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         answered.await.unwrap_or_else(|_| {
             // Usually the fast path has stopped, and that reason counts. A writer that has gone
             // without a word leaves the log and memory in a state that nobody knows.
@@ -394,6 +399,8 @@ impl Writer {
             copies_wanted: Arc::default(),
             trouble: trouble.subscribe(),
             state: self.state.clone(),
+            #[cfg(test)]
+            sent: Arc::default(),
         };
         let task = Task {
             label: self.log.to_string(),

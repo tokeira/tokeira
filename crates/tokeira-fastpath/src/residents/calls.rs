@@ -111,6 +111,13 @@ impl Calls {
         Some(hold)
     }
 
+    /// How many have something of the workflow `id` or wait for it.
+    #[cfg(test)]
+    pub(super) fn holders(&self, id: IdHash) -> usize {
+        let workflows = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        workflows.get(&id).map_or(0, |workflow| workflow.holders)
+    }
+
     /// It is there before the wait for more, so that it also cleans up if the caller stops waiting.
     fn nothing(&self, id: IdHash) -> Hold {
         let mut workflows = self.0.lock().unwrap_or_else(PoisonError::into_inner);

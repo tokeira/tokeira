@@ -284,7 +284,7 @@ impl Server {
         });
         server.begins_with(&[URL]).await;
         server.complete(vec![complete_workflow()]).await;
-        turns().await;
+        looks_for_a_name(&names).await;
         (server, names)
     }
 }

@@ -325,6 +325,14 @@ impl Logs {
         self.running.closed().await;
     }
 
+    /// How many changes the writer of `log` has got so far.
+    #[cfg(test)]
+    pub(crate) fn sent(&self, log: u8) -> usize {
+        let queues = self.queues.get().expect("the logs are open");
+        let sent = &queues[usize::from(log)].sent;
+        sent.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     async fn queue(&self, log: u8) -> Result<&Queue, WriteError> {
         self.ready().await?;
         let queues = self.queues.get().expect("they are there before it serves");

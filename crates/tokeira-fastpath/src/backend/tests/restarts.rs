@@ -11,8 +11,9 @@ use tokio::{
 };
 
 use super::*;
-use crate::testing::workflows::{
-    complete_workflow, payload, schedule_activity, signal, start_request,
+use crate::{
+    matching::queue_id,
+    testing::workflows::{complete_workflow, payload, schedule_activity, signal, start_request},
 };
 
 /// The queue of a workflow whose tasks don't stand behind those of others.
@@ -336,8 +337,9 @@ async fn a_run_answers_before_it_is_back_as_it_does_afterwards() {
     assert!(answered.pending_workflow_task.is_some());
     server.own_task().await;
     // No time has passed until now.
-    time_passes(Duration::from_millis(60_001)).await;
-    assert_eq!(server.status().await, ExecutionStatus::TimedOut);
+    time_passes(Duration::from_secs(59)).await;
+    assert_eq!(server.status().await, ExecutionStatus::Running);
+    server.times_out(WORKFLOW).await;
 }
 
 // v1.32.0 knows only in memory that a run is about to close (`workflowCloseAttempted`,
@@ -608,8 +610,9 @@ async fn a_start_counts_also_if_its_client_has_gone() {
     server.ready().await.unwrap();
     server.down.store(true, Ordering::Relaxed);
     let (fast, start) = (server.fast.clone(), server.start_request());
+    let calls = server.calls.load(Ordering::Relaxed);
     let client = tokio::spawn(async move { fast.start(start, None, None).await });
-    turns().await;
+    server.calls_after(calls).await;
     let run = run_key(WORKFLOW, RUN);
     assert!(server.load_run(run).await.unwrap().is_none());
     client.abort();
@@ -634,10 +637,12 @@ async fn a_signal_whose_client_has_gone_before_it_was_sent_is_not_made() {
         tokio::spawn(async move { fast.signal(run, signal).await })
     };
     server.down.store(true, Ordering::Relaxed);
+    let calls = server.calls.load(Ordering::Relaxed);
     let first = send(&ids[0], "first");
-    turns().await;
+    server.calls_after(calls).await;
+    let sent = server.logs().sent(0);
     let gone = send(&ids[1], "gone");
-    turns().await;
+    server.sends_after(0, sent).await;
     gone.abort();
     assert!(gone.await.unwrap_err().is_cancelled());
     server.down.store(false, Ordering::Relaxed);
@@ -658,7 +663,8 @@ async fn a_server_that_stops_says_so_to_everybody_who_waits() {
         fast.poll_workflow_task(&queue, false, worker(), wait, never)
             .await
     });
-    turns().await;
+    let queue = queue_id(&queue_of(QUEUE, TaskKind::Workflow));
+    soon("the poll", || server.matching.has_poller(&queue)).await;
     let began = Instant::now();
     server.logs().shut_down().await;
     let polled = poll.await.unwrap().map(drop);

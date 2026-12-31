@@ -184,6 +184,13 @@ impl Residents {
         self.calls.whole_now(id)
     }
 
+    /// How many calls and closes of the workflow `id` there are, with those that wait for others
+    /// of them.
+    #[cfg(test)]
+    pub(crate) fn under_way(&self, id: IdHash) -> usize {
+        self.calls.holders(id)
+    }
+
     /// Keep a run in memory for as long as the answer lives. `None` if memory doesn't know it.
     #[must_use]
     pub fn pin(&self, log: u8, run: RunKey) -> Option<Pinned> {

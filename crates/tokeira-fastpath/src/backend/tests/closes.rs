@@ -54,7 +54,7 @@ impl Server {
         server
             .goes_on_with(run_key(WORKFLOW, RUN), vec![command])
             .await;
-        turns().await;
+        server.has_under_way(WORKFLOW, 1).await;
         (server, target)
     }
 
@@ -146,8 +146,7 @@ async fn a_close_is_refused_while_its_calls_can_not_come_to_their_end() {
                 asks_to_try_again(refused.expect("it waits no longer").unwrap());
             }
             let at_once = server.is_closed_by(by).await;
-            turns().await;
-            assert!(at_once.is_finished());
+            soon("the refusal", || at_once.is_finished()).await;
             asks_to_try_again(at_once.await.unwrap());
             server.reaches_all_logs();
             server.has(run, recorded).await;
@@ -164,11 +163,10 @@ async fn a_close_is_refused_while_its_calls_can_not_come_to_their_end() {
 async fn a_close_that_waits_ends_with_its_server() {
     let (server, _) = Server::with_a_call_in_doubt(signal(TARGET, None, false)).await;
     let closes = server.is_closed_by(By::Client).await;
-    time_passes(Duration::from_secs(1)).await;
+    server.has_under_way(WORKFLOW, 2).await;
     let logs = server.logs().clone();
     let stops = tokio::spawn(async move { logs.shut_down().await });
-    turns().await;
-    assert!(closes.is_finished());
+    soon("the end of the wait", || closes.is_finished()).await;
     asks_to_try_again(closes.await.unwrap());
     stops.await.unwrap();
 }
@@ -286,11 +284,13 @@ async fn a_child_that_goes_on_before_its_parent_can_end_it_is_ended_all_the_same
         *retry_policy = Some(attempts(2));
     };
     let (server, first) = Server::with_a_child_in_doubt(tried_again).await;
+    // The call and the timeout, and then the policy.
     time_passes(Duration::from_secs(3)).await;
+    server.has_under_way(CHILD, 2).await;
     let request = server.terminate_request("terminate");
     let parent = run_key(WORKFLOW, RUN);
     server.terminate(parent, request).await.unwrap();
-    turns().await;
+    server.has_under_way(CHILD, 3).await;
     server.reaches_all_logs();
     server.has(first, "WorkflowExecutionTimedOut").await;
     let child = WorkflowId(CHILD.into());
@@ -353,11 +353,11 @@ async fn a_close_that_waits_comes_before_later_calls() {
     let request = server.terminate_request("terminate");
     let fast = server.fast.clone();
     let closes = tokio::spawn(async move { fast.terminate(run, request).await });
-    turns().await;
+    server.has_under_way(WORKFLOW, 2).await;
     let start = start_request(&later, TARGET_RUN, server.now());
     server.send(start).await.unwrap();
     server.complete(vec![signal(&later, None, false)]).await;
-    time_passes(Duration::from_secs(1)).await;
+    server.has_under_way(WORKFLOW, 3).await;
     let later = run_key(&later, TARGET_RUN);
     let before = server.kinds_in(later).await;
     server.reaches_all_logs();
@@ -384,7 +384,7 @@ async fn a_call_that_comes_after_the_close_of_its_caller_is_not_made() {
         server.task().await;
         answers.send(false).unwrap();
         server.complete(vec![command]).await;
-        turns().await;
+        looks_for_a_name(&answers).await;
         let request = server.terminate_request("terminate");
         let run = run_key(WORKFLOW, RUN);
         server.terminate(run, request).await.unwrap();
@@ -402,10 +402,7 @@ async fn a_call_that_comes_after_the_close_of_its_caller_is_not_made() {
 // can be in one log, and can even have the same lock.
 #[tokio::test(start_paused = true)]
 async fn two_workflows_that_call_each_other_can_close_at_once() {
-    let lock = |it: &str| {
-        let id = id_hash(&NAMESPACE_ID.0.to_string(), workflow_archetype(), it);
-        (log(it), residents::place(id))
-    };
+    let lock = |it: &str| (log(it), residents::place(hash_of(it)));
     let others = [
         id_that(|it| log(it) != log(WORKFLOW)),
         id_that(|it| log(it) == log(WORKFLOW)),
@@ -422,6 +419,9 @@ async fn two_workflows_that_call_each_other_can_close_at_once() {
         let (there, back) = tokio::join!(server.answer(there), server.answer(back));
         there.unwrap();
         back.unwrap();
+        let ids = [WORKFLOW, &other].map(hash_of);
+        let calls = |id: &IdHash| server.logs().residents().under_way(*id) > 0;
+        soon("a call on both sides", || ids.iter().all(calls)).await;
         let close = |run| server.terminate(run, server.terminate_request("terminate"));
         let both = async { tokio::join!(close(one), close(two)) };
         let (first, second) = timeout(Duration::from_secs(5), both)

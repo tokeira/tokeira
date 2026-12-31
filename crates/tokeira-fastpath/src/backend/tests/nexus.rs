@@ -202,17 +202,21 @@ async fn nexus_task(tasks: &NexusTaskBroker) -> NexusTask {
     task.await.expect("the workers have got nothing")
 }
 
+/// The workers of [`WORKERS`] wait for a while and get nothing.
+async fn no_worker_is_called(deps: &NexusDeps) {
+    let queue = TaskQueueName(NEXUS_QUEUE.into());
+    let task = deps.tasks.poll(NAMESPACE_ID, queue, A_WHILE).await;
+    assert!(task.is_none(), "{task:?}");
+}
+
 /// Once `names` can be looked up, neither the workers of [`WORKERS`], who wait for that, nor
 /// `handler` get anything.
 async fn nobody_is_called(deps: &NexusDeps, handler: &Handler, names: &watch::Sender<bool>) {
-    let queue = TaskQueueName(NEXUS_QUEUE.into());
     let come_back = async {
-        turns().await;
+        looks_for_a_name(names).await;
         names.send(true).unwrap();
     };
-    let poll = deps.tasks.poll(NAMESPACE_ID, queue, A_WHILE);
-    let (task, ()) = tokio::join!(poll, come_back);
-    assert!(task.is_none(), "{task:?}");
+    tokio::join!(no_worker_is_called(deps), come_back);
     assert!(handler.calls().is_empty(), "{:?}", handler.calls());
 }
 
@@ -359,6 +363,7 @@ fn handler_type(failure: &Failure) -> &str {
 const SCHEDULED: &str = "NexusOperationScheduled";
 const STARTED: &str = "NexusOperationStarted";
 const COMPLETED: &str = "NexusOperationCompleted";
+const CANCEL_REQUESTED: &str = "NexusOperationCancelRequested";
 
 // The endpoint was deleted after the workflow had asked for the operation. That fails it for good,
 // and the workflow goes on (`components/nexusoperations/executors.go:178-190 @ v1.32.0`).
@@ -730,11 +735,10 @@ async fn an_answer_is_recorded_although_no_name_can_be_looked_up() {
     let deps = endpoints(handler.clone()).await;
     let (server, names) = Server::that_calls_without_names(&deps, OUTSIDE, None).await;
     names.send(true).unwrap();
-    turns().await;
-    assert_eq!(handler.calls().len(), 1);
+    soon("the call", || handler.calls().len() == 1).await;
     names.send(false).unwrap();
     handler.awake.send_replace(true);
-    turns().await;
+    server.has(run_key(WORKFLOW, RUN), COMPLETED).await;
     assert_eq!(server.nexus_kinds().await, [SCHEDULED, COMPLETED]);
 }
 
@@ -951,15 +955,37 @@ async fn an_operation_that_its_own_completion_gives_up_calls_nobody() {
     let scheduled_event_id = 5;
     let schedule = || schedule_operation(WORKERS, Duration::from_secs(5));
     let cancel = WorkflowCommand::CancelNexusOperation { scheduled_event_id };
+    let mut events = vec![SCHEDULED];
     for commands in [
         vec![schedule(), complete_workflow()],
         vec![schedule(), cancel, complete_workflow()],
     ] {
         let deps = workers_only().await;
         let server = Server::that_calls(&deps, commands).await;
-        assert_eq!(server.status().await, ExecutionStatus::Completed);
-        let queue = TaskQueueName(NEXUS_QUEUE.into());
-        let task = deps.tasks.poll(NAMESPACE_ID, queue, A_WHILE).await;
-        assert!(task.is_none(), "{task:?}");
+        let ends = [&events[..], &["WorkflowExecutionCompleted"]].concat();
+        server.ends_with(run_key(WORKFLOW, RUN), &ends).await;
+        no_worker_is_called(&deps).await;
+        let _server = server.restarted_with(uses(&deps)).await;
+        no_worker_is_called(&deps).await;
+        events.push(CANCEL_REQUESTED);
     }
+}
+
+// The same for an operation that has started, whose cancellation would be a call at once
+// (`components/nexusoperations/workflow/commands.go:220-239,299-323`,
+// `components/nexusoperations/tasks.go:98-103,179-183 @ v1.32.0`).
+#[tokio::test(start_paused = true)]
+async fn a_cancellation_that_its_own_completion_gives_up_calls_nobody() {
+    let deps = workers_only().await;
+    let (server, op) = Server::with_a_started_operation(&deps).await;
+    server.task().await;
+    let scheduled_event_id = op.scheduled_event_id;
+    let cancel = WorkflowCommand::CancelNexusOperation { scheduled_event_id };
+    let ended = server.try_complete(vec![cancel, complete_workflow()]).await;
+    assert_eq!(ended.unwrap().state.status, ExecutionStatus::Completed);
+    let ends = [CANCEL_REQUESTED, "WorkflowExecutionCompleted"];
+    server.ends_with(run_key(WORKFLOW, RUN), &ends).await;
+    no_worker_is_called(&deps).await;
+    let _server = server.restarted_with(uses(&deps)).await;
+    no_worker_is_called(&deps).await;
 }

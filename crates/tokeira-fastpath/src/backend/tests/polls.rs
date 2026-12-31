@@ -1,6 +1,8 @@
 //! How a poll gets a task, and that no task is lost if its worker goes away, if its start is refused
 //! or if the store doesn't answer.
 
+use std::{future::poll_fn, pin::pin, task::Poll};
+
 use tokeira_runtime::scope_poll_match;
 use tokeira_types::{BuildId, DeploymentId};
 use tokio::task::yield_now;
@@ -222,6 +224,42 @@ async fn a_poll_that_leaves_early_takes_no_task_with_it() {
     server.task().await;
     server.complete(vec![schedule_activity()]).await;
     assert!(poll().await.is_some(), "a task that is there goes first");
+}
+
+// The poll has waited for the fast path to open, and its time was over before anybody looked at it
+// again. The task is for the next one, which wants only what is there.
+#[tokio::test(start_paused = true)]
+async fn a_poll_that_waited_for_the_opening_takes_nothing_after_its_time() {
+    for kind in [TaskKind::Workflow, TaskKind::Activity] {
+        let server = Server::new();
+        server.begin().await;
+        if kind == TaskKind::Activity {
+            server.task().await;
+            server.complete(vec![schedule_activity()]).await;
+        }
+        let server = server.restarted().await;
+        server.down.store(true, Ordering::Relaxed);
+        let gets_a_task = async |wait| {
+            let (queue, never) = (queue_of(QUEUE, kind), std::future::pending());
+            match kind {
+                TaskKind::Activity => {
+                    let polled = server.poll_activity_task(&queue, worker(), wait, never);
+                    polled.await.unwrap().is_some()
+                }
+                _ => server.poll_at(QUEUE, wait).await.is_some(),
+            }
+        };
+        let mut late = pin!(gets_a_task(Duration::from_secs(1)));
+        let waits = poll_fn(|cx| Poll::Ready(late.as_mut().poll(cx).is_pending()));
+        assert!(waits.await);
+        server.down.store(false, Ordering::Relaxed);
+        server.ready().await.unwrap();
+        server.hands_out(QUEUE, kind, 1).await;
+        tokio::time::advance(Duration::from_millis(1_100)).await;
+        assert!(!late.await);
+        assert_eq!(server.waiting(QUEUE, kind), 1);
+        assert!(gets_a_task(Duration::ZERO).await);
+    }
 }
 
 // The worker goes away while its task starts. The start is carried out, and its timeout brings the

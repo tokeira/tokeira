@@ -739,10 +739,17 @@ impl Matching {
     /// workflow tasks go first, as in the existing broker, so read-only work never
     /// delays progress. Only queues of workflow tasks have queries.
     ///
+    /// This waits until `deadline` and takes nothing after it, however late somebody
+    /// polls it. Without a deadline it looks once and doesn't wait.
+    ///
     /// A take records its match in the poll's slot
     /// ([`poller_scaling::record_poll_match`]) for the poll's scaling decision
     /// ([`Self::scaling_decision`]).
-    pub(crate) async fn pop(&self, id: &QueueId, deadline: tokio::time::Instant) -> Option<Popped> {
+    pub(crate) async fn pop(
+        &self,
+        id: &QueueId,
+        deadline: Option<tokio::time::Instant>,
+    ) -> Option<Popped> {
         let queue = self.queue(id);
         let began = tokio::time::Instant::now();
         *queue.last_poll.lock().expect("queue lock poisoned") = Some(began);
@@ -755,6 +762,15 @@ impl Matching {
             let taken = {
                 let mut entries = queue.entries.lock().expect("queue lock poisoned");
                 let mut queries = queue.queries.lock().expect("queue lock poisoned");
+                // Asked with the locks, so nothing comes between this and the take. What
+                // the poll was perhaps woken for is for the next one.
+                if deadline.is_some_and(|ends| tokio::time::Instant::now() >= ends) {
+                    if !entries.queued.is_empty() || !queries.is_empty() {
+                        queue.ready.notify_one();
+                    }
+                    entries.withdraw(queue.waiting.load(Ordering::Relaxed));
+                    return None;
+                }
                 let task = entries.take();
                 let mut query = None;
                 if task.is_none() {
@@ -815,19 +831,13 @@ impl Matching {
                     (None, query) => query.map(Popped::Query),
                 };
             }
+            let ends = deadline?;
             // Counted through a guard: a poll whose client goes away is dropped
             // mid-wait, and must leave the count, and any entry offered to it,
             // as it should.
             let mut waiting = PollWaiting::new(&queue);
-            let ready = tokio::time::timeout_at(deadline, queue.ready.notified()).await;
-            // Both can be over by the time somebody looks, and then `ready` says only that
-            // something is there. It is for the next poll.
-            if tokio::time::Instant::now() >= deadline {
-                if ready.is_ok() {
-                    queue.ready.notify_one();
-                }
-                return None;
-            }
+            // Whether something came or the time is over, the next round finds out.
+            let _ = tokio::time::timeout_at(ends, queue.ready.notified()).await;
             waiting.woken = true;
         }
     }

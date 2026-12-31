@@ -43,15 +43,19 @@ const TIME_TO_START: Duration = Duration::from_secs(1);
 
 /// The time of a worker's poll.
 struct Wait {
-    /// No task is taken after this.
     ends: Instant,
+    /// No task is taken after this, which is [`Self::ends`]. A poll that doesn't want to wait has
+    /// none.
+    deadline: Option<Instant>,
     has_looked: bool,
 }
 
 impl Wait {
     fn new(timeout: Duration) -> Self {
+        let ends = Instant::now() + timeout;
         Self {
-            ends: Instant::now() + timeout,
+            ends,
+            deadline: (!timeout.is_zero()).then_some(ends),
             has_looked: false,
         }
     }
@@ -174,12 +178,12 @@ impl FastPath {
         wait: &mut Wait,
         leave: Pin<&mut (impl Future<Output = ()> + Send)>,
     ) -> Result<Option<Popped>> {
-        // The first look is free. A queue can be full of tasks that nobody needs any more, or
-        // that can't be started.
-        if mem::replace(&mut wait.has_looked, true) && Instant::now() >= wait.ends {
+        // Without a wait there is one look. A queue can be full of tasks that nobody needs any
+        // more, or that can't be started.
+        if mem::replace(&mut wait.has_looked, true) && wait.deadline.is_none() {
             return Ok(None);
         }
-        let (id, deadline) = (queue_id(queue), wait.ends);
+        let (id, deadline) = (queue_id(queue), wait.deadline);
         tokio::select! {
             // To take a task is the last thing that `pop` does. So ending its wait here can't
             // lose one, and one that is there goes before `leave`. After a stop none can start.

@@ -69,8 +69,12 @@ fn entry(n: u64) -> Entry {
     }
 }
 
-fn far() -> tokio::time::Instant {
-    tokio::time::Instant::now() + Duration::from_secs(60)
+fn within(wait: Duration) -> Option<tokio::time::Instant> {
+    Some(tokio::time::Instant::now() + wait)
+}
+
+fn far() -> Option<tokio::time::Instant> {
+    within(Duration::from_secs(60))
 }
 
 async fn polls_waiting(matching: &Matching, id: &QueueId, polls: usize) {
@@ -244,8 +248,8 @@ async fn a_stale_task_restarts_the_wait() {
 async fn a_poll_that_takes_nothing_records_no_match() {
     let matching = Matching::default();
     let id = queue_id();
-    let deadline = tokio::time::Instant::now() + Duration::from_millis(10);
-    let (popped, matched) = scope_poll_match(None, matching.pop(&id, deadline)).await;
+    let soon = within(Duration::from_millis(10));
+    let (popped, matched) = scope_poll_match(None, matching.pop(&id, soon)).await;
     assert!(popped.is_none());
     assert!(matched.is_none());
 }
@@ -314,7 +318,7 @@ async fn idle_queues_go_once_there_are_many() {
     let queue = |name: String| (namespace, name, TaskKind::Workflow);
     let id = |n: usize| queue(format!("sticky-{n}"));
     for n in 0..FEW_QUEUES - 2 {
-        let soon = tokio::time::Instant::now() + Duration::from_millis(1);
+        let soon = within(Duration::from_millis(1));
         assert!(matching.pop(&id(n), soon).await.is_none());
     }
     let sticky = Entry::Workflow {
@@ -326,7 +330,7 @@ async fn idle_queues_go_once_there_are_many() {
     let (has_a_task, is_polled) = (queue("has-a-task".into()), queue("is-polled".into()));
     matching.add(&has_a_task, entry(1));
     let (m, i) = (Arc::clone(&matching), is_polled.clone());
-    let poll = tokio::spawn(async move { m.pop(&i, far() + 2 * IDLE).await.is_some() });
+    let poll = tokio::spawn(async move { m.pop(&i, within(3 * IDLE)).await.is_some() });
     polls_waiting(&matching, &is_polled, 1).await;
     let count = || matching.queues.lock().unwrap().by_id.len();
     assert_eq!(count(), FEW_QUEUES);
@@ -353,8 +357,7 @@ async fn a_poll_takes_nothing_that_comes_after_its_time() {
     let matching = Matching::default();
     let id = queue_id();
     for query in [false, true] {
-        let ends = tokio::time::Instant::now() + Duration::from_secs(1);
-        let mut late = pin!(matching.pop(&id, ends));
+        let mut late = pin!(matching.pop(&id, within(Duration::from_secs(1))));
         let mut next = pin!(matching.pop(&id, far()));
         std::future::poll_fn(|cx| {
             assert!(late.as_mut().poll(cx).is_pending());
@@ -446,8 +449,6 @@ fn a_run_knows_where_its_tasks_are_whatever_comes_at_once() {
     let run = RunKey(Uuid::from_u128(1));
     let runs = || {
         tokio::runtime::Builder::new_current_thread()
-            // A poll that finds nothing waits, if only until now.
-            .enable_time()
             .build()
             .unwrap()
     };
@@ -459,9 +460,8 @@ fn a_run_knows_where_its_tasks_are_whatever_comes_at_once() {
         });
         threads.spawn(|| {
             runs().block_on(async {
-                let now = tokio::time::Instant::now();
                 for n in 0..20_000 {
-                    let taken = matching.pop(&id, now).await;
+                    let taken = matching.pop(&id, None).await;
                     if let Some(Popped::Task(queued, _)) = taken
                         && n % 2 == 0
                     {

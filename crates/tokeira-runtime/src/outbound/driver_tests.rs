@@ -1174,6 +1174,44 @@ async fn a_full_home_gets_its_second_page_in_the_next_round() {
     );
 }
 
+// The round takes the last place before a stream gets its second page. That stream has rows
+// left, so it goes on as soon as an attempt settles.
+#[tokio::test(start_paused = true)]
+async fn a_second_page_that_finds_every_place_taken_leaves_its_stream_short() {
+    let clock: Arc<dyn Clock> = Arc::new(TestClock::new());
+    let repo = Arc::new(Repo::with_inner(
+        InMemoryStore::with_shard_count(2).with_clock(clock.clone()),
+    ));
+    let mut pass = OutboundPass::new(
+        repo.clone(),
+        Arc::new(HoldStarts),
+        Arc::new(RwLock::new(ShardOwner::new(2))),
+        CancellationToken::new(),
+        clock.clone(),
+        None,
+    );
+    let [first, last] = [ShardId(0), ShardId(1)];
+    commit_starts(&repo, first, 2, clock.now(), 0, 2 * ROWS_PER_VISIT).await;
+    commit_starts(&repo, last, 2, clock.now(), ROWS_PER_VISIT, 0).await;
+    for home in [first, last] {
+        let mut owner = pass.owner.write().unwrap();
+        owner.record_acquired(home, ShardEpoch(1));
+        owner.mark_active(home);
+    }
+    pass.home_in_flight.insert(first, 1);
+    for _ in 0..MAX_IN_FLIGHT - MAX_PER_HOME {
+        pass.tasks.spawn(std::future::pending());
+    }
+    pass.discover().await;
+    assert_eq!(pass.tasks.len(), MAX_IN_FLIGHT);
+    assert_eq!(
+        take_limits(&repo, OperationKind::NexusStart),
+        [ROWS_PER_VISIT - 1, ROWS_PER_VISIT]
+    );
+    let stream = (first, StreamKind::Operation(OperationKind::NexusStart));
+    assert_eq!(pass.discovery.streams[&stream].places, Places::AllFull);
+}
+
 #[tokio::test(start_paused = true)]
 async fn cooldown_follow_on_preserves_the_next_signal_and_admission_limit() {
     let clock: Arc<dyn Clock> = Arc::new(TestClock::new());

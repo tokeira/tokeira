@@ -9,7 +9,7 @@ use tokio::{
 
 use super::*;
 use crate::{
-    loop_counts::loop_counts,
+    loop_counts::{at_rest, loop_counts},
     runtime::repair_tests::{OutgoingPage, Point},
 };
 
@@ -22,6 +22,10 @@ const CALL: OutgoingStream = OutgoingStream::Operation(OperationKind::NexusStart
 /// Long after the start, when the rounds have few streams to read. With 32 homes the order is
 /// then again where it was at the start.
 const SETTLED: Duration = Duration::from_millis(204_800);
+
+/// How long a stream of 32 homes waits for its turn at most. A home begins with another kind in
+/// each circle, which can cost a tick more than the sixteen of a circle.
+const TURN: Duration = Duration::from_millis(1_700);
 
 type Named = (ShardId, OutgoingStream);
 
@@ -41,6 +45,8 @@ enum Answer {
     Hangs,
     /// The attempt settles its row.
     Settles,
+    /// The same, after so long.
+    Takes(Duration),
 }
 type Answers = BTreeMap<StreamKind, Answer>;
 
@@ -108,12 +114,14 @@ impl Executor for Peer {
         let _ = self.attempts.send((Instant::now(), work));
         let mut answers = self.answers.clone();
         let answers = answers.wait_for(|answers| answers.get(&kind) != Some(&Answer::Hangs));
-        let settles = answers.await?.contains_key(&kind);
+        let answer = answers.await?.get(&kind).copied();
         let Key::Operation(row, ..) = key else {
             panic!("no test has {key:?}")
         };
-        if !settles {
-            anyhow::bail!("refused by the test")
+        match answer {
+            None => anyhow::bail!("refused by the test"),
+            Some(Answer::Takes(time)) => tokio::time::sleep(time).await,
+            Some(_) => {}
         }
         settle(&self.repo, &*self.clock, row.source_run, Some(row)).await;
         Ok(())
@@ -223,7 +231,23 @@ impl Driving {
     }
 
     /// Commit so many rows for `stream` at once, or one call.
-    async fn write_rows(&self, (home, stream): Named, rows: usize, later: Duration) -> RunKey {
+    async fn write_rows(&self, stream: Named, rows: usize, later: Duration) -> RunKey {
+        self.write_through(&*self.repo, stream, rows, later).await
+    }
+
+    /// Commit a row for `stream` of which the driver isn't told, as if another process did.
+    async fn write_untold(&self, stream: Named) -> RunKey {
+        let other = self.repo.inner.clone().with_own_wakes();
+        self.write_through(&other, stream, 1, Duration::ZERO).await
+    }
+
+    async fn write_through(
+        &self,
+        repo: &impl RunRepository,
+        (home, stream): Named,
+        rows: usize,
+        later: Duration,
+    ) -> RunKey {
         let mut start = start_on_home(home, self.homes, self.clock.now());
         let state = &mut start.next_state;
         if stream == CALL {
@@ -241,9 +265,7 @@ impl Driving {
             }
         }
         let run = state.run_key;
-        let written = self
-            .repo
-            .commit_transition(run, start, WriteFence::Unfenced);
+        let written = repo.commit_transition(run, start, WriteFence::Unfenced);
         assert!(matches!(
             written.await.unwrap(),
             CommitResult::Applied { .. }
@@ -287,16 +309,6 @@ impl Driving {
             .filter(|page| page.at >= began)
             .map(|page| ((page.at - began).as_millis(), page.rows))
             .collect()
-    }
-
-    /// How many turns of `stream` it takes to find a row that is written now. A scan ends at
-    /// what was the last row as it began. If one is under way, the next turn only ends it.
-    fn turns_to_find(&self, stream: Named) -> u32 {
-        let mut looks = self.scans_of(stream).into_iter().rev();
-        let under_way = looks
-            .find_map(|look| look.rows)
-            .is_some_and(|rows| rows > 0);
-        1 + u32::from(under_way)
     }
 
     fn streams(&self) -> BTreeSet<Named> {
@@ -349,6 +361,9 @@ proptest! {
         runtime().block_on(async {
             // Three rounds go once over the forty streams.
             const CIRCLE: Duration = Duration::from_millis(300);
+            // After a failed read the stream waits for its turn, which may only end the scan
+            // that was under way. The next round then reads the row.
+            const FOUND: Duration = CIRCLE.saturating_add(TICK);
             let mut driving = Driving::new(5);
             let mut written = Vec::new();
             for (quiet, trouble) in phases {
@@ -362,10 +377,9 @@ proptest! {
                     Trouble::Failing(times) => {
                         let at = Instant::now();
                         written.push((SIGNAL, at));
-                        let found = CIRCLE * driving.turns_to_find((BUSY, SIGNAL));
                         let run = driving.write((BUSY, SIGNAL), Duration::ZERO).await;
                         let mut last = driving.next_attempt().await;
-                        prop_assert!(last <= at + found);
+                        prop_assert!(last <= at + FOUND);
                         for failures in 1..times {
                             let next = driving.next_attempt().await;
                             prop_assert_eq!(next - last, Duration::from_secs(1 << failures));
@@ -378,10 +392,9 @@ proptest! {
                         written.push((CALL, at));
                         // The last of these can be at the same instant. It saw the former row.
                         let earlier = driving.looks.len();
-                        let found = CIRCLE * driving.turns_to_find((BUSY, CALL));
                         let run = driving.write((BUSY, CALL), time).await;
                         let tried = driving.next_attempt().await;
-                        prop_assert!(tried >= at + time && tried <= at + time.max(found));
+                        prop_assert!(tried >= at + time && tried <= at + time.max(FOUND));
                         driving.clear(run).await;
                         // If a scan has seen it before, a read of its own has found it now.
                         driving.go_on(Duration::ZERO).await;
@@ -436,11 +449,14 @@ proptest! {
         })?;
     }
 
-    // Feature: quiet-scanners, Property 4: a stream with work is read at the very times at which
-    // it is when no stream rests, however many others wake up, and nothing exceeds a round
+    // Feature: quiet-scanners, Property 4: a stream with work has its turns at the very times at
+    // which it has them when no stream rests, whatever is written into it or into others. In
+    // between it is read only until two scans after a commit into it are over, and nothing
+    // exceeds a round
     #[test]
-    fn others_that_wake_up_take_no_turn_from_a_busy_stream(
+    fn no_commit_moves_the_turn_of_a_busy_stream(
         busy in prop::collection::btree_set((0..12_u32, 0..3_usize), 1..6),
+        waiting in 0..30_usize,
         commits in prop::collection::vec(
             (millis(0..1_500), prop::collection::btree_set((0..12_u32, 0..3_usize), 1..30)),
             1..8,
@@ -459,36 +475,58 @@ proptest! {
                 });
                 for stream in &busy {
                     driving.write(named(stream), Duration::ZERO).await;
+                    if named(stream).1 == CALL {
+                        for _ in 0..waiting {
+                            driving.write(named(stream), Duration::from_secs(3_600)).await;
+                        }
+                    }
                 }
                 let mut touched = Vec::new();
                 for (quiet, streams) in &commits {
                     driving.go_on(*quiet).await;
-                    for stream in streams.difference(&busy) {
+                    for stream in streams {
                         driving.touch(named(stream)).await;
                         touched.push((named(stream), Instant::now()));
                     }
                 }
                 driving.go_on(CIRCLE * 2).await;
-                for (stream, at) in touched {
+                for &(stream, at) in &touched {
                     let looks = driving.scans_of(stream);
                     let next = looks.iter().find(|look| look.at >= at).unwrap();
                     prop_assert!(next.at <= at + CIRCLE);
                 }
-                let mut rounds = BTreeMap::<_, usize>::new();
+                // A visit can have two pages.
+                let mut rounds = BTreeMap::<_, BTreeSet<_>>::new();
                 for look in driving.looks.iter().filter(|look| look.of_scan()) {
-                    *rounds.entry(look.at).or_default() += 1;
+                    rounds.entry(look.at).or_default().insert(look.stream);
                 }
-                prop_assert!(rounds.values().all(|looks| *looks <= VISITS_PER_PASS));
+                prop_assert!(rounds.values().all(|visits| visits.len() <= VISITS_PER_PASS));
                 let begins: Vec<_> = rounds.into_keys().collect();
                 prop_assert!(begins.windows(2).all(|two| two[1] - two[0] >= TICK));
+                let since_start = |at: Instant| at - driving.start;
                 let of_busy = busy.iter().map(|stream| {
                     let looks = driving.scans_of(named(stream));
-                    looks.iter().map(|look| look.at - driving.start).collect::<Vec<_>>()
+                    let commits = touched.iter().filter(|(of, _)| *of == named(stream));
+                    let commits = commits.map(|&(_, at)| since_start(at));
+                    // The first rows were written at the start.
+                    let commits: Vec<_> = commits.chain([Duration::ZERO]).collect();
+                    let looks = looks.iter().map(|look| since_start(look.at));
+                    (looks.collect::<Vec<_>>(), commits)
                 });
                 runs.push(of_busy.collect::<Vec<_>>());
                 driving.stop().await;
             }
-            prop_assert_eq!(&runs[0], &runs[1]);
+            // The rows that wait, two others, and a page that is cut off by the places. Twice,
+            // and as much again for the rounds that have no room.
+            let over = TICK * (waiting as u32 / 8 + 2) * 4;
+            let never = runs.pop().unwrap();
+            for ((looks, commits), (turns, _)) in runs.pop().unwrap().into_iter().zip(never) {
+                prop_assert!(turns.iter().all(|turn| looks.contains(turn)));
+                for look in looks {
+                    let called = |at: &Duration| (*at..=*at + over).contains(&look);
+                    prop_assert!(turns.contains(&look) || commits.iter().any(called));
+                }
+            }
             Ok(())
         })?;
     }
@@ -892,6 +930,390 @@ async fn announced_work_and_a_read_out_of_turn_share_their_places() {
     let times = [2_100, 2_100, 2_100, 2_100, 2_150, 2_150, 3_200, 3_200];
     assert_eq!(attempts, kinds.into_iter().zip(times).collect::<Vec<_>>());
     driving.stop().await;
+}
+
+// A call that is due only in an hour keeps its stream at work, and the order comes to it every
+// 1.6 seconds. What a commit adds goes with the next round, wherever that turn is.
+#[tokio::test(start_paused = true)]
+async fn what_a_commit_adds_to_a_stream_with_work_goes_with_the_next_round() {
+    let mut driving = Driving::new(32);
+    let hour = Duration::from_secs(3_600);
+    driving.write((BUSY, CALL), hour).await;
+    driving.go_on(SETTLED).await;
+    let mut longest = Duration::ZERO;
+    for nth in 0..40 {
+        // Each comes at another time between two ticks.
+        driving.go_on(Duration::from_millis(300 + nth * 7)).await;
+        let written = Instant::now();
+        let run = driving.write((BUSY, CALL), Duration::ZERO).await;
+        let found = driving.attempt_for(run).await - written;
+        assert!(found <= TICK, "{found:?}");
+        longest = longest.max(found);
+        driving.clear(run).await;
+    }
+    assert!(longest > TICK / 2, "{longest:?}");
+    driving.stop().await;
+}
+
+// A commit writes eight calls into a stream that has work, and another one writes two rows into
+// a second stream of its home. The next round sends six rows of the ten. So the second stream
+// finds two places at its turn, although no attempt ends.
+#[tokio::test(start_paused = true)]
+async fn a_stream_with_work_takes_only_the_early_places_before_its_turn() {
+    let mut driving = Driving::new(32);
+    let hour = Duration::from_secs(3_600);
+    driving.write((BUSY, CALL), hour).await;
+    driving.go_on(SETTLED + Duration::from_millis(2_050)).await;
+    driving.peer_answers(&[(CALL, Answer::Hangs), (CANCEL, Answer::Hangs)]);
+    for _ in 0..MAX_PER_HOME {
+        driving.write((BUSY, CALL), Duration::ZERO).await;
+    }
+    driving.go_on(Duration::from_millis(10)).await;
+    driving.write_rows((BUSY, CANCEL), 2, Duration::ZERO).await;
+    // The next turn of the home is at 3.2 seconds.
+    driving.go_on(Duration::from_millis(1_200)).await;
+    let mut cancels = 0;
+    let mut times = Vec::new();
+    while let Ok((at, work)) = driving.attempts.try_recv() {
+        cancels += usize::from(work.stream().1 == CANCEL.into());
+        times.push((at - driving.start - SETTLED).as_millis());
+    }
+    let expected = [[2_100; EARLY_PER_HOME].as_slice(), &[3_200; 2]].concat();
+    assert_eq!((times, cancels), (expected, 2));
+    driving.stop().await;
+}
+
+// Commits write into more streams than a round can read. The one that was written into first is
+// read first, whether it rests or has work, and however long ago the others were read.
+#[tokio::test(start_paused = true)]
+async fn of_the_streams_that_commits_write_into_the_first_is_read_first() {
+    for first in [(BUSY, CANCEL), (ShardId(31), CALL)] {
+        let mut driving = Driving::new(32);
+        let hour = Duration::from_secs(3_600);
+        let with_work = (12..32).map(|home| (ShardId(home), CALL));
+        for stream in with_work.clone() {
+            driving.write(stream, hour).await;
+        }
+        // The turns of the last homes have just been.
+        driving.go_on(SETTLED + Duration::from_millis(10)).await;
+        let written = Instant::now();
+        driving.touch(first).await;
+        driving.go_on(Duration::from_millis(10)).await;
+        for stream in with_work.clone().filter(|stream| *stream != first) {
+            driving.touch(stream).await;
+        }
+        driving.go_on(TICK).await;
+        assert!(!driving.pages_since(written, first).is_empty(), "{first:?}");
+        let read = with_work.filter(|it| !driving.pages_since(written, *it).is_empty());
+        assert!(read.count() < 20, "{first:?}");
+        driving.stop().await;
+    }
+}
+
+// A stream with work that commits write into waits since the commit, or since its last visit if
+// that was later. Otherwise it would come before all others until its scan is over.
+#[tokio::test(start_paused = true)]
+async fn a_stream_with_work_waits_since_the_commit_or_its_last_visit() {
+    let last = Instant::now();
+    let moment = Duration::from_millis(30);
+    let mut scan = StreamScan::new(1, CALL.into());
+    scan.times.busy(last);
+    assert_eq!(scan.waits_out_of_turn(last + TICK, TICK), None);
+    for (named, since) in [(last - moment, last), (last + moment, last + moment)] {
+        scan.named = Some(named);
+        assert_eq!(scan.waits_out_of_turn(last + TICK, TICK), Some(since));
+        assert_eq!(scan.waits_out_of_turn(last + TICK - moment, TICK), None);
+    }
+}
+
+/// How many calls wait in a long stream. They take five pages.
+const LONG: usize = 40;
+
+/// How many visits a commit into a long stream can cost. At most five pages are left of the
+/// scan under way, and the next one takes six because of the new row.
+const TWO_SCANS: u32 = 5 + 6;
+
+impl Driving {
+    /// Commit calls that are due in an hour, so that the stream never rests.
+    async fn fill(&self, (home, stream): Named) {
+        assert_eq!(stream, CALL);
+        for _ in 0..LONG {
+            self.write((home, CALL), Duration::from_secs(3_600)).await;
+        }
+    }
+
+    /// When the next attempt for a row of `run` begins.
+    async fn attempt_for(&mut self, run: RunKey) -> Instant {
+        loop {
+            let (at, work) = self.attempts.recv().await.unwrap();
+            if matches!(work.key(), Key::Operation(row, ..) if row.source_run == run) {
+                return at;
+            }
+        }
+    }
+
+    /// How long after `began` the stream was visited. The second page of a visit that has
+    /// passed over rows comes at the same time.
+    fn visits_since(&self, began: Instant, stream: Named) -> Vec<Duration> {
+        let mut pages = self.pages_since(began, stream);
+        pages.dedup_by_key(|page| page.0);
+        let pages = pages.into_iter();
+        pages
+            .map(|page| Duration::from_millis(page.0 as u64))
+            .collect()
+    }
+}
+
+fn distances(visits: &[Duration]) -> impl Iterator<Item = Duration> {
+    visits.windows(2).map(|two| two[1] - two[0])
+}
+
+// After a commit a long stream is visited in each round until a scan that began after the
+// commit has ended. So the row is found wherever it lies. Then the stream has its turns only,
+// and at none of these times is a row passed over or read twice.
+#[tokio::test(start_paused = true)]
+async fn a_commit_has_a_long_stream_read_until_the_next_scan_has_ended() {
+    let mut driving = Driving::new(32);
+    driving.fill((BUSY, CALL)).await;
+    driving.go_on(SETTLED).await;
+    for nth in 0..20 {
+        driving
+            .go_on(Duration::from_millis(3_000 + nth * 170))
+            .await;
+        let written = Instant::now();
+        let run = driving.write((BUSY, CALL), Duration::ZERO).await;
+        let found = driving.attempt_for(run).await - written;
+        assert!(found <= TICK * TWO_SCANS, "{found:?}");
+        driving.go_on(TURN * 4).await;
+        let visits = driving.visits_since(written, (BUSY, CALL));
+        assert!(visits[0] <= TICK, "{visits:?}");
+        let quick = distances(&visits).take_while(|it| *it == TICK).count() + 1;
+        // One of the visits can be the stream's turn.
+        assert!(quick <= TWO_SCANS as usize + 1, "{visits:?}");
+        let turns: Vec<_> = distances(&visits[quick..]).collect();
+        assert!(turns.len() >= 2, "{visits:?}");
+        assert!(turns.iter().all(|it| *it >= TURN - TICK * 2), "{visits:?}");
+        driving.clear(run).await;
+    }
+    let mut scans = vec![0];
+    for page in driving.scans_of((BUSY, CALL)) {
+        if page.new_bound {
+            scans.push(0);
+        }
+        *scans.last_mut().unwrap() += page.rows.unwrap();
+    }
+    // The first one began while the calls were written, and the last one goes on. During one a
+    // new call can go and the next one come.
+    let whole = &scans[2..scans.len() - 1];
+    let every_row = LONG..=LONG + 2;
+    assert!(whole.iter().all(|it| every_row.contains(it)), "{scans:?}");
+    driving.stop().await;
+}
+
+// Commits write into long streams all the time, so each scan asks for another one. That gives
+// such a stream one visit a round and no more. A row of another stream in the same home goes
+// with the next round, or with the one after that if there are more long streams than visits.
+// A stream that nobody writes into keeps its turns.
+#[tokio::test(start_paused = true)]
+async fn a_long_stream_that_is_written_all_the_time_holds_up_no_other() {
+    for (long, rounds) in [(1, 1), (20, 2)] {
+        let mut driving = Driving::new(32);
+        let quiet = (ShardId(30), CALL);
+        driving.write(quiet, Duration::from_secs(3_600)).await;
+        let long: Vec<_> = (0..long).map(|home| (ShardId(home), CALL)).collect();
+        for stream in &long {
+            driving.fill(*stream).await;
+        }
+        driving.go_on(SETTLED).await;
+        driving.peer_answers(&[(CANCEL, Answer::Settles)]);
+        let began = Instant::now();
+        for nth in 0..200 {
+            for stream in &long {
+                driving.touch(*stream).await;
+            }
+            // Ten rows, each at another time between two ticks and of the circle.
+            let rare = nth % 20 == 10;
+            let written = Instant::now();
+            if rare {
+                let run = driving.write((BUSY, CANCEL), Duration::ZERO).await;
+                let sent = driving.attempt_for(run).await - written;
+                assert!(sent <= TICK * rounds, "{} long: {sent:?}", long.len());
+            }
+            driving.go_on(Duration::from_millis(47)).await;
+        }
+        for stream in &long {
+            let visits = driving.visits_since(began, *stream);
+            assert!(distances(&visits).all(|it| it >= TICK), "{visits:?}");
+            // With twenty of them there are places for sixteen in a round, less one or two
+            // for turns.
+            assert!(visits.len() >= 200 * 47 / 100 / rounds as usize - 5);
+        }
+        let turns = driving.visits_since(began, quiet);
+        assert!(turns.len() >= 5, "{turns:?}");
+        assert!(distances(&turns).all(|it| (TURN - TICK * 2..=TURN).contains(&it)));
+        driving.stop().await;
+    }
+}
+
+// The store doesn't answer for a while, or the home has no free place. Then the stream has its
+// turns only, whatever commits ask for, and no round comes sooner. Once it can be read again,
+// it is, in each round until a whole scan has ended, although no commit has asked again.
+#[tokio::test(start_paused = true)]
+async fn what_a_commit_asked_for_outlasts_a_failure_and_a_full_home() {
+    for fails in [true, false] {
+        let mut driving = Driving::new(32);
+        let quiet = (ShardId(30), CALL);
+        driving.write(quiet, Duration::from_secs(3_600)).await;
+        driving.fill((BUSY, CALL)).await;
+        driving.go_on(SETTLED + Duration::from_millis(330)).await;
+        driving.peer_answers(&[(SIGNAL, Answer::Hangs)]);
+        if fails {
+            driving.repo.unlisted.lock().unwrap().insert(BUSY);
+        } else {
+            let places = MAX_PER_HOME;
+            driving
+                .write_rows((BUSY, SIGNAL), places, Duration::ZERO)
+                .await;
+            driving.go_on(TURN * 2).await;
+        }
+        let began = Instant::now();
+        let run = driving.write((BUSY, CALL), Duration::ZERO).await;
+        for _ in 0..40 {
+            driving.touch((BUSY, CALL)).await;
+            driving.go_on(Duration::from_millis(47)).await;
+        }
+        driving.go_on(TURN * 2).await;
+        let visits = driving.visits_since(began, (BUSY, CALL));
+        if fails {
+            // The first one is out of turn, and nobody knew yet.
+            assert!(visits[0] <= TICK && visits.len() <= 5, "{visits:?}");
+        } else {
+            assert!(visits.is_empty(), "{visits:?}");
+        }
+        let turns = driving.visits_since(began, quiet);
+        assert!(
+            distances(&turns).all(|it| it >= TURN - TICK * 2),
+            "{turns:?}"
+        );
+
+        let over = Instant::now();
+        driving.repo.unlisted.lock().unwrap().clear();
+        driving.peer_answers(&[(SIGNAL, Answer::Settles)]);
+        let within = TURN + TICK * TWO_SCANS;
+        driving.go_on(within).await;
+        let visits = driving.visits_since(over, (BUSY, CALL));
+        assert!(visits.len() >= 6, "{visits:?}");
+        let found = driving.attempt_for(run).await - over;
+        assert!(found <= within, "{found:?}");
+        driving.stop().await;
+    }
+}
+
+// Once the last scan has ended and found nothing, the stream rests, although commits wrote into
+// it while the one before went on.
+#[tokio::test(start_paused = true)]
+async fn a_long_stream_rests_once_it_is_empty() {
+    let mut driving = Driving::new(32);
+    let hour = Duration::from_secs(3_600);
+    let mut runs = Vec::new();
+    for _ in 0..LONG {
+        runs.push(driving.write((BUSY, CALL), hour).await);
+    }
+    driving.go_on(SETTLED).await;
+    driving.touch((BUSY, CALL)).await;
+    driving.go_on(TICK * 2).await;
+    for run in runs {
+        driving.clear(run).await;
+    }
+    let cleared = Instant::now();
+    driving.go_on(Duration::from_secs(20)).await;
+    let looks = driving.scans_of((BUSY, CALL)).into_iter();
+    let mut looks = looks.filter(|look| look.at >= cleared);
+    let empty = looks.find(|look| look.empty_stream()).unwrap().at;
+    assert!(empty - cleared <= TICK * 2, "{:?}", empty - cleared);
+    let visits = driving.visits_since(empty, (BUSY, CALL));
+    assert_eq!(visits, at_rest(empty.elapsed()));
+    driving.stop().await;
+}
+
+// Rounds follow each other 10 ms apart for a backlog. A stream of another home has work, and
+// commits write into it all the time. It isn't read more often for them than on the ticks.
+#[tokio::test(start_paused = true)]
+async fn a_backlog_doesnt_make_reads_out_of_turn_more_frequent() {
+    let mut driving = Driving::new(32);
+    let hour = Duration::from_secs(3_600);
+    driving.write((BUSY, CALL), hour).await;
+    driving.go_on(SETTLED).await;
+    driving.peer_answers(&[(SIGNAL, Answer::Settles)]);
+    let backlog = (ShardId(20), SIGNAL);
+    let began = Instant::now();
+    driving.write_rows(backlog, 100, Duration::ZERO).await;
+    for _ in 0..150 {
+        driving.touch((BUSY, CALL)).await;
+        driving.go_on(Duration::from_millis(10)).await;
+    }
+    let pages = driving.pages_since(began, backlog);
+    assert!(pages.iter().all(|page| page.1 == Some(8)), "{pages:?}");
+    assert!(pages.len() >= 10, "{pages:?}");
+    // One page in each tenth of a second, and one more at each turn, 160 ms apart.
+    let looks = driving.pages_since(began, (BUSY, CALL)).len();
+    assert!((15..=15 + 10).contains(&looks), "{looks}");
+    driving.stop().await;
+}
+
+// Commits add rows to two streams of a home all the time, and an attempt takes 100 ms. With a
+// pair of rows each 40 ms the home has places for all, with one each 20 ms it hasn't. Neither
+// stream keeps the other from its attempts, nor a third one, whose rows only the order comes to
+// because the driver isn't told of them.
+#[tokio::test(start_paused = true)]
+async fn streams_that_are_written_all_the_time_keep_none_from_its_turn() {
+    for apart in [40, 20] {
+        let mut driving = Driving::new(32);
+        // It is due in an hour, so its stream never rests.
+        let hour = Duration::from_secs(3_600);
+        driving.write((BUSY, CALL), hour).await;
+        driving.go_on(SETTLED).await;
+        let takes = Answer::Takes(Duration::from_millis(100));
+        driving.peer_answers(&[(SIGNAL, takes), (CANCEL, takes)]);
+        let began = Instant::now();
+        let mut written = BTreeMap::new();
+        while began.elapsed() < Duration::from_secs(20) {
+            for stream in [SIGNAL, CANCEL] {
+                let run = driving.write((BUSY, stream), Duration::ZERO).await;
+                written.insert(run, (stream, Instant::now()));
+            }
+            // Every three seconds, but at another time of the circle.
+            if began.elapsed().as_millis() % 3_000 < apart {
+                let run = driving.write_untold((BUSY, CALL)).await;
+                written.insert(run, (CALL, Instant::now()));
+            }
+            driving.go_on(Duration::from_millis(apart as u64)).await;
+        }
+        driving.go_on(TURN * 3).await;
+        // For each stream when its last attempt began, the longest pause between two, and the
+        // longest that a row had to wait for its attempt.
+        let mut seen = BTreeMap::new();
+        while let Ok((at, work)) = driving.attempts.try_recv() {
+            let Key::Operation(row, ..) = work.key() else {
+                panic!("{work:?}")
+            };
+            if let Some((stream, since)) = written.remove(&row.source_run) {
+                let nothing = (began, Duration::ZERO, Duration::ZERO);
+                let (last, pause, wait) = seen.entry(stream).or_insert(nothing);
+                *pause = at.duration_since(*last).max(*pause);
+                *wait = at.duration_since(since).max(*wait);
+                *last = at;
+            }
+        }
+        assert!(written.values().all(|(stream, _)| *stream != CALL));
+        assert!(seen[&CALL].2 <= TURN * 3, "{apart} ms: {seen:?}");
+        for stream in [SIGNAL, CANCEL] {
+            let (_, pause, wait) = seen[&stream];
+            assert!(pause <= TURN * 2, "{apart} ms: {stream:?} {seen:?}");
+            assert!(apart == 20 || wait <= TICK, "{stream:?} {seen:?}");
+        }
+        driving.stop().await;
+    }
 }
 
 // A stream with more rows than places goes on once the attempts for the last ones have settled.

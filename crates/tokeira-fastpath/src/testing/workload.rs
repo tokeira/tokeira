@@ -11,6 +11,11 @@
 //! right for a state that the run has had since then, and an `UNAVAILABLE` needs an outage. After
 //! each start of a server, its memory has to be exactly what the store holds.
 //!
+//! **What has to come of it is what was sent.** A worker's commands have to be in the history, in
+//! their order. What one run says of another has to be in the store ([`causes`](
+//! super::truth::causes)), and what a server owes ([`duties`]) comes from the calls and from the
+//! histories, never from what the fast path has noted for itself.
+//!
 //! **In the end everything is done.** The store works again, and nobody works for a minute. Then
 //! nothing may be overdue: no timer, no message to another workflow, no child, no callback. Then
 //! workers finish what still runs, all of it closes, another start finds the same, and the server
@@ -26,9 +31,10 @@ use tokeira_kernel::ParentClosePolicy;
 use tokeira_runtime::UpdateWaitPolicy;
 use tokio::time::{sleep, timeout};
 
-pub(crate) use world::World;
+pub(crate) use world::{Mishap, World};
 
 mod calls;
+mod duties;
 mod history;
 mod workers;
 mod world;
@@ -140,6 +146,8 @@ pub(crate) enum Trouble {
     LosesAnswers(u32),
     /// An append takes two seconds for so long.
     Slow(Duration),
+    /// The store refuses so many of the next appends, whatever is in them.
+    Refuses(u32),
     /// After so many more steps of the store the server is gone, and another one comes.
     Crash(u32, Afterwards),
     /// The server stops in good order, and another one comes.
@@ -166,7 +174,7 @@ pub(crate) struct Mix {
     pub(crate) families: bool,
     /// Servers that go and come.
     pub(crate) restarts: bool,
-    /// Outages, slow appends and lost answers.
+    /// Outages, slow appends, lost answers and refusals.
     pub(crate) outages: bool,
 }
 
@@ -255,6 +263,7 @@ fn trouble(mix: Mix) -> impl Strategy<Value = Trouble> {
         more(mix.outages, 1) => seconds(1..12).prop_map(Trouble::Down),
         more(mix.outages, 1) => (1..4_u32).prop_map(Trouble::LosesAnswers),
         more(mix.outages, 1) => seconds(1..12).prop_map(Trouble::Slow),
+        more(mix.outages, 1) => (1..4_u32).prop_map(Trouble::Refuses),
         more(mix.restarts, 1) => crash.prop_map(|(steps, then)| Trouble::Crash(steps, then)),
         more(mix.restarts, 1) => Just(Trouble::Restart),
     ]

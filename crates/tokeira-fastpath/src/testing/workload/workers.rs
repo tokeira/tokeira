@@ -1,6 +1,6 @@
 //! What workers are given, and what they do with it.
 
-use std::{sync::Arc, time::Duration};
+use std::{collections::HashSet, sync::Arc, time::Duration};
 
 use tokeira_kernel::{
     HistoryEventKind, WorkflowCommand, WorkflowState, WorkflowTaskCompletedRequest,
@@ -14,18 +14,22 @@ use tokeira_types::{
     ActivityTaskToken, QueueKey, RunId, RunKey, TaskKind, TaskQueueName, Uuid, WorkflowId,
     WorkflowTaskToken,
 };
-use tokio::time::sleep;
+use tokio::time::{Instant, sleep};
 
 use super::{
     Doing, End, IDS, NAMESPACES, Plan, Reply, Want,
+    history::{has_done, has_failed, runs},
     world::{Known, World, namespace_id},
 };
 use crate::{
     backend::Attempt,
-    testing::workflows::{
-        QUEUE, accept, attempts, boom, cancel, complete_workflow, completion, continue_as_new,
-        fail_workflow, payloads, reject, request, respond, schedule_activity, signal, start_child,
-        worker,
+    testing::{
+        truth::causes::CALL,
+        workflows::{
+            QUEUE, accept, attempts, boom, cancel, complete_workflow, completion, continue_as_new,
+            fail_workflow, payloads, reject, request, respond, schedule_activity, signal,
+            start_child, worker,
+        },
     },
     workflow::FailOutcome,
 };
@@ -43,16 +47,6 @@ fn queue(namespace: usize, task_kind: TaskKind) -> QueueKey {
     }
 }
 
-/// Whether the workflow task of `token` runs in `state`.
-fn runs(state: &WorkflowState, token: &WorkflowTaskToken) -> bool {
-    let task = state.pending_workflow_task.as_ref();
-    task.is_some_and(|task| {
-        task.logical_seq == token.logical_seq
-            && task.attempt == token.attempt
-            && task.started_event_id == Some(token.started_event_id)
-    })
-}
-
 /// Whether the attempt of `token` at an activity runs in `state`.
 fn is_done(state: &WorkflowState, token: &ActivityTaskToken) -> bool {
     let activity = state.activities.get(&token.activity_id);
@@ -60,6 +54,31 @@ fn is_done(state: &WorkflowState, token: &ActivityTaskToken) -> bool {
         it.schedule_event_id == token.schedule_event_id
             && it.attempt == token.attempt
             && it.started_at.is_some()
+    })
+}
+
+/// What the server says of the first of `commands` that can't be done after those before it.
+fn first_mistake(commands: &[WorkflowCommand]) -> Option<&'static str> {
+    let (mut started, mut cancelled) = (HashSet::new(), HashSet::new());
+    commands.iter().find_map(|command| match command {
+        WorkflowCommand::StartChildWorkflow {
+            child_workflow_id, ..
+        } => {
+            started.insert(child_workflow_id);
+            None
+        }
+        // `command_attr_validator.go:291-296` @ v1.32.0.
+        WorkflowCommand::RequestCancelExternalWorkflowExecution {
+            target_workflow_id, ..
+        } if started.contains(target_workflow_id) => {
+            Some("BadRequestCancelExternalWorkflowExecutionAttributes: Start and RequestCancel")
+        }
+        // `mutable_state_impl.go:5489-5508` @ v1.32.0.
+        WorkflowCommand::CancelTimer { timer_id } => {
+            let is_there = cancelled.insert(timer_id);
+            (!is_there).then_some("BadCancelTimerAttributes: ")
+        }
+        _ => None,
     })
 }
 
@@ -122,6 +141,7 @@ impl World {
             self.finds(&answer.known, run, &updates, |_, version| {
                 version.state.admitted_updates.contains(&update.update_id)
             });
+            self.gives(&update.update_id, plan.updates);
         }
 
         sleep(plan.thinks).await;
@@ -219,10 +239,12 @@ impl World {
                 let mut signal = signal(IDS[*id], None, false);
                 if let WorkflowCommand::SignalExternalWorkflowExecution {
                     target_namespace_id,
+                    signal_name,
                     ..
                 } = &mut signal
                 {
                     *target_namespace_id = state.namespace_id;
+                    *signal_name = format!("{CALL}{made}");
                 }
                 signal
             }
@@ -256,18 +278,54 @@ impl World {
         let (known, what) = (&answer.known, &answer.what);
         let run = token.run_key;
         match what {
-            Ok(completed) => self.finds(known, run, what, |_, version| {
-                completed.state == version.state && !runs(&version.state, token)
+            Ok(completed) => self.finds(known, run, what, |it, version| {
+                completed.state == version.state
+                    && !runs(&version.state, token)
+                    && has_done(it, version, token, &done.commands)
             }),
-            Err(error) => {
-                let failed = error.downcast_ref::<InvalidWorkflowCommand>();
-                if failed.is_some_and(|failed| !failed.task_failed) {
-                    // The task goes on until it runs out.
-                    return;
-                }
-                self.is_over(known, token, error);
-            }
+            Err(error) => match error.downcast_ref::<InvalidWorkflowCommand>() {
+                Some(failed) => self.may_fail(token, &done.commands, failed),
+                None => self.is_over(known, token, error),
+            },
         }
+    }
+
+    /// The server has refused `commands`, with which a worker has answered the task `token`. A
+    /// worker of a workload can have made a [`first_mistake`]. The server fails a first attempt
+    /// for that, and leaves a repeated one to its timeout. Or it has ended the workflow without
+    /// having seen every event that has come. That fails any attempt
+    /// (`respondworkflowtaskcompleted/api.go:382,510`,
+    /// `workflow_task_completed_handler.go:801,856,1047` @ v1.32.0).
+    fn may_fail(
+        &self,
+        token: &WorkflowTaskToken,
+        commands: &[WorkflowCommand],
+        failed: &InvalidWorkflowCommand,
+    ) {
+        let ends = commands.last().is_some_and(|last| {
+            matches!(
+                last,
+                WorkflowCommand::CompleteWorkflow { .. }
+                    | WorkflowCommand::FailWorkflow { .. }
+                    | WorkflowCommand::ContinueAsNew { .. }
+            )
+        });
+        let truth = self.truth();
+        let it = truth.workflow(token.run_key).expect("it had a task");
+        let mut versions = it.versions.iter();
+        let overlooks = versions.any(|version| {
+            runs(&version.state, token) && !version.state.buffered_events.is_empty()
+        });
+        let is_right = match first_mistake(commands) {
+            Some(mistake) => {
+                failed.message.starts_with(mistake) && failed.task_failed == (token.attempt == 1)
+            }
+            None => failed.message == "UnhandledCommand" && failed.task_failed && ends && overlooks,
+        };
+        assert!(
+            is_right && (!failed.task_failed || has_failed(it, it.now(), token)),
+            "{failed:?} for {commands:?} of {token:?}"
+        );
     }
 
     /// Somebody else has ended the task `token`, or this worker with an earlier call. Or it was a
@@ -292,7 +350,13 @@ impl World {
                 }
             })
             .await;
-        self.is_over(&answer.known, token, &answer.what);
+        let (known, what) = (&answer.known, &answer.what);
+        match what {
+            Ok(_) => self.finds(known, token.run_key, what, |it, version| {
+                has_failed(it, version, token)
+            }),
+            Err(_) => self.is_over(known, token, what),
+        }
     }
 
     pub(super) async fn does_an_activity(self: Arc<Self>, namespace: usize, doing: Doing) {
@@ -361,10 +425,11 @@ impl World {
     }
 
     async fn reports(&self, token: &ActivityTaskToken) {
+        let half = payloads(&format!("half-{}", self.makes()));
         let answer = self
             .ask(|fast| {
                 let attempt = Attempt::Token(token.clone());
-                let details = Some(payloads("half of it"));
+                let details = Some(half.clone());
                 async move {
                     fast.record_heartbeat(attempt, details, Some(worker()))
                         .await
@@ -373,7 +438,9 @@ impl World {
             .await;
         match &answer.what {
             Ok(_) => self.finds(&answer.known, token.run_key, &answer.what, |_, version| {
-                is_done(&version.state, token)
+                let activity = version.state.activities.get(&token.activity_id);
+                let details = activity.and_then(|it| it.heartbeat_details.as_ref());
+                is_done(&version.state, token) && details == Some(&half)
             }),
             Err(_) => self.has_moved_on(&answer.known, token, &answer.what),
         }
@@ -426,11 +493,16 @@ impl World {
             ends: End::CompletesOnceIdle,
         };
         let soon = Duration::from_millis(100);
+        let began = Instant::now();
         loop {
             let open = self.open();
             if open.is_empty() {
                 return;
             }
+            // With workers at hand no workflow here has that long to go. So one of these waits for
+            // something that never comes.
+            let left = began.elapsed() < Duration::from_secs(600);
+            assert!(left, "they never end: {open:#?}");
             for (run, _) in open {
                 if self.needs_a_nudge(run) {
                     self.nudges(run).await;

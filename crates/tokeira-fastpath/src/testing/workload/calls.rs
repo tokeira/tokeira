@@ -12,36 +12,63 @@ use tokeira_runtime::{
     UpdateLifecycleSnapshot, UpdateLifecycleStage, UpdateOutcome, UpdateWaitPolicy,
     WorkflowClosing, WorkflowNotReady,
 };
-use tokeira_types::{RunId, RunKey, Uuid, WorkflowId};
+use tokeira_types::{EventPrincipal, RunId, RunKey, Uuid, WorkflowId};
 
 use super::{
-    Start,
+    Reply, Start,
     history::{is_accepted, outcome_of},
     world::{Known, World, name},
 };
 use crate::{
     backend::UpdateCall,
+    callback::CallbackData,
     testing::{
-        truth::{Name, Version, Workflow, gives_a_task_up},
+        truth::{Name, Version, Workflow},
         workflows::{attempts, callback, request, set, signal_request, start_request},
     },
+    workflow::nanos,
 };
 
 /// How long a client waits for an update before it asks again.
 const PATIENCE: Duration = Duration::from_secs(5);
 
 /// Whether `state` is what a reader may be shown for `version`. `found` says that the server has
-/// found the run so at its start. The state of the callbacks is kept elsewhere once a run has
-/// closed, so it isn't compared.
-fn shows(state: &WorkflowState, version: &Version, found: bool) -> bool {
+/// found the run so at its start. `deliveries` say how far the callbacks were, which is kept
+/// elsewhere once the run has closed.
+fn shows(
+    state: &WorkflowState,
+    version: &Version,
+    found: bool,
+    deliveries: &[CallbackData],
+) -> bool {
     let mut state = state.clone();
+    let callbacks = std::mem::take(&mut state.completion_callbacks);
     let same = |version: &WorkflowState, state: &mut WorkflowState| {
         state
             .completion_callbacks
             .clone_from(&version.completion_callbacks);
         state == version
     };
-    same(&version.state, &mut state) || found && same(&version.recalled, &mut state)
+    let is_so_far = |of: &CallbackData| {
+        let mut all = of.callbacks.iter().zip(&callbacks);
+        of.callbacks.len() == callbacks.len()
+            && all.all(|(is, shown)| {
+                is.attempts == shown.attempt
+                    && is.next_attempt_at == shown.next_attempt_at.map(nanos)
+                    && is.attempted_at == shown.last_attempt_complete_time.map(nanos)
+            })
+    };
+    (same(&version.state, &mut state) || found && same(&version.recalled, &mut state))
+        && (callbacks == version.state.completion_callbacks
+            || !state.is_open() && deliveries.iter().any(is_so_far))
+}
+
+/// Who sends the start number `made`.
+fn client(made: u64) -> EventPrincipal {
+    EventPrincipal {
+        principal_type: "test".into(),
+        name: format!("client-{made}"),
+    }
 }
 
 /// Whether `error` says that a run has closed.
@@ -64,13 +91,16 @@ impl World {
         req.namespace_id = namespace_id;
         req.run_key = RunKey::derive(namespace_id, &req.workflow_id, run_id);
         req.request = request(&format!("start-{made}"), now);
+        req.request.principal = Some(client(made));
         if start.uses_existing {
             req.conflict_policy = WorkflowIdConflictPolicy::UseExisting;
         }
         req.retry_policy = start.attempts.map(attempts);
         req.workflow_run_timeout = start.runs_at_most.map(|it| it.try_into().unwrap());
         if start.has_callback {
-            req.completion_callbacks = vec![callback(&format!("http://callback/{made}"))];
+            let url = format!("http://callback/{made}");
+            req.completion_callbacks = vec![callback(&url)];
+            self.wants_to_hear(&format!("start-{made}"), url);
         }
         req
     }
@@ -84,7 +114,9 @@ impl World {
             })
             .await;
         let (known, what) = (&answer.known, &answer.what);
-        let own = |it: &Workflow| it.start_request_id == format!("start-{made}");
+        let own = |it: &Workflow| {
+            it.start_request_id == format!("start-{made}") && it.principals[0] == Some(client(made))
+        };
         match what {
             Ok(StartWorkflowResult::Started { run_key, .. }) => {
                 self.finds(known, *run_key, what, |it, _| own(it));
@@ -162,7 +194,7 @@ impl World {
         };
         match what {
             Ok(state) => self.finds_read(known, run, what, |it, version, found| {
-                shows(state, version, found) && it.has(version, is_it)
+                shows(state, version, found, &[]) && it.has(version, is_it)
             }),
             Err(error) if is_closed(error) => {
                 self.finds(known, run, what, |_, version| !version.state.is_open());
@@ -198,7 +230,7 @@ impl World {
         let state = what.as_ref().unwrap_or_else(|_| panic!("{id}: {what:?}"));
         self.finds_read(known, run, what, |_, version, found| {
             let done = version.state.cancel_requested || !version.state.is_open();
-            shows(state, version, found) && done
+            shows(state, version, found, &[]) && done
         });
     }
 
@@ -229,7 +261,7 @@ impl World {
         };
         match what {
             Ok(state) => self.finds_read(known, run, what, |it, version, found| {
-                shows(state, version, found) && it.has(version, is_it)
+                shows(state, version, found, &[]) && it.has(version, is_it)
             }),
             Err(error) if is_closed(error) => {
                 self.finds(known, run, what, |_, version| !version.state.is_open());
@@ -300,8 +332,15 @@ impl World {
                         outcome_of(it, version, id).as_ref() == Some(outcome)
                     }
                     UpdateOutcome::AcceptedRunClosed => accepted && !version.state.is_open(),
-                    UpdateOutcome::Rejected { .. } | UpdateOutcome::RejectedUnprocessed => {
-                        !accepted && has_come_back(it, version, id)
+                    UpdateOutcome::Rejected { .. } => {
+                        !accepted
+                            && self.was_given(id, Reply::Rejects)
+                            && has_come_back(it, version, id)
+                    }
+                    UpdateOutcome::RejectedUnprocessed => {
+                        !accepted
+                            && self.was_given(id, Reply::Ignores)
+                            && has_come_back(it, version, id)
                     }
                     UpdateOutcome::CompletedEmpty { .. } => false,
                 },
@@ -312,7 +351,7 @@ impl World {
 
     fn may_refuse_the_update(&self, known: &Known, run: RunKey, refused: &Error) {
         self.finds(known, run, refused, |it, version| {
-            may_be_refused(it, version, refused)
+            may_be_refused(it, version, known.state(run), refused)
         });
     }
 
@@ -363,8 +402,9 @@ impl World {
                     let mut runs = runs.skip(known.runs(&name(number)).saturating_sub(1));
                     runs.find(|run| {
                         let it = truth.workflow(*run).expect("it has this run");
-                        let mut versions = it.versions[known.state(*run)..].iter();
-                        versions.any(|version| may_be_refused(it, version, refused))
+                        let known = known.state(*run);
+                        let mut versions = it.versions[known..].iter();
+                        versions.any(|version| may_be_refused(it, version, known, refused))
                     })
                 };
                 let run = run.unwrap_or_else(|| panic!("{id}: {refused:?} for no reason"));
@@ -384,27 +424,33 @@ impl World {
             .await;
         let what = answer.what.expect("a run can always be read");
         let (state, _) = what.expect("a run that anybody has heard of is there");
+        let deliveries = self.deliveries_of(run);
         self.finds_read(&answer.known, run, &state, |_, version, found| {
-            shows(&state, version, found)
+            shows(&state, version, found, &deliveries)
         });
 
         let answer = self
             .ask(|fast| async move { fast.history(run, 0, usize::MAX).await })
             .await;
         let events = answer.what.expect("a history can always be read");
-        let events: Vec<_> = events.into_iter().map(|(event, _)| event).collect();
+        let (events, principals): (Vec<_>, Vec<_>) = events.into_iter().unzip();
         self.finds(&answer.known, run, &events, |it, version| {
-            it.history[..version.events] == events
+            let until = ..version.events;
+            it.history[until] == events && it.principals[until] == principals
         });
     }
 }
 
-/// Whether `refused` is a right answer to an update of `it` at `version`.
-fn may_be_refused(it: &Workflow, version: &Version, refused: &Error) -> bool {
+/// Whether `refused` is a right answer to an update of `it` at `version`. It was sent when everybody
+/// knew of the state `known`.
+fn may_be_refused(it: &Workflow, version: &Version, known: usize, refused: &Error) -> bool {
     if refused.is::<WorkflowNotReady>() {
-        // A server that fails the task of a worker forgets the updates that it had
+        // One comes to a run whose tasks fail again and again (`updateworkflow/api.go:132` @
+        // v1.32.0). Another is forgotten when a task fails that has come to nothing since then
         // (`respondworkflowtaskcompleted/api.go:492`, `update/abort_reason.go:86-103` @ v1.32.0).
-        return it.has(version, gives_a_task_up);
+        let number = it.number(version);
+        return version.state.workflow_task_attempt >= 3
+            || number > known && it.gives_a_task_up(number);
     }
     !version.state.is_open() || refused.is::<WorkflowClosing>() && version.closing
 }

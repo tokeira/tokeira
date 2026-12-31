@@ -1,11 +1,13 @@
 //! What holds for any workload, with any faults and restarts.
 
+use std::collections::BTreeSet;
+
 use proptest::{prelude::*, strategy::ValueTree as _, test_runner::TestRunner};
 use tokeira_kernel::HistoryEventKind as Kind;
 
 use crate::testing::{
     on_a_paused_clock,
-    workload::{Mix, run, scripts},
+    workload::{Mishap, Mix, run, scripts},
 };
 
 const FAMILIES: Mix = Mix {
@@ -169,15 +171,27 @@ const AIMS: [Aim; 24] = [
     }),
 ];
 
-// A workload that never gets anywhere proves nothing. A hundred of them, always the same, reach
-// everything that they are made for.
+// A workload that never gets anywhere proves nothing. The first ones, always the same, reach
+// everything that they are made for, and everything really goes wrong that can. How they go
+// depends on the order in which the servers do things, so the rarest aim can take a few more.
 #[test]
 fn a_workload_gets_everywhere() {
     let mut runner = TestRunner::deterministic();
     let (mut reached, mut deliveries) = ([0; AIMS.len()], 0);
-    for mix in [FAMILIES, RESTARTS, OUTAGES].into_iter().cycle().take(100) {
+    let mut mishaps = BTreeSet::new();
+    let mut mixes = [FAMILIES, RESTARTS, OUTAGES].into_iter().cycle().take(500);
+    let missed = loop {
+        let missed = AIMS.iter().zip(reached).filter(|(_, times)| *times == 0);
+        let mut missed: Vec<_> = missed.map(|((aim, _), _)| (*aim).to_owned()).collect();
+        missed.extend((deliveries == 0).then(|| "a callback".to_owned()));
+        let never = Mishap::ALL.iter().filter(|it| !mishaps.contains(*it));
+        missed.extend(never.map(|mishap| format!("{mishap:?}")));
+        let Some(mix) = mixes.next().filter(|_| !missed.is_empty()) else {
+            break missed;
+        };
         let script = scripts(mix).new_tree(&mut runner).unwrap().current();
         let world = on_a_paused_clock(run(&script));
+        mishaps.extend(world.mishaps());
         let truth = world.truth();
         deliveries += truth.deliveries();
         for (_, it) in truth.workflows() {
@@ -185,9 +199,6 @@ fn a_workload_gets_everywhere() {
                 *times += it.count(is_so);
             }
         }
-    }
-    let missed = AIMS.iter().zip(reached).filter(|(_, times)| *times == 0);
-    let missed: Vec<_> = missed.map(|((aim, _), _)| aim).collect();
+    };
     assert!(missed.is_empty(), "never: {missed:?}");
-    assert!(deliveries > 0, "never: a callback");
 }

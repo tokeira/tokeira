@@ -6,8 +6,9 @@
 //! a test can say of an answer that it was right at some moment.
 //!
 //! What can never be right is found here as well: a change that counts twice, a history that loses
-//! an event, two runs of one workflow at a time, a key that doesn't say that its run is on the
-//! fast path. The store's hook reads, and nobody hears a panic there, so these are written down
+//! an event, two runs of one workflow at a time, a next run that is named and isn't there, a key
+//! that doesn't say that its run is on the fast path, a call from a run that hasn't made it
+//! ([`causes`]). The store's hook reads, and nobody hears a panic there, so these are written down
 //! and [`Truth::check`] says them.
 
 use std::collections::{BTreeMap, HashMap};
@@ -21,15 +22,18 @@ use tokeira_kernel::{HistoryEvent, HistoryEventKind, WorkflowState};
 use tokeira_storage::fast_path::{
     Begins, FastPathStore as _, InMemoryFastPathStore, LOGS, Segment,
 };
-use tokeira_types::{NamespaceId, RunId, RunKey, Uuid, WorkflowId};
+use tokeira_types::{EventPrincipal, NamespaceId, RunId, RunKey, Uuid, WorkflowId};
 
 use super::{State, frames_of};
 use crate::{
+    callback::{CallbackData, delivery_key},
     nodes::place,
     record::{Change, Create, NodeChange, Nodes, ROOT, Record},
     successor::continues,
-    workflow::{CrossRunEffect, WorkflowData, WorkflowRun},
+    workflow::{WorkflowData, WorkflowRun},
 };
+
+pub(crate) mod causes;
 
 /// A workflow ID in its namespace.
 pub(crate) type Name = (NamespaceId, String);
@@ -41,6 +45,8 @@ pub(crate) struct Truth {
     runs: BTreeMap<RunKey, Run>,
     /// The runs of each workflow, the oldest first.
     names: HashMap<Name, Vec<RunKey>>,
+    /// How many changes the workflows have had together.
+    changes: usize,
     wrong: Vec<String>,
 }
 
@@ -60,6 +66,8 @@ struct Run {
     key: ExecutionKey,
     now: State,
     workflow: Option<Workflow>,
+    /// How far the callbacks were after each change, if it is their deliveries.
+    deliveries: Vec<CallbackData>,
 }
 
 /// What a workflow's run was at each of its changes.
@@ -67,6 +75,8 @@ struct Run {
 pub(crate) struct Workflow {
     pub(crate) start_request_id: String,
     pub(crate) history: Vec<HistoryEvent>,
+    /// Who has brought about each event of the history.
+    pub(crate) principals: Vec<Option<EventPrincipal>>,
     pub(crate) versions: Vec<Version>,
 }
 
@@ -80,8 +90,8 @@ pub(crate) struct Version {
     pub(crate) events: usize,
     /// Whether the run refuses signals and updates because it is about to close.
     pub(crate) closing: bool,
-    /// What its close has left to do.
-    pub(crate) post_close: Vec<CrossRunEffect>,
+    /// How many changes the store had with it, those of all other runs among them.
+    pub(crate) order: usize,
 }
 
 impl Workflow {
@@ -99,6 +109,13 @@ impl Workflow {
         !self.state().is_open() && last.is_some_and(|kind| continues(kind) == Some(false))
     }
 
+    /// With which change of the store it has closed ([`Version::order`]).
+    pub(crate) fn closed_in(&self) -> Option<usize> {
+        let mut versions = self.versions.iter();
+        let closed = versions.find(|version| !version.state.is_open());
+        closed.map(|version| version.order)
+    }
+
     /// Whether one of its events up to `version` is so, or one that waits for its workflow task
     /// to end.
     pub(crate) fn has(&self, version: &Version, is_so: impl Fn(&HistoryEventKind) -> bool) -> bool {
@@ -111,15 +128,67 @@ impl Workflow {
     pub(crate) fn count(&self, is_so: impl Fn(&HistoryEventKind) -> bool) -> usize {
         self.history.iter().filter(|it| is_so(&it.kind)).count()
     }
+
+    /// Its event number `event_id`, if it has that one.
+    pub(crate) fn event(&self, event_id: i64) -> Option<&HistoryEventKind> {
+        let index = usize::try_from(event_id).ok()?.checked_sub(1)?;
+        self.history.get(index).map(|event| &event.kind)
+    }
+
+    /// The namespace and the ID that it has with all runs of its workflow.
+    pub(crate) fn name(&self) -> Name {
+        let state = self.state();
+        (state.namespace_id, state.workflow_id.0.clone())
+    }
+
+    /// Which of its versions `version` is.
+    pub(crate) fn number(&self, version: &Version) -> usize {
+        let mut versions = self.versions.iter();
+        let number = versions.position(|it| std::ptr::eq(it, version));
+        number.expect("it is one of its versions")
+    }
+
+    /// Whether a worker had a task before the version `number`, and that change has given it up.
+    /// Only the first attempt at a task leaves an event of that.
+    pub(crate) fn gives_a_task_up(&self, number: usize) -> bool {
+        let Some(before) = number.checked_sub(1).map(|before| &self.versions[before]) else {
+            return false;
+        };
+        let version = &self.versions[number];
+        let task = |version: &Version| {
+            let task = version.state.pending_workflow_task.as_ref()?;
+            Some((task.logical_seq, task.attempt, task.started_event_id?))
+        };
+        let had = task(before).filter(|had| task(version) != Some(*had));
+        let Some(had) = had.filter(|_| version.state.is_open()) else {
+            return false;
+        };
+        let new = &self.history[before.events..version.events];
+        !new.iter().any(|event| {
+            matches!(event.kind, HistoryEventKind::WorkflowTaskCompleted { started_event_id, .. }
+                if started_event_id == had.2)
+        })
+    }
 }
 
-/// Whether `kind` says that a workflow task came to nothing. Only its first attempt leaves such an
-/// event.
-pub(crate) fn gives_a_task_up(kind: &HistoryEventKind) -> bool {
-    matches!(
-        kind,
-        HistoryEventKind::WorkflowTaskFailed { .. } | HistoryEventKind::WorkflowTaskTimedOut { .. }
-    )
+/// The next run that the close `kind` names.
+fn next_of(kind: &HistoryEventKind) -> Option<RunId> {
+    match kind {
+        HistoryEventKind::WorkflowExecutionContinuedAsNew { new_run_id, .. } => Some(*new_run_id),
+        HistoryEventKind::WorkflowExecutionCompleted {
+            new_execution_run_id,
+            ..
+        }
+        | HistoryEventKind::WorkflowExecutionFailed {
+            new_execution_run_id,
+            ..
+        }
+        | HistoryEventKind::WorkflowExecutionTimedOut {
+            new_execution_run_id,
+            ..
+        } => *new_execution_run_id,
+        _ => None,
+    }
 }
 
 /// The name of the workflow that `key` belongs to.
@@ -169,7 +238,14 @@ impl Truth {
     fn fold(&mut self, log: u8, frame: &[u8]) -> Result<()> {
         match Record::read(frame)? {
             Record::Create(start) => self.begin(log, start),
-            Record::Change(change) => self.change(log, change),
+            Record::Change(change) => {
+                let run = change.run;
+                let was_open = self.workflow(run).is_some_and(|it| it.state().is_open());
+                self.change(log, change)?;
+                let next = self.next_run(run).filter(|_| was_open);
+                ensure!(next.is_none(), "{run:?} goes on as {next:?}, but not here");
+                Ok(())
+            }
             Record::CloseAndStart { close, start } => {
                 let closes = close.run;
                 self.change(log, close)?;
@@ -177,6 +253,8 @@ impl Truth {
                 self.begin(log, start)?;
                 let state = self.workflow(closes).map(Workflow::state);
                 ensure!(state.is_some_and(|it| !it.is_open()), "{closes:?} goes on");
+                let named = self.workflow(next).map(|it| it.state().run_id);
+                ensure!(self.next_run(closes) == named, "{closes:?} names another");
                 let first = |run| self.workflow(run).map(|it| it.state().first_run());
                 ensure!(first(closes) == first(next), "{next:?} is of another chain");
                 Ok(())
@@ -243,6 +321,7 @@ impl Truth {
                 nodes: Nodes::new(),
             },
             workflow: is_workflow.then(Workflow::default),
+            deliveries: Vec::new(),
         };
         self.runs.insert(run, new);
         self.go_on(run, 1, start.nodes)
@@ -278,11 +357,20 @@ impl Truth {
             let node_now = ChasmNode { metadata, data };
             it.now.nodes.insert(node.path.to_vec(), node_now);
         }
+        let root = it.now.nodes[ROOT].data.as_deref().unwrap_or_default();
         let Some(workflow) = &mut it.workflow else {
+            it.deliveries.push(CallbackData::decode(root)?);
             return Ok(());
         };
-        let root = it.now.nodes[ROOT].data.as_deref().unwrap_or_default();
-        workflow.go_on(run, root)
+        let from = workflow.history.len();
+        self.changes += 1;
+        workflow.go_on(run, root, self.changes)?;
+        self.has_causes(run, from)
+    }
+
+    fn next_run(&self, run: RunKey) -> Option<RunId> {
+        let last = self.workflow(run)?.history.last()?;
+        next_of(&last.kind)
     }
 
     /// What was wrong at any time.
@@ -311,6 +399,13 @@ impl Truth {
         runs.filter(|it| it.workflow.is_none()).count()
     }
 
+    /// How far the callbacks of `it` were after each attempt that is recorded.
+    pub(crate) fn deliveries_of(&self, it: &Workflow) -> &[CallbackData] {
+        let place = place(&delivery_key(it.state()));
+        let run = place.ok().and_then(|(_, run)| self.runs.get(&run));
+        run.map_or(&[], |run| &run.deliveries)
+    }
+
     /// The runs of a workflow, the oldest first.
     pub(crate) fn runs_of(&self, name: &Name) -> &[RunKey] {
         self.names.get(name).map_or(&[], Vec::as_slice)
@@ -318,8 +413,8 @@ impl Truth {
 }
 
 impl Workflow {
-    /// The run is what `root` says.
-    fn go_on(&mut self, run: RunKey, root: &[u8]) -> Result<()> {
+    /// The run is what `root` says, since the change number `order` of the store.
+    fn go_on(&mut self, run: RunKey, root: &[u8], order: usize) -> Result<()> {
         let mut now = WorkflowRun::from_data(WorkflowData::decode(root)?);
         let state = now.state()?.context("a run begins with its start")?.clone();
         ensure!(
@@ -332,9 +427,9 @@ impl Workflow {
             parent.is_none_or(RunKey::is_on_fast_path),
             "{run:?} has the parent {parent:?}"
         );
-        let history: Vec<_> = now.history()?.into_iter().map(|(event, _)| event).collect();
+        let (history, principals): (Vec<_>, Vec<_>) = now.history()?.into_iter().unzip();
         ensure!(
-            history.starts_with(&self.history),
+            history.starts_with(&self.history) && principals.starts_with(&self.principals),
             "the history of {run:?} has lost something"
         );
         let numbers = history.iter().map(|event| event.event_id);
@@ -351,16 +446,17 @@ impl Workflow {
             now.start_request_id()? == self.start_request_id,
             "{run:?} has another start request"
         );
-        let (closing, post_close) = (now.closing()?, now.post_close()?);
+        let closing = now.closing()?;
         now.forget_volatile()?;
         self.versions.push(Version {
             recalled: now.take_state()?.context("it only forgets")?,
             state,
             events: history.len(),
             closing,
-            post_close,
+            order,
         });
         self.history = history;
+        self.principals = principals;
         Ok(())
     }
 }

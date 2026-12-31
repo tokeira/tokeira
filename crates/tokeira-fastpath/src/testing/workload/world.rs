@@ -1,7 +1,7 @@
 //! The servers of a workload, the store that fails them, and what everybody has been told.
 
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     fmt::{self, Debug},
     mem,
     panic::resume_unwind,
@@ -16,13 +16,15 @@ use anyhow::Result;
 use async_trait::async_trait;
 use time::OffsetDateTime;
 use tokeira_edge::HistoryWaitRegistry;
-use tokeira_kernel::{CallbackSpec, Link, ParentClosePolicy};
+use tokeira_kernel::Link;
 use tokeira_runtime::{
     CompletionDeliveryOutcome, NexusCompletion, NexusCompletionClient, NexusNamespaceResolver,
     UpdateAbortedByServer,
 };
-use tokeira_storage::fast_path::{Call, Fault, InMemoryFastPathStore, LOGS, Step as At};
-use tokeira_types::{NamespaceId, RunId, RunKey, Uuid};
+use tokeira_storage::fast_path::{
+    Call, FastPathStore as _, Fault, InMemoryFastPathStore, LOGS, Step as At,
+};
+use tokeira_types::{NamespaceId, RunKey, Uuid};
 use tokio::{
     sync::watch,
     task::JoinHandle,
@@ -30,15 +32,19 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 
-use super::{Act, Afterwards, IDS, NAMESPACES, Trouble, history::adds_up};
+use super::{
+    Act, Afterwards, IDS, NAMESPACES, Reply, Trouble,
+    duties::{Sent, calls_for, late_after_close, late_while_open, outcome, unsaid_calls},
+    history::adds_up,
+};
 use crate::{
     backend::{FastPath, FastPathConfig},
+    callback::CallbackData,
     serving::Logs,
     testing::{
         NoCopies, Script, State, Turn, states_of,
-        truth::{Name, Truth, Version, Workflow, gives_a_task_up},
+        truth::{Name, Truth, Version, Workflow},
     },
-    workflow::CrossRunEffect,
     writer::WriteError,
 };
 
@@ -50,6 +56,8 @@ const HANGOVER: Duration = Duration::from_secs(20);
 pub(crate) struct World {
     store: InMemoryFastPathStore,
     truth: Mutex<Truth>,
+    /// The time at which all this has begun, on the clock of the servers and on that of the tasks.
+    began: (OffsetDateTime, Instant),
     clock: Arc<dyn Fn() -> i64 + Send + Sync>,
     weather: Mutex<Weather>,
     known: Mutex<Known>,
@@ -63,6 +71,8 @@ pub(crate) struct World {
     made: AtomicU64,
     /// How often the store was called.
     calls: AtomicU64,
+    /// What clients and workers have sent.
+    sent: Mutex<Sent>,
     /// How often somebody was called at each address.
     heard: Mutex<BTreeMap<String, u32>>,
     /// The tasks that workers have got.
@@ -90,14 +100,58 @@ struct Reach {
     returns: AtomicBool,
 }
 
-/// What goes wrong at the moment.
+/// What goes wrong at the moment, and what has gone wrong. What a script asks for doesn't always
+/// happen, for there has to be a call that it can hit.
 struct Weather {
     down_until: Instant,
     slow_until: Instant,
     loses: u32,
+    refuses: u32,
     crash: Option<(u32, Afterwards)>,
-    /// When something went wrong for the last time.
-    last: Instant,
+    /// What has gone wrong, and when.
+    happened: Vec<(Mishap, Instant)>,
+}
+
+/// Something that has gone wrong.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Mishap {
+    /// A call hasn't reached the store.
+    Outage,
+    /// An append was slow.
+    Slow,
+    /// An append was made, and nobody has heard of it.
+    LostAnswer,
+    /// The store has refused an append.
+    Refusal,
+    /// A server has gone at a call, and nothing was left of it.
+    Crash,
+    /// Such a one has reached the store again after another one had the logs.
+    Return,
+    /// A server that has lost its clients has gone on.
+    GoneOn,
+    /// A server has stopped in good order.
+    Restart,
+}
+
+impl Mishap {
+    pub(crate) const ALL: [Self; 8] = [
+        Self::Outage,
+        Self::Slow,
+        Self::LostAnswer,
+        Self::Refusal,
+        Self::Crash,
+        Self::Return,
+        Self::GoneOn,
+        Self::Restart,
+    ];
+
+    /// Whether another server goes on with what the last one has begun.
+    fn ends_a_server(self) -> bool {
+        matches!(
+            self,
+            Self::Crash | Self::Return | Self::GoneOn | Self::Restart
+        )
+    }
 }
 
 /// What somebody has been told: of each run the number of a state, and of each workflow how many
@@ -122,7 +176,7 @@ impl Known {
         let state = self.states.entry(run).or_default();
         *state = number.max(*state);
         let it = truth.workflow(run).expect("somebody has been told of it");
-        let name = name_of(it);
+        let name = it.name();
         let mut runs = truth.runs_of(&name).iter();
         let nth = runs.position(|it| *it == run);
         let known = self.runs.entry(name).or_default();
@@ -145,11 +199,6 @@ pub(super) fn name(number: usize) -> Name {
 
 pub(super) fn namespace_id(number: usize) -> NamespaceId {
     NamespaceId(Uuid::from_u128(number as u128 + 1))
-}
-
-pub(super) fn name_of(it: &Workflow) -> Name {
-    let state = it.state();
-    (state.namespace_id, state.workflow_id.0.clone())
 }
 
 /// A client that finds something wrong can panic with a lock, and the others go on until the test
@@ -196,19 +245,12 @@ impl Server {
     pub(super) async fn is_gone(&self) {
         self.reach.gone.cancelled().await;
     }
-
-    /// Another server has the logs now, so this one may come back.
-    fn may_return(&self) {
-        if self.reach.returns.load(Ordering::Relaxed) {
-            self.reach.cut_off.store(false, Ordering::Relaxed);
-        }
-    }
 }
 
 /// What happens at a step of the store.
 fn turn(world: Weak<World>, reach: Arc<Reach>, call: Call<'_>, step: At) -> Turn {
-    let log = match call {
-        Call::Append(append) => Some(append.log),
+    let append = match call {
+        Call::Append(append) => Some((append.log, append.first)),
         _ => None,
     };
     Box::pin(async move {
@@ -217,38 +259,65 @@ fn turn(world: Weak<World>, reach: Arc<Reach>, call: Call<'_>, step: At) -> Turn
         if !reach.replaced.load(Ordering::Relaxed) {
             world.calls.fetch_add(1, Ordering::Relaxed);
         }
-        match (log, step) {
-            (Some(_), At::Sent) => {
+        let mut is_new = false;
+        match (append, step) {
+            (Some((log, first)), At::Sent) => {
                 let takes = lock(&world.weather).an_append_takes();
                 sleep(takes).await;
+                // The store never refuses what it has already, however often that is sent.
+                let there = world.store.segments(log, first, 1).await;
+                let there = there.expect("a store without faults answers");
+                is_new = there.first().is_none_or(|there| there.number != first);
             }
-            (Some(log), At::Written) => Truth::read(&world.truth, &world.store, log).await,
+            (Some((log, _)), At::Written) => Truth::read(&world.truth, &world.store, log).await,
             _ => {}
         }
-        let wrong = lock(&world.weather).goes_wrong(&reach, step);
-        wrong.then_some(Fault::NoAnswer)
+        lock(&world.weather).goes_wrong(&reach, append.is_some(), is_new, step)
     })
 }
 
 impl Weather {
+    fn new(now: Instant) -> Self {
+        Self {
+            down_until: now,
+            slow_until: now,
+            loses: 0,
+            refuses: 0,
+            crash: None,
+            happened: Vec::new(),
+        }
+    }
+
+    fn has(&mut self, what: Mishap) {
+        self.happened.push((what, Instant::now()));
+    }
+
     fn an_append_takes(&mut self) -> Duration {
-        let now = Instant::now();
-        if now >= self.slow_until {
+        if Instant::now() >= self.slow_until {
             return Duration::from_millis(5);
         }
-        self.last = now;
+        self.has(Mishap::Slow);
         Duration::from_secs(2)
     }
 
-    fn goes_wrong(&mut self, reach: &Reach, step: At) -> bool {
-        let now = Instant::now();
+    /// `is_append` says what kind of call it is, and `is_new` whether the store may still refuse it.
+    fn goes_wrong(
+        &mut self,
+        reach: &Reach,
+        is_append: bool,
+        is_new: bool,
+        step: At,
+    ) -> Option<Fault> {
         if !reach.gone.is_cancelled()
             && let Some((steps, then)) = self.crash.take()
         {
             if steps > 0 {
                 self.crash = Some((steps - 1, then));
             } else {
-                self.last = now;
+                self.has(match then {
+                    Afterwards::GoesOn => Mishap::GoneOn,
+                    Afterwards::Nothing | Afterwards::Returns => Mishap::Crash,
+                });
                 let returns = then == Afterwards::Returns;
                 reach.returns.store(returns, Ordering::Relaxed);
                 let cut_off = then != Afterwards::GoesOn;
@@ -257,15 +326,23 @@ impl Weather {
             }
         }
         if reach.cut_off.load(Ordering::Relaxed) {
-            return true;
+            return Some(Fault::NoAnswer);
         }
-        let loses = step == At::Written && self.loses > 0;
-        self.loses -= u32::from(loses);
-        let wrong = loses || now < self.down_until;
-        if wrong {
-            self.last = now;
+        if Instant::now() < self.down_until {
+            self.has(Mishap::Outage);
+            return Some(Fault::NoAnswer);
         }
-        wrong
+        if is_append && step == At::Written && self.loses > 0 {
+            self.loses -= 1;
+            self.has(Mishap::LostAnswer);
+            return Some(Fault::NoAnswer);
+        }
+        if is_new && self.refuses > 0 {
+            self.refuses -= 1;
+            self.has(Mishap::Refusal);
+            return Some(Fault::Refused);
+        }
+        None
     }
 }
 
@@ -279,8 +356,7 @@ impl NexusNamespaceResolver for Names {
     }
 }
 
-/// Whoever wants to hear of the end of a workflow. If the address has an odd number, nobody has
-/// time at the first call.
+/// Whoever wants to hear of the end of a workflow.
 struct Receiver {
     world: Weak<World>,
     reach: Arc<Reach>,
@@ -301,60 +377,46 @@ impl NexusCompletionClient for Receiver {
         let Some(world) = world.filter(|_| reaches) else {
             return std::future::pending().await;
         };
-        let ended = lock(&world.truth)
-            .workflows()
-            .any(|(_, it)| it.ends_for_good() && urls_of(it).any(|it| it == url));
-        if !ended {
-            world.is_wrong(format!("{url} hears {completion:?} too early"));
+        if !world
+            .those_that_call(url)
+            .any(|(_, it)| it == completion.operation_state())
+        {
+            world.is_wrong(format!(
+                "{url} hears {completion:?}, and nothing has ended so"
+            ));
         }
         let mut heard = lock(&world.heard);
         let times = heard.entry(url.to_owned()).or_default();
         *times += 1;
-        Ok(
-            match *times == 1 && url.ends_with(['1', '3', '5', '7', '9']) {
-                true => CompletionDeliveryOutcome::RetryableError {
-                    detail: "busy".into(),
-                },
-                false => CompletionDeliveryOutcome::Delivered,
+        Ok(match *times < calls_for(url) {
+            true => CompletionDeliveryOutcome::RetryableError {
+                detail: "busy".into(),
             },
-        )
+            false => CompletionDeliveryOutcome::Delivered,
+        })
     }
-}
-
-/// The addresses that want to hear of the end of `it`. It had them from the beginning.
-fn urls_of(it: &Workflow) -> impl Iterator<Item = &str> {
-    let callbacks = it.versions[0].state.completion_callbacks.iter();
-    callbacks.map(|callback| match &callback.spec {
-        CallbackSpec::Nexus { url, .. } => url.as_str(),
-    })
 }
 
 impl World {
     pub(super) async fn new() -> Arc<Self> {
-        let (began, instant) = (OffsetDateTime::now_utc(), Instant::now());
+        let began = (OffsetDateTime::now_utc(), Instant::now());
         let clock = move || {
-            let now = began + instant.elapsed();
+            let now = began.0 + began.1.elapsed();
             i64::try_from(now.unix_timestamp_nanos()).expect("it is before the year 2262")
         };
-        // Nothing has gone wrong yet.
-        let last = instant.checked_sub(2 * HANGOVER).unwrap_or(instant);
         let world = Arc::new_cyclic(|itself| Self {
             store: InMemoryFastPathStore::default(),
             truth: Mutex::default(),
+            began,
             clock: Arc::new(clock),
-            weather: Mutex::new(Weather {
-                down_until: instant,
-                slow_until: instant,
-                loses: 0,
-                crash: None,
-                last,
-            }),
+            weather: Mutex::new(Weather::new(began.1)),
             known: Mutex::default(),
             found: Mutex::default(),
             server: watch::Sender::new(None),
             busy: Mutex::default(),
             made: AtomicU64::default(),
             calls: AtomicU64::default(),
+            sent: Mutex::default(),
             heard: Mutex::default(),
             handed_out: Mutex::default(),
             wrong: Mutex::default(),
@@ -379,8 +441,12 @@ impl World {
             let server = Server::new(&self);
             if self.opens(&server).await {
                 self.agrees(&server);
+                // Another server has the logs now, so one of these may come back.
                 for server in before.drain(..) {
-                    server.may_return();
+                    if server.reach.returns.load(Ordering::Relaxed) {
+                        server.reach.cut_off.store(false, Ordering::Relaxed);
+                        lock(&self.weather).has(Mishap::Return);
+                    }
                 }
                 self.server.send_replace(Some(server.clone()));
                 server.is_gone().await;
@@ -448,6 +514,45 @@ impl World {
         assert!(is_new, "two workers have got {token}");
     }
 
+    /// A client starts a workflow with this request. The address `url` is to hear of its end.
+    pub(super) fn wants_to_hear(&self, request_id: &str, url: String) {
+        lock(&self.sent).to_hear.insert(request_id.to_owned(), url);
+    }
+
+    /// A worker has got the update `id` and does this with it.
+    pub(super) fn gives(&self, id: &str, reply: Reply) {
+        let mut sent = lock(&self.sent);
+        sent.updates.entry(id.to_owned()).or_default().push(reply);
+    }
+
+    /// Whether a worker has got the update `id` and has meant to do this with it.
+    pub(super) fn was_given(&self, id: &str, reply: Reply) -> bool {
+        let sent = lock(&self.sent);
+        sent.updates.get(id).is_some_and(|it| it.contains(&reply))
+    }
+
+    /// How far the callbacks of `run` were after each attempt that is recorded.
+    pub(super) fn deliveries_of(&self, run: RunKey) -> Vec<CallbackData> {
+        let truth = lock(&self.truth);
+        let it = truth.workflow(run);
+        it.map_or(Vec::new(), |it| truth.deliveries_of(it).to_vec())
+    }
+
+    /// The workflows whose end `url` has to hear of now: when each has ended, and how.
+    fn those_that_call(&self, url: &str) -> impl Iterator<Item = (OffsetDateTime, &'static str)> {
+        let (truth, sent) = (lock(&self.truth), lock(&self.sent));
+        let ended = truth.workflows().map(|(_, it)| it);
+        let ended = ended.filter(|it| it.ends_for_good() && sent.address(&truth, it) == Some(url));
+        let ended: Vec<_> = ended
+            .map(|it| {
+                let state = it.state();
+                let at = state.closed_at.expect("it has ended");
+                (at, outcome(state.status))
+            })
+            .collect();
+        ended.into_iter()
+    }
+
     /// Nothing was wrong until now.
     fn check(&self) {
         let wrong = mem::take(&mut *lock(&self.wrong));
@@ -470,19 +575,40 @@ impl World {
         lock(&self.truth)
     }
 
-    fn had_trouble(&self) -> bool {
-        lock(&self.weather).last.elapsed() <= HANGOVER
+    /// What has gone wrong.
+    pub(crate) fn mishaps(&self) -> BTreeSet<Mishap> {
+        let weather = lock(&self.weather);
+        weather.happened.iter().map(|(what, _)| *what).collect()
     }
 
-    /// Whether some workflow has had a task that came to nothing.
-    fn has_given_a_task_up(&self) -> bool {
+    /// Whether anything that has gone wrong can have held up what was due at `due` until `at`.
+    fn had_trouble(&self, due: OffsetDateTime, at: OffsetDateTime) -> bool {
+        self.had(due, at, |_| true)
+    }
+
+    /// Whether something has gone wrong after `due`, or so shortly before that it still counts, and
+    /// not after `at`.
+    fn had(&self, due: OffsetDateTime, at: OffsetDateTime, which: impl Fn(Mishap) -> bool) -> bool {
+        let instant = |at: OffsetDateTime| self.began.1 + (at - self.began.0).unsigned_abs();
+        let (due, at) = (instant(due), instant(at));
+        let weather = lock(&self.weather);
+        let mut happened = weather.happened.iter();
+        happened.any(|(what, time)| which(*what) && *time + HANGOVER >= due && *time <= at)
+    }
+
+    /// Whether some workflow has had a task since `known` that has come to nothing.
+    fn has_given_a_task_up(&self, known: &Known) -> bool {
         let truth = lock(&self.truth);
         let mut workflows = truth.workflows();
-        workflows.any(|(_, it)| it.has(it.now(), gives_a_task_up))
+        workflows.any(|(run, it)| {
+            let mut new = known.state(run) + 1..it.versions.len();
+            new.any(|number| it.gives_a_task_up(number))
+        })
     }
 
     /// What a server answers. As a client does it, `call` is sent again if the server is gone or
-    /// if it can't answer because of an outage.
+    /// if it can't answer because of an outage. If the store has refused the change, it is sent
+    /// again as well. It won't be refused for ever.
     pub(super) async fn ask<T, F>(&self, call: impl Fn(Arc<FastPath>) -> F) -> Answer<T>
     where
         F: Future<Output = Result<T>>,
@@ -501,9 +627,10 @@ impl World {
                 // seen, and the client sends its own again (`respondworkflowtaskcompleted/api.go:492`,
                 // `update/abort_reason.go:86-103` @ v1.32.0).
                 Some(Err(error))
-                    if error.is::<UpdateAbortedByServer>() && self.has_given_a_task_up() => {}
+                    if error.is::<UpdateAbortedByServer>() && self.has_given_a_task_up(&known) => {}
                 Some(Err(error)) if is_outage(&error) => {
-                    assert!(self.had_trouble(), "{error:?} although all is well");
+                    let now = self.now();
+                    assert!(self.had_trouble(now, now), "{error:?} although all is well");
                 }
                 Some(what) => return Answer { known, what },
                 None => {}
@@ -574,6 +701,7 @@ impl World {
             Trouble::Down(time) => weather.down_until = now + time,
             Trouble::LosesAnswers(answers) => weather.loses = answers,
             Trouble::Slow(time) => weather.slow_until = now + time,
+            Trouble::Refuses(appends) => weather.refuses = appends,
             Trouble::Crash(steps, then) => weather.crash = Some((steps, then)),
             Trouble::Restart => {
                 drop(weather);
@@ -587,12 +715,12 @@ impl World {
     async fn restarts(self: Arc<Self>) {
         let server = self.server.borrow().clone();
         let server = server.expect("there was one from the beginning");
-        lock(&self.weather).last = Instant::now();
+        lock(&self.weather).has(Mishap::Restart);
         tokio::select! {
             () = server.is_gone() => {}
             () = server.fast.logs().shut_down() => {}
         }
-        lock(&self.weather).last = Instant::now();
+        lock(&self.weather).has(Mishap::Restart);
         server.reach.gone.cancel();
     }
 
@@ -603,6 +731,7 @@ impl World {
         weather.down_until = now;
         weather.slow_until = now;
         weather.loses = 0;
+        weather.refuses = 0;
         weather.crash = None;
     }
 
@@ -633,14 +762,16 @@ impl World {
     pub(super) async fn has_nothing_overdue(&self) {
         sleep(Duration::from_secs(60)).await;
         self.check();
-        let (truth, heard) = (lock(&self.truth), lock(&self.heard));
+        let (truth, sent, heard) = (lock(&self.truth), lock(&self.sent), lock(&self.heard));
         let mut late = Vec::new();
         // What has just come up may still be on its way.
         let due = self.now() - Duration::from_secs(10);
         for (run, it) in truth.workflows() {
             let whats = match it.state().closed_at {
                 None => late_while_open(&truth, it, due),
-                Some(closed_at) if closed_at < due => late_after_close(&truth, it, &heard),
+                Some(closed_at) if closed_at < due => {
+                    late_after_close(&truth, &sent, &heard, run, it)
+                }
                 Some(_) => continue,
             };
             late.extend(whats.into_iter().map(|what| format!("{run:?}: {what}")));
@@ -652,148 +783,42 @@ impl World {
     /// the same, and it has nothing to do.
     pub(super) async fn rests(self: &Arc<Self>) {
         assert_eq!(self.open(), []);
-        for (run, it) in lock(&self.truth).workflows() {
-            adds_up(run, it);
+        {
+            let (truth, mut signals) = (lock(&self.truth), BTreeSet::new());
+            for (run, it) in truth.workflows() {
+                adds_up(run, it, &mut signals, |due, at| self.had_trouble(due, at));
+                let closed_at = it.state().closed_at.expect("it has ended");
+                for (call, arrived_at) in unsaid_calls(&truth, run, it) {
+                    let was_replaced = self.had(arrived_at, closed_at, Mishap::ends_a_server);
+                    assert!(was_replaced, "{run:?} has closed without a word on {call}");
+                }
+            }
         }
+        // Somebody who took a call is only called again if the server couldn't record that.
+        let heard = lock(&self.heard).clone();
+        for (url, calls) in &heard {
+            let ended: Vec<_> = self.those_that_call(url).map(|(at, _)| at).collect();
+            let first = *ended.iter().min().expect("nobody is called too early");
+            let more = *calls as usize > calls_for(url) as usize + ended.len() - 1;
+            assert!(
+                !more || self.had_trouble(first, self.now()),
+                "{url} was called {calls} times"
+            );
+        }
+
         let mut servers = self.server.subscribe();
         servers.mark_unchanged();
         self.clone().restarts().await;
         let changed = servers.changed().await;
         assert!(changed.is_ok(), "the world has the sender");
         self.check();
-        sleep(Duration::from_secs(60)).await;
         let calls = self.calls.load(Ordering::Relaxed);
         sleep(Duration::from_secs(3600)).await;
         let more = self.calls.load(Ordering::Relaxed) - calls;
         assert_eq!(more, 0, "the store is called although nothing happens");
+        assert_eq!(*lock(&self.heard), heard, "somebody is called once more");
         self.check();
     }
-}
-
-/// What was due before `now` and isn't done, for a run that is open.
-fn late_while_open(truth: &Truth, it: &Workflow, now: OffsetDateTime) -> Vec<String> {
-    let state = it.state();
-    let mut late = Vec::new();
-    let mut due = |what: String, at: Option<OffsetDateTime>| {
-        if at.is_some_and(|at| at < now) {
-            late.push(format!("{what} was due at {at:?}"));
-        }
-    };
-    for timer in state.timers.values() {
-        due(format!("timer {}", timer.timer_id), Some(timer.fire_at));
-    }
-    // The first task of a run that tries again comes after a pause, and the time that the run has
-    // begins with it (`mutable_state_impl.go:3070-3077`, `task_generator.go:384-403` @ v1.32.0).
-    let begins = state.started_at + state.workflow_start_delay.unwrap_or_default();
-    let runs_until = state.workflow_run_timeout;
-    let runs_until = runs_until.filter(|limit| !limit.is_zero());
-    due("the run".into(), runs_until.map(|it| begins + it));
-    let task = state.pending_workflow_task.as_ref();
-    // If there is a task for an update when the pause ends, that is all that comes. History never
-    // hears of it if the worker refuses the update (`executeWorkflowBackoffTimerTask`,
-    // `timer_queue_active_task_executor.go:517-521` @ v1.32.0).
-    let had_a_task = it.versions.iter().any(|version| {
-        let mut timers = version.state.timers.values();
-        let pauses = timers.any(|timer| timer.started_event_id == 0);
-        version.state.pending_workflow_task.is_some() && !pauses
-    });
-    if !had_a_task {
-        due("its first task".into(), Some(begins));
-    }
-    let started = task.and_then(|task| task.started_at);
-    // The fourth attempt has five seconds more, and each one after it twice as much more as the one
-    // before. What counts is the attempt that was scheduled, also if its start has made a first
-    // one of it (`workflow_task_state_machine.go:571-590,1465-1488` @ v1.32.0).
-    let tasks = it.versions.iter().rev();
-    let tasks = tasks.map_while(|version| version.state.pending_workflow_task.as_ref());
-    let same = tasks.take_while(|it| task.is_some_and(|task| task.logical_seq == it.logical_seq));
-    let more = match same.last().map_or(1, |task| task.attempt) {
-        ..4 => 0,
-        attempt => 5 * 2_i64.pow(attempt.min(20) - 4),
-    };
-    let limit = state.workflow_task_timeout + time::Duration::seconds(more.min(600));
-    due("the task".into(), started.map(|at| at + limit));
-    for activity in state.activities.values() {
-        let limit = activity.start_to_close_timeout;
-        let until = activity.started_at.zip(limit).map(|(at, it)| at + it);
-        due(format!("activity {}", activity.activity_id), until);
-    }
-
-    let calls = state.pending_external_signals.len() + state.pending_external_cancels.len();
-    if calls > 0 {
-        late.push(format!("{calls} calls to other workflows"));
-    }
-    for child in state.children.values() {
-        let name = (child.namespace_id, child.child_workflow_id.0.clone());
-        let Some(first) = child
-            .child_run_id
-            .filter(|_| child.started_event_id.is_some())
-        else {
-            late.push(format!("the start of {name:?}"));
-            continue;
-        };
-        let last = chain_of(truth, &name, first).next();
-        if last.is_none_or(|it| it.ends_for_good() && it.state().closed_at < Some(now)) {
-            late.push(format!("the end of {name:?}"));
-        }
-    }
-    late
-}
-
-/// What the server should have done for a run that has closed.
-fn late_after_close(truth: &Truth, it: &Workflow, heard: &BTreeMap<String, u32>) -> Vec<String> {
-    let mut late = Vec::new();
-    for effect in &it.now().post_close {
-        let CrossRunEffect::ParentClose {
-            namespace_id,
-            child_workflow_id,
-            child_run_id,
-            policy,
-        } = effect
-        else {
-            continue;
-        };
-        let name = (*namespace_id, child_workflow_id.0.clone());
-        let mut child = chain_of(truth, &name, *child_run_id).map(Workflow::state);
-        if !child.clone().any(|it| it.is_open()) {
-            continue;
-        }
-        let is_done = match policy {
-            ParentClosePolicy::Abandon => true,
-            // The request goes once, to the run that the child has at that moment, and stays with
-            // that run (`transfer_queue_active_task_executor.go:1967-1994`,
-            // `requestcancelworkflow/api.go:31-95`, `mutable_state_impl.go:5010` @ v1.32.0). A
-            // worker may continue it as a new run all the same, and nobody asks the new one.
-            ParentClosePolicy::RequestCancel => child.any(|child| {
-                let ran = child.is_open() || child.closed_at >= it.state().closed_at;
-                child.cancel_requested && ran
-            }),
-            ParentClosePolicy::Terminate => false,
-        };
-        if !is_done {
-            late.push(format!("{policy:?} for {name:?}"));
-        }
-    }
-    if it.ends_for_good() {
-        let unheard = urls_of(it).filter(|url| {
-            let calls = heard.get(*url).copied().unwrap_or_default();
-            // The first call of an odd one finds nobody.
-            calls <= u32::from(url.ends_with(['1', '3', '5', '7', '9']))
-        });
-        late.extend(unheard.map(|url| format!("the callback {url}")));
-    }
-    late
-}
-
-/// The runs of the chain that begins with the run `first`, the last one first.
-fn chain_of<'a>(
-    truth: &'a Truth,
-    name: &Name,
-    first: RunId,
-) -> impl Iterator<Item = &'a Workflow> + Clone {
-    let runs = truth.runs_of(name).iter().rev();
-    let runs = runs.filter_map(|run| truth.workflow(*run));
-    runs.filter(move |it| it.state().first_run() == first)
 }
 
 /// What somebody has to know of a state who looks for a mistake.
@@ -823,5 +848,10 @@ fn is_outage(error: &anyhow::Error) -> bool {
     error.is::<UpdateAbortedByServer>()
         || error
             .downcast_ref::<tonic::Status>()
-            .is_some_and(|status| status.code() == tonic::Code::Unavailable)
+            .is_some_and(|status| match status.code() {
+                tonic::Code::Unavailable => true,
+                // That is what the store says of a [`Fault::Refused`].
+                tonic::Code::InvalidArgument => status.message().contains("was told to refuse"),
+                _ => false,
+            })
 }

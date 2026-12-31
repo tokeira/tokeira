@@ -29,13 +29,18 @@ impl Server {
     /// [`TARGET`] runs and waits, and a worker has a task of [`WORKFLOW`].
     pub(super) async fn with_a_target() -> (Self, RunKey) {
         let server = Self::new();
-        let target = run_key(TARGET, TARGET_RUN);
-        let start = start_request(TARGET, TARGET_RUN, server.now());
-        server.send(start).await.unwrap();
-        server.complete_run(target, Vec::new()).await;
-        server.begin().await;
-        server.task().await;
+        let target = server.gets_a_target().await;
         (server, target)
+    }
+
+    async fn gets_a_target(&self) -> RunKey {
+        let target = run_key(TARGET, TARGET_RUN);
+        let start = start_request(TARGET, TARGET_RUN, self.now());
+        self.send(start).await.unwrap();
+        self.complete_run(target, Vec::new()).await;
+        self.begin().await;
+        self.task().await;
+        target
     }
 
     /// The next polls get the tasks of `runs`, in any order.
@@ -151,6 +156,37 @@ async fn a_call_that_finds_nobody_fails() {
     sleep(Duration::from_secs(1)).await;
     assert_eq!(server.causes().await, vec![NOT_FOUND; calls]);
     assert_eq!(server.kinds_in(target).await, before);
+}
+
+// v1.32.0 gives such a task three seconds, and then tries it again (`taskTimeout`,
+// `transfer_queue_task_executor_base.go:36 @ v1.32.0`).
+#[tokio::test(start_paused = true)]
+async fn a_name_that_does_not_come_is_looked_up_again() {
+    let (is_back, names) = watch::channel(true);
+    let server = Server::with(InMemoryFastPathStore::default(), clock(), |config| {
+        config.namespace_names = Some(Arc::new(LostNames(names)));
+    });
+    let target = server.gets_a_target().await;
+    is_back.send(false).unwrap();
+    let commands = vec![
+        signal(TARGET, None, false),
+        cancel(TARGET, None, false),
+        start_child(ParentClosePolicy::Terminate, |_| {}),
+    ];
+    server.complete(commands).await;
+    sleep(Duration::from_secs(1)).await;
+    is_back.send(true).unwrap();
+    sleep(Duration::from_secs(3)).await;
+    let source = run_key(WORKFLOW, RUN);
+    for (run, kind) in [
+        (target, "WorkflowExecutionSignaled"),
+        (target, "WorkflowExecutionCancelRequested"),
+        (source, "ExternalWorkflowExecutionSignaledV2"),
+        (source, "ExternalWorkflowExecutionCancelRequested"),
+        (source, "ChildWorkflowExecutionStarted"),
+    ] {
+        assert_eq!(server.count_of(run, kind).await, 1, "{kind}");
+    }
 }
 
 // `transfer_queue_active_task_executor.go:544-570,686-712,953-965 @ v1.32.0`.

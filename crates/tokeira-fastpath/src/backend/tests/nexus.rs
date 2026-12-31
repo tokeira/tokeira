@@ -202,6 +202,20 @@ async fn nexus_task(tasks: &NexusTaskBroker) -> NexusTask {
     task.await.expect("the workers have got nothing")
 }
 
+/// Once `names` can be looked up, neither the workers of [`WORKERS`], who wait for that, nor
+/// `handler` get anything.
+async fn nobody_is_called(deps: &NexusDeps, handler: &Handler, names: &watch::Sender<bool>) {
+    let queue = TaskQueueName(NEXUS_QUEUE.into());
+    let come_back = async {
+        turns().await;
+        names.send(true).unwrap();
+    };
+    let poll = deps.tasks.poll(NAMESPACE_ID, queue, A_WHILE);
+    let (task, ()) = tokio::join!(poll, come_back);
+    assert!(task.is_none(), "{task:?}");
+    assert!(handler.calls().is_empty(), "{:?}", handler.calls());
+}
+
 /// The token of the callback that comes with a start, and what the start says of itself.
 fn start_of(task: &NexusTask) -> (NexusCompletionToken, String) {
     let NexusTaskRequest::StartOperation {
@@ -252,6 +266,25 @@ impl Server {
         server.task().await;
         server.complete(commands).await;
         server
+    }
+
+    /// [`WORKFLOW`] has asked for an operation, and no name can be looked up until the sender says
+    /// so.
+    async fn that_calls_without_names(
+        deps: &NexusDeps,
+        endpoint: &str,
+        limit: impl Into<Option<Duration>>,
+    ) -> (Self, watch::Sender<bool>) {
+        let (answers, names) = watch::channel(false);
+        let server = Self::with(InMemoryFastPathStore::default(), clock(), |config| {
+            uses(deps)(config);
+            config.namespace_names = Some(Arc::new(SlowNames(names)));
+        });
+        server.begin().await;
+        server.task().await;
+        let asks = schedule_operation(endpoint, limit);
+        server.complete(vec![asks]).await;
+        (server, answers)
     }
 
     /// The operation that the workflow waits for.
@@ -565,6 +598,108 @@ async fn nobody_is_called_for_an_operation_with_too_little_time() {
     let kinds = server.nexus_kinds().await;
     assert_eq!(kinds, [SCHEDULED, "NexusOperationTimedOut"]);
     assert!(handler.calls().is_empty());
+}
+
+// The name of the caller's namespace goes with a call. Looking it up can take a while, and the time
+// of the operation runs meanwhile (`components/nexusoperations/executors.go:162-164,220-248 @
+// v1.32.0`).
+#[tokio::test(start_paused = true)]
+async fn a_call_has_the_time_that_is_left_after_the_look_for_a_name() {
+    let handler = Handler::answers([NexusStartResult::SyncCompleted {
+        result: payloads("done"),
+        links: Vec::new(),
+    }]);
+    let deps = endpoints(handler.clone()).await;
+    let limit = Duration::from_secs(6);
+    let (server, names) = Server::that_calls_without_names(&deps, OUTSIDE, limit).await;
+    sleep(Duration::from_secs(2)).await;
+    names.send(true).unwrap();
+    server.task().await;
+    assert_eq!(server.nexus_kinds().await, [SCHEDULED, COMPLETED]);
+    let calls = handler.calls();
+    let [call] = &calls[..] else {
+        panic!("{calls:?}")
+    };
+    let left = Duration::from_millis(3_900)..=Duration::from_secs(4);
+    assert!(left.contains(&call.options.request), "{call:?}");
+    assert_eq!(
+        call.options.headers["operation-timeout"],
+        format!("{}ms", call.options.request.as_millis())
+    );
+}
+
+// The operation has timed out before the call could go out.
+#[tokio::test(start_paused = true)]
+async fn nobody_is_called_for_an_operation_that_ended_during_the_look_for_a_name() {
+    for endpoint in [WORKERS, OUTSIDE] {
+        let handler = Handler::answers([]);
+        let deps = endpoints(handler.clone()).await;
+        let limit = Duration::from_secs(2);
+        let (server, names) = Server::that_calls_without_names(&deps, endpoint, limit).await;
+        sleep(Duration::from_millis(2_500)).await;
+        let ended = [SCHEDULED, "NexusOperationTimedOut"];
+        assert_eq!(server.nexus_kinds().await, ended);
+        nobody_is_called(&deps, &handler, &names).await;
+        assert_eq!(server.nexus_kinds().await, ended);
+    }
+}
+
+// Another server has the store by then, and makes the call.
+#[tokio::test(start_paused = true)]
+async fn a_server_that_was_replaced_during_the_look_for_a_name_calls_nobody() {
+    for endpoint in [WORKERS, OUTSIDE] {
+        let handler = Handler::answers([]);
+        let deps = endpoints(handler.clone()).await;
+        let (server, names) = Server::that_calls_without_names(&deps, endpoint, None).await;
+        sleep(Duration::from_secs(1)).await;
+        let next = workers_only().await;
+        let (_next_names, away) = watch::channel(false);
+        let server = server.restarted_with(|config| {
+            uses(&next)(config);
+            config.namespace_names = Some(Arc::new(SlowNames(away)));
+        });
+        let server = server.await;
+        server.ready().await.unwrap();
+        nobody_is_called(&deps, &handler, &names).await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_call_does_not_wait_for_ever_for_the_name_of_its_namespace() {
+    let deps = workers_only().await;
+    let (names, lost) = watch::channel(false);
+    let server = Server::with(InMemoryFastPathStore::default(), clock(), |config| {
+        uses(&deps)(config);
+        config.namespace_names = Some(Arc::new(LostNames(lost)));
+    });
+    server.begin().await;
+    server.task().await;
+    let asks = schedule_operation(WORKERS, None);
+    server.complete(vec![asks]).await;
+    sleep(Duration::from_secs(1)).await;
+    names.send(true).unwrap();
+    let began = Instant::now();
+    nexus_task(&deps.tasks).await;
+    assert!(began.elapsed() < Duration::from_secs(3));
+}
+
+// A metric needs the name of the namespace as well. That one is known from before the call.
+#[tokio::test(start_paused = true)]
+async fn an_answer_is_recorded_although_no_name_can_be_looked_up() {
+    let handler = Handler::answers([NexusStartResult::SyncCompleted {
+        result: payloads("done"),
+        links: Vec::new(),
+    }]);
+    handler.awake.send_replace(false);
+    let deps = endpoints(handler.clone()).await;
+    let (server, names) = Server::that_calls_without_names(&deps, OUTSIDE, None).await;
+    names.send(true).unwrap();
+    turns().await;
+    assert_eq!(handler.calls().len(), 1);
+    names.send(false).unwrap();
+    handler.awake.send_replace(true);
+    turns().await;
+    assert_eq!(server.nexus_kinds().await, [SCHEDULED, COMPLETED]);
 }
 
 // The workers have ten seconds less the one that matching keeps for itself. The attempt has failed

@@ -81,6 +81,7 @@ mod updates;
 
 pub use activities::Attempt;
 pub use completion::CompletedWorkflowTask;
+use cross_run::found_in_time;
 pub use nexus::NexusDeps;
 pub use updates::UpdateCall;
 
@@ -782,7 +783,7 @@ fn counted(
         return;
     };
     tokio::spawn(async move {
-        if let Ok(Some(name)) = names.name_for_id(namespace_id).await {
+        if let Ok(Some(name)) = found_in_time(names.name_for_id(namespace_id)).await {
             count(&name);
         }
     });

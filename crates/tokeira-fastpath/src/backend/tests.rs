@@ -78,6 +78,19 @@ impl NexusNamespaceResolver for SlowNames {
     }
 }
 
+/// A registry of namespaces that loses each question that comes while it isn't told to answer.
+struct LostNames(watch::Receiver<bool>);
+
+#[async_trait]
+impl NexusNamespaceResolver for LostNames {
+    async fn name_for_id(&self, _: NamespaceId) -> Result<Option<String>> {
+        if !*self.0.borrow() {
+            std::future::pending::<()>().await;
+        }
+        Ok(Some("fast".into()))
+    }
+}
+
 /// A server with the fast path, and what the edge shares with it.
 struct Server {
     fast: Arc<FastPath>,

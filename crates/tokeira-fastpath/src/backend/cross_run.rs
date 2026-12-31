@@ -15,6 +15,8 @@
 //! ([`Residents::calling`](crate::residents::Residents::calling)). What can take long and needs
 //! nothing of the run comes before that.
 
+use std::time::Duration;
+
 use anyhow::{Context as _, Result};
 use tokeira_chasm::ExecutionKey;
 use tokeira_kernel::{
@@ -22,6 +24,7 @@ use tokeira_kernel::{
 };
 use tokeira_runtime::{ExternalInitiation, KernelRejected, TerminalCause, external_command};
 use tokeira_types::{NamespaceId, RunId, Uuid, WorkflowId};
+use tokio::time::timeout;
 
 use super::{
     Arc, FastPath, IdGuard, WorkflowRun,
@@ -30,6 +33,10 @@ use super::{
     timers::namespace_of,
 };
 use crate::workflow::CrossRunEffect;
+
+/// How long a look for a name may take. v1.32.0 gives a whole task as long (`taskTimeout`,
+/// `transfer_queue_task_executor_base.go:36 @ v1.32.0`).
+const LOOK: Duration = Duration::from_secs(3);
 
 impl FastPath {
     /// Send the signal or the cancel request that the run `source` has asked for with its event
@@ -177,8 +184,15 @@ impl FastPath {
         let Some(names) = &self.names else {
             return Ok((None, false));
         };
-        let name = names.name_for_id(namespace_id).await?;
+        let name = found_in_time(names.name_for_id(namespace_id)).await?;
         let gone = name.is_none();
         Ok((name, gone))
     }
+}
+
+/// What a look for a name finds. If that takes too long, it is an error, and whoever needs the
+/// name begins again. So a look that got lost holds nothing up for good.
+pub(super) async fn found_in_time<T>(look: impl Future<Output = Result<T>>) -> Result<T> {
+    let found = timeout(LOOK, look).await;
+    found.context("the look for a name has taken too long")?
 }

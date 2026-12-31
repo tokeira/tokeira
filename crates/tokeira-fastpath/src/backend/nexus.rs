@@ -30,10 +30,10 @@ use async_trait::async_trait;
 use time::OffsetDateTime;
 use tokeira_chasm::{Context as _, ExecutionKey};
 use tokeira_kernel::{
-    Command, HistoryEventKind, Link, LinkWorkflowEventReference, NexusCancellationAttemptOutcome,
-    NexusCancellationAttemptedRequest, NexusOperationResolvedRequest, NexusResolution,
-    NexusTimeoutType, OperationIncarnation, OperationKey, OperationKind, PendingNexusOperation,
-    Transition, WorkflowState,
+    Command, HistoryEvent, HistoryEventKind, Link, LinkWorkflowEventReference,
+    NexusCancellationAttemptOutcome, NexusCancellationAttemptedRequest,
+    NexusOperationResolvedRequest, NexusResolution, NexusTimeoutType, OperationIncarnation,
+    OperationKey, OperationKind, PendingNexusOperation, Transition, WorkflowState,
 };
 use tokeira_proto::{conversions::common::failure_to_payload, enums::EventType, failure::Failure};
 use tokeira_runtime::{
@@ -62,6 +62,7 @@ use tokio::time::Instant;
 
 use super::{
     FastPath, Step, WorkflowRun,
+    cross_run::found_in_time,
     debts::{Next, Work},
     decided, refusal, rejection, state_of, take_state,
     timers::namespace_of,
@@ -137,6 +138,9 @@ pub(super) struct NexusCall {
     source: ExecutionKey,
     effect: CrossRunEffect,
     attempt: Attempt,
+    /// What the run's namespace is called, if it has a name. It is looked up before each call, so
+    /// that nothing has to wait for it after one.
+    namespace: Option<String>,
     /// The workers have it.
     with_workers: Option<WorkerCall>,
     /// The call is over, and this couldn't be recorded. Then only that is tried again.
@@ -208,6 +212,7 @@ impl NexusCall {
             source: source.clone(),
             effect: effect.clone(),
             attempt,
+            namespace: None,
             with_workers: None,
             unrecorded: None,
             unwritable: 0,
@@ -237,14 +242,18 @@ impl NexusCall {
         }
     }
 
-    /// Make the call for `op` of the run in `state`.
+    /// Make the call for `op` of the run in `state`. There is no `target` if the endpoint doesn't
+    /// exist.
+    ///
+    /// The time that the call may take is computed now, so nothing may wait before it goes out.
     async fn call(
         &self,
         fast: &FastPath,
         state: &WorkflowState,
         op: &PendingNexusOperation,
+        target: Option<Target>,
     ) -> Result<Reply> {
-        let Some(target) = fast.nexus_target(&self.source, op).await? else {
+        let Some(target) = target else {
             // The endpoint was deleted since the workflow asked for the operation. That fails the
             // operation as its own failure, and a cancellation as the handler's
             // (`components/nexusoperations/executors.go:178-190,694-709,864-871 @ v1.32.0`).
@@ -258,9 +267,16 @@ impl NexusCall {
                 }
             }));
         };
-        match self.attempt.requested {
-            None => fast.start_operation(state, op, self.attempt, target).await,
-            Some(_) => fast.cancel_operation(state, op, self.attempt, target).await,
+        let (attempt, namespace) = (self.attempt, self.namespace.as_deref());
+        match attempt.requested {
+            None => {
+                let start = fast.start_operation(state, op, attempt, target, namespace);
+                start.await
+            }
+            Some(_) => {
+                let cancel = fast.cancel_operation(state, op, attempt, target, namespace);
+                cancel.await
+            }
         }
     }
 }
@@ -280,14 +296,27 @@ impl Work for NexusCall {
             let (error_type, _) = unanswered();
             // It is the workers' fault, also if there are none
             // (`service/frontend/nexus_handler.go:450-455,483-486 @ v1.32.0`).
-            fast.count_call(
-                namespace_of(&self.source)?,
+            count_call(
+                self.namespace.as_deref(),
                 self.attempt,
                 "worker",
                 &format!("handler-error:{error_type}"),
                 call.began.elapsed(),
-            )
-            .await;
+            );
+        }
+        // The names come first, because the look for them can take a while. The time of the
+        // operation runs meanwhile, and the run can close
+        // (`components/nexusoperations/executors.go:162-190 @ v1.32.0`).
+        let mut target = None;
+        if self.unrecorded.is_none() && !unanswered_now {
+            let scheduled = fast.owed(&self.source, &self.effect, |run| {
+                Ok(run.event(self.attempt.scheduled)?)
+            });
+            let Some(scheduled) = scheduled.await? else {
+                return Ok(Next::Done);
+            };
+            (self.namespace, _) = fast.namespace(namespace_of(&self.source)?).await?;
+            target = fast.nexus_target(scheduled).await?;
         }
         let owed = fast.owed(&self.source, &self.effect, |run| {
             let state = take_state(run)?;
@@ -303,7 +332,7 @@ impl Work for NexusCall {
         let outcome = match &self.unrecorded {
             Some(outcome) => outcome.clone(),
             None => {
-                let outcome = match self.call(fast, &state, &op).await? {
+                let outcome = match self.call(fast, &state, &op, target).await? {
                     Reply::Over(outcome) => outcome,
                     Reply::Workers(call) => {
                         let left = call.ends - Instant::now();
@@ -322,7 +351,9 @@ impl Work for NexusCall {
                 self.unrecorded.insert(outcome).clone()
             }
         };
-        fast.record_call(&state, &op, self.attempt, outcome).await?;
+        let namespace = self.namespace.as_deref();
+        fast.record_call(&state, &op, self.attempt, outcome, namespace)
+            .await?;
         Ok(Next::Done)
     }
 
@@ -450,13 +481,14 @@ impl FastPath {
     }
 
     /// Record what `attempt` for `op` of the run in `state` has come to. If the run doesn't wait
-    /// for it any more, that is fine too.
+    /// for it any more, that is fine too. `namespace` is the name of the run's namespace.
     async fn record_call(
         self: &Arc<Self>,
         state: &WorkflowState,
         op: &PendingNexusOperation,
         attempt: Attempt,
         outcome: Outcome,
+        namespace: Option<&str>,
     ) -> Result<()> {
         let id = op.operation_id.clone();
         match outcome {
@@ -484,7 +516,10 @@ impl FastPath {
                 )
                 .await?;
             }
-            Outcome::Stopped(error) => self.stop_calls(state, op, attempt, &error).await?,
+            Outcome::Stopped(error) => {
+                self.stop_calls(state, op, attempt, &error, namespace)
+                    .await?;
+            }
         }
         Ok(())
     }
@@ -498,6 +533,7 @@ impl FastPath {
         op: &PendingNexusOperation,
         attempt: Attempt,
         error: &str,
+        namespace: Option<&str>,
     ) -> Result<()> {
         let kind = match attempt.requested {
             None => OperationKind::NexusStart,
@@ -521,8 +557,7 @@ impl FastPath {
             decided(run, command, ctx)
         });
         if recorded.await? {
-            let (name, _) = self.namespace(state.namespace_id).await?;
-            let namespace = name.as_deref().unwrap_or(UNKNOWN);
+            let namespace = namespace.unwrap_or(UNKNOWN);
             tracing::error!(
                 namespace,
                 workflow_id = %state.workflow_id.0,
@@ -539,34 +574,31 @@ impl FastPath {
         Ok(())
     }
 
-    /// Where a call for `op` goes. `None` if the endpoint doesn't exist.
+    /// Where a call goes for the operation that the event `scheduled` has asked for. `None` if the
+    /// endpoint doesn't exist.
     ///
     /// It is the one with the ID that the event has, or else the one that has the name now
     /// (`lookupEndpoint`, `components/nexusoperations/executors.go:929-942 @ v1.32.0`). The name is
     /// looked up first: nearly always it gives that endpoint, and those looks are shared by all
     /// who call it.
-    async fn nexus_target(
-        &self,
-        source: &ExecutionKey,
-        op: &PendingNexusOperation,
-    ) -> Result<Option<Target>> {
-        let event = self
-            .read(source, |run| Ok(run.event(op.scheduled_event_id)?))
-            .await?;
+    async fn nexus_target(&self, scheduled: Option<HistoryEvent>) -> Result<Option<Target>> {
         let Some(HistoryEventKind::NexusOperationScheduled {
+            endpoint: name,
             endpoint_id,
             nexus_header,
             ..
-        }) = event.map(|event| event.kind)
+        }) = scheduled.map(|event| event.kind)
         else {
-            bail!("event {} schedules no operation", op.scheduled_event_id);
+            bail!("the event of a call schedules no operation");
         };
         let endpoints = &self.nexus.endpoints;
-        let named = endpoints.resolve(&op.endpoint).await?;
-        let endpoint = match named {
-            Some(endpoint) if endpoint.id == endpoint_id => Some(endpoint),
-            named => endpoints.resolve_id(&endpoint_id).await?.or(named),
+        let look = async {
+            match endpoints.resolve(&name).await? {
+                Some(endpoint) if endpoint.id == endpoint_id => Ok(Some(endpoint)),
+                named => Ok(endpoints.resolve_id(&endpoint_id).await?.or(named)),
+            }
         };
+        let endpoint = found_in_time(look).await?;
         Ok(endpoint.map(|endpoint| Target {
             endpoint,
             headers: nexus_header,
@@ -580,25 +612,24 @@ impl FastPath {
         op: &PendingNexusOperation,
         attempt: Attempt,
         target: Target,
+        namespace: Option<&str>,
     ) -> Result<Reply> {
         let Target {
             endpoint,
             mut headers,
         } = target;
-        // The look for the endpoint has taken time as well.
         let now = self.now();
         let request = match start_request_timeout(op, now) {
             Ok(request) => request,
             Err(timeout_type) => {
-                self.count_no_call(state, attempt).await;
+                count_no_call(namespace, attempt);
                 return Ok(Reply::Over(Outcome::Operation(NexusResolution::TimedOut {
                     timeout_type,
                 })));
             }
         };
-        let (name, _) = self.namespace(state.namespace_id).await?;
-        let link = name.as_ref().map(|namespace| Link::WorkflowEvent {
-            namespace: namespace.clone(),
+        let link = namespace.map(|namespace| Link::WorkflowEvent {
+            namespace: namespace.to_owned(),
             workflow_id: state.workflow_id.0.clone(),
             run_id: state.run_id.0.to_string(),
             reference: Some(LinkWorkflowEventReference::Event {
@@ -634,11 +665,11 @@ impl FastPath {
                      policy.nexus_completion.callback_url_template isn't set. Set it to an \
                      address of the frontend that the handler can reach",
                 )?;
-                let (Some(name), Some(link)) = (name, link) else {
+                let (Some(name), Some(link)) = (namespace, link) else {
                     bail!("the namespace of a caller over Nexus has no name");
                 };
                 let callback = NexusStartCallback {
-                    url: render_callback(&template, &name, &state.namespace_id.0.to_string())?,
+                    url: render_callback(&template, name, &state.namespace_id.0.to_string())?,
                     token,
                     link,
                 };
@@ -648,14 +679,8 @@ impl FastPath {
                 let result = self
                     .unless_stopped(http.start_with_callback(address, op, &callback, options, &[]))
                     .await?;
-                self.count_call(
-                    state.namespace_id,
-                    attempt,
-                    UNKNOWN,
-                    &start_outcome(&result),
-                    began.elapsed(),
-                )
-                .await;
+                let outcome = start_outcome(&result);
+                count_call(namespace, attempt, UNKNOWN, &outcome, began.elapsed());
                 Ok(
                     match start_resolution(&RandomIdentities, op, result, self.now()) {
                         Ok(resolution) => Reply::Over(Outcome::Operation(resolution)),
@@ -674,14 +699,8 @@ impl FastPath {
                     http_headers(&headers).and_then(|_| validate_worker_content(&op.input))
                 {
                     let error = self.no_request(op, &endpoint, attempt, error);
-                    self.count_call(
-                        state.namespace_id,
-                        attempt,
-                        UNKNOWN,
-                        "unknown-error",
-                        Duration::ZERO,
-                    )
-                    .await;
+                    let outcome = "unknown-error";
+                    count_call(namespace, attempt, UNKNOWN, outcome, Duration::ZERO);
                     let failed =
                         start_resolution(&RandomIdentities, op, Err(error.into()), self.now())?;
                     return Ok(Reply::Over(Outcome::Operation(failed)));
@@ -712,6 +731,7 @@ impl FastPath {
         op: &PendingNexusOperation,
         attempt: Attempt,
         target: Target,
+        namespace: Option<&str>,
     ) -> Result<Reply> {
         let Target {
             endpoint,
@@ -722,7 +742,7 @@ impl FastPath {
             // The operation goes on. Its callback or its deadline ends it
             // (`components/nexusoperations/executors.go:45-47,784-792,858-889 @ v1.32.0`).
             Err(timeout_type) => {
-                self.count_no_call(state, attempt).await;
+                count_no_call(namespace, attempt);
                 return Ok(Reply::Over(Outcome::Cancellation(no_time(timeout_type))));
             }
         };
@@ -749,14 +769,7 @@ impl FastPath {
                     Ok(NexusCancelResult::UnexpectedResponse { .. }) => "unknown-error".to_owned(),
                     Err(error) => transport_outcome(error).to_owned(),
                 };
-                self.count_call(
-                    state.namespace_id,
-                    attempt,
-                    UNKNOWN,
-                    &outcome,
-                    began.elapsed(),
-                )
-                .await;
+                count_call(namespace, attempt, UNKNOWN, &outcome, began.elapsed());
                 Ok(match cancel_outcome(op, result, self.now()) {
                     Ok(outcome) => Reply::Over(Outcome::Cancellation(outcome)),
                     Err(error) => Reply::Unwritable(error),
@@ -769,14 +782,8 @@ impl FastPath {
                 cancel_headers(&mut headers, &op.operation_token);
                 if let Err(error) = http_headers(&headers) {
                     let error = self.no_request(op, &endpoint, attempt, error);
-                    self.count_call(
-                        state.namespace_id,
-                        attempt,
-                        UNKNOWN,
-                        "unknown-error",
-                        Duration::ZERO,
-                    )
-                    .await;
+                    let outcome = "unknown-error";
+                    count_call(namespace, attempt, UNKNOWN, outcome, Duration::ZERO);
                     let failed = cancel_outcome(op, Err(error.into()), self.now())?;
                     return Ok(Reply::Over(Outcome::Cancellation(failed)));
                 }
@@ -872,38 +879,31 @@ impl FastPath {
             error,
         )
     }
+}
 
-    /// Count a call, as v1.32.0's history service does (`OutboundRequestCounter`,
-    /// `OutboundRequestLatency`, `components/nexusoperations/executors.go:318-330 @ v1.32.0`). The
-    /// edge counts the answers of workers. A call whose namespace has no name isn't counted, rather
-    /// than under a wrong one.
-    async fn count_call(
-        &self,
-        namespace_id: NamespaceId,
-        attempt: Attempt,
-        failure_source: &str,
-        outcome: &str,
-        latency: Duration,
-    ) {
-        if let Ok((Some(name), _)) = self.namespace(namespace_id).await {
-            let method = attempt.method();
-            metrics::record_nexus_outbound_request(&name, method, failure_source, outcome);
-            metrics::record_nexus_outbound_latency(&name, method, latency);
-        }
+/// Count a call of a run in `namespace`, as v1.32.0's history service does
+/// (`OutboundRequestCounter`, `OutboundRequestLatency`,
+/// `components/nexusoperations/executors.go:318-330 @ v1.32.0`). The edge counts the answers of
+/// workers. A call whose namespace has no name isn't counted, rather than under a wrong one.
+fn count_call(
+    namespace: Option<&str>,
+    attempt: Attempt,
+    failure_source: &str,
+    outcome: &str,
+    latency: Duration,
+) {
+    if let Some(name) = namespace {
+        let method = attempt.method();
+        metrics::record_nexus_outbound_request(name, method, failure_source, outcome);
+        metrics::record_nexus_outbound_latency(name, method, latency);
     }
+}
 
-    /// Count a call that wasn't made because the operation has too little time left for it
-    /// (`components/nexusoperations/executors.go:271-278,318-337 @ v1.32.0`).
-    async fn count_no_call(&self, state: &WorkflowState, attempt: Attempt) {
-        self.count_call(
-            state.namespace_id,
-            attempt,
-            UNKNOWN,
-            "operation-timeout",
-            Duration::ZERO,
-        )
-        .await;
-    }
+/// Count a call that wasn't made because the operation has too little time left for it
+/// (`components/nexusoperations/executors.go:271-278,318-337 @ v1.32.0`).
+fn count_no_call(namespace: Option<&str>, attempt: Attempt) {
+    let outcome = "operation-timeout";
+    count_call(namespace, attempt, UNKNOWN, outcome, Duration::ZERO);
 }
 
 /// What becomes of a cancellation whose operation has too little time left for a call

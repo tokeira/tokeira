@@ -204,6 +204,24 @@ async fn a_callback_that_is_busy_is_tried_again_after_a_pause() {
     assert!(server.callbacks().await[0].last_attempt_failure.is_none());
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_callback_does_not_wait_for_ever_for_the_name_of_its_namespace() {
+    let receiver = Receiver::answers([]);
+    let (is_back, names) = watch::channel(false);
+    let store = InMemoryFastPathStore::default();
+    let server = Server::with(store, clock(), |config| {
+        receiver.hears()(config);
+        config.namespace_names = Some(Arc::new(LostNames(names)));
+    });
+    server.begins_with(&[URL]).await;
+    server.complete(vec![complete_workflow()]).await;
+    sleep(Duration::from_secs(1)).await;
+    is_back.send(true).unwrap();
+    sleep(Duration::from_secs(3)).await;
+    assert_eq!(server.progress().await, [(CallbackState::Succeeded, 1)]);
+    assert_eq!(receiver.urls(), [URL]);
+}
+
 // `TransitionFailed`, `chasm/lib/callback/statemachine.go:92-111 @ v1.32.0`.
 #[tokio::test(start_paused = true)]
 async fn a_callback_that_refuses_is_left_alone() {

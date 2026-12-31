@@ -111,38 +111,47 @@ impl Server {
 
 /// Watches how long others keep the one thread to themselves.
 struct Stalls {
-    longest: Arc<std::sync::Mutex<Duration>>,
+    /// The longest time since somebody asked, and how many turns the watcher has had.
+    seen: Arc<std::sync::Mutex<(Duration, u64)>>,
     task: JoinHandle<()>,
 }
 
 impl Stalls {
     fn new() -> Self {
-        let longest = Arc::<std::sync::Mutex<Duration>>::default();
-        let noted = longest.clone();
+        let seen = Arc::<std::sync::Mutex<(Duration, u64)>>::default();
+        let noted = seen.clone();
         let mut before = Instant::now();
         // It is always ready. `yield_now` would let everybody else have several turns first.
         let task = tokio::spawn(poll_fn(move |cx| {
             let now = Instant::now();
-            let mut longest = noted.lock().unwrap();
-            *longest = longest.max(now - before);
+            let (longest, turns) = &mut *noted.lock().unwrap();
+            *longest = (*longest).max(now - before);
+            *turns += 1;
             before = now;
             cx.waker().wake_by_ref();
             Poll::Pending
         }));
-        Self { longest, task }
+        Self { seen, task }
     }
 
-    /// The longest one since the last time that somebody asked.
-    fn take(&self) -> Duration {
-        std::mem::take(&mut *self.longest.lock().unwrap())
+    /// The longest one since the last time that somebody asked. The watcher learns of one only at
+    /// its next turn, so it gets another one first.
+    async fn take(&self) -> Duration {
+        let turns = || self.seen.lock().unwrap().1;
+        let before = turns();
+        while turns() == before {
+            yield_now().await;
+        }
+        std::mem::take(&mut self.seen.lock().unwrap().0)
     }
 
     /// What `change` gives, how long it takes, and the longest one in that time.
     async fn during<T>(&self, change: impl Future<Output = T>) -> (T, Duration, Duration) {
-        self.take();
+        self.take().await;
         let begun = Instant::now();
         let given = change.await;
-        (given, begun.elapsed(), self.take())
+        let took = begun.elapsed();
+        (given, took, self.take().await)
     }
 }
 
@@ -152,6 +161,24 @@ impl Drop for Stalls {
     }
 }
 
+/// So many activities in the queue of a worker that never comes.
+fn others(activities: usize) -> Vec<WorkflowCommand> {
+    let others = (0..activities).map(|number| {
+        let mut activity = schedule_activity();
+        if let WorkflowCommand::ScheduleActivity {
+            activity_id,
+            task_queue,
+            ..
+        } = &mut activity
+        {
+            *activity_id = format!("activity-{number}");
+            *task_queue = TaskQueueName(OTHERS.into());
+        }
+        activity
+    });
+    others.collect()
+}
+
 #[tokio::test]
 #[ignore = "a measurement for a release build, run by hand"]
 #[allow(clippy::print_stderr)] // What it measured, visible with `--no-capture`.
@@ -159,6 +186,8 @@ async fn a_change_of_a_run_with_a_large_history() {
     // The bytes of the history, in how many signals, and how many activities wait for a worker.
     let shapes = [
         (1024, 1, 0),
+        (1024, 1, 1),
+        (1024, 1, 10),
         (1024, 1, 100),
         (1024, 1, 500),
         (1024 * 1024, 10, 0),
@@ -171,19 +200,11 @@ async fn a_change_of_a_run_with_a_large_history() {
         let server = Server::new();
         server.begin().await;
         server.task().await;
-        let activities = (0..activities).map(|number| {
-            let mut activity = schedule_activity();
-            if let WorkflowCommand::ScheduleActivity { activity_id, .. } = &mut activity {
-                *activity_id = format!("activity-{number}");
-            }
-            activity
-        });
-        server.complete(activities.collect()).await;
+        server.complete(others(activities)).await;
         server.grows(bytes, signals).await;
         let (_, before, _) = server.root().await;
 
         let stalls = Stalls::new();
-        yield_now().await;
         let (mut changes, mut longest) = (Vec::new(), Vec::new());
         for signal_id in 0..TIMES {
             let signal = signal_request(&format!("timed {signal_id}"), server.now());
@@ -234,9 +255,20 @@ async fn a_change_of_a_run_with_a_large_history() {
 #[ignore = "a measurement for a release build, run by hand"]
 #[allow(clippy::print_stderr)] // What it measured, visible with `--no-capture`.
 async fn a_start_of_an_activity_late_in_a_large_history() {
-    for (bytes, signals) in [(1024 * 1024, 10), (HISTORY, 49), (HISTORY, 40_000)] {
+    // The bytes of the history, in how many signals, and how many other activities are open.
+    let shapes = [
+        (1024, 1, 1),
+        (1024, 1, 10),
+        (1024, 1, 100),
+        (1024 * 1024, 10, 0),
+        (HISTORY, 49, 0),
+        (HISTORY, 40_000, 0),
+    ];
+    for (bytes, signals, activities) in shapes {
         let server = Server::new();
-        server.begin_and_wait().await;
+        server.begin().await;
+        server.task().await;
+        server.complete(others(activities)).await;
         server.grows(bytes, signals).await;
 
         let (mut starts, mut longest) = (Vec::new(), Vec::new());
@@ -244,12 +276,9 @@ async fn a_start_of_an_activity_late_in_a_large_history() {
         for _ in 0..TIMES {
             server.task().await;
             server.complete(vec![schedule_activity()]).await;
-            while server.waiting(QUEUE, TaskKind::Activity) == 0 {
-                yield_now().await;
-            }
+            server.hands_out(QUEUE, TaskKind::Activity, 1).await;
             // It would keep the server from what it does by itself.
             let stalls = Stalls::new();
-            yield_now().await;
             let (started, took, stall) = stalls.during(server.activity_task()).await;
             drop(stalls);
             starts.push(took);
@@ -269,8 +298,8 @@ async fn a_start_of_an_activity_late_in_a_large_history() {
         let batches = data.batches.len();
         let run = WorkflowRun::from_data(data);
         eprintln!(
-            "{} KiB in {batches} batches\n  a start            {}\n  its longest stall  {}\n  \
-             finding the event  {}",
+            "{} KiB in {batches} batches, {activities} others open\n  a start            {}\n  \
+             its longest stall  {}\n  finding the event  {}",
             root.data.unwrap().len() / 1024,
             figures(starts),
             figures(longest),
@@ -295,9 +324,7 @@ async fn a_start_with_a_large_number_of_workflows() {
     let server = server.restarted().await;
     server.logs().ready().await.unwrap();
     let serves = begun.elapsed();
-    while server.waiting(QUEUE, TaskKind::Workflow) < WORKFLOWS {
-        yield_now().await;
-    }
+    server.hands_out(QUEUE, TaskKind::Workflow, WORKFLOWS).await;
     let all = begun.elapsed();
     eprintln!("{WORKFLOWS} workflows: calls after {serves:.2?}, the last task after {all:.2?}");
 }

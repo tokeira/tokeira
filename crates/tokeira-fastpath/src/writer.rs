@@ -54,7 +54,13 @@
 //! Once an append has been tried for five seconds, everybody who isn't in it is refused at once,
 //! until one works. Those who are in it wait, because nobody knows yet what to tell them.
 
-use std::{collections::VecDeque, mem, pin::pin, sync::Arc, time::Duration};
+use std::{
+    collections::VecDeque,
+    mem,
+    pin::pin,
+    sync::{Arc, Weak},
+    time::Duration,
+};
 
 use bytes::Bytes;
 use metrics::{counter, gauge, histogram};
@@ -129,9 +135,20 @@ pub struct Entry {
     /// The workflow IDs that nobody else may have until the record is applied. The writer lets
     /// them go then, whether or not the caller is still there.
     _guard: Option<IdGuard>,
+    /// Whoever wants the change, if that isn't the one who waits for the answer
+    /// ([`Self::for_caller`]).
+    caller: Option<Weak<()>>,
 }
 
 impl Entry {
+    /// The same for a caller that somebody else sends it for, and waits for the answer as well.
+    /// The caller is there as long as anybody has a share of what `caller` points to. Once it has
+    /// gone, the change is one that nobody waits for ([`Queue::write`]).
+    #[must_use]
+    pub(crate) fn for_caller(self, caller: Option<Weak<()>>) -> Self {
+        Self { caller, ..self }
+    }
+
     /// A run that changes, begins, or ends and is followed by the next one. `guard` has the
     /// workflow IDs that nobody else may have until that is applied.
     ///
@@ -149,6 +166,7 @@ impl Entry {
             deletes: frame.deletes().map(by_key),
             frame,
             _guard: guard,
+            caller: None,
         }
     }
 
@@ -201,6 +219,7 @@ impl Entry {
             frame: record.frame().expect("the key of a run is small"),
             deletes: Some(read),
             _guard: guard,
+            caller: None,
         }
     }
 }
@@ -223,6 +242,9 @@ pub enum WriteError {
     /// The store takes other changes, but not this one, whenever it is sent.
     #[error("the store refuses this change: {0}")]
     ChangeRefused(String),
+    /// The caller has gone before any append had the change. It isn't in the log.
+    #[error("the change isn't made, because nobody waits for it any more")]
+    Abandoned,
     /// A deletion has only the run's key, and memory doesn't have all of the run. Nothing of it
     /// is deleted. It works with what the store has of the run ([`Entry::workflow_deletion`]).
     #[error(
@@ -244,6 +266,9 @@ pub struct Queue {
     copies_wanted: Arc<Notify>,
     trouble: watch::Receiver<Option<Arc<str>>>,
     state: Arc<State>,
+    /// How many entries this has got so far, so that a test can wait for one.
+    #[cfg(test)]
+    pub(crate) sent: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl Queue {
@@ -271,6 +296,8 @@ impl Queue {
         let (answer, answered) = oneshot::channel();
         // If there is no writer any more, the entry is dropped, and that ends the wait below.
         let _ = self.entries.send(Waiting { entry, answer });
+        #[cfg(test)]
+        self.sent.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         answered.await.unwrap_or_else(|_| {
             // Usually the fast path has stopped, and that reason counts. A writer that has gone
             // without a word leaves the log and memory in a state that nobody knows.
@@ -290,6 +317,21 @@ impl Queue {
             }
         }
     }
+
+    /// Comes to its end once this log takes changes again, if it refuses them now or at any time
+    /// after this call. Whoever sends a change calls this first. If the log has recovered between
+    /// the refusal and the first look at this, it ends at once.
+    pub fn takes_again(&self) -> impl Future<Output = ()> + Send + use<> {
+        let mut trouble = self.trouble.clone();
+        let refuses = trouble.borrow_and_update().is_some();
+        async move {
+            // If the writer has ended, the stop says so.
+            if !refuses {
+                let _ = trouble.changed().await;
+            }
+            let _ = trouble.wait_for(Option::is_none).await;
+        }
+    }
 }
 
 /// An entry with the one who waits for it.
@@ -305,6 +347,11 @@ impl Waiting {
         drop(self.entry);
         // The caller may be gone. What it asked for is done all the same.
         let _ = self.answer.send(answer);
+    }
+
+    fn is_abandoned(&self) -> bool {
+        let caller = self.entry.caller.as_ref();
+        self.answer.is_closed() || caller.is_some_and(|caller| caller.strong_count() == 0)
     }
 }
 
@@ -356,6 +403,8 @@ impl Writer {
             copies_wanted: Arc::default(),
             trouble: trouble.subscribe(),
             state: self.state.clone(),
+            #[cfg(test)]
+            sent: Arc::default(),
         };
         let task = Task {
             label: self.log.to_string(),
@@ -460,11 +509,18 @@ impl Task {
     /// Those that go one by one stay. An append has had them, and from then on the caller counts
     /// on it that the change is made or refused, whether or not it is still there.
     fn drop_abandoned(&mut self) {
-        let mut places = 0..;
-        self.waiting.retain(|waiting| {
-            let was_sent = places.next().is_some_and(|place| place < self.one_by_one);
-            was_sent || !waiting.answer.is_closed()
-        });
+        let sent = self.one_by_one.min(self.waiting.len());
+        if !self.waiting.iter().skip(sent).any(Waiting::is_abandoned) {
+            return;
+        }
+        for waiting in self.waiting.split_off(sent) {
+            if waiting.is_abandoned() {
+                // Somebody can still wait for the answer, although not for the change.
+                waiting.answer(Err(WriteError::Abandoned));
+            } else {
+                self.waiting.push_back(waiting);
+            }
+        }
     }
 
     /// What goes together: changes that wait, and copies of runs beside them.
@@ -729,7 +785,9 @@ impl Task {
     /// The store has answered, so there is no reason any more to refuse anybody.
     fn works(&mut self) {
         self.newest_error = None;
-        if self.trouble.send_replace(None).is_some() {
+        // Only what changes counts as news ([`Queue::takes_again`]).
+        let was_refusing = |trouble: &mut Option<_>| trouble.take().is_some();
+        if self.trouble.send_if_modified(was_refusing) {
             tracing::info!(
                 log = self.writer.log,
                 "the log of the fast path takes changes again"

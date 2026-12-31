@@ -33,7 +33,10 @@
 //!
 //! They are always taken in this order:
 //!
-//! 1. **The locks of workflow IDs** ([`Residents::lock`]). A caller has one from before it looks
+//! 1. **A workflow that calls others, or that closes** ([`Residents::calling`],
+//!    [`Residents::closing`]). A run doesn't close while one of its calls to other runs is under
+//!    way. Nobody has two of them, and nobody waits for one with a lock from below.
+//! 2. **The locks of workflow IDs** ([`Residents::lock`]). A caller has one from before it looks
 //!    at a run until its change is durable and applied, and so over many `await`s. What it
 //!    decided by is then still true when the log takes the change. Who needs several takes them
 //!    in one call, which goes by their numbers and takes none twice. So no two callers can wait
@@ -41,7 +44,7 @@
 //!    those of another one meanwhile. They travel with the change to the writer, which lets
 //!    them go once it has applied it. A caller that is gone by then would let them go too
 //!    early.
-//! 2. **The table of one log** ([`Residents::table`]). It is held for a few steps, never over an
+//! 3. **The table of one log** ([`Residents::table`]). It is held for a few steps, never over an
 //!    `await`, and never together with that of another log.
 //!
 //! The writer takes no lock of a workflow ID. So a caller that has one can wait for it. The
@@ -61,14 +64,23 @@ use tokeira_storage::fast_path::{DeleteRun, IdHash, LOGS, PartKey};
 use tokeira_types::{RunKey, spread::dsql_spread_uuid};
 use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
 
-use crate::record::{
-    Change, Create, NodeChange, Nodes, ROOT, Record, RecordError, StoredCopy, Whole, has_ended,
+use crate::{
+    record::{
+        Change, Create, NodeChange, Nodes, ROOT, Record, RecordError, StoredCopy, Whole, has_ended,
+    },
+    writer::WriteError,
 };
 
+mod calls;
+mod found;
 mod last_runs;
 #[cfg(test)]
 mod tests;
 
+use calls::Calls;
+pub use calls::Hold;
+use found::{Found, Places};
+pub(crate) use found::{Order, version_of};
 pub use last_runs::{LastRuns, StoreUnavailable};
 
 /// How many locks the workflow IDs of one log share. At high rates some 1,800 are held at any
@@ -81,6 +93,7 @@ pub struct Residents {
     /// Each log has its own. Whoever waits for one hears when that log takes no changes, and
     /// would hear nothing if the change that has the lock were in another log.
     locks: [Box<[Arc<AsyncMutex<()>>]>; LOGS as usize],
+    calls: Calls,
 }
 
 impl fmt::Debug for Residents {
@@ -94,14 +107,29 @@ impl Default for Residents {
         Self {
             tables: Default::default(),
             locks: std::array::from_fn(|_| (0..LOCKS).map(|_| Arc::default()).collect()),
+            calls: Calls::default(),
         }
     }
 }
 
-/// Some workflow IDs that nobody else can do anything with. Dropping it lets them go.
-#[derive(Debug)]
+/// Some workflow IDs that nobody else can do anything with. They are let go when this and all its
+/// clones are dropped. The writer has one of them with a change, until that is applied. If the
+/// caller keeps another, the next change also waits until those who wait for this one are told.
+#[derive(Clone, Debug)]
 pub struct IdGuard {
-    _locks: Vec<OwnedMutexGuard<()>>,
+    _locks: Arc<[OwnedMutexGuard<()>]>,
+    _closing: Option<Arc<Hold>>,
+}
+
+impl IdGuard {
+    /// This with the whole of its workflow, for a change that closes its run.
+    #[must_use]
+    pub fn closes_with(self, closing: Hold) -> Self {
+        Self {
+            _closing: Some(Arc::new(closing)),
+            ..self
+        }
+    }
 }
 
 impl Residents {
@@ -128,7 +156,39 @@ impl Residents {
             let lock = self.locks[usize::from(log)][place].clone();
             locks.push(lock.lock_owned().await);
         }
-        IdGuard { _locks: locks }
+        IdGuard {
+            _locks: locks.into(),
+            _closing: None,
+        }
+    }
+
+    /// Wait until no close of the workflow `id` is under way, and hold off the next one. A run has
+    /// this from before it decides to do something to another run until it has recorded how that
+    /// went.
+    pub async fn calling(&self, id: IdHash) -> Hold {
+        self.calls.share(id).await
+    }
+
+    /// Wait until no call of the workflow `id` to other runs is under way, and hold off further
+    /// ones. The lock of the ID comes after this ([`IdGuard::closes_with`]).
+    ///
+    /// # Errors
+    ///
+    /// If one of the calls can't go on, and why.
+    pub async fn closing(&self, id: IdHash) -> Result<Hold, WriteError> {
+        self.calls.whole(id).await
+    }
+
+    /// [`Self::closing`] for somebody who has other work if he would have to wait. `None` then.
+    pub(crate) fn closing_now(&self, id: IdHash) -> Option<Hold> {
+        self.calls.whole_now(id)
+    }
+
+    /// How many calls and closes of the workflow `id` there are, with those that wait for others
+    /// of them.
+    #[cfg(test)]
+    pub(crate) fn under_way(&self, id: IdHash) -> usize {
+        self.calls.holders(id)
     }
 
     /// Keep a run in memory for as long as the answer lives. `None` if memory doesn't know it.
@@ -140,7 +200,7 @@ impl Residents {
 }
 
 /// The lock that `id` has among those of its log.
-fn place(id: IdHash) -> usize {
+pub(crate) fn place(id: IdHash) -> usize {
     let (_, low) = id.0.as_u64_pair();
     // The remainder is far below what a `usize` holds.
     (low % LOCKS as u64) as usize
@@ -269,6 +329,10 @@ pub struct Resident {
     /// when it was still the last one.
     followed: bool,
     stage: Stage,
+    /// The version that this server has found it with. `None` if it began here.
+    found: Option<u64>,
+    /// Whether nobody has handed out yet what it owed then ([`Table::hand_out`]).
+    has_to_go_out: bool,
     /// The bytes of its data.
     bytes: usize,
     /// Shared with everybody who has pinned the run. New shares are only made under the lock of
@@ -288,6 +352,8 @@ impl Resident {
             loose_parts: Vec::new(),
             followed: false,
             stage,
+            found: None,
+            has_to_go_out: false,
             bytes: 0,
             pins: Arc::default(),
         }
@@ -321,6 +387,19 @@ impl Resident {
     #[must_use]
     pub fn stage(&self) -> &Stage {
         &self.stage
+    }
+
+    /// Whether nothing has changed it since this server has it, so that it is what an earlier one
+    /// has left. Then its data can have what only that server's memory had the rest of.
+    #[must_use]
+    pub fn inherited(&self) -> bool {
+        self.found == Some(self.version)
+    }
+
+    /// This server has found it as it is.
+    fn is_found(&mut self) {
+        self.found = Some(self.version);
+        self.has_to_go_out = true;
     }
 
     /// Its newest copy in the store. Nobody knows of one that lies before the tail until it is
@@ -358,6 +437,11 @@ impl Resident {
     #[must_use]
     pub fn uncovered_bytes(&self) -> usize {
         self.uncovered.iter().map(|change| change.bytes).sum()
+    }
+
+    /// The bytes of its data. The change that ends the run says how many there were before it.
+    pub(crate) fn data_bytes(&self) -> usize {
+        self.bytes
     }
 
     /// What it takes in memory: the bytes of its data, and [`RUN_BYTES`] for everything else.
@@ -409,8 +493,8 @@ impl Resident {
         Ok(())
     }
 
-    /// The kind of execution that it is.
-    fn archetype(&self) -> Option<u32> {
+    /// The kind of execution that it is. `None` if memory doesn't know that yet.
+    pub(crate) fn archetype(&self) -> Option<u32> {
         Some(self.nodes.get(ROOT)?.metadata.component_type_id)
     }
 
@@ -482,6 +566,11 @@ pub struct Table {
     named: HashMap<RunKey, IdHash>,
     /// The runs that the log is still needed for, by where.
     needed: BTreeSet<(u64, RunKey)>,
+    /// Those that a start has found and that still have something to hand out. Only a start needs
+    /// it, and it is empty afterwards.
+    found: Found,
+    /// Whether a start is still reading the log.
+    reads: bool,
     /// How much the log holds.
     pub tail: Tail,
 }
@@ -663,6 +752,7 @@ impl Table {
             };
             resident.change(change)?;
         }
+        resident.is_found();
         if was_last
             && let Some(id) = id_of(&resident)
             && !self.ids.contains_key(&id)
@@ -690,10 +780,10 @@ impl Table {
     /// record any more that says it was owed.
     pub fn visibility_written(&mut self, run: RunKey) {
         if let Some(resident) = self.runs.get_mut(&run) {
-            let before = resident.needed_from();
+            let before = resident.places(self.reads);
             resident.visibility_owed = None;
-            let after = resident.needed_from();
-            self.move_needed(run, before, after);
+            let after = resident.places(self.reads);
+            self.move_places(run, before, after);
         }
     }
 
@@ -712,15 +802,13 @@ impl Table {
         change: Change<'_>,
     ) -> Result<(), Mismatch> {
         let (run, version) = (change.run, change.version);
-        let before = version.saturating_sub(1);
+        let last = version.saturating_sub(1);
         // A tail that begins after the start of a run says no more than its changes.
-        let resident = self
-            .runs
-            .entry(run)
-            .or_insert_with(|| Resident::cut(before));
-        if resident.had(run, before).is_err() || resident.version >= version {
+        let resident = self.runs.entry(run).or_insert_with(|| Resident::cut(last));
+        if resident.had(run, last).is_err() || resident.version >= version {
             return Err(resident.other_than(run, version));
         }
+        let before = resident.places(self.reads);
         if let Stage::Cut { changes } = &mut resident.stage {
             changes.push(frame.clone());
             resident.bytes += frame.len();
@@ -729,10 +817,11 @@ impl Table {
         }
         resident.version = version;
         resident.uncovered.push_back(Uncovered { from, bytes });
-        // A run that needed the log already does so from where it did.
-        if resident.uncovered.len() == 1 && resident.visibility_owed.is_none() {
-            self.needed.insert((from, run));
+        if self.reads {
+            resident.is_found();
         }
+        let after = resident.places(self.reads);
+        self.move_places(run, before, after);
         Ok(())
     }
 
@@ -760,6 +849,8 @@ impl Table {
             }
             resident.pins = known.pins.clone();
             resident.followed = known.followed;
+            resident.found = known.found;
+            resident.has_to_go_out = known.has_to_go_out;
         }
         resident.put(run, whole.nodes)?;
         resident.uncovered.push_back(Uncovered { from, bytes });
@@ -853,18 +944,21 @@ impl Table {
             .entry(run)
             .or_insert_with(|| Resident::cut(version));
         resident.had(run, version)?;
-        let before = resident.needed_from();
+        let before = resident.places(self.reads);
         change(resident);
-        let after = resident.needed_from();
-        self.move_needed(run, before, after);
+        let after = resident.places(self.reads);
+        self.move_places(run, before, after);
         Ok(())
     }
 
-    fn replace(&mut self, run: RunKey, resident: Resident) {
-        let after = resident.needed_from();
+    fn replace(&mut self, run: RunKey, mut resident: Resident) {
+        if self.reads {
+            resident.is_found();
+        }
+        let after = resident.places(self.reads);
         let before = self.runs.insert(run, resident);
-        let before = before.and_then(|before| before.needed_from());
-        self.move_needed(run, before, after);
+        let before = before.map(|before| before.places(self.reads));
+        self.move_places(run, before.unwrap_or_default(), after);
     }
 
     /// `run` isn't in memory any more. If it was the last one of its workflow ID, memory doesn't
@@ -873,20 +967,11 @@ impl Table {
         let Some(resident) = self.runs.remove(&run) else {
             return;
         };
-        self.move_needed(run, resident.needed_from(), None);
+        self.move_places(run, resident.places(self.reads), Places::default());
         if let Some(id) = id_of(&resident)
             && self.last_run(id).is_some_and(|last| last.run == run)
         {
             self.know(id, None);
-        }
-    }
-
-    fn move_needed(&mut self, run: RunKey, before: Option<u64>, after: Option<u64>) {
-        if before != after {
-            if let Some(from) = before {
-                self.needed.remove(&(from, run));
-            }
-            self.needed.extend(after.map(|from| (from, run)));
         }
     }
 }

@@ -288,6 +288,9 @@ impl History {
 
         let last = served(self.store.clone());
         self.opened(&last).await;
+        for log in 0..LOGS {
+            last.residents().table(log).has_found_all_that_is_owed();
+        }
         assert_eq!(tables(&last), tables(&logs));
     }
 }

@@ -20,10 +20,19 @@
 //! - **A start takes a fixed time.** It reads what the logs still hold, which has a bound, and
 //!   nothing that grows with the number of workflows.
 
+pub mod backend;
+mod callback;
+mod child;
+mod matching;
 pub mod metrics;
+pub mod nodes;
+mod pauses;
 pub mod record;
 pub mod residents;
 pub mod serving;
+pub mod successor;
 #[cfg(test)]
 mod testing;
+mod updates;
+pub mod workflow;
 pub mod writer;

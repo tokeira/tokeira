@@ -66,7 +66,7 @@ The order follows two risks:
 
 - [x] 3. Checkpoint: the bar passes, the price is known, and the design holds the measured figures.
 
-- [ ] 4. The crate: records, writer, memory and start
+- [x] 4. The crate: records, writer, memory and start
   - [x] 4.1 Create `crates/tokeira-fastpath` as a member of the workspace, with module docs and the lint wall. It has no
     cargo feature and reads no environment variable.
     - _Requirements: 1.6_
@@ -81,36 +81,37 @@ The order follows two risks:
   - [x] 4.5 Write the start (`serving.rs`): read the log rows, check version and number of logs, take over in two steps,
     read the tails in pages of 8 MiB side by side, rebuild the runs, serve.
     - _Requirements: 5.3, 6.2, 6.3, 7.1, 10.1, 10.2, 15.2, 15.4_
-  - [ ] 4.6 Move the workflow component, the backend, children, calls to other runs, callbacks, Nexus and updates from
+  - [x] 4.6 Move the workflow component, the backend, children, calls to other runs, callbacks, Nexus and updates from
     the prototype. Mark every key that the fast path derives, and route by the mark and not by what memory knows. Leave
     out `failure.rs`, which nothing uses. Two things differ from the prototype. A worker's Nexus task that nobody
     answers follows the runtime's limit and not the prototype's. And the principals of a batch of events lie beside that
     batch in the data, not in a list behind the whole history, because every change would carry the whole list again.
+    The methods of the edge's interface come with 8.1, where each of them gets its decision.
     - _Requirements: 1.9, 2.1, 6.6_
-  - [ ] 4.7 Write the test workload with its model: any sequence of starts, signals, updates, completions, timers,
+  - [x] 4.7 Write the test workload with its model: any sequence of starts, signals, updates, completions, timers,
     children, chains, callbacks and deletions over several namespaces, with faults and restarts, on Tokio's paused
     clock.
     - _Requirements: 17.1_
-  - [ ] 4.8 Write the property test for Property 1
+  - [x] 4.8 Write the property test for Property 1
     - **Property 1: The run key names the path**
     - **Validates: Requirements 1.9, 10.3**
-  - [ ] 4.9 Write the property test for Property 2
+  - [x] 4.9 Write the property test for Property 2
     - **Property 2: A restart changes nothing**
     - **Validates: Requirements 5.2, 5.3, 6.2, 6.3, 6.4, 9.4**
-  - [ ] 4.10 Write the property test for Property 5
+  - [x] 4.10 Write the property test for Property 5
     - **Property 5: Nothing is seen before it is durable**
     - **Validates: Requirements 6.1**
-  - [ ] 4.11 Write the property test for Property 11
+  - [x] 4.11 Write the property test for Property 11
     - **Property 11: Size and content harm only their own change**
     - **Validates: Requirements 5.2, 5.5**
-  - [ ] 4.12 Write the property test for Property 12
+  - [x] 4.12 Write the property test for Property 12
     - **Property 12: The fast path outlives an outage**
     - **Validates: Requirements 5.4, 5.6, 6.4**
-  - [ ] 4.13 Write the property test for Property 21
+  - [x] 4.13 Write the property test for Property 21
     - **Property 21: Versions**
     - **Validates: Requirements 15.2, 15.3, 15.4**
 
-  - [ ] 4.14 Measure one change of a run with a history near 50 MiB, on one core. Each change encodes the whole history,
+  - [x] 4.14 Measure one change of a run with a history near 50 MiB, on one core. Each change encodes the whole history,
     and holds a thread of the runtime while it does. Record the time in the design.
     - _Requirements: 5.1, 5.2_
 
@@ -132,7 +133,8 @@ The order follows two risks:
     run again only if that frees something else or the run has changed.
     - _Requirements: 8.6, 9.2, 9.8_
   - [ ] 6.4 Drop settled runs from memory, and read a run or a workflow ID from the store when memory doesn't know it:
-    one read for all who wait, and an unknown ID never treated as a free one.
+    one read for all who wait, and an unknown ID never treated as a free one. Write into the last-run row whether the
+    run has taken calls that other runs may repeat (`WorkflowData::taken`), and give those to the next run of its ID.
     - _Requirements: 8.1, 8.2, 8.3, 8.5, 8.7, 10.3, 10.6_
   - [ ] 6.5 Write the loader (`loader.rs`): cut runs first, then by `due_at`, overdue deadlines side by side, and the
     rule for a server that comes back with less memory.
@@ -166,7 +168,7 @@ The order follows two risks:
 
 - [ ] 7. Starts and chains
   - [ ] 7.1 Decide a start by the last run of its ID, in memory or by its last-run row, with the request IDs that
-    v1.32.0 compares and the two cases that read the run as well. Send lookups together.
+    v1.32.0 compares and the three cases that read the run as well. Send lookups together.
     - _Requirements: 8.4, 8.5_
   - [ ] 7.2 Add `SignalWithStartWorkflowExecution`: one change for start and signal, a repeated signal recognised while
     the workflow runs, and the reuse policy after that.
@@ -259,8 +261,10 @@ The order follows two risks:
     the key at registration. Name the reason for each failure, and fix those that have none.
     - _Requirements: 2.1, 17.8_
   - [ ] 10.8 Prepare the crate for publishing, and add its page to `docs/crates/`. Write an operator's page: how to opt
-    in, what is refused, what stops answering and for how long, what it costs, and what each metric means. Name one
-    limit for users as well: one run takes about one change for each durable step. In the prototype that was about 80
+    in, what is refused, what stops answering and for how long, what it costs, and what each metric means. Say whom it
+    is for: a fast-path namespace is meant for short-lived workflows only, workflows that are expected to live long
+    belong in a normal namespace, and nothing on the fast path is tuned for them. Name one limit for users as well: one
+    run takes about one change for each durable step. In the prototype that was about 80
     changes a second at 12 ms a step, and it is fewer while the keeper stores. Many signals to one workflow, or many
     children of one parent, meet that limit. The page gives the figure as measured again on the finished build. Update
     `docs/architecture/000-overview.md`.

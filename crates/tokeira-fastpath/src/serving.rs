@@ -11,7 +11,9 @@
 
 use std::{
     fmt,
+    pin::pin,
     sync::{Arc, OnceLock},
+    time::Duration,
 };
 
 use metrics::gauge;
@@ -25,7 +27,7 @@ use uuid::Uuid;
 
 use crate::{
     metrics::START_PHASE_SECONDS,
-    residents::{IdGuard, Residents},
+    residents::{Hold, IdGuard, Residents},
     writer::{CopySource, Entry, FIRST_PAUSE, PATIENCE, Queue, WriteError, Writer, report_tail},
 };
 
@@ -132,7 +134,8 @@ impl fmt::Debug for Logs {
 impl Logs {
     /// The logs of `store`, closed. `holds` says whether this server still holds the claim of
     /// the node. A start asks it before it takes anything over, before each page that it reads,
-    /// and once more before it serves. `copies` says which runs the writers copy into the store.
+    /// and once more before it serves. After that, each call to somebody outside asks it. `copies`
+    /// says which runs the writers copy into the store.
     #[must_use]
     pub fn new(
         store: Arc<dyn FastPathStore>,
@@ -185,6 +188,15 @@ impl Logs {
         self.state.0.borrow().clone()
     }
 
+    /// Whether this serves and still holds the claim of the node. If not, another server can have
+    /// the logs, and memory may be behind them. The next append would show that, but whoever tells
+    /// somebody outside what memory says makes none.
+    ///
+    /// A claim that has run out can come back, if nobody else has taken it.
+    pub(crate) fn hold(&self) -> bool {
+        self.serving() == Serving::Serving && (self.holds)()
+    }
+
     /// What memory knows. It is empty until the logs are open.
     #[must_use]
     pub fn residents(&self) -> &Arc<Residents> {
@@ -197,15 +209,25 @@ impl Logs {
     ///
     /// If it doesn't serve by then, or not any more.
     pub async fn ready(&self) -> Result<(), WriteError> {
-        let mut serving = self.state.0.subscribe();
-        let settled =
-            serving.wait_for(|serving| matches!(serving, Serving::Serving | Serving::Stopped(_)));
-        if timeout(PATIENCE, settled).await.is_err() {
-            return Err(WriteError::Opening);
+        match timeout(PATIENCE, self.until_serving()).await {
+            Ok(serves) => Ok(serves?),
+            Err(_) => Err(WriteError::Opening),
         }
-        self.state
-            .stopped()
-            .map_or(Ok(()), |reason| Err(reason.into()))
+    }
+
+    /// Wait until the fast path serves, however long that takes.
+    pub(crate) async fn until_serving(&self) -> Result<(), StopReason> {
+        let mut serving = self.state.0.subscribe();
+        // This has the sender, so the wait ends only with one of the two.
+        let _ = serving
+            .wait_for(|serving| matches!(serving, Serving::Serving | Serving::Stopped(_)))
+            .await;
+        self.state.stopped().map_or(Ok(()), Err)
+    }
+
+    /// Wait until the fast path has stopped, and say why.
+    pub(crate) async fn until_stopped(&self) -> StopReason {
+        self.state.until_stopped().await
     }
 
     /// Wait until nobody else has any of `ids`, and take them. `log` is the log that their runs
@@ -221,6 +243,72 @@ impl Logs {
             biased;
             guard = self.residents.lock(log, ids) => Ok(guard),
             error = queue.refusing() => Err(error),
+        }
+    }
+
+    /// Wait until no call of the workflow `id` to others is under way, and hold off further ones
+    /// ([`Residents::closing`]). `log` is the log that its runs belong to.
+    ///
+    /// # Errors
+    ///
+    /// If the fast path doesn't serve. Also as [`Self::lock`] says, for this log and for those
+    /// that the calls have to do with, because then nobody can say when a call will be over.
+    pub async fn closing(&self, log: u8, id: IdHash) -> Result<Hold, WriteError> {
+        let queue = self.queue(log).await?;
+        tokio::select! {
+            biased;
+            hold = self.residents.closing(id) => hold,
+            error = queue.refusing() => Err(error),
+        }
+    }
+
+    /// Do `work` in `log`, which is that of another workflow, for the call that has `share`. A
+    /// close of the caller doesn't wait for this while that log refuses changes
+    /// ([`Self::closing`]).
+    pub(crate) async fn call<T>(&self, share: &Hold, log: u8, work: impl Future<Output = T>) -> T {
+        let mut work = pin!(work);
+        let refusing = async {
+            match self.queue(log).await {
+                Ok(queue) => queue.refusing().await,
+                Err(error) => error,
+            }
+        };
+        let why = tokio::select! {
+            biased;
+            done = &mut work => return done,
+            why = refusing => why,
+        };
+        let _until_done = share.stuck(why);
+        work.await
+    }
+
+    /// [`Queue::takes_again`] of `log`. One that isn't open yet has refused nothing.
+    pub(crate) fn takes_again(&self, log: u8) -> impl Future<Output = ()> + Send + use<> {
+        let queues = self.queues.get();
+        let takes_again = queues.map(|queues| queues[usize::from(log)].takes_again());
+        async move {
+            match takes_again {
+                Some(takes_again) => takes_again.await,
+                None => std::future::pending().await,
+            }
+        }
+    }
+
+    /// Wait before something that a log hasn't taken is tried again. That is `pause`, or less if
+    /// the log [takes changes again](Self::takes_again).
+    ///
+    /// # Errors
+    ///
+    /// If the fast path stops before that.
+    pub(crate) async fn pause(
+        &self,
+        pause: Duration,
+        takes_again: impl Future<Output = ()>,
+    ) -> Result<(), WriteError> {
+        tokio::select! {
+            biased;
+            stopped = self.until_stopped() => Err(stopped.into()),
+            _ = timeout(pause, takes_again) => Ok(()),
         }
     }
 
@@ -252,6 +340,14 @@ impl Logs {
     pub async fn shut_down(&self) {
         self.state.stop(StopReason::ShuttingDown);
         self.running.closed().await;
+    }
+
+    /// How many changes the writer of `log` has got so far.
+    #[cfg(test)]
+    pub(crate) fn sent(&self, log: u8) -> usize {
+        let queues = self.queues.get().expect("the logs are open");
+        let sent = &queues[usize::from(log)].sent;
+        sent.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     async fn queue(&self, log: u8) -> Result<&Queue, WriteError> {
@@ -295,8 +391,9 @@ impl Logs {
         }
         let mut queues = Vec::with_capacity(opened.logs.len());
         let mut writers = JoinSet::new();
-        for (log, read) in (0..).zip(opened.logs) {
+        for (log, mut read) in (0..).zip(opened.logs) {
             report_tail(&log.to_string(), read.table.tail);
+            read.table.serves();
             *self.residents.table(log) = read.table;
             let writer = Writer {
                 store: self.store.clone(),

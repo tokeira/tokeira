@@ -113,7 +113,7 @@ impl Slow {
 }
 
 /// The turn of an append over a line that takes so many KiB in a second.
-fn crosses(append: Append<'_>, speed: usize) -> Turn {
+pub(super) fn crosses(append: Append<'_>, speed: usize) -> Turn {
     let last_run = |run: &StoreRun| run.last_run.as_ref().map_or(0, |row| row.body.len());
     let rows = append.stored.iter();
     let rows = rows.map(|run| run.body.len() + last_run(run));

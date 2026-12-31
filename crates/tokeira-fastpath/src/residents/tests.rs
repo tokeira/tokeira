@@ -28,6 +28,30 @@ impl Residents {
     }
 }
 
+impl Table {
+    /// Forget who has made what of this, and what of it is handed out. A server that has only just
+    /// read its logs has the same runs as the one before it, and differs in this.
+    pub(crate) fn is_as_found(&mut self) {
+        self.found = Found::default();
+        for resident in self.runs.values_mut() {
+            resident.is_found();
+        }
+    }
+
+    /// Check that the orders that were kept while the log was read say what a look at every run
+    /// says. No run may have changed since then.
+    pub(crate) fn has_found_all_that_is_owed(&self) {
+        let mut all = Found::default();
+        for (run, resident) in &self.runs {
+            let places = resident.places(true);
+            all.tasks.extend(places.tasks.map(|place| (place, *run)));
+            all.deadlines
+                .extend(places.deadline.map(|deadline| (deadline, *run)));
+        }
+        assert_eq!(self.found, all);
+    }
+}
+
 fn copy(version: u64) -> StoredCopy {
     StoredCopy {
         version,
@@ -117,6 +141,27 @@ fn a_run_is_what_its_changes_make_it() {
     assert_eq!(resident.needed_from(), Some(10));
     assert_eq!(resident.uncovered_bytes(), bytes_of(&frames));
     assert_eq!(table.oldest_needed(), Some((10, run)));
+}
+
+// A task has waited since the change that has brought it, however often its run has changed since.
+#[test]
+fn a_run_has_its_place_by_the_change_that_brought_its_oldest_task() {
+    let mut world = World::default();
+    let (run, frames, _) = story(&mut world);
+    let mut table = table(10, &frames);
+    for places in [[10, 11, 12, 13, 14, 15], [0, 0, 0, 13, 14, 15]] {
+        let resident = table.runs.get_mut(&run).unwrap();
+        for (version, place) in (1..).zip(places) {
+            let root = resident.nodes.get_mut(ROOT).unwrap();
+            let task = &mut root.metadata.outbox.side_effect_tasks[0];
+            task.id.versioned_transition.transition_count = version;
+            assert_eq!(resident.places(true).tasks, Some(place));
+        }
+        // It covers the first three changes, so they are older than all that the log is needed for.
+        table
+            .apply(16, &stored(run, copy(3), false, false))
+            .unwrap();
+    }
 }
 
 #[test]
@@ -395,6 +440,8 @@ fn a_run_that_was_cut_is_the_same_once_its_copy_is_loaded() {
             whole
                 .apply(7, &stored(run, copy(version), true, false))
                 .unwrap();
+            assert!(cut.get(run).unwrap().inherited());
+            whole.is_as_found();
             assert_eq!(cut.runs, whole.runs);
             assert_eq!(cut.needed, whole.needed);
         }

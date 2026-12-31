@@ -17,22 +17,29 @@ exclude = ["proptest-regressions"]
 
 [dependencies]
 anyhow.workspace = true
+async-trait.workspace = true
 bytes = "1"
 metrics.workspace = true
 postcard = { version = "1.0", default-features = false, features = ["alloc"] }
+prost = "0.14"
 serde.workspace = true
 thiserror.workspace = true
 time.workspace = true
 tokio.workspace = true
+tokio-util = { version = "0.7", features = ["rt"] }
+tonic.workspace = true
 tracing.workspace = true
 uuid.workspace = true
 tokeira-chasm = { path = "../tokeira-chasm", version = "0.10.0" }
+tokeira-chasm-derive = { path = "../tokeira-chasm-derive", version = "0.10.0" }
+tokeira-edge = { path = "../tokeira-edge", version = "0.10.0" }
+tokeira-kernel = { path = "../tokeira-kernel", version = "0.10.0" }
+tokeira-proto = { path = "../tokeira-proto", version = "0.10.0" }
 tokeira-runtime = { path = "../tokeira-runtime", version = "0.10.0" }
 tokeira-storage = { path = "../tokeira-storage", version = "0.10.0" }
 tokeira-types = { path = "../tokeira-types", version = "0.10.0" }
 
 [dev-dependencies]
-async-trait.workspace = true
 metrics-util.workspace = true
 proptest.workspace = true
 # Failures and pauses run on a paused tokio clock.

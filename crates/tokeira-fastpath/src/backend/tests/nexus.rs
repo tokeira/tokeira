@@ -741,3 +741,23 @@ async fn a_handler_whose_answers_cannot_be_written_is_left_alone() {
     server.task().await;
     assert_eq!(server.nexus_kinds().await, [SCHEDULED, STARTED, COMPLETED]);
 }
+
+// The completion that asks for an operation ends the workflow as well. Nobody is called then, and
+// nothing is left to do (`components/nexusoperations/tasks.go:98-100,179-181 @ v1.32.0`).
+#[tokio::test(start_paused = true)]
+async fn an_operation_that_its_own_completion_gives_up_calls_nobody() {
+    let scheduled_event_id = 5;
+    let schedule = || schedule_operation(WORKERS, Duration::from_secs(5));
+    let cancel = WorkflowCommand::CancelNexusOperation { scheduled_event_id };
+    for commands in [
+        vec![schedule(), complete_workflow()],
+        vec![schedule(), cancel, complete_workflow()],
+    ] {
+        let deps = workers_only().await;
+        let server = Server::that_calls(&deps, commands).await;
+        assert_eq!(server.status().await, ExecutionStatus::Completed);
+        let queue = TaskQueueName(NEXUS_QUEUE.into());
+        let task = deps.tasks.poll(NAMESPACE_ID, queue, A_WHILE).await;
+        assert!(task.is_none(), "{task:?}");
+    }
+}

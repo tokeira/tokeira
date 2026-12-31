@@ -10,7 +10,7 @@ use tokeira_chasm::{
 use tokeira_kernel::{
     ActivityResolvedRequest, ActivityState, Command, NexusCancellationRetryRequest,
     NexusOperationCancellationState, NexusOperationResolvedRequest, NexusOperationRetryRequest,
-    NexusResolution, PendingNexusOperation, RetryState, TimerDueRequest,
+    NexusResolution, PendingNexusOperation, PendingWorkflowTask, RetryState, TimerDueRequest,
     WORKFLOW_START_DELAY_TIMER_ID, WorkflowExecutionTimedOutRequest,
     WorkflowStartDelayElapsedRequest, WorkflowState, WorkflowTaskTimedOutRequest,
     WorkflowTaskTimeoutType, WorkflowTimeoutType, deadline_after,
@@ -47,14 +47,79 @@ fn current_state(c: &WorkflowRun) -> Option<&WorkflowState> {
     c.state().ok().flatten().filter(|state| state.is_open())
 }
 
+/// The workflow task `logical_seq`, if it waits for a worker.
+pub(super) fn task_waiting(
+    state: &WorkflowState,
+    logical_seq: LogicalTaskSeq,
+) -> Option<&PendingWorkflowTask> {
+    let task = state.pending_workflow_task.as_ref();
+    task.filter(|task| task.logical_seq == logical_seq && task.started_event_id.is_none())
+}
+
+/// Whether the timer `timer_id` runs that `started_event_id` has started. Another timer can have
+/// had the same ID before it.
+pub(super) fn timer_runs(state: &WorkflowState, timer_id: &str, started_event_id: i64) -> bool {
+    let timer = state.timers.get(timer_id);
+    timer.is_some_and(|timer| timer.started_event_id == started_event_id)
+}
+
 /// Whether the child initiated at `initiated_event_id` is pending and not yet
 /// started: neither `ChildWorkflowExecutionStarted` nor
 /// `StartChildWorkflowExecutionFailed` is recorded.
-pub(super) fn unstarted_child(state: &WorkflowState, initiated_event_id: i64) -> bool {
+fn unstarted_child(state: &WorkflowState, initiated_event_id: i64) -> bool {
     state
         .children
         .values()
         .any(|child| child.initiated_event_id == initiated_event_id && child.child_run_id.is_none())
+}
+
+/// Whether an open run in `state` still wants `effect` done, which is as long as it holds a
+/// pending entry for it. A closed run wants none of these. What it owes is in the list that its
+/// close wrote ([`super::WorkflowData::post_close`]).
+pub(super) fn wants(state: &WorkflowState, effect: &CrossRunEffect) -> bool {
+    if !state.is_open() {
+        return false;
+    }
+    match effect {
+        CrossRunEffect::SignalExternal { initiated_event_id } => state
+            .pending_external_signals
+            .contains_key(initiated_event_id),
+        CrossRunEffect::CancelExternal { initiated_event_id } => state
+            .pending_external_cancels
+            .contains_key(initiated_event_id),
+        CrossRunEffect::StartChild { initiated_event_id } => {
+            unstarted_child(state, *initiated_event_id)
+        }
+        CrossRunEffect::ReleaseChild { initiated_event_id } => state
+            .outbound
+            .as_ref()
+            .and_then(|outbound| outbound.child_releases.get(initiated_event_id))
+            .is_some_and(|release| release.parent_started_event_id.is_some()),
+        CrossRunEffect::NexusStart {
+            scheduled_event_id,
+            attempt,
+        } => pending_nexus(state, *scheduled_event_id).is_some_and(|op| {
+            !op.started
+                && op.attempt == *attempt
+                && op.next_attempt_at.is_none()
+                && !op.delivery_stopped
+        }),
+        CrossRunEffect::NexusCancel {
+            scheduled_event_id,
+            requested_event_id,
+            attempt,
+        } => pending_nexus(state, *scheduled_event_id)
+            .filter(|op| !op.delivery_stopped)
+            .and_then(|op| op.cancellation.as_ref())
+            .is_some_and(|cancel| {
+                cancel.requested_event_id == *requested_event_id
+                    && cancel.attempt == *attempt
+                    && cancel.state == NexusOperationCancellationState::Scheduled
+            }),
+        CrossRunEffect::ChildResult
+        | CrossRunEffect::ParentClose { .. }
+        | CrossRunEffect::DeliverCallbacks => false,
+    }
 }
 
 /// The pending Nexus operation scheduled at `scheduled_event_id`. The kernel
@@ -127,11 +192,8 @@ impl SideEffectTaskHandler for WorkflowTaskDispatchHandler {
     type Task = WorkflowTaskDispatch;
 
     fn validate(&self, c: &WorkflowRun, t: &WorkflowTaskDispatch, _: &dyn Context) -> TaskValidity {
-        validity(current_state(c).is_some_and(|s| {
-            s.pending_workflow_task.as_ref().is_some_and(|p| {
-                p.logical_seq == LogicalTaskSeq(t.logical_seq) && p.started_event_id.is_none()
-            })
-        }))
+        let task = LogicalTaskSeq(t.logical_seq);
+        validity(current_state(c).is_some_and(|s| task_waiting(s, task).is_some()))
     }
 
     fn on_outcome(
@@ -165,14 +227,20 @@ fn scheduled<'a>(
         .filter(|activity| activity.schedule_event_id == scheduled_event_id)
 }
 
-fn attempt_waiting(
-    state: &WorkflowState,
+/// The activity of an open run that waits for a worker with this attempt. A closed run keeps the
+/// activities that it had.
+pub(super) fn attempt_waiting<'a>(
+    state: &'a WorkflowState,
     (activity_id, scheduled_event_id): (&str, i64),
     attempt: u32,
     stamp: u64,
-) -> bool {
-    scheduled(state, activity_id, scheduled_event_id)
-        .is_some_and(|a| a.attempt == attempt && a.stamp == stamp && a.started_event_id.is_none())
+) -> Option<&'a ActivityState> {
+    scheduled(state, activity_id, scheduled_event_id).filter(|activity| {
+        state.is_open()
+            && activity.attempt == attempt
+            && activity.stamp == stamp
+            && activity.started_event_id.is_none()
+    })
 }
 
 impl SideEffectTaskHandler for ActivityDispatchHandler {
@@ -181,7 +249,8 @@ impl SideEffectTaskHandler for ActivityDispatchHandler {
 
     fn validate(&self, c: &WorkflowRun, t: &ActivityDispatch, _: &dyn Context) -> TaskValidity {
         let activity = (t.activity_id.as_str(), t.scheduled_event_id);
-        validity(current_state(c).is_some_and(|s| attempt_waiting(s, activity, t.attempt, t.stamp)))
+        let waiting = |s| attempt_waiting(s, activity, t.attempt, t.stamp);
+        validity(current_state(c).and_then(waiting).is_some())
     }
 
     fn on_outcome(
@@ -240,11 +309,7 @@ impl PureTaskHandler for TimerFireHandler {
     type Task = TimerFire;
 
     fn validate(&self, c: &WorkflowRun, t: &TimerFire, _: &dyn Context) -> TaskValidity {
-        validity(current_state(c).is_some_and(|s| {
-            s.timers
-                .get(&t.timer_id)
-                .is_some_and(|timer| timer.started_event_id == t.started_event_id)
-        }))
+        validity(current_state(c).is_some_and(|s| timer_runs(s, &t.timer_id, t.started_event_id)))
     }
 
     fn execute(
@@ -418,7 +483,8 @@ impl PureTaskHandler for ActivityRetryDueHandler {
 
     fn validate(&self, c: &WorkflowRun, t: &ActivityRetryDue, _: &dyn Context) -> TaskValidity {
         let activity = (t.activity_id.as_str(), t.scheduled_event_id);
-        validity(current_state(c).is_some_and(|s| attempt_waiting(s, activity, t.attempt, t.stamp)))
+        let waiting = |s| attempt_waiting(s, activity, t.attempt, t.stamp);
+        validity(current_state(c).and_then(waiting).is_some())
     }
 
     fn execute(

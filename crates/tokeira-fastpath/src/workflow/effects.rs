@@ -20,7 +20,7 @@ use tokeira_types::{LogicalTaskSeq, RunKey, ShardId};
 
 use super::{
     Batch, WorkflowRun, at,
-    handlers::nexus_deadline,
+    handlers::{attempt_waiting, nexus_deadline, pending_nexus, task_waiting, timer_runs, wants},
     internal, lifecycle_code, nanos, stage,
     tasks::{
         ActivityDispatch, ActivityRetryDue, ActivityTimeout, CrossRunEffect, NexusTimeout,
@@ -54,6 +54,11 @@ fn batch(transition: &Transition, signal_id: String) -> Result<Option<Batch>, Ch
 impl WorkflowRun {
     /// Store a kernel transition, with the ID of the signal it brings, and stage the tasks
     /// its effects call for.
+    ///
+    /// One command of a completion can take back what an earlier one asked for: it cancels an
+    /// activity that no worker has, or closes the run. The kernel names the effects of both. So
+    /// only what the run still wants after the transition is staged, by the tests that the
+    /// tasks' validators use as well.
     pub(super) fn commit(
         &mut self,
         transition: &Transition,
@@ -63,7 +68,8 @@ impl WorkflowRun {
         let now = at(ctx.now_unix_nanos());
         let state = &transition.next_state;
         let closing = self.data()?.lifecycle == 0 && !state.is_open();
-        let mut post_close = Vec::new();
+        // What the run asks others for while it is open, and what its close leaves owed.
+        let (mut asked, mut post_close) = (Vec::new(), Vec::new());
         self.set_state(state)?;
         let data = self.data_mut()?;
         data.lifecycle = lifecycle_code(state.status);
@@ -76,16 +82,15 @@ impl WorkflowRun {
                 initiated_event_id, ..
             } = &event.kind
             {
-                stage(
-                    ctx,
-                    &CrossRunEffect::ReleaseChild {
-                        initiated_event_id: *initiated_event_id,
-                    },
-                )?;
+                asked.push(CrossRunEffect::ReleaseChild {
+                    initiated_event_id: *initiated_event_id,
+                });
             }
         }
         for op in &transition.timer_ops {
-            if let TimerOp::Upsert(timer) = op {
+            if let TimerOp::Upsert(timer) = op
+                && timer_runs(state, &timer.timer_id, timer.started_event_id)
+            {
                 stage(
                     ctx,
                     &TimerFire {
@@ -98,16 +103,6 @@ impl WorkflowRun {
         }
         for op in &transition.dispatch_ops {
             match op {
-                // An eager start's first task: the kernel scheduled it and then
-                // started it for the start's caller in the same transition, and
-                // it goes back in the start's response. v1.32.0 writes no
-                // transfer task for it (`AddFirstWorkflowTaskScheduled` with
-                // `bypassTaskGeneration`, `create_workflow_util.go:181-190` @
-                // v1.32.0), so it never reaches a queue.
-                DispatchOp::EnqueueWorkflowTask { logical_seq, .. }
-                    if state.pending_workflow_task.as_ref().is_some_and(|task| {
-                        task.logical_seq == *logical_seq && task.started_event_id.is_some()
-                    }) => {}
                 // A speculative task (an update's, on a run with no task pending)
                 // goes through the same durable dispatch as a normal one, where
                 // v1.32.0 adds it to matching directly
@@ -121,9 +116,19 @@ impl WorkflowRun {
                 // The queue is the one the kernel scheduled the task on: the
                 // run's sticky queue for a first attempt while the run is sticky,
                 // its normal queue otherwise.
+                //
+                // An eager start's first task has started when the transition ends:
+                // the kernel started it for the start's caller, and it goes back in
+                // the start's response. v1.32.0 writes no transfer task for it
+                // (`AddFirstWorkflowTaskScheduled` with `bypassTaskGeneration`,
+                // `create_workflow_util.go:181-190` @ v1.32.0), so it never reaches
+                // a queue.
                 DispatchOp::EnqueueWorkflowTask {
                     queue, logical_seq, ..
                 } => {
+                    let Some(task) = task_waiting(state, *logical_seq) else {
+                        continue;
+                    };
                     stage(
                         ctx,
                         &WorkflowTaskDispatch {
@@ -134,11 +139,7 @@ impl WorkflowRun {
                             speculative_timeout: speculative_timeout(transition),
                         },
                     )?;
-                    if let Some(task) = &state.pending_workflow_task
-                        && task.logical_seq == *logical_seq
-                        && task.started_event_id.is_none()
-                        && let Some(deadline) = task.schedule_to_start_deadline
-                    {
+                    if let Some(deadline) = task.schedule_to_start_deadline {
                         stage(
                             ctx,
                             &WorkflowTaskScheduleTimeout {
@@ -150,41 +151,35 @@ impl WorkflowRun {
                 }
                 DispatchOp::EnqueueActivityTask {
                     activity_id,
+                    schedule_event_id,
+                    attempt,
+                    stamp,
                     dispatch_at,
                     ..
                 } => {
-                    let activity = state.activities.get(activity_id).ok_or_else(|| {
-                        ChasmError::Internal(format!("dispatch of unknown activity {activity_id}"))
-                    })?;
-                    stage_activity(ctx, activity, *dispatch_at, now)?;
-                    if activity.attempt == 1 {
-                        stage_schedule_to_close(ctx, activity)?;
+                    let named = (activity_id.as_str(), *schedule_event_id);
+                    if let Some(activity) = attempt_waiting(state, named, *attempt, *stamp) {
+                        stage_activity(ctx, activity, *dispatch_at, now)?;
+                        if activity.attempt == 1 {
+                            stage_schedule_to_close(ctx, activity)?;
+                        }
                     }
                 }
                 DispatchOp::SignalExternalWorkflow {
                     initiated_event_id, ..
-                } => stage(
-                    ctx,
-                    &CrossRunEffect::SignalExternal {
-                        initiated_event_id: *initiated_event_id,
-                    },
-                )?,
+                } => asked.push(CrossRunEffect::SignalExternal {
+                    initiated_event_id: *initiated_event_id,
+                }),
                 DispatchOp::RequestCancelExternalWorkflow {
                     initiated_event_id, ..
-                } => stage(
-                    ctx,
-                    &CrossRunEffect::CancelExternal {
-                        initiated_event_id: *initiated_event_id,
-                    },
-                )?,
+                } => asked.push(CrossRunEffect::CancelExternal {
+                    initiated_event_id: *initiated_event_id,
+                }),
                 DispatchOp::StartChildWorkflow {
                     initiated_event_id, ..
-                } => stage(
-                    ctx,
-                    &CrossRunEffect::StartChild {
-                        initiated_event_id: *initiated_event_id,
-                    },
-                )?,
+                } => asked.push(CrossRunEffect::StartChild {
+                    initiated_event_id: *initiated_event_id,
+                }),
                 // The kernel emits these only as the parent closes, for each
                 // started child (`apply_parent_close_policy`).
                 DispatchOp::TerminateChild {
@@ -208,25 +203,15 @@ impl WorkflowRun {
                     },
                 }),
                 DispatchOp::ScheduleNexusOperation {
-                    operation_id,
-                    scheduled_event_id,
-                    ..
+                    scheduled_event_id, ..
                 } => {
-                    let op = state
-                        .pending_nexus_operations
-                        .get(operation_id)
-                        .ok_or_else(|| {
-                            ChasmError::Internal(format!(
-                                "dispatch of unknown operation {operation_id}"
-                            ))
-                        })?;
-                    stage(
-                        ctx,
-                        &CrossRunEffect::NexusStart {
-                            scheduled_event_id: *scheduled_event_id,
-                            attempt: op.attempt,
-                        },
-                    )?;
+                    let Some(op) = pending_nexus(state, *scheduled_event_id) else {
+                        continue;
+                    };
+                    asked.push(CrossRunEffect::NexusStart {
+                        scheduled_event_id: *scheduled_event_id,
+                        attempt: op.attempt,
+                    });
                     // The deadlines count from the schedule, so a retry's
                     // dispatch moves none of them; only the first arms one.
                     if op.attempt == 0
@@ -242,30 +227,18 @@ impl WorkflowRun {
                     }
                 }
                 DispatchOp::CancelNexusOperation {
-                    operation_id,
                     scheduled_event_id,
                     requested_event_id,
                     ..
-                } => {
-                    let attempt = state
-                        .pending_nexus_operations
-                        .get(operation_id)
+                } => asked.extend(
+                    pending_nexus(state, *scheduled_event_id)
                         .and_then(|op| op.cancellation.as_ref())
-                        .map(|cancel| cancel.attempt)
-                        .ok_or_else(|| {
-                            ChasmError::Internal(format!(
-                                "cancel dispatch of unknown operation {operation_id}"
-                            ))
-                        })?;
-                    stage(
-                        ctx,
-                        &CrossRunEffect::NexusCancel {
+                        .map(|cancel| CrossRunEffect::NexusCancel {
                             scheduled_event_id: *scheduled_event_id,
                             requested_event_id: *requested_event_id,
-                            attempt,
-                        },
-                    )?;
-                }
+                            attempt: cancel.attempt,
+                        }),
+                ),
                 // The kernel schedules every callback the close fires in the
                 // closing transition, one op each. The run's state names them,
                 // so one debt stands for all.
@@ -288,7 +261,8 @@ impl WorkflowRun {
         // same way (`bypassActivityTaskGeneration`,
         // `workflow_task_completed_handler.go:542-561` @ v1.32.0).
         for event in &transition.history_events {
-            if matches!(event.kind, HistoryEventKind::ActivityTaskScheduled { .. })
+            if state.is_open()
+                && matches!(event.kind, HistoryEventKind::ActivityTaskScheduled { .. })
                 && let Some(activity) = state.activities.values().find(|activity| {
                     activity.schedule_event_id == event.event_id && activity.started_at.is_some()
                 })
@@ -296,6 +270,9 @@ impl WorkflowRun {
                 stage_schedule_to_close(ctx, activity)?;
                 stage_started_activity(ctx, activity)?;
             }
+        }
+        for effect in asked.iter().filter(|effect| wants(state, effect)) {
+            stage(ctx, effect)?;
         }
         if closing {
             post_close.extend(closing_effects(transition));

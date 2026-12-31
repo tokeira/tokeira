@@ -106,7 +106,7 @@ use effects::{
 };
 pub use handlers::FastPathLibrary;
 pub(crate) use handlers::pending_nexus;
-use handlers::{nexus_deadline, unstarted_child};
+use handlers::{nexus_deadline, wants};
 pub use tasks::{
     ActivityDispatch, ActivityRetryDue, ActivityTimeout, CrossRunEffect, NexusCancelRetryDue,
     NexusRetryDue, NexusTimeout, RunTimeout, TimeoutKind, TimerFire, WorkflowTaskDispatch,
@@ -381,48 +381,9 @@ impl WorkflowRun {
         let Ok(Some(state)) = self.state() else {
             return false;
         };
-        if !state.is_open() {
-            return self.post_close().is_ok_and(|owed| owed.contains(effect));
-        }
-        match effect {
-            CrossRunEffect::SignalExternal { initiated_event_id } => state
-                .pending_external_signals
-                .contains_key(initiated_event_id),
-            CrossRunEffect::CancelExternal { initiated_event_id } => state
-                .pending_external_cancels
-                .contains_key(initiated_event_id),
-            CrossRunEffect::StartChild { initiated_event_id } => {
-                unstarted_child(state, *initiated_event_id)
-            }
-            CrossRunEffect::ReleaseChild { initiated_event_id } => state
-                .outbound
-                .as_ref()
-                .and_then(|outbound| outbound.child_releases.get(initiated_event_id))
-                .is_some_and(|release| release.parent_started_event_id.is_some()),
-            CrossRunEffect::NexusStart {
-                scheduled_event_id,
-                attempt,
-            } => pending_nexus(state, *scheduled_event_id).is_some_and(|op| {
-                !op.started
-                    && op.attempt == *attempt
-                    && op.next_attempt_at.is_none()
-                    && !op.delivery_stopped
-            }),
-            CrossRunEffect::NexusCancel {
-                scheduled_event_id,
-                requested_event_id,
-                attempt,
-            } => pending_nexus(state, *scheduled_event_id)
-                .filter(|op| !op.delivery_stopped)
-                .and_then(|op| op.cancellation.as_ref())
-                .is_some_and(|cancel| {
-                    cancel.requested_event_id == *requested_event_id
-                        && cancel.attempt == *attempt
-                        && cancel.state == NexusOperationCancellationState::Scheduled
-                }),
-            CrossRunEffect::ChildResult
-            | CrossRunEffect::ParentClose { .. }
-            | CrossRunEffect::DeliverCallbacks => false,
+        match state.is_open() {
+            true => wants(state, effect),
+            false => self.post_close().is_ok_and(|owed| owed.contains(effect)),
         }
     }
 

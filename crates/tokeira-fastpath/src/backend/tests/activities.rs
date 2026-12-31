@@ -19,6 +19,19 @@ fn by_id(activity_id: &str) -> Attempt {
     }
 }
 
+/// [`schedule_activity`], which asks to start with the completion if `eager`.
+fn an_activity(eager: bool) -> WorkflowCommand {
+    let mut command = schedule_activity();
+    if let WorkflowCommand::ScheduleActivity {
+        request_eager_execution,
+        ..
+    } = &mut command
+    {
+        *request_eager_execution = eager;
+    }
+    command
+}
+
 /// The attempt after the one that `token` is for.
 fn next_to(token: &ActivityTaskToken) -> Attempt {
     Attempt::Token(ActivityTaskToken {
@@ -203,16 +216,7 @@ async fn an_eager_activity_starts_with_the_completion() {
     let server = Server::new();
     server.begin().await;
     server.task().await;
-    let mut command = schedule_activity();
-    let WorkflowCommand::ScheduleActivity {
-        request_eager_execution,
-        ..
-    } = &mut command
-    else {
-        unreachable!("it schedules an activity");
-    };
-    *request_eager_execution = true;
-    let completed = server.complete(vec![command]).await;
+    let completed = server.complete(vec![an_activity(true)]).await;
     let [task] = &completed.activity_tasks[..] else {
         panic!("one was asked for: {:?}", completed.activity_tasks);
     };
@@ -222,4 +226,46 @@ async fn an_eager_activity_starts_with_the_completion() {
     server.heartbeat(token.clone()).await.unwrap();
     assert!(server.activity_task().await.is_none(), "it is in no queue");
     server.finish(token, "worker").await.unwrap();
+}
+
+// The workflow takes back what it has asked for with the same completion. No worker gets that, and
+// an activity that has its ID after it is another one (`workflow_task_completed_handler.go:
+// 552-568,585-589,689-715 @ v1.32.0`).
+#[tokio::test(start_paused = true)]
+async fn an_activity_that_its_own_completion_cancels_goes_to_nobody() {
+    for eager in [false, true] {
+        for again in [false, true] {
+            let server = Server::new();
+            server.begin().await;
+            server.task().await;
+            let scheduled_event_id = 5;
+            let mut commands = vec![
+                an_activity(eager),
+                WorkflowCommand::RequestCancelActivity { scheduled_event_id },
+            ];
+            commands.extend(again.then(|| an_activity(eager)));
+            let completed = server.complete(commands).await;
+            let events = server.kinds().await;
+            let cancelled = [
+                "ActivityTaskScheduled",
+                "ActivityTaskCancelRequested",
+                "ActivityTaskCanceled",
+            ];
+            assert_eq!(events[4..7], cancelled, "{eager} {again}");
+            let started = match eager {
+                true => completed.activity_tasks,
+                false => Vec::from_iter(server.activity_task().await),
+            };
+            assert_eq!(started.len(), usize::from(again), "{eager} {again}");
+            for task in started {
+                assert!(task.token.schedule_event_id > scheduled_event_id);
+                server
+                    .finish(Attempt::Token(task.token), "worker")
+                    .await
+                    .unwrap();
+            }
+            server.task().await;
+            assert!(server.activity_task().await.is_none());
+        }
+    }
 }

@@ -14,6 +14,8 @@
 use tokeira_storage::test_hooks::{HintGate, Rediscovery, ResourceKey};
 
 use std::{
+    borrow::Cow,
+    cell::RefCell,
     collections::HashMap,
     sync::{Arc, Mutex},
     time::Duration,
@@ -23,8 +25,8 @@ use async_trait::async_trait;
 use tokeira_chasm::{
     BusinessIdConflictPolicy, BusinessIdReusePolicy, ChasmError, ComponentRef, Context,
     DispatchableTask, ExecutionInfo, ExecutionKey, LifecycleState, MutableContext, NodeTree,
-    Registry, RegistryOutboxValidator, ScheduledTask, Staleness, TaskId, TaskOutcome, TaskValidity,
-    TransitionResult, VersionedTransition, VisibilitySnapshot,
+    OpenComponent, OutboxValidator, Registry, ScheduledTask, Staleness, TaskId, TaskOutcome,
+    TaskValidity, TransitionResult, VersionedTransition, VisibilitySnapshot,
 };
 use tokeira_storage::{
     ChasmNodeRepository, ConflictsExhausted, CurrentRun, ExpectedVersion, NodePersistOutcome,
@@ -362,6 +364,20 @@ impl MutableContext for TransitionContext {
         // future multi-node materialization act on it.
         self.dirtied = true;
         Ok(())
+    }
+}
+
+/// Judges the tasks of a root when a transition closes. They only ask, so those of one type
+/// share a decoded component. The cell is there because a close asks through a shared reference.
+struct RootAtClose<'a> {
+    component: RefCell<OpenComponent<'a>>,
+    ctx: &'a dyn Context,
+}
+
+impl OutboxValidator for RootAtClose<'_> {
+    // The engine has one component for each execution, so there is only one node to ask about.
+    fn validate(&self, _: &[u8], task: &ScheduledTask) -> Result<TaskValidity, ChasmError> {
+        self.component.borrow_mut().validate_task(task, self.ctx)
     }
 }
 
@@ -751,34 +767,15 @@ impl ChasmEngine {
             {
                 return Err(ChasmError::ExecutionClosed);
             }
+            let data = root.data.as_deref().ok_or_else(|| {
+                ChasmError::Validation("CHASM root has no component data".to_owned())
+            })?;
             let mut ctx = TransitionContext::new(key.clone(), tree.execution_vt(), now);
-            for task in due {
-                let root = tree.node(ROOT_PATH).ok_or(ChasmError::ExecutionNotFound)?;
-                if !root
-                    .metadata
-                    .outbox
-                    .pure_tasks
-                    .iter()
-                    .any(|held| held.id == task.id)
-                {
-                    continue;
-                }
-                let data = root.data.as_deref().ok_or_else(|| {
-                    ChasmError::Validation("CHASM root has no component data".to_owned())
-                })?;
-                if self
-                    .registry
-                    .validate_task(archetype_id, data, &task, &ctx)?
-                    == TaskValidity::Valid
-                {
-                    let data = self
-                        .registry
-                        .execute_pure(archetype_id, data, &task, &mut ctx)?;
-                    tree.set_data(ROOT_PATH, Some(data))?;
-                    self.apply_context(&mut tree, &mut ctx)?;
-                }
-                tree.resolve_task(ROOT_PATH, task.id)?;
+            let (changed, settled) = self.run_due(archetype_id, data, &due, &mut ctx)?;
+            if changed.is_some() {
+                tree.set_data(ROOT_PATH, changed)?;
             }
+            self.change_tasks(&mut tree, settled, ctx.take_staged_tasks())?;
             let (_, visibility) = self.derive_root(&mut tree, &ctx)?;
             let vt = next_vt(tree.execution_vt());
             let result = self.close_root(&mut tree, vt, &ctx)?;
@@ -796,6 +793,40 @@ impl ChasmEngine {
         Err(ChasmError::RetriesExhausted { attempts })
     }
 
+    /// Carry out those of the tasks in `due` that still count, one after the other, on the
+    /// component in `data`. Returns its new data and the tasks that are settled by that.
+    /// What they staged is in `ctx`.
+    ///
+    /// Without new data no task ran, and what is stored has to stay: another version of the
+    /// component may have fields in it that this one doesn't know.
+    ///
+    /// It isn't part of its async caller, because a component needn't be `Send`.
+    fn run_due(
+        &self,
+        archetype_id: u32,
+        data: &[u8],
+        due: &[ScheduledTask],
+        ctx: &mut TransitionContext,
+    ) -> Result<(Option<Vec<u8>>, Vec<TaskId>), ChasmError> {
+        let mut component = self.registry.open(archetype_id, data);
+        let mut settled = Vec::new();
+        for task in due {
+            if settled.contains(&task.id) {
+                continue;
+            }
+            if component.validate_task(task, ctx)? == TaskValidity::Valid {
+                component.execute_pure(task, ctx)?;
+                settled.append(&mut ctx.take_resolved_tasks());
+            }
+            settled.push(task.id);
+        }
+        let changed = match component.into_data() {
+            Cow::Owned(data) => Some(data),
+            Cow::Borrowed(_) => None,
+        };
+        Ok((changed, settled))
+    }
+
     fn derive_root(
         &self,
         tree: &mut NodeTree,
@@ -807,8 +838,7 @@ impl ChasmEngine {
             .data
             .as_deref()
             .ok_or_else(|| ChasmError::Validation("CHASM root has no component data".to_owned()))?;
-        let lifecycle = self.registry.lifecycle_state(id, data, ctx)?;
-        let visibility = self.registry.visibility_snapshot(id, data)?;
+        let (lifecycle, visibility) = self.registry.derive_root(id, data, ctx)?;
         tree.set_lifecycle(ROOT_PATH, lifecycle)?;
         Ok((lifecycle, visibility))
     }
@@ -835,15 +865,8 @@ impl ChasmEngine {
             .data
             .clone()
             .ok_or_else(|| ChasmError::Validation("CHASM root has no component data".to_owned()))?;
-        tree.close_transaction(
-            vt,
-            &RegistryOutboxValidator {
-                registry: &self.registry,
-                component_type_id,
-                data: &data,
-                ctx,
-            },
-        )
+        let component = RefCell::new(self.registry.open(component_type_id, &data));
+        tree.close_transaction(vt, &RootAtClose { component, ctx })
     }
 
     fn apply_context(

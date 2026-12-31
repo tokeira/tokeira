@@ -2,6 +2,7 @@
 
 use std::{
     cell::Cell,
+    collections::BTreeSet,
     sync::{
         Arc, Mutex,
         atomic::{AtomicI64, AtomicUsize, Ordering},
@@ -52,6 +53,8 @@ pub(super) struct Data {
 
 pub(super) struct Root {
     pub data: Data,
+    /// What `data.pure` had when this was made from it. It isn't stored.
+    pub seen: BTreeSet<u32>,
     meta: ContextMetadata,
 }
 impl Component for Root {
@@ -87,6 +90,7 @@ impl EngineComponent for Root {
     fn from_data(data: Data) -> Self {
         DECODES.set(DECODES.get() + 1);
         Self {
+            seen: data.pure.iter().copied().collect(),
             data,
             meta: ContextMetadata::default(),
         }

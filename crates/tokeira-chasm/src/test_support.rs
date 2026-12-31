@@ -1,7 +1,18 @@
 //! Minimal independent root, tasks and contexts for substrate contract tests.
 
+use std::cell::Cell;
+
 use crate::*;
 use serde::{Deserialize, Serialize};
+
+thread_local! {
+    static DECODES: Cell<usize> = const { Cell::new(0) };
+}
+
+/// How often a [`Root`] has been made from data on this thread.
+pub(crate) fn decodes() -> usize {
+    DECODES.get()
+}
 
 #[derive(Clone, PartialEq, prost::Message)]
 pub(crate) struct Data {
@@ -33,6 +44,7 @@ impl<const N: usize> Component for Root<N> {
 
 impl<const N: usize> EngineComponent for Root<N> {
     fn from_data(data: Data) -> Self {
+        DECODES.set(DECODES.get() + 1);
         Self {
             data,
             meta: ContextMetadata::default(),

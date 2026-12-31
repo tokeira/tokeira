@@ -55,6 +55,7 @@ pub mod error;
 pub mod field;
 pub mod handler;
 pub mod node;
+mod open;
 pub mod path;
 pub mod policy;
 pub mod registry;
@@ -78,6 +79,7 @@ pub use node::{
     ChasmNode, DispatchableTask, ExecutionInfo, ExecutionKey, NodeMetadata, NodeTree,
     TransitionResult,
 };
+pub use open::OpenComponent;
 pub use path::{PathEncoder, PathSegment, SegmentKind};
 pub use policy::{BusinessIdConflictPolicy, BusinessIdPolicy, BusinessIdReusePolicy};
 pub use registry::{

@@ -26,7 +26,8 @@ impl Resident {
         (next, bytes.map(|change| change.bytes).sum())
     }
 
-    /// The bytes that its changes take in the log, those that no copy covers.
+    /// The bytes that its changes take in the log, those that no copy covers. A record of the whole
+    /// run counts nothing, because the log is allowed to be longer by it.
     #[must_use]
     pub fn uncovered_bytes(&self) -> usize {
         self.uncovered.iter().map(|change| change.bytes).sum()
@@ -39,9 +40,25 @@ impl Resident {
         Some(bytes)
     }
 
+    /// Whether the store has refused its rows, and the log still has something of it from before
+    /// that. The whole run goes to the end of the log then, and its rows are tried again once its
+    /// turn comes there.
+    pub(crate) fn is_refused(&self) -> bool {
+        self.needed_from()
+            .is_some_and(|from| from < self.refused_at)
+    }
+
     /// How many bytes at the beginning of the root's data are the same as in the run's last copy.
     /// More than there are if nothing has changed since. The history is there, and only grows.
     pub(crate) fn unchanged(&self) -> usize {
+        // The log can have such a run as a whole, and then its record doesn't say what it kept.
+        if self
+            .copy
+            .as_ref()
+            .is_some_and(|copy| copy.version == self.version)
+        {
+            return usize::MAX;
+        }
         let kept = self.uncovered.iter().map(|change| change.keep as usize);
         kept.min().unwrap_or(usize::MAX)
     }
@@ -76,13 +93,27 @@ impl Table {
 
     /// The run that needs the log from furthest back of those that come after `last` in this order,
     /// and from where. Whoever goes through them needs the table only for a moment each time.
+    ///
+    /// This passes over runs of which memory has only the changes. Nobody can copy those, and how
+    /// much of the log lies behind one of them says nothing about what the others have to do.
     pub(crate) fn next_needed(
         &self,
         last: Option<(u64, RunKey)>,
     ) -> Option<(u64, RunKey, &Resident)> {
         let after = last.map_or(Bound::Unbounded, Bound::Excluded);
-        let (from, run) = self.needed.range((after, Bound::Unbounded)).next()?;
-        Some((*from, *run, &self.runs[run]))
+        let mut needed = self.needed.range((after, Bound::Unbounded));
+        needed.find_map(|(from, run)| {
+            let resident = &self.runs[run];
+            resident.key().map(|_| (*from, *run, resident))
+        })
+    }
+
+    /// How many bytes the log has beside what goes to its end once more when its turn comes: what
+    /// is owed for visibility records, and runs that are there as a whole. If that is all that
+    /// there is, the log gets no shorter by it.
+    pub(crate) fn passing_bytes(&self) -> u64 {
+        let (bytes, whole) = self.tail.since(self.tail.first());
+        bytes.saturating_sub(whole + self.visibility_owed as u64)
     }
 
     /// From which segment on the log is needed once an append is durable that begins at `first`.
@@ -106,8 +137,28 @@ impl Table {
 
     /// The runs that the store still has among those that have something to do, although they have
     /// nothing to do any more.
+    ///
+    /// If it has refused to move some of these, they come again once the log has made a turn since
+    /// the newest refusal. So whoever takes a few of them, and is refused again, has the others wait
+    /// for another turn.
     pub(crate) fn to_move(&self) -> impl Iterator<Item = RunKey> {
-        self.to_move.iter().copied()
+        let newest = self.to_move.last().map_or(0, |(refused_at, _)| *refused_at);
+        let last = if newest <= self.tail.first() {
+            newest
+        } else {
+            0
+        };
+        let mut runs = self.to_move.iter();
+        std::iter::from_fn(move || {
+            let (refused_at, run) = runs.next()?;
+            (*refused_at <= last).then_some(*run)
+        })
+    }
+
+    /// The store has refused the rows of `run`, and of no other one with them.
+    pub(crate) fn refused(&mut self, run: RunKey) {
+        let next = self.tail.first() + self.tail.segments();
+        self.tell(run, |resident| resident.refused_at = next);
     }
 
     /// How many bytes of the log say only that a visibility record is owed.

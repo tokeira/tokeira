@@ -713,7 +713,8 @@ fn a_run_that_was_written_again_as_a_whole_is_needed_from_there() {
     let table = residents.table(2);
     let resident = table.get(run).unwrap();
     assert_eq!(resident.needed_from(), Some(7));
-    assert_eq!(resident.uncovered_bytes(), again.len());
+    // The bound of the log grows by the record, so a copy that covers it makes no room for others.
+    assert_eq!(resident.uncovered_bytes(), 0);
     assert_eq!(resident.nodes(), &states[5].nodes);
     assert_eq!(resident.copy(), Some(&copy(3)));
     assert_eq!(Arc::strong_count(&resident.pins), 2, "it is still pinned");

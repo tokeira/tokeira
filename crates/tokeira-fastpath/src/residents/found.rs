@@ -51,8 +51,9 @@ pub(super) struct Places {
     pub(super) tasks: Option<u64>,
     /// In [`Found::deadlines`]. Only while the log is read.
     pub(super) deadline: Option<i64>,
-    /// Whether its copy has to move to the finished runs.
-    pub(super) moves: bool,
+    /// If its copy has to move to the finished runs, where the log ended when the store refused
+    /// that. 0 if it hasn't.
+    pub(super) moves: Option<u64>,
     /// The bytes of the log that say only that its visibility record is owed.
     pub(super) visibility_owed: usize,
 }
@@ -62,7 +63,7 @@ impl Resident {
     pub(super) fn places(&self, reads: bool) -> Places {
         let always = Places {
             needed: self.needed_from(),
-            moves: self.has_to_move(),
+            moves: self.has_to_move().then_some(self.refused_at),
             visibility_owed: self.visibility_owed.map_or(0, |(_, bytes)| bytes),
             ..Places::default()
         };
@@ -138,15 +139,7 @@ impl Table {
         move_in(&mut self.found.tasks, run, before.tasks, after.tasks);
         let deadlines = &mut self.found.deadlines;
         move_in(deadlines, run, before.deadline, after.deadline);
-        match (before.moves, after.moves) {
-            (false, true) => {
-                self.to_move.insert(run);
-            }
-            (true, false) => {
-                self.to_move.remove(&run);
-            }
-            _ => {}
-        }
+        move_in(&mut self.to_move, run, before.moves, after.moves);
         self.visibility_owed -= before.visibility_owed;
         self.visibility_owed += after.visibility_owed;
     }

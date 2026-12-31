@@ -228,6 +228,55 @@ async fn what_a_closed_run_has_done_counts_once_the_store_says_so() {
     }
 }
 
+// The child forgets the call of its parent once the parent's copy is among the finished runs. So the
+// copy has to stay there, also while more visibility records are owed than the log has room for.
+// Otherwise the next server would ask the child's next run to cancel, and nobody has asked for that.
+#[tokio::test(start_paused = true)]
+async fn a_parent_that_has_ended_its_child_does_not_do_it_again_while_visibility_is_owed() {
+    let bound = (16 * 1024, 1_000);
+    let policy = ParentClosePolicy::RequestCancel;
+    let server = Server::parent_and_child_in(bound, policy).await;
+    let (parent, log) = (run_key(WORKFLOW, RUN), log_of(WORKFLOW));
+    server.a_client_asks_the_child().await;
+    server.terminates(parent).await;
+    let is_noted = async || server.notes(child()).await == 1;
+    server.until("the policy of the parent", is_noted).await;
+    turns().await;
+    assert!(server.store.run(parent).await.unwrap().is_none());
+
+    let day = time::Duration::days(1);
+    let mut others = server.begin_others(log, 500, day).await.into_iter();
+    let is_stored = async || {
+        let row = server.store.run(parent).await.unwrap();
+        row.is_some_and(|row| matches!(row.place, Place::Finished { .. }))
+    };
+    while !is_stored().await {
+        server.terminates(others.next().unwrap()).await;
+    }
+    let next = server.child_goes_on().await;
+    assert_eq!(server.notes(next).await, 0);
+
+    // Such records get a quarter of what the log has room for. Once they have it, the beginning of
+    // the log comes to the one that says of the parent what is still owed.
+    let (mut is_full, mut last, mut turns) = (false, None, 0);
+    for other in others {
+        server.terminates(other).await;
+        let table = server.logs().residents().table(log);
+        let from = table.get(parent).unwrap().needed_from();
+        turns += usize::from(is_full && from != last);
+        last = from;
+        is_full |= 4 * table.visibility_owed() as u64 >= bound.0;
+    }
+    assert!(turns > 0, "its turn never comes");
+    let server = server.restarted().await;
+    server.ready().await.unwrap();
+    nothing_follows().await;
+    let asked = "WorkflowExecutionCancelRequested";
+    assert_eq!(server.count_of(next, asked).await, 0);
+    let table = server.logs().residents().table(log);
+    assert!(table.get(parent).unwrap().owes_visibility());
+}
+
 // A start asks what `recorded_request` says of the last run, and it gets the same answer from the
 // row of the workflow ID.
 #[tokio::test(start_paused = true)]

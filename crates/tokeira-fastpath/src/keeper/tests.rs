@@ -1,17 +1,25 @@
 //! What the keeper has stored and when, with a server, its writers and a store in memory.
 
 use std::{
-    collections::{HashMap, HashSet},
-    sync::Arc,
+    collections::HashMap,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
 use bytes::Bytes;
 use tokeira_storage::fast_path::{
-    Append, Begins, Call, FastPathStore, Fault, InMemoryFastPathStore, Segment, Step as At,
-    StoreRun, VALUE_BYTES,
+    Append, Begins, Call, FastPathStore, Fault, InMemoryFastPathStore, RunTable, Segment,
+    Step as At, StoreRun, VALUE_BYTES,
 };
-use tokio::{join, task::yield_now, time::sleep};
+use tokio::{
+    join,
+    sync::watch,
+    task::{JoinSet, yield_now},
+    time::timeout,
+};
 
 use super::*;
 use crate::{
@@ -19,12 +27,14 @@ use crate::{
     residents::id_hash,
     serving::Logs,
     testing::{
-        Kept, Lines, NAMESPACE, Script, State, Step, World, found_again, frames_of, namespace, now,
-        only, running, segments_of, states_of, takes,
+        Kept, Lines, NAMESPACE, Script, State, Step, World, found_again, frames_of, namespace,
+        never, now, only, running, segments_of, states_of, taken, takes,
     },
     workflow::workflow_archetype,
     writer::Entry,
 };
+
+mod again;
 
 /// Everything here is in this log.
 const LOG: u8 = 1;
@@ -41,6 +51,8 @@ const LAST: Step = Step {
 const NONE: (u64, u64) = (1 << 40, 1 << 40);
 /// How many bytes the records of the copies in one append take at most.
 const RECORDS: u64 = 3 * KIB;
+/// No test has so many appends with one server. A writer that goes on for nothing gets there.
+const APPENDS: usize = 5_000;
 
 /// What an append had that the store took.
 #[derive(Debug)]
@@ -49,6 +61,21 @@ struct Appended {
     stored: Vec<StoreRun>,
     /// How many parts.
     parts: usize,
+    /// Where the log begins from then on, if that changes.
+    begins_at: Option<u64>,
+}
+
+/// What one append adds to the log, and what its copies cover.
+#[derive(Debug)]
+struct Pace {
+    /// The bytes of its changes.
+    adds: usize,
+    /// The bytes of the records of its copies, without those that are only written once more.
+    records: usize,
+    /// The bytes of the earlier changes that its copies cover.
+    covers: usize,
+    /// How many bytes the log has then.
+    tail: usize,
 }
 
 /// A server over a store in memory.
@@ -57,8 +84,12 @@ struct Bench {
     store: InMemoryFastPathStore,
     kept: Kept,
     appends: Arc<Mutex<Vec<Appended>>>,
-    /// The runs whose rows the store refuses, and how often it has.
-    bad: Arc<Mutex<(HashSet<RunKey>, usize)>>,
+    /// The runs whose copies the store refuses, and how often it has got one of each.
+    bad: Arc<Mutex<HashMap<RunKey, usize>>>,
+    /// Whether nobody hears what the rows of workflow IDs say.
+    is_silent: Arc<AtomicBool>,
+    /// How many appends have come to the store.
+    sent: watch::Receiver<usize>,
     /// How long an append takes.
     needs: Duration,
     logs: Arc<Logs>,
@@ -84,22 +115,37 @@ impl Bench {
         needs: Duration,
     ) -> Self {
         let (kept, appends) = (Kept::default(), Arc::<Mutex<Vec<Appended>>>::default());
-        let bad = Arc::<Mutex<(HashSet<RunKey>, usize)>>::default();
-        let (noted, refuses) = (appends.clone(), bad.clone());
+        let bad = Arc::<Mutex<HashMap<RunKey, usize>>>::default();
+        let is_silent = Arc::<AtomicBool>::default();
+        let (comes, sent) = watch::channel(0);
+        let (noted, refuses, silent) = (appends.clone(), bad.clone(), is_silent.clone());
         let script = Script(move |call: Call<'_>, at| {
-            let Call::Append(append) = call else {
-                return now(None);
+            let append = match call {
+                Call::Append(append) => append,
+                Call::LastRuns(_) if silent.load(Ordering::Relaxed) => return never(),
+                _ => return now(None),
             };
             match at {
-                At::Sent if needs.is_zero() => now(None),
-                At::Sent => takes(needs),
+                At::Sent => {
+                    comes.send_modify(|appends| *appends += 1);
+                    if needs.is_zero() {
+                        now(None)
+                    } else {
+                        takes(needs)
+                    }
+                }
                 At::Read => now(refused(&append, &mut refuses.lock().unwrap())),
                 At::Written => {
-                    noted.lock().unwrap().push(Appended {
+                    let mut noted = noted.lock().unwrap();
+                    noted.push(Appended {
                         segments: append.segments.to_vec(),
                         stored: append.stored.to_vec(),
                         parts: append.parts.len(),
+                        begins_at: append.trim.map(|trim| trim.first_segment),
                     });
+                    let appends = noted.len();
+                    drop(noted);
+                    assert!(appends < APPENDS, "the writer never comes to an end");
                     now(None)
                 }
             }
@@ -115,6 +161,8 @@ impl Bench {
             kept,
             appends,
             bad,
+            is_silent,
+            sent,
             needs,
             logs,
         }
@@ -126,6 +174,51 @@ impl Bench {
         let next = Self::after(self.world, self.store, bound, self.needs).await;
         next.kept.goes_on_after(&self.kept);
         next
+    }
+
+    /// The same, and nobody can read the copy of `run` any more, which still runs.
+    async fn next_without(self, run: RunKey, bound: (u64, u64)) -> Self {
+        self.logs.shut_down().await;
+        let owner = Uuid::from_u128(1);
+        let first = taken(&self.store, LOG, owner).await;
+        let row = self.store.run(run).await.unwrap().unwrap();
+        let copy = StoredCopy {
+            version: row.version,
+            finished: false,
+            parts: Vec::new(),
+        };
+        let record = Record::Stored {
+            run,
+            copy,
+            last_run: true,
+            visibility_owed: false,
+        };
+        let damaged = StoreRun {
+            run,
+            namespace: row.namespace,
+            version: row.version,
+            place: row.place,
+            parts: 0,
+            body: vec![0xff],
+            replaces: Some(RunTable::Active),
+            last_run: None,
+        };
+        let append = Append {
+            log: LOG,
+            owner,
+            first,
+            segments: &[Segment {
+                number: first,
+                begins: Begins::Frame,
+                body: record.frame().unwrap().to_vec(),
+            }],
+            stored: &[damaged],
+            parts: &[],
+            deleted: &[],
+            trim: None,
+        };
+        self.store.append(append).await.unwrap();
+        self.next(bound).await
     }
 
     fn table(&self) -> MutexGuard<'_, Table> {
@@ -180,8 +273,15 @@ impl Bench {
 
     /// Let everything happen that happens by itself.
     async fn rests(&self) {
-        // The clock goes on only once nobody has anything left to do.
-        sleep(Duration::from_secs(600)).await;
+        self.logs.rests().await;
+    }
+
+    /// Wait until the store has got append number `count` of this server.
+    async fn gets(&self, count: usize) {
+        let mut sent = self.sent.clone();
+        let comes = sent.wait_for(|sent| *sent >= count);
+        let comes = timeout(Duration::from_secs(60), comes).await;
+        assert!(comes.is_ok(), "append {count} never comes");
     }
 
     fn appends(&self) -> usize {
@@ -226,31 +326,77 @@ impl Bench {
         assert_eq!((row.running, row.running_bytes), ran);
     }
 
-    /// For each append how many bytes of changes it has, and how many of earlier ones its copies
-    /// cover.
-    async fn paces(&self) -> Vec<(usize, usize)> {
+    /// The pace of each append.
+    async fn paces(&self) -> Vec<Pace> {
+        let all = self.kept.segments(&self.store, LOG).await;
         let mut sizes = HashMap::<RunKey, Vec<(u64, usize)>>::new();
-        for frame in frames_of(&self.kept.segments(&self.store, LOG).await) {
+        for frame in frames_of(&all) {
             if let Some((run, version)) = changed(&frame) {
                 sizes.entry(run).or_default().push((version, frame.len()));
             }
         }
         let mut paces = Vec::new();
+        // The log began here before the first append that this looks at.
+        let mut begins_at = 0;
         for append in &*self.appends.lock().unwrap() {
-            let frames = frames_of(&append.segments);
-            let changes = frames.iter().filter(|frame| changed(frame).is_some());
-            let mut covered = 0;
+            let mut covers = 0;
             for row in &append.stored {
                 let left = sizes.entry(row.run).or_default();
                 left.retain(|(version, bytes)| {
                     let is_covered = *version <= row.version;
-                    covered += if is_covered { *bytes } else { 0 };
+                    covers += if is_covered { *bytes } else { 0 };
                     !is_covered
                 });
             }
-            paces.push((changes.map(Bytes::len).sum(), covered));
+            let (mut adds, mut records) = (0, 0);
+            for frame in frames_of(&append.segments) {
+                let is_row = |run| append.stored.iter().any(|row| row.run == run);
+                match Record::read(&frame).unwrap() {
+                    Record::Stored { run, .. } if is_row(run) => records += frame.len(),
+                    _ if changed(&frame).is_some() => adds += frame.len(),
+                    _ => {}
+                }
+            }
+            begins_at = append.begins_at.unwrap_or(begins_at);
+            let until = append.segments.last().unwrap().number;
+            let tail = all
+                .iter()
+                .filter(|it| (begins_at..=until).contains(&it.number));
+            paces.push(Pace {
+                adds,
+                records,
+                covers,
+                tail: tail.map(|it| it.body.len()).sum(),
+            });
         }
         paces
+    }
+
+    /// `clients` start one tiny workflow after the other, `each` of them, all at the same time.
+    async fn goes_on(
+        &mut self,
+        clients: usize,
+        each: usize,
+        ids: &mut impl Iterator<Item = String>,
+    ) {
+        let mut busy = JoinSet::new();
+        for _ in 0..clients {
+            let step = Step {
+                bytes: 0,
+                closes: true,
+            };
+            let ids = ids.by_ref().take(each);
+            let frames = ids.map(|id| self.world.create(&id, step, None).1);
+            let (logs, frames) = (self.logs.clone(), frames.collect::<Vec<_>>());
+            busy.spawn(async move {
+                for frame in frames {
+                    assert_eq!(logs.write(LOG, Entry::change(frame, None)).await, Ok(()));
+                }
+            });
+        }
+        while let Some(done) = busy.join_next().await {
+            done.unwrap();
+        }
     }
 }
 
@@ -263,10 +409,20 @@ fn changed(frame: &Bytes) -> Option<(RunKey, u64)> {
     }
 }
 
-fn refused(append: &Append<'_>, (bad, times): &mut (HashSet<RunKey>, usize)) -> Option<Fault> {
-    let mut rows = append.stored.iter().map(|row| row.run);
-    let is_bad = rows.any(|run| bad.contains(&run));
-    *times += usize::from(is_bad);
+/// Refuse an append that has a copy of one of these runs, or the record of one alone. Count those.
+fn refused(append: &Append<'_>, bad: &mut HashMap<RunKey, usize>) -> Option<Fault> {
+    if bad.is_empty() {
+        return None;
+    }
+    let mut is_bad = false;
+    for frame in frames_of(append.segments) {
+        if let Record::Stored { run, .. } = Record::read(&frame).unwrap()
+            && let Some(times) = bad.get_mut(&run)
+        {
+            *times += 1;
+            is_bad = true;
+        }
+    }
     is_bad.then_some(Fault::Refused)
 }
 
@@ -529,7 +685,7 @@ async fn a_run_whose_rows_are_refused_is_the_only_one_that_stays_in_the_log() {
     let lines = Lines::default();
     let guard = tracing::subscriber::set_default(lines.clone());
     // With this change the log is too long, and the run is the first to be stored.
-    bench.bad.lock().unwrap().0.insert(run);
+    bench.bad.lock().unwrap().insert(run, 0);
     bench.change(run, step).await;
     let mut others = Vec::new();
     for workflow_id in ids.by_ref().take(200) {
@@ -549,7 +705,7 @@ async fn a_run_whose_rows_are_refused_is_the_only_one_that_stays_in_the_log() {
     drop(guard);
     let reports = lines.with("Please report this").len();
     assert!(reports >= 1, "nobody has heard of it");
-    let refusals = bench.bad.lock().unwrap().1;
+    let refusals = bench.bad.lock().unwrap()[&run];
     // Up to 16 copies go together, so four more appends find the one, and that is once in each
     // turn of the log.
     assert!(
@@ -567,7 +723,7 @@ async fn a_run_whose_rows_are_refused_is_the_only_one_that_stays_in_the_log() {
     bench.agrees().await;
 
     // A release that has no such defect has nothing else to do than any other.
-    bench.bad.lock().unwrap().0.clear();
+    bench.bad.lock().unwrap().clear();
     for workflow_id in ids.by_ref().take(200) {
         bench.short(&workflow_id).await;
     }
@@ -620,11 +776,11 @@ async fn changes_wait_for_the_copies_while_the_log_is_far_too_long() {
     let paces = bench.paces().await;
     let changes = all.iter().filter(|frame| changed(frame).is_some());
     let changes: usize = changes.map(Bytes::len).sum();
-    let added: usize = paces.iter().map(|(adds, _)| adds).sum();
+    let added: usize = paces.iter().map(|pace| pace.adds).sum();
     // The changes that no copy covers.
     let mut left = changes - added;
     let mut waited = 0;
-    for (adds, covers) in &paces {
+    for Pace { adds, covers, .. } in &paces {
         if 2 * left as u64 > 3 * bound.0 {
             assert!(adds <= covers, "{adds} bytes of changes, {covers} covered");
             waited += 1;
@@ -661,19 +817,40 @@ async fn the_copies_cover_a_little_more_than_an_append_adds() {
         }
         paces = bench.paces().await;
     }
-    let covering: Vec<_> = paces
-        .iter()
-        .filter(|(adds, covers)| adds * covers > 0)
-        .collect();
+    let covering = |pace: &&Pace| pace.adds * pace.covers > 0;
+    let covering: Vec<_> = paces.iter().filter(covering).collect();
     assert!(covering.len() > 3, "{paces:?}");
-    for (adds, covers) in covering {
+    for pace in covering {
         // One run more than it takes, at most.
-        assert!(
-            4 * covers <= 5 * adds + 4 * 11_000,
-            "{adds} added, {covers} covered"
-        );
+        assert!(4 * pace.covers <= 5 * pace.adds + 4 * 11_000, "{pace:?}");
     }
     assert!(bench.table().tail.bytes() <= bound.0);
+    bench.agrees().await;
+}
+
+/// The log gets a record for each copy. The copies of the smallest runs have to make up for that as
+/// well. Otherwise the log would grow with them until the brake is on.
+#[tokio::test(start_paused = true)]
+async fn the_copies_of_tiny_runs_make_up_for_their_own_records() {
+    let mut bench = Bench::new(NONE).await;
+    let mut ids = ids();
+    bench.goes_on(40, 10, &mut ids).await;
+    bench.needs = Duration::from_millis(20);
+    // The log is too long from the beginning, but not so far that changes have to wait.
+    let bound = (bench.table().tail.bytes() * 3 / 4, 100_000);
+    let mut bench = bench.next(bound).await;
+    bench.goes_on(100, 40, &mut ids).await;
+    let mut are_behind = 0;
+    for pace in bench.paces().await {
+        if pace.tail as u64 > bound.0 && pace.adds > 0 {
+            let covers = pace.covers + pace.records;
+            let adds = pace.adds + pace.records;
+            assert!(4 * covers >= 5 * adds, "{pace:?}");
+            are_behind += 1;
+        }
+        assert!(4 * pace.tail as u64 <= 6 * bound.0, "{pace:?}");
+    }
+    assert!(are_behind > 3, "{are_behind} appends");
     bench.agrees().await;
 }
 
@@ -730,9 +907,10 @@ async fn a_run_whose_deletion_waits_is_not_stored_any_more() {
     let mut ids = ids();
     let (gone, frame) = bench.world.create(&ids.next().unwrap(), LAST, None);
     bench.world.deleted(gone, None);
+    let next = *bench.sent.borrow() + 1;
     let deletes = async {
         // The run is on its way to the log then.
-        sleep(bench.needs / 2).await;
+        bench.gets(next).await;
         let entry = Entry::workflow_deletion(only(gone), namespace(), None);
         bench.logs.write(LOG, entry).await
     };

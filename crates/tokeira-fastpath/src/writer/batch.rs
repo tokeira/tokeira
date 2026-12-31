@@ -19,7 +19,7 @@
 
 use std::{
     borrow::Cow,
-    collections::{BTreeSet, HashMap, HashSet, VecDeque},
+    collections::{BTreeSet, HashMap, HashSet},
     fmt::Debug,
 };
 
@@ -31,7 +31,7 @@ use tokeira_storage::fast_path::{
 use tokeira_types::{NamespaceId, RunKey};
 use tokio::task::yield_now;
 
-use super::{AT_ONCE, ROWS, Waiting, WriteError};
+use super::{AT_ONCE, ROWS, Waiting, WriteError, line::Line};
 use crate::{
     record::{Frame, Layout, NodeChange, Record, StoredCopy, Whole},
     residents::{Resident, Residents, Table, id_of, id_of_start},
@@ -72,8 +72,8 @@ pub trait CopySource: Debug + Send + Sync {
 
 /// How far the copies are behind, and which changes wait for that.
 ///
-/// While some do, the writer first asks for copies. If there are none, waiting wouldn't help, and
-/// the changes go as usual.
+/// While some do, the writer first asks for copies. If these cover nothing in the log, or if there
+/// are none, waiting wouldn't help, and the changes go as usual.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Pressure {
     /// None do.
@@ -225,12 +225,7 @@ impl Batch {
     /// The first of the changes in `waiting`, at most `most` and as many as go together, in the
     /// order in which they came. One that is larger than an append goes alone. A deletion that
     /// would leave rows behind is refused.
-    pub(super) fn take(
-        waiting: &mut VecDeque<Waiting>,
-        most: usize,
-        log: u8,
-        residents: &Residents,
-    ) -> Self {
+    pub(super) fn take(waiting: &mut Line, most: usize, log: u8, residents: &Residents) -> Self {
         let mut batch = Self::default();
         batch.take_in(waiting, most, APPEND_BYTES, log, residents);
         batch
@@ -238,21 +233,28 @@ impl Batch {
 
     /// Add the first of the changes in `waiting` to the copies that are here, as many as these
     /// cover. None goes before one that has to wait.
-    pub(super) fn take_covered(
+    pub(super) fn take_covered(&mut self, waiting: &mut Line, log: u8, residents: &Residents) {
+        let most = self.bytes + Layout::SEVERAL_BYTES + self.covered;
+        self.take_in(waiting, usize::MAX, most.min(APPEND_BYTES), log, residents);
+    }
+
+    /// Add the first of the changes in `waiting` to the copies that are here, until this has `most`
+    /// bytes. If the first one doesn't fit, there are none.
+    pub(super) fn take_beside(
         &mut self,
-        waiting: &mut VecDeque<Waiting>,
+        waiting: &mut Line,
+        most: usize,
         log: u8,
         residents: &Residents,
     ) {
-        let most = self.bytes + Layout::SEVERAL_BYTES + self.covered;
-        self.take_in(waiting, usize::MAX, most.min(APPEND_BYTES), log, residents);
+        self.take_in(waiting, usize::MAX, most, log, residents);
     }
 
     /// Add the first of the changes in `waiting`, at most `most`, until this has `most_bytes`. If
     /// it is empty, one change goes whatever its size.
     fn take_in(
         &mut self,
-        waiting: &mut VecDeque<Waiting>,
+        waiting: &mut Line,
         most: usize,
         most_bytes: usize,
         log: u8,
@@ -321,6 +323,12 @@ impl Batch {
         !self.copied.is_empty()
     }
 
+    /// Whether its copies cover changes in the log, or are parts of one that will. If they don't,
+    /// the log takes no more after them than before.
+    pub(super) fn makes_room(&self) -> bool {
+        self.covered > 0 || !self.parts.is_empty()
+    }
+
     /// The records of the copies, which nobody waits for, and the changes.
     pub(super) fn into_parts(self) -> (Vec<Frame>, Vec<Waiting>) {
         (self.records, self.changes)
@@ -343,7 +351,7 @@ impl Batch {
         log: u8,
         residents: &Residents,
         (most, expected): (usize, usize),
-        waiting: &mut VecDeque<Waiting>,
+        waiting: &mut Line,
     ) {
         let room = Room {
             changes: self.bytes + expected,
@@ -353,18 +361,17 @@ impl Batch {
         if room.bytes == 0 || room.rows == 0 {
             return;
         }
-        // A copy that goes with the deletion of its run would stay in the store for ever. Some of
-        // those that wait may still go with this.
-        let changes = self.changes.iter().chain(&*waiting);
-        let gone = changes.filter_map(|change| {
+        let gone = self.changes.iter().filter_map(|change| {
             let read = change.entry.deletes.as_ref()?;
             Some(read.run)
         });
-        let gone: HashSet<RunKey> = gone.collect();
+        // An append names each row once.
+        let mut named: HashSet<RunKey> = gone.chain(self.copied.iter().copied()).collect();
         for copy in source.copies(log, residents, room) {
             let (run, is_whole) = (copy.run(), matches!(copy, RunCopy::Whole { .. }));
-            // An append names each row once.
-            if gone.contains(&run) || self.copied.contains(&run) {
+            // A copy that goes with the deletion of its run would stay in the store for ever. Some
+            // of the changes that wait may still go with this.
+            if named.contains(&run) || waiting.deletes(run) {
                 continue;
             }
             let added = match added(copy, log, residents) {
@@ -381,6 +388,7 @@ impl Batch {
                 self.bytes += bytes;
                 self.rows += rows;
                 self.add(run, added);
+                named.insert(run);
             } else if is_whole || self.is_empty() {
                 // Changes can come without a pause, and this would never find a place beside
                 // them. Something that is too large for any append goes alone, too, so that the

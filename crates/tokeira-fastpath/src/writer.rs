@@ -56,7 +56,6 @@
 //! until one works. Those who are in it wait, because nobody knows yet what to tell them.
 
 use std::{
-    collections::VecDeque,
     mem,
     pin::pin,
     sync::{Arc, Weak},
@@ -88,12 +87,14 @@ use crate::{
 };
 
 mod batch;
+mod line;
 mod rows;
 #[cfg(test)]
 mod tests;
 
 use batch::Batch;
 pub use batch::{CopySource, Pressure, Room, RunCopy};
+use line::Line;
 use rows::LeftOut;
 
 /// How long one call of the store may take, how long an append may fail before others are
@@ -272,6 +273,9 @@ pub struct Queue {
     /// How many entries this has got so far, so that a test can wait for one.
     #[cfg(test)]
     pub(crate) sent: Arc<std::sync::atomic::AtomicUsize>,
+    /// Whether the writer waits for work, so that a test can wait for that.
+    #[cfg(test)]
+    waits: watch::Receiver<bool>,
 }
 
 impl Queue {
@@ -307,6 +311,16 @@ impl Queue {
             let (log, why) = (self.log, "its writer has ended".to_owned());
             Err(self.state.stop(StopReason::Diverged { log, why }).into())
         })
+    }
+
+    /// Wait until the writer has nothing left to do of what it was sent and asked for by now, or
+    /// has ended.
+    #[cfg(test)]
+    pub(crate) async fn rests(&self) {
+        crate::testing::turns().await;
+        let mut waits = self.waits.clone();
+        let rests = timeout(Duration::from_secs(600), waits.wait_for(|waits| *waits)).await;
+        assert!(rests.is_ok(), "the writer never comes to an end");
     }
 
     /// Wait until changes of this log are refused, and say why. Whoever waits for a workflow ID
@@ -400,6 +414,8 @@ impl Writer {
     fn task(self) -> (Queue, Task) {
         let (entries, arrivals) = mpsc::unbounded_channel();
         let trouble = watch::Sender::new(None);
+        #[cfg(test)]
+        let waits = watch::Sender::new(false);
         let queue = Queue {
             log: self.log,
             entries,
@@ -408,13 +424,15 @@ impl Writer {
             state: self.state.clone(),
             #[cfg(test)]
             sent: Arc::default(),
+            #[cfg(test)]
+            waits: waits.subscribe(),
         };
         let task = Task {
             label: self.log.to_string(),
             writer: self,
             arrivals,
             copies_wanted: queue.copies_wanted.clone(),
-            waiting: VecDeque::new(),
+            waiting: Line::default(),
             one_by_one: 0,
             at_a_time: SEGMENTS,
             ended: None,
@@ -422,6 +440,8 @@ impl Writer {
             trouble,
             newest_error: None,
             owner_unknown: None,
+            #[cfg(test)]
+            waits,
         };
         (queue, task)
     }
@@ -436,7 +456,7 @@ struct Task {
     /// Says that the source of the copies is to be asked, although no change waits.
     copies_wanted: Arc<Notify>,
     /// What is no longer in the queue, and in no append at the moment.
-    waiting: VecDeque<Waiting>,
+    waiting: Line,
     /// How many of these go alone, from the first on. They were in an append that the store has
     /// refused.
     one_by_one: usize,
@@ -451,6 +471,9 @@ struct Task {
     newest_error: Option<String>,
     /// What showed that another server has the log, if that didn't show which one it is.
     owner_unknown: Option<&'static str>,
+    /// Says for [`Queue::rests`] whether this waits for work.
+    #[cfg(test)]
+    waits: watch::Sender<bool>,
 }
 
 impl Task {
@@ -475,6 +498,8 @@ impl Task {
             }
             // From here on it waits for work.
             self.ended = None;
+            #[cfg(test)]
+            self.waits.send_replace(true);
             tokio::select! {
                 biased;
                 reason = state.until_stopped() => break reason,
@@ -485,8 +510,10 @@ impl Task {
                 },
                 () = self.copies_wanted.notified() => {}
             }
+            #[cfg(test)]
+            self.waits.send_replace(false);
         };
-        for waiting in self.waiting.drain(..) {
+        for waiting in self.waiting.take_all() {
             waiting.answer(Err(reason.clone().into()));
         }
         // Whoever has got past the check before the queue was closed is still answered.
@@ -503,7 +530,9 @@ impl Task {
     /// not hold up those who are here.
     fn take_arrivals(&mut self) {
         for _ in 0..self.arrivals.len() {
-            self.waiting.extend(self.arrivals.try_recv().ok());
+            if let Ok(arrival) = self.arrivals.try_recv() {
+                self.waiting.push_back(arrival);
+            }
         }
     }
 
@@ -512,17 +541,9 @@ impl Task {
     /// Those that go one by one stay. An append has had them, and from then on the caller counts
     /// on it that the change is made or refused, whether or not it is still there.
     fn drop_abandoned(&mut self) {
-        let sent = self.one_by_one.min(self.waiting.len());
-        if !self.waiting.iter().skip(sent).any(Waiting::is_abandoned) {
-            return;
-        }
-        for waiting in self.waiting.split_off(sent) {
-            if waiting.is_abandoned() {
-                // Somebody can still wait for the answer, although not for the change.
-                waiting.answer(Err(WriteError::Abandoned));
-            } else {
-                self.waiting.push_back(waiting);
-            }
+        for waiting in self.waiting.take_abandoned(self.one_by_one) {
+            // Somebody can still wait for the answer, although not for the change.
+            waiting.answer(Err(WriteError::Abandoned));
         }
     }
 
@@ -549,16 +570,22 @@ impl Task {
         };
         if have_to_wait {
             let mut batch = Batch::default();
-            let changes = waiting.iter().map(|waiting| waiting.entry.frame.len());
             // Copies could always fill an append, and then no change would ever go.
-            let changes = changes.sum::<usize>().min(most / 2);
+            let changes = waiting.bytes().min(most / 2);
             let room = (most - changes, changes);
             batch.add_copies(source, log, residents, room, waiting);
-            if batch.has_copies() {
+            if batch.makes_room() {
                 batch.take_covered(waiting, log, residents);
                 return batch;
             }
-            if batch.has_refused {
+            if batch.has_copies() {
+                batch.take_beside(waiting, most, log, residents);
+                // If one has no place there, the copies wait. Otherwise such copies could come
+                // again and again, and it would never go.
+                if !batch.changes.is_empty() || waiting.is_empty() {
+                    return batch;
+                }
+            } else if batch.has_refused {
                 return batch;
             }
         }
@@ -806,7 +833,7 @@ impl Task {
         self.trouble.send_replace(Some(why.clone()));
         self.take_arrivals();
         self.one_by_one = 0;
-        for waiting in self.waiting.drain(..) {
+        for waiting in self.waiting.take_all() {
             waiting.answer(Err(WriteError::AppendsFailing(why.clone())));
         }
     }
@@ -923,11 +950,15 @@ impl Task {
         let (records, changes) = batch.into_parts();
         let (of_records, begins) = begins.split_at(records.len());
         let mut stopped = None;
-        for (record, from) in records.iter().zip(of_records) {
-            let mut table = self.writer.residents.table(log);
-            if let Err(mismatch) = table.apply(*from, record) {
+        for (index, (record, from)) in records.iter().zip(of_records).enumerate() {
+            let applied = self.writer.residents.table(log).apply(*from, record);
+            if let Err(mismatch) = applied {
                 let why = mismatch.to_string();
                 stopped.get_or_insert(StopReason::Diverged { log, why });
+            }
+            // While nobody can write visibility records, an append can have thousands of these.
+            if index % AT_ONCE == AT_ONCE - 1 {
+                yield_now().await;
             }
         }
         for (index, (waiting, from)) in changes.into_iter().zip(begins).enumerate() {

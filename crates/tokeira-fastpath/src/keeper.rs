@@ -20,6 +20,13 @@
 //! the log for a while. If the keeper went on until something is freed, it would store everything
 //! behind that run, down to workflows that have only just begun.
 //!
+//! A run whose stored copy can't be read holds the beginning of the log until somebody repairs
+//! that. The keeper passes over it, and counts the tail from the first run that it can copy.
+//!
+//! An append without changes is made only if its copies cover something, or if the log is shorter
+//! afterwards. Otherwise the writer would go on writing the same records again, and nobody would
+//! have anything of it.
+//!
 //! # Where a copy goes
 //!
 //! | The run | Its copy |
@@ -31,8 +38,13 @@
 //!
 //! The log is needed for the `Stored` record of the third kind until the visibility record is
 //! written. If its turn comes before that, the record is written once more at the end of the log.
-//! Together these get a quarter of the tail's bound. Beyond that, such a run goes among the
-//! active ones, as one of the second kind does.
+//! Together these get a quarter of the tail's bound. Beyond that, a run of the third kind that isn't
+//! among the finished ones yet goes among the active ones, as one of the second kind does.
+//!
+//! **A copy among the finished runs stays there.** Once it is durable, others forget what they
+//! needed to know for the case that this run does something again. A child drops its note of the
+//! parent's call, for example. A start does again what an active run has to do, so if the copy went
+//! back there, the child would get the call twice.
 //!
 //! When a debt is paid, the copy goes to its right place with one of the next appends that have
 //! changes. A server that has nothing to do doesn't write for that.
@@ -45,17 +57,17 @@
 //! can be larger than a whole tail should be, and its bytes are added to the bound. The run's turn
 //! comes again when the rest of the log has grown behind it, and then its rows are tried again.
 //!
+//! A copy that only had to go to another place holds nothing in the log. It is tried again once the
+//! log has made a turn, too, and at most 16 of those go with one append.
+//!
 //! # Changes that wait
 //!
 //! Copies can fall behind, if many large runs each change once in every turn of the tail, or if
 //! the changes leave no room. So from one and a half times the bound on, changes wait for copies
-//! that cover as much ([`Pressure`]).
+//! that cover as much ([`Pressure`]). If the copies of an append cover nothing, no change waits for
+//! them.
 
-use std::{
-    collections::HashMap,
-    mem,
-    sync::{Mutex, MutexGuard},
-};
+use std::sync::{Mutex, MutexGuard};
 
 use time::OffsetDateTime;
 use tokeira_storage::fast_path::{AppendError, LOGS, Place, VALUE_BYTES};
@@ -83,9 +95,9 @@ const LEAST: (usize, usize) = (16, 64 * 1024);
 /// How many copies go to another place with one append.
 const MOVES: usize = 16;
 
-/// About how many bytes the record of a copy takes that names so many parts.
+/// How many bytes the record of a copy takes at most that names so many parts.
 fn record_bytes(parts: usize) -> usize {
-    128 + 16 * parts
+    48 + 10 * parts
 }
 
 /// Decides for each log which runs are copied into the store. The module's documentation says
@@ -104,12 +116,9 @@ struct Notes {
     /// Runs whose copies were refused together, in groups that are tried again one by one. In each
     /// append that was refused, at least one of them is to blame.
     suspects: Vec<Vec<RunKey>>,
-    /// Runs whose copies were refused alone, since the last look.
+    /// Runs whose copies were refused alone, since the last look. Memory gets to know of them there,
+    /// and has that for as long as it has the run ([`Table::refused`]).
     blamed: Vec<RunKey>,
-    /// Those of an earlier look, and for each from where on the log was needed for it then. As
-    /// long as that stays, the store gets no row of the run. It goes to the end of the log instead,
-    /// and that changes the number.
-    whole: HashMap<RunKey, Option<u64>>,
     /// A copy that takes several appends. The run can go on meanwhile.
     large: Option<Copy>,
 }
@@ -158,56 +167,54 @@ impl Keeper {
         bytes + adds as u64 > most + whole || segments > most_segments
     }
 
-    /// Whether the log takes one more record that says only that a visibility record is owed.
-    fn has_room_for_owed(&self, table: &Table) -> bool {
-        4 * (table.visibility_owed() as u64) < self.bound.0
+    /// Whether the log takes one more run that says only that a visibility record is owed. `given`
+    /// has those that come with the same append.
+    fn has_room_for_owed(&self, table: &Table, given: &Given) -> bool {
+        4 * ((table.visibility_owed() + given.newly_owed) as u64) < self.bound.0
     }
 
-    /// Add the copy of `resident` to `given`, or as much of it as there is room for.
+    /// Add the copy of `run` to `given`, or as much of it as there is room for.
     fn give(&self, given: &mut Given, notes: &mut Notes, table: &Table, run: RunKey) {
-        let Some(resident) = table.get(run) else {
+        // Of a run that memory has only the changes of, these have to stay where they are.
+        let Some(resident) = table.get(run).filter(|run| run.key().is_some()) else {
             return;
         };
-        let from = resident.needed_from();
-        if notes.whole.get(&run) == Some(&from) {
-            if from.is_some() {
-                given.whole(run, resident);
-            }
+        if resident.is_refused() {
+            given.whole(run, resident);
             return;
         }
-        if let Some(bytes) = resident.owed_alone()
-            && self.has_room_for_owed(table)
-        {
-            given.add(RunCopy::Owed { run }, (bytes, 0), bytes);
+        if let Some(bytes) = resident.owed_alone() {
+            // Its copy is among the finished runs, and stays there also if there is no room for
+            // this. By now others may have forgotten what it did to them, and if a start found it
+            // among the active runs, it would do that again.
+            given.add(RunCopy::Owed { run }, (bytes, 0), 0);
             return;
         }
         let begun = notes.large.take_if(|copy| copy.run == run);
-        let Some(copy) = begun.or_else(|| self.copy(table, run, resident)) else {
-            if resident.key().is_some() {
-                given.whole(run, resident);
-            } else {
-                // Memory has only its changes, and they must stay where they are.
-                given.holds(from);
-            }
+        let copy = begun.or_else(|| self.copy(table, given, run, resident));
+        let Some(copy) = copy else {
+            given.whole(run, resident);
             return;
         };
         notes.large = given.copy(copy, resident);
     }
 
     /// The copy of `resident`. `None` if memory doesn't have all of it.
-    fn copy(&self, table: &Table, run: RunKey, resident: &Resident) -> Option<Copy> {
+    fn copy(&self, table: &Table, given: &Given, run: RunKey, resident: &Resident) -> Option<Copy> {
         let namespace = Uuid::parse_str(&resident.key()?.namespace_id).ok()?;
         let stored = Stored::of(resident)?;
         let Facts { last_run, at } = Facts::of(resident)?;
         let overdue = Place::Active {
             due_at: OffsetDateTime::UNIX_EPOCH,
         };
+        let is_finished = resident.copy().is_some_and(|copy| copy.finished);
         let (place, visibility_owed) = match resident.stage() {
             Stage::Running => (Place::Active { due_at: at }, false),
             Stage::Settled if !resident.owes_visibility() => {
                 (Place::Finished { delete_at: at }, false)
             }
-            Stage::Settled if self.has_room_for_owed(table) => {
+            // As above, a copy never leaves the finished runs again.
+            Stage::Settled if is_finished || self.has_room_for_owed(table, given) => {
                 (Place::Finished { delete_at: at }, true)
             }
             _ => (overdue, false),
@@ -228,7 +235,8 @@ impl Keeper {
 impl CopySource for Keeper {
     fn pressure(&self, log: u8, residents: &Residents) -> Pressure {
         let table = residents.table(log);
-        let Some((from, _)) = table.oldest_needed() else {
+        // What lies before the first run that can be copied is there whether changes wait or not.
+        let Some((from, ..)) = table.next_needed(None) else {
             return Pressure::None;
         };
         let (bytes, whole) = table.tail.since(from);
@@ -244,7 +252,7 @@ impl CopySource for Keeper {
 
     fn copies(&self, log: u8, residents: &Residents, room: Room) -> Vec<RunCopy> {
         let mut notes = self.notes(log);
-        notes.look(&residents.table(log));
+        notes.look(&mut residents.table(log));
         let mut given = Given::new(room);
         while given.copies.is_empty()
             && let Some(group) = notes.suspects.pop()
@@ -254,6 +262,8 @@ impl CopySource for Keeper {
             }
         }
         if !given.copies.is_empty() {
+            // These go also if no change comes and they cover none. There are at most twice as many
+            // groups as there were copies in the append that was refused, and each comes once.
             return given.copies;
         }
 
@@ -274,15 +284,16 @@ impl CopySource for Keeper {
             last = next;
         }
         if room.changes > 0 {
-            let table = residents.table(log);
-            let moves = table.to_move().filter(|run| !notes.whole.contains_key(run));
-            let moves: Vec<RunKey> = moves.take(MOVES).collect();
-            drop(table);
+            let moves: Vec<RunKey> = residents.table(log).to_move().take(MOVES).collect();
             for run in moves {
                 if !given.is_full {
                     self.give(&mut given, &mut notes, &residents.table(log), run);
                 }
             }
+        } else if !given.covers && !given.shortens(&residents.table(log)) {
+            // The log would only have the same once more, and the writer asks again after each
+            // append. So this would never end.
+            return Vec::new();
         }
         given.copies
     }
@@ -306,15 +317,11 @@ impl CopySource for Keeper {
 }
 
 impl Notes {
-    /// Bring this to what `table` says now.
-    fn look(&mut self, table: &Table) {
-        for run in mem::take(&mut self.blamed) {
-            if let Some(resident) = table.get(run) {
-                self.whole.insert(run, resident.needed_from());
-            }
+    /// Bring this and `table` to what each says now.
+    fn look(&mut self, table: &mut Table) {
+        for run in self.blamed.drain(..) {
+            table.refused(run);
         }
-        let needed = |run: RunKey| table.get(run).map(Resident::needed_from);
-        self.whole.retain(|run, from| needed(*run) == Some(*from));
         self.large.take_if(|copy| {
             let now = table.get(copy.run);
             now.is_none_or(|resident| resident.copy() != copy.before.as_ref())
@@ -330,11 +337,20 @@ struct Given {
     /// How many bytes these take.
     bytes: usize,
     rows: usize,
+    /// How many of these copy something. The others only say once more what is owed.
+    real: usize,
     /// How many of the bytes go to the log. Those of a run that goes there as a whole don't count,
     /// because the bound of the tail grows with it.
     logged: usize,
-    /// How many bytes of the log they cover.
+    /// How many of those are records of copies that go to the store.
+    records: usize,
+    /// How many bytes of those are of runs that begin to owe only their visibility record.
+    newly_owed: usize,
+    /// How many bytes of changes in the log they cover.
     covered: usize,
+    /// Whether the log can lose something of these runs by them, or by the next copies if these go
+    /// first.
+    covers: bool,
     /// From where on the log is still needed for the runs that have had their turn, if it is.
     held: Option<u64>,
     /// Whether no other copy has a place.
@@ -348,18 +364,35 @@ impl Given {
             copies: Vec::new(),
             bytes: 0,
             rows: 0,
+            real: 0,
             logged: 0,
+            records: 0,
+            newly_owed: 0,
             covered: 0,
+            covers: false,
             held: None,
             is_full: false,
         }
     }
 
     /// Whether the log gets shorter at the right pace.
+    ///
+    /// The record of a copy counts on both sides: the log gets it now, and loses it a turn later.
+    /// For a tiny run it is as large as a third of what the copy covers. What is only said once
+    /// more counts on neither, because the log has as much of it afterwards as before.
     fn is_enough(&self) -> bool {
         let (runs, bytes) = LEAST;
-        4 * self.covered >= 5 * self.room.changes
-            && (self.copies.len() >= runs || self.bytes >= bytes)
+        4 * (self.covered + self.records) >= 5 * (self.room.changes + self.records)
+            && (self.real >= runs || self.bytes >= bytes)
+    }
+
+    /// Whether `table`'s log gets shorter by them, although they cover no change: it begins later,
+    /// and has more to lose than it gets.
+    fn shortens(&self, table: &Table) -> bool {
+        let oldest = table.oldest_needed().map(|(_, run)| run);
+        let is_oldest = |copy: &RunCopy| Some(copy.run()) == oldest;
+        let once_more = (self.logged - self.records) as u64;
+        table.passing_bytes() > once_more && self.copies.iter().any(is_oldest)
     }
 
     fn holds(&mut self, from: Option<u64>) {
@@ -372,12 +405,25 @@ impl Given {
 
     fn add(&mut self, copy: RunCopy, (bytes, rows): (usize, usize), covered: usize) {
         self.is_full |= !self.fits((bytes, rows));
-        self.logged += match &copy {
+        let record = match &copy {
             RunCopy::Parts { parts, .. } => record_bytes(parts.len()),
             RunCopy::Row { all_parts, .. } => record_bytes(all_parts.len()),
-            RunCopy::Owed { .. } => bytes,
-            RunCopy::Whole { .. } => 0,
+            RunCopy::Owed { .. } | RunCopy::Whole { .. } => 0,
         };
+        let is_owed = matches!(copy, RunCopy::Owed { .. });
+        self.logged += record + if is_owed { bytes } else { 0 };
+        self.records += record;
+        if let RunCopy::Row {
+            visibility_owed: true,
+            ..
+        } = copy
+        {
+            self.newly_owed += record;
+        }
+        self.real += usize::from(!is_owed);
+        // The log can lose what it has of a run that gets a row. That can be only the record of the
+        // whole run, which is as many bytes, but doesn't count as covered.
+        self.covers |= covered > 0 || matches!(copy, RunCopy::Row { .. });
         self.copies.push(copy);
         self.bytes += bytes;
         self.rows += rows;
@@ -406,7 +452,6 @@ impl Given {
         let is_first = self.copies.is_empty();
         if self.fits(size) || (is_first && bytes == 0) {
             let (next, covered) = resident.covered_by(version);
-            let owed = resident.owed_alone().unwrap_or(0);
             self.holds(next);
             let Copy {
                 run,
@@ -430,7 +475,7 @@ impl Given {
                 last_run,
                 visibility_owed,
             };
-            self.add(row, size, covered + owed);
+            self.add(row, size, covered);
             return None;
         }
 
@@ -438,6 +483,8 @@ impl Given {
         // the run.
         self.is_full = true;
         self.holds(resident.needed_from());
+        // Everything before it has had its turn, so it is the first then.
+        self.covers = true;
         if bytes == 0 {
             return None;
         }

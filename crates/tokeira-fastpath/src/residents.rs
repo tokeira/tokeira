@@ -308,7 +308,8 @@ pub enum Stage {
 struct Uncovered {
     /// From which segment on the log has to be kept for it.
     from: u64,
-    /// How many bytes it takes there.
+    /// How many bytes it takes there. 0 for a record of the whole run
+    /// ([`Resident::uncovered_bytes`]).
     bytes: usize,
     /// How many bytes of its data the root still begins with ([`NodeChange::keep`]).
     keep: u32,
@@ -346,6 +347,9 @@ pub struct Resident {
     copy: Option<StoredCopy>,
     /// Parts of a copy that isn't complete, by version and number. All of them have one version.
     loose_parts: Vec<(u64, u16)>,
+    /// The number after the last segment of the log when the store refused its rows. 0 if it
+    /// hasn't.
+    refused_at: u64,
     /// Whether a later run of its workflow ID has begun. That one can be gone again. A run that
     /// is cut is known to have this only from what the tail says, and its copy can be of a time
     /// when it was still the last one.
@@ -373,6 +377,7 @@ impl Resident {
             visibility_written: false,
             copy: None,
             loose_parts: Vec::new(),
+            refused_at: 0,
             followed: false,
             stage,
             found: None,
@@ -578,8 +583,9 @@ pub struct Table {
     named: HashMap<RunKey, IdHash>,
     /// The runs that the log is still needed for, by where.
     needed: BTreeSet<(u64, RunKey)>,
-    /// Those that have nothing to do any more, while their copies are still among those that do.
-    to_move: BTreeSet<RunKey>,
+    /// Those that have nothing to do any more, while their copies are still among those that do, by
+    /// [`Resident::refused_at`].
+    to_move: BTreeSet<(u64, RunKey)>,
     /// How many bytes the `Stored` records take that say that a visibility record is owed.
     visibility_owed: usize,
     /// Those that a start has found and that still have something to hand out. Only a start needs
@@ -702,7 +708,7 @@ impl Table {
                 let owed = visibility_owed.then_some((from, bytes));
                 self.stored(run, copy, last_run, owed)
             }
-            Record::Whole(whole) => self.whole(from, bytes, whole),
+            Record::Whole(whole) => self.whole(from, whole),
             Record::Deleted { run, ran: says, .. } => {
                 // Of a run that is cut, or not here at all, nobody can say it but the caller.
                 if let Some(resident) = self.get(run).filter(|run| run.key.is_some()) {
@@ -876,7 +882,7 @@ impl Table {
         Ok(())
     }
 
-    fn whole(&mut self, from: u64, bytes: usize, whole: Whole<'_>) -> Result<(), Mismatch> {
+    fn whole(&mut self, from: u64, whole: Whole<'_>) -> Result<(), Mismatch> {
         let (run, version) = (whole.run, whole.version);
         let mut resident = Resident::new(version, Stage::Running);
         // A copy of it as it is now is among the finished runs. So everything was done by then, but
@@ -901,7 +907,7 @@ impl Table {
             resident.stage = Stage::Settled;
         }
         // The changes since the copy are gone from the log, and nobody knows what they kept.
-        let keep = 0;
+        let (bytes, keep) = (0, 0);
         resident
             .uncovered
             .push_back(Uncovered { from, bytes, keep });

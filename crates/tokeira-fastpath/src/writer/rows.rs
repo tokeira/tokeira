@@ -12,7 +12,7 @@ use tokeira_storage::fast_path::{AppendError, IdHash, LastRunRow, StoreRun, is_u
 use tokeira_types::RunKey;
 use tokio::time::Instant;
 
-use super::{FIRST_PAUSE, PATIENCE, Task, longer};
+use super::{FIRST_PAUSE, PATIENCE, Task};
 use crate::serving::StopReason;
 
 /// Copies that were in an append which the store refused.
@@ -55,15 +55,21 @@ impl Task {
         Ok(has_learned)
     }
 
-    /// The rows of `ids`. The store is asked until it says so. If it has one that this release
-    /// can't read, there are none.
+    /// The rows of `ids`. If the store has one that this release can't read, there are none, and
+    /// also if it hasn't answered for [`PATIENCE`].
+    ///
+    /// Changes wait meanwhile, and the append that was to have the copies has worked without them.
+    /// So nobody is refused for this, and it must come to an end. The copies are tried again later,
+    /// as those are that the store refuses for another reason.
     async fn last_runs(&mut self, ids: &[IdHash]) -> Result<Vec<Option<LastRunRow>>, StopReason> {
         let (store, state) = (self.writer.store.clone(), self.writer.state.clone());
-        let (mut pause, mut patience, mut attempt) = (FIRST_PAUSE, PATIENCE, 0);
-        self.deadline = Instant::now() + PATIENCE;
+        let until = Instant::now() + PATIENCE;
+        self.deadline = until + PATIENCE;
+        let (mut pause, mut attempt) = (FIRST_PAUSE, 0);
         loop {
             attempt += 1;
-            let error = match self.answer(patience, store.last_runs(ids)).await {
+            let left = until - Instant::now();
+            let error = match self.answer(left, store.last_runs(ids)).await {
                 Ok(Ok(rows)) => {
                     self.works();
                     return Ok(rows);
@@ -73,12 +79,14 @@ impl Task {
                     return Ok(Vec::new());
                 }
                 Ok(Err(error)) => format!("{error:#}"),
-                Err(why) => {
-                    patience = longer(patience);
-                    why
-                }
+                Err(why) => why,
             };
             self.failed("read", attempt, &error);
+            if Instant::now() + pause >= until {
+                // The next append hasn't failed yet.
+                self.newest_error = None;
+                return Ok(Vec::new());
+            }
             self.rest(&mut pause).await;
             if let Some(reason) = state.stopped() {
                 return Err(reason);

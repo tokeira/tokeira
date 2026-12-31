@@ -371,6 +371,14 @@ impl Logs {
         sent.load(std::sync::atomic::Ordering::Relaxed)
     }
 
+    /// Wait until no writer has anything left to do of what it was sent and asked for by now.
+    #[cfg(test)]
+    pub(crate) async fn rests(&self) {
+        for queue in self.queues.get().expect("the logs are open") {
+            queue.rests().await;
+        }
+    }
+
     async fn queue(&self, log: u8) -> Result<&Queue, WriteError> {
         self.ready().await?;
         let queues = self.queues.get().expect("they are there before it serves");

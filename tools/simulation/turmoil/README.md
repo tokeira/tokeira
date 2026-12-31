@@ -208,8 +208,9 @@ found in time and then left alone shows as well. Each kind of work has its own b
 | Start of a child, its first task, its result | When it is in the store | Within a turn, 100 to 300 ms | Up to 300 ms |
 | Sticky task | When it is a second old | Within a second | Up to 600 ms, and 200 ms for the next poll |
 
-What stays on its node may take no time after the look. Only a sticky task may, because it can
-be offered just as the worker's poll has ended and the next one is on its way. The bounds are
+What stays on its node may take no time after the look. Only a sticky task may. In one run of a
+seed such a task was taken 24 ms after its look, and we infer that it was offered just as the
+worker's poll had ended and the next one was on its way. No run has shown that. The bounds are
 the same whether loops rest or not. A sweep that rests mostly looks just when the task is a
 second old. But two looks are a second apart, and one that comes shortly before finds the task
 too young. A turn takes as many rounds as the node needs for all streams of the bundles that

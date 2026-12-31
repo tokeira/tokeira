@@ -192,9 +192,10 @@ impl Done {
             // The scanner notes the time itself.
             Work::Timer => 0,
             Work::ChildStart | Work::ChildRelease | Work::ChildResult => call,
-            // To the node that has the queue, and once more back to the workflow's. And the
-            // task may be offered just as the worker's polls have ended without one. Then it
-            // waits for the answer to reach the worker, and for the next poll.
+            // To the node that has the queue, and once more back to the workflow's. Two more
+            // because one task was taken 24 ms after its look. It was probably offered just as
+            // the worker's polls had ended without one. Then it waits for the answer to reach
+            // the worker, and for the next poll. That is inferred, and no run has shown it.
             Work::StickyTask => 2 * call + 2,
         };
         Duration::from_millis(100) * messages

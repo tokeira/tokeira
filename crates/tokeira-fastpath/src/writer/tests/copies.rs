@@ -18,6 +18,8 @@ use crate::{
     testing::{ARCHETYPE, NAMESPACE, nodes_of, on_a_paused_clock},
 };
 
+mod trims;
+
 const LAST: Step = Step {
     bytes: 40,
     closes: true,
@@ -215,6 +217,8 @@ struct Copying {
     refuses: Arc<AtomicBool>,
     /// Whether the answer to the next append gets lost.
     loses: Arc<AtomicBool>,
+    /// Whether the next append gets lost itself, and nobody hears of that.
+    misses: Arc<AtomicBool>,
     /// The last run of each workflow ID, if there is one.
     last: BTreeMap<String, RunKey>,
 }
@@ -227,10 +231,10 @@ impl Copying {
 
     async fn over(store: InMemoryFastPathStore, table: Table) -> Self {
         let (wants, appends) = (Arc::<Wants>::default(), Appends::default());
-        let (refuses, loses) = (Arc::<AtomicBool>::default(), Arc::<AtomicBool>::default());
+        let [refuses, loses, misses] = [(); 3].map(|()| Arc::<AtomicBool>::default());
         let open = watch::Sender::new(true);
         let (noted, goes) = (appends.clone(), open.subscribe());
-        let (refuse, lose) = (refuses.clone(), loses.clone());
+        let (refuse, lose, miss) = (refuses.clone(), loses.clone(), misses.clone());
         let script = Script(move |call: Call<'_>, at| {
             let Call::Append(append) = call else {
                 return now(None);
@@ -244,6 +248,7 @@ impl Copying {
                         None
                     })
                 }
+                At::Read if miss.swap(false, Ordering::Relaxed) => now(Some(Fault::NoAnswer)),
                 At::Read => {
                     let has_copies = !append.stored.is_empty() || !append.parts.is_empty();
                     let refused = has_copies && refuse.load(Ordering::Relaxed);
@@ -255,8 +260,7 @@ impl Copying {
                 }
             }
         });
-        let faulty = store.with_faults(Arc::new(script));
-        let bench = Bench::copying(store, faulty, wants.clone(), table).await;
+        let bench = Bench::copying(store, Arc::new(script), wants.clone(), table).await;
         wants.residents.set(bench.residents.clone()).unwrap();
         Self {
             bench,
@@ -265,6 +269,7 @@ impl Copying {
             open,
             refuses,
             loses,
+            misses,
             last: BTreeMap::new(),
         }
     }
@@ -363,7 +368,7 @@ impl Copying {
     }
 
     /// What a restart makes of the log from the oldest segment on that memory says is needed,
-    /// before it has loaded anything.
+    /// before it has loaded anything. The next append takes away what is before that.
     async fn tail(&self) -> Table {
         let needed = self.table().oldest_needed();
         let (mut table, mut reader) = (Table::default(), FrameReader::default());
@@ -380,7 +385,10 @@ impl Copying {
 
     /// The same with the copies of the runs that are cut.
     async fn rebuilt(&self) -> Table {
-        let mut table = self.tail().await;
+        self.loaded(self.tail().await).await
+    }
+
+    async fn loaded(&self, mut table: Table) -> Table {
         let cut = table.runs().filter(|(_, run)| run.key().is_none());
         let cut: Vec<_> = cut.map(|(run, _)| run).collect();
         for run in cut {
@@ -403,6 +411,7 @@ impl Copying {
         self.bench.task.await.unwrap();
         let mut next = Self::over(self.bench.store, table).await;
         next.bench.world = self.bench.world;
+        next.bench.kept.goes_on_after(&self.bench.kept);
         next.last = self.last;
         next
     }
@@ -410,8 +419,16 @@ impl Copying {
     /// Memory, a restart and the store say the same of every run and every workflow ID, and the
     /// store has nothing that nobody knows of.
     async fn agrees(&self) {
+        self.bench.tail_agrees().await;
+        // What the log has, and what it has once an append has taken away all that can go.
+        let there = read_again(&self.bench.store, LOG).await;
+        for rebuilt in [self.loaded(there).await, self.rebuilt().await] {
+            self.agrees_with(rebuilt).await;
+        }
+    }
+
+    async fn agrees_with(&self, rebuilt: Table) {
         let table = self.table().clone();
-        let rebuilt = self.rebuilt().await;
         let frames = self.bench.frames().await;
         let expected = self.bench.world.after(frames.clone());
         assert_eq!(counted(frames), running(expected.values()));
@@ -442,13 +459,26 @@ impl Copying {
                 continue;
             };
             assert_eq!(after.copy(), copy);
-            assert_eq!(after.stage(), resident.stage());
+            // Only memory knows what was paid since, and a restart looks at all of it again if the
+            // copy isn't among the finished runs.
+            let is_paid = resident.stage() == &Stage::Settled;
+            if is_paid && copy.is_some_and(|copy| !copy.finished) {
+                assert_ne!(after.stage(), &Stage::Running);
+            } else {
+                assert_eq!(after.stage(), resident.stage());
+            }
             assert_eq!(after.loose_parts(), resident.loose_parts());
-            assert_eq!(after.needed_from(), resident.needed_from());
+            // Only memory knows that a visibility record is written, and it is written once more
+            // after a restart if the log still says that it was owed.
+            if resident.owes_visibility() || !after.owes_visibility() {
+                assert_eq!(after.needed_from(), resident.needed_from());
+            }
             assert_eq!(after.uncovered_bytes(), resident.uncovered_bytes());
         }
-        for (run, _) in rebuilt.runs() {
-            assert!(table.get(run).is_some());
+        for (run, after) in rebuilt.runs() {
+            // The log can still have it although nobody needs it there. At most it says that a
+            // visibility record is owed that is written by now.
+            assert!(table.get(run).is_some() || after.uncovered_bytes() == 0);
         }
 
         let mut parts = BTreeSet::new();
@@ -1091,9 +1121,9 @@ async fn a_copy_that_brings_a_part_that_it_does_not_name_is_not_sent() {
 #[tokio::test(start_paused = true)]
 async fn copies_are_not_blamed_for_a_change() {
     let (bad, wants) = (Arc::new(Mutex::new(Vec::new())), Arc::<Wants>::default());
+    let script = Arc::new(Script(refusing(bad.clone())));
     let store = InMemoryFastPathStore::default();
-    let faulty = store.with_faults(Arc::new(Script(refusing(bad.clone()))));
-    let mut bench = Bench::copying(store, faulty, wants.clone(), Table::default()).await;
+    let mut bench = Bench::copying(store, script, wants.clone(), Table::default()).await;
     let (run, sent) = bench.create("a", SMALL).await;
     assert_eq!(sent.await.unwrap(), Ok(()));
     let frame = bench.world.create("b", SMALL, None).1;

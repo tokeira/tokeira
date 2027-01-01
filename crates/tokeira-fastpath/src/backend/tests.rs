@@ -29,9 +29,10 @@ use tokio::{
 
 use super::*;
 use crate::{
+    keeper::Keeper,
     record::Record,
     testing::{
-        NoCopies, Script, Turn, frames_of, turns,
+        LONG, SHORT, Script, TAILS, TailBound, Turn, frames_of, turns,
         workflows::{
             self, NAMESPACE_ID, QUEUE, completion, kinds_of, payloads, request, run_key,
             signal_request, worker,
@@ -52,6 +53,8 @@ mod nexus;
 mod polls;
 mod queries;
 mod restarts;
+mod small;
+mod stored;
 mod update_with_start;
 mod updates;
 mod workload;
@@ -172,6 +175,8 @@ fn changes(append: &Append<'_>, run: RunKey) -> bool {
 
 /// A server with the fast path, and what the edge shares with it.
 struct Server {
+    /// For how many bytes and segments it has room in a tail.
+    tail: TailBound,
     fast: Arc<FastPath>,
     store: InMemoryFastPathStore,
     /// Whether the store can't be reached at the moment.
@@ -212,6 +217,11 @@ impl Server {
         Self::on(InMemoryFastPathStore::default(), clock())
     }
 
+    /// [`Self::new`], with room for so much in its tails.
+    fn of(tail: TailBound) -> Self {
+        Self::keeps(tail, InMemoryFastPathStore::default(), clock(), |_| {})
+    }
+
     /// One that has begun to open what `store` has.
     fn on(store: InMemoryFastPathStore, clock: Clock) -> Self {
         Self::with(store, clock, |_| {})
@@ -219,6 +229,16 @@ impl Server {
 
     /// [`Self::on`], with something else in its configuration.
     fn with(
+        store: InMemoryFastPathStore,
+        clock: Clock,
+        change: impl FnOnce(&mut FastPathConfig),
+    ) -> Self {
+        Self::keeps(LONG, store, clock, change)
+    }
+
+    /// One whose tails have room for so many bytes and segments.
+    fn keeps(
+        tail: TailBound,
         store: InMemoryFastPathStore,
         clock: Clock,
         change: impl FnOnce(&mut FastPathConfig),
@@ -276,7 +296,7 @@ impl Server {
         });
         let logs = Logs::new(
             Arc::new(store.with_faults(Arc::new(faults))),
-            Arc::new(NoCopies),
+            Arc::new(Keeper::with_bound(tail.0, tail.1)),
             move || claim.load(Ordering::Relaxed),
         );
         let queries = BufferedQueryRegistry::default();
@@ -290,6 +310,7 @@ impl Server {
         let fast = FastPath::new(logs.clone(), config, waits.clone()).unwrap();
         logs.open();
         Self {
+            tail,
             fast,
             store,
             down,
@@ -354,7 +375,7 @@ impl Server {
     /// This server hangs, and another one takes its store over.
     fn replaced(self) -> Self {
         self.down.store(true, Ordering::Relaxed);
-        Self::on(self.store, self.clock)
+        Self::keeps(self.tail, self.store, self.clock, |_| {})
     }
 
     /// This server stops, and the next one takes its store.
@@ -366,10 +387,14 @@ impl Server {
     async fn restarted_with(self, change: impl FnOnce(&mut FastPathConfig)) -> Self {
         self.logs().shut_down().await;
         let Self {
-            fast, store, clock, ..
+            tail,
+            fast,
+            store,
+            clock,
+            ..
         } = self;
         drop(fast);
-        Self::with(store, clock, change)
+        Self::keeps(tail, store, clock, change)
     }
 
     fn start_request(&self) -> StartRequest {

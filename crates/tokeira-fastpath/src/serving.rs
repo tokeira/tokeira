@@ -18,6 +18,7 @@ use std::{
 
 use metrics::gauge;
 use tokeira_storage::fast_path::{FORMAT, FastPathStore, IdHash, LOGS};
+use tokeira_types::RunKey;
 use tokio::{
     sync::watch,
     task::JoinSet,
@@ -28,7 +29,9 @@ use uuid::Uuid;
 use crate::{
     metrics::START_PHASE_SECONDS,
     residents::{Hold, IdGuard, Residents},
-    writer::{CopySource, Entry, FIRST_PAUSE, PATIENCE, Queue, WriteError, Writer, report_tail},
+    writer::{
+        CopySource, Entry, FIRST_PAUSE, PATIENCE, Queue, WriteError, Writer, no_answer, report_tail,
+    },
 };
 
 mod start;
@@ -322,6 +325,24 @@ impl Logs {
         self.queue(log).await?.write(entry).await
     }
 
+    /// Bring `run` of `log` into memory, if the store has it and memory doesn't. The caller knows
+    /// that nobody changes or deletes it meanwhile.
+    ///
+    /// # Errors
+    ///
+    /// If the store doesn't say within five seconds whether it has the run.
+    pub(crate) async fn load(&self, log: u8, run: RunKey) -> anyhow::Result<()> {
+        if self.residents.table(log).get(run).is_some() {
+            return Ok(());
+        }
+        let row = timeout(PATIENCE, self.store.run(run)).await;
+        let row = row.unwrap_or_else(|_| Err(anyhow::Error::msg(no_answer(PATIENCE))))?;
+        if let Some(row) = row {
+            start::load(log, &mut self.residents.table(log), &row);
+        }
+        Ok(())
+    }
+
     /// Have the writer of `log` ask the [`CopySource`] now, although no change may come for a
     /// long time. This does nothing while the logs aren't open: each writer asks when it begins.
     pub fn wake(&self, log: u8) {
@@ -348,6 +369,14 @@ impl Logs {
         let queues = self.queues.get().expect("the logs are open");
         let sent = &queues[usize::from(log)].sent;
         sent.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Wait until no writer has anything left to do of what it was sent and asked for by now.
+    #[cfg(test)]
+    pub(crate) async fn rests(&self) {
+        for queue in self.queues.get().expect("the logs are open") {
+            queue.rests().await;
+        }
     }
 
     async fn queue(&self, log: u8) -> Result<&Queue, WriteError> {
@@ -392,7 +421,7 @@ impl Logs {
         let mut queues = Vec::with_capacity(opened.logs.len());
         let mut writers = JoinSet::new();
         for (log, mut read) in (0..).zip(opened.logs) {
-            report_tail(&log.to_string(), read.table.tail);
+            report_tail(&log.to_string(), &read.table.tail);
             read.table.serves();
             *self.residents.table(log) = read.table;
             let writer = Writer {

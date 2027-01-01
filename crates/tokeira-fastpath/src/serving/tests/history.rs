@@ -2,7 +2,7 @@
 //! another.
 
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{BTreeSet, HashMap, HashSet, VecDeque},
     sync::{
         Arc, Mutex, OnceLock, Weak,
         atomic::{AtomicUsize, Ordering},
@@ -15,6 +15,7 @@ use proptest::prelude::*;
 use tokeira_storage::fast_path::{
     APPEND_BYTES, Call, FastPathStore, Fault, InMemoryFastPathStore, LOGS, Step as At,
 };
+use tokeira_types::RunKey;
 use tokio::{task::JoinHandle, time::Instant};
 
 use super::{
@@ -22,10 +23,12 @@ use super::{
     served, tables,
 };
 use crate::{
+    keeper::Keeper,
     record::log_for,
+    residents::{Resident, Stage, Table, id_hash},
     testing::{
-        NAMESPACE, Script, Step, Turn, World, frames_of, never, on_a_paused_clock, pass,
-        segments_of, states_of, turns,
+        Kept, NAMESPACE, Script, Step, Turn, World, bare, found_again, frames_of, namespace, never,
+        on_a_paused_clock, pass, running, segments_of, states_of, turns,
     },
 };
 
@@ -43,6 +46,10 @@ enum Event {
     Outage(u64),
     /// The server ends in this way, and another one starts.
     Next(End),
+    /// Everything is done that the runs of the server have left behind which have ended.
+    Paid,
+    /// So are their visibility records.
+    Visible,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -65,27 +72,51 @@ enum Trouble {
     Hangs,
 }
 
-fn events() -> impl Strategy<Value = Vec<Event>> {
-    let large = Step {
-        bytes: APPEND_BYTES + 1,
-        closes: false,
-    };
+/// This takes more than one append, and so does a copy of the run after it.
+const LARGE: Step = Step {
+    bytes: APPEND_BYTES + 1,
+    closes: false,
+};
+
+fn event() -> impl Strategy<Value = Event> {
     let act = prop_oneof![
         60 => Just(Act::Change(SMALL)),
-        1 => Just(Act::Change(large)),
+        1 => Just(Act::Change(LARGE)),
         10 => Just(Act::Change(LAST)),
         10 => Just(Act::Chain),
         10 => Just(Act::Delete),
     ];
     let end = prop_oneof![Just(End::ShutDown), Just(End::Crash), Just(End::Overlap)];
-    let event = prop_oneof![
+    prop_oneof![
         20 => (0..6_usize, act).prop_map(|(id, act)| Event::Ask(id, act)),
         3 => Just(Event::Answers),
         3 => (0..7_000_u64).prop_map(Event::Pause),
         1 => (0..20_000_u64).prop_map(Event::Outage),
         2 => end.prop_map(Event::Next),
+    ]
+}
+
+/// What happens to runs that somebody copies and that can owe something when they have ended.
+fn events_of_workflows() -> impl Strategy<Value = Vec<Event>> {
+    // The copy that the first of these brings about is still on its way when the next one comes.
+    let grows = (0..6_usize).prop_map(|id| {
+        let steps = [LARGE, LARGE, SMALL, SMALL];
+        steps.map(|step| Event::Ask(id, Act::Change(step))).to_vec()
+    });
+    // This one goes when its turn to be copied comes.
+    let goes = (0..6_usize).prop_map(|id| {
+        let acts = [Act::Change(LAST), Act::Delete, Act::Start(SMALL)];
+        acts.map(|act| Event::Ask(id, act)).to_vec()
+    });
+    let events = prop_oneof![
+        80 => event().prop_map(|event| vec![event]),
+        8 => Just(vec![Event::Paid]),
+        8 => Just(vec![Event::Visible]),
+        // So many bytes take long.
+        1 => grows,
+        8 => goes,
     ];
-    prop::collection::vec(event, 1..60)
+    prop::collection::vec(events, 1..80).prop_map(|events| events.concat())
 }
 
 fn troubles() -> impl Strategy<Value = Vec<Trouble>> {
@@ -95,13 +126,15 @@ fn troubles() -> impl Strategy<Value = Vec<Trouble>> {
         1 => Just(Trouble::Refused),
         1 => Just(Trouble::Hangs),
     ];
-    prop::collection::vec(trouble, 0..120)
+    // A start alone has some fifty steps.
+    prop::collection::vec(trouble, 0..500)
 }
 
 type Asked = JoinHandle<Option<(Bytes, Result<(), WriteError>)>>;
 
 struct History {
     store: InMemoryFastPathStore,
+    kept: Kept,
     world: Arc<Mutex<World>>,
     /// The number of the newest server. It has the claim of the node, and no other has.
     newest: Arc<AtomicUsize>,
@@ -114,12 +147,19 @@ struct History {
     seen_early: Arc<Mutex<Vec<String>>>,
     asked: Vec<Asked>,
     answers: Vec<(Bytes, Result<(), WriteError>)>,
+    /// For how many bytes and segments a tail has room. `None` if nobody copies any run, and then
+    /// nothing is trimmed that a run is in.
+    bound: Option<(u64, u64)>,
+    /// The runs that have left nothing to do, and those whose visibility records are written.
+    paid: HashSet<RunKey>,
+    visible: HashSet<RunKey>,
 }
 
 impl History {
     fn new(troubles: Vec<Trouble>) -> Self {
         Self {
             store: InMemoryFastPathStore::default(),
+            kept: Kept::default(),
             world: Arc::default(),
             newest: Arc::default(),
             troubles: Arc::new(Mutex::new(troubles.into())),
@@ -127,6 +167,18 @@ impl History {
             seen_early: Arc::default(),
             asked: Vec::new(),
             answers: Vec::new(),
+            bound: None,
+            paid: HashSet::new(),
+            visible: HashSet::new(),
+        }
+    }
+
+    /// One of workflows, with a keeper for tails that have room for so much.
+    fn kept_short(troubles: Vec<Trouble>, bound: (u64, u64)) -> Self {
+        Self {
+            world: Arc::new(Mutex::new(World::of_workflows(true))),
+            bound: Some(bound),
+            ..Self::new(troubles)
         }
     }
 
@@ -136,6 +188,7 @@ impl History {
         let logs = own.clone();
         let (store, world) = (self.store.clone(), self.world.clone());
         let (troubles, seen_early) = (self.troubles.clone(), self.seen_early.clone());
+        let kept = self.kept.clone();
         let down_until = self.down_until.clone();
         let script = Script(move |call: Call<'_>, at| {
             let place = match call {
@@ -148,11 +201,15 @@ impl History {
                 troubles.lock().unwrap().pop_front()
             };
             let logs = logs.get().and_then(Weak::upgrade);
-            let (store, world) = (store.clone(), world.clone());
+            let (store, world, kept) = (store.clone(), world.clone(), kept.clone());
             let seen_early = seen_early.clone();
             Box::pin(async move {
+                if place.is_some() && at == At::Sent {
+                    // The answer never comes at once, and clients go on meanwhile.
+                    turns().await;
+                }
                 if let Some(((log, _), logs)) = place.zip(logs)
-                    && !is_durable(&logs, log, &store, &world).await
+                    && !is_durable(&logs, log, (&store, &kept), &world).await
                 {
                     let seen = format!("log {log} while an append is at {at:?}");
                     seen_early.lock().unwrap().push(seen);
@@ -179,7 +236,15 @@ impl History {
         let number = self.newest.fetch_add(1, Ordering::Relaxed) + 1;
         let newest = self.newest.clone();
         let holds = move || newest.load(Ordering::Relaxed) == number;
-        let server = logs_of(Arc::new(self.store.with_faults(Arc::new(script))), holds);
+        let faults = self.kept.beside(&self.store, Arc::new(script));
+        let store = Arc::new(self.store.with_faults(faults));
+        let server = match self.bound {
+            None => logs_of(store, holds),
+            Some((bytes, segments)) => {
+                let keeper = Keeper::with_bound(bytes, segments);
+                Logs::new(store, Arc::new(keeper), holds)
+            }
+        };
         own.set(Arc::downgrade(&server)).unwrap();
         server.open();
         server
@@ -208,7 +273,122 @@ impl History {
         while let Err(error) = logs.ready().await {
             assert_eq!(error, WriteError::Opening);
         }
-        agrees(logs, &self.store, &self.world).await;
+        if self.bound.is_none() {
+            agrees(logs, &self.store, &self.world).await;
+            return;
+        }
+        // It may have begun to copy.
+        self.rests(logs).await;
+        let mut parts = BTreeSet::new();
+        for log in 0..LOGS {
+            let again = self.finds_everything(logs, log).await;
+            for (run, resident) in again.runs() {
+                parts.extend(resident.stored_parts().map(|part| (run, part)));
+            }
+        }
+        assert_eq!(BTreeSet::from_iter(self.store.part_keys()), parts);
+    }
+
+    /// Wait until nothing of `logs` is on its way.
+    async fn rests(&self, logs: &Logs) {
+        logs.rests().await;
+        for row in self.store.logs().await.unwrap() {
+            let segments = segments_of(&self.store, row.log).await;
+            let tail = logs.residents().table(row.log).tail.clone();
+            let there = (row.first_segment, segments.len() as u64);
+            assert_eq!((tail.first(), tail.segments()), there);
+        }
+    }
+
+    /// Nothing of `log` is lost although its beginning is gone: every run is what a log would say
+    /// that was never trimmed, in memory or in what a restart finds. Gives what it finds.
+    async fn finds_everything(&self, logs: &Logs, log: u8) -> Table {
+        let all = self.kept.segments(&self.store, log).await;
+        for (number, segment) in (1..).zip(&all) {
+            assert_eq!(segment.number, number, "log {log} had a gap");
+        }
+        let expected = self.world.lock().unwrap().after(frames_of(&all));
+        let again = found_again(&self.store, log).await;
+        let table = logs.residents().table(log).clone();
+        for server in [&table, &again] {
+            self.names_the_last_runs(server, log, &frames_of(&all))
+                .await;
+        }
+        assert!(
+            states_of(&again) == expected,
+            "log {log} has lost something"
+        );
+
+        assert_eq!(table.tail.says(), again.tail.says());
+        let runs = (table.tail.running(), table.tail.running_bytes());
+        assert_eq!(runs, running(expected.values()));
+        for (run, resident) in table.runs() {
+            let again = again.get(run).expect("memory has a run that is gone");
+            assert_eq!(resident.copy(), again.copy());
+            assert_eq!(resident.loose_parts(), again.loose_parts());
+        }
+        let known = states_of(&table);
+        for (run, state) in &expected {
+            let Some(resident) = table.get(*run) else {
+                let copy = again.get(*run).and_then(Resident::copy);
+                assert!(copy.is_some_and(|copy| copy.finished), "{run:?} is lost");
+                let owes = !self.paid.contains(run) || !self.visible.contains(run);
+                assert!(!owes, "nobody knows what {run:?} owes");
+                continue;
+            };
+            assert!(known.get(run) == Some(state), "{run:?} is another");
+            if resident.stage() != &Stage::Running {
+                assert!(resident.stage() == &Stage::Owing || self.paid.contains(run));
+                assert!(resident.owes_visibility() || self.visible.contains(run));
+            }
+        }
+        again
+    }
+
+    /// Whoever starts a workflow finds the last run of its ID, in `table` or in the ID's row. These
+    /// two agree with `frames`, which are all that `log` has ever held.
+    async fn names_the_last_runs(&self, table: &Table, log: u8, frames: &[Bytes]) {
+        for id in IDS.iter().filter(|id| log_for(NAMESPACE, id) == log) {
+            let (expected, hash) = {
+                let world = self.world.lock().unwrap();
+                let expected = world.last_runs(frames).get(id).copied();
+                (expected, id_hash(NAMESPACE, world.archetype, id))
+            };
+            let rows = self.store.last_runs(&[hash]).await.unwrap();
+            let row = rows[0].as_ref().map(|row| row.run);
+            let Some(last) = table.last_run(hash) else {
+                assert_eq!(row, expected, "the row of {id:?}");
+                continue;
+            };
+            assert_eq!(Some(last.run), expected, "{id:?} in memory");
+            // A server that has read the ID nowhere takes it that there is no row, until it copies a
+            // run of it. The row is of an earlier run then. They are numbered as they come.
+            let is_unknown = last.row.is_none() && row.is_some_and(|row| row.0 < last.run.0);
+            assert!(last.row == row || is_unknown, "{id:?}: {last:?}, {row:?}");
+        }
+    }
+
+    /// Say of each run of `logs` that has ended that nothing is left to do, or that its visibility
+    /// record is written.
+    fn settle(&mut self, logs: &Logs, what: Event) {
+        for log in 0..LOGS {
+            let mut table = logs.residents().table(log);
+            let runs = table.runs();
+            let runs = runs.filter(|(_, run)| match what {
+                Event::Paid => run.stage() == &Stage::Owing,
+                _ => run.owes_visibility(),
+            });
+            let runs: Vec<RunKey> = runs.map(|(run, _)| run).collect();
+            for run in runs {
+                if let Event::Paid = what {
+                    table.settle(run);
+                    self.paid.insert(run);
+                } else {
+                    table.visibility_written(run);
+                    self.visible.insert(run);
+                }
+            }
+        }
     }
 
     /// Everybody was told the truth.
@@ -217,9 +397,9 @@ impl History {
     /// same bytes. So each attempt counts by itself: the log has the bytes once for each that
     /// was told so, never for one that was refused, and perhaps for one who heard neither.
     async fn told_the_truth(&self) {
-        let mut attempts = HashMap::<&Bytes, (usize, usize)>::new();
+        let mut attempts = HashMap::<Bytes, (usize, usize)>::new();
         for (frame, answer) in &self.answers {
-            let (durable, unknown) = attempts.entry(frame).or_default();
+            let (durable, unknown) = attempts.entry(bare(frame)).or_default();
             match answer {
                 Ok(()) => *durable += 1,
                 Err(WriteError::AppendsFailing(_) | WriteError::ChangeRefused(_)) => {}
@@ -235,12 +415,12 @@ impl History {
         }
         let mut frames = HashMap::<Bytes, usize>::new();
         for log in 0..LOGS {
-            for frame in frames_of(&segments_of(&self.store, log).await) {
-                *frames.entry(frame).or_default() += 1;
+            for frame in frames_of(&self.kept.segments(&self.store, log).await) {
+                *frames.entry(bare(&frame)).or_default() += 1;
             }
         }
         for (frame, (durable, unknown)) in attempts {
-            let times = frames.get(frame).copied().unwrap_or_default();
+            let times = frames.get(&frame).copied().unwrap_or_default();
             assert!(times <= 1, "a change is in the log {times} times");
             assert!(
                 (durable..=durable + unknown).contains(&times),
@@ -279,6 +459,7 @@ impl History {
                     assert_replaced(&logs);
                     logs = next;
                 }
+                Event::Paid | Event::Visible => self.settle(&logs, event),
             }
         }
         self.answers().await;
@@ -291,25 +472,31 @@ impl History {
         for log in 0..LOGS {
             last.residents().table(log).has_found_all_that_is_owed();
         }
-        assert_eq!(tables(&last), tables(&logs));
+        if self.bound.is_none() {
+            assert_eq!(tables(&last), tables(&logs));
+        }
     }
 }
 
 /// Whether memory has what the log says up to some place, and nothing else. It is looked at
-/// first, so that the log can only have more.
+/// first, so that the log can only have more. A run that memory doesn't have has to be stored.
 async fn is_durable(
     logs: &Logs,
     log: u8,
-    store: &InMemoryFastPathStore,
+    (store, kept): (&InMemoryFastPathStore, &Kept),
     world: &Mutex<World>,
 ) -> bool {
     let seen = states_of(&logs.residents().table(log));
-    let frames = frames_of(&segments_of(store, log).await);
+    let frames = frames_of(&kept.segments(store, log).await);
+    let stored = store.runs_of(namespace(), usize::MAX).await.unwrap();
+    let stored: HashSet<RunKey> = stored.into_iter().map(|row| row.run).collect();
     let world = world.lock().unwrap();
     // Usually it is the newest place, or the one before the append.
-    (0..=frames.len())
-        .rev()
-        .any(|until| world.after(frames[..until].iter().cloned()) == seen)
+    (0..=frames.len()).rev().any(|until| {
+        let mut all = world.after(frames[..until].iter().cloned());
+        all.retain(|run, _| seen.contains_key(run) || !stored.contains(run));
+        all == seen
+    })
 }
 
 proptest! {
@@ -317,10 +504,27 @@ proptest! {
     // answered is there, what was refused isn't, and nothing is seen before it is durable.
     #[test]
     fn memory_and_log_say_the_same_after_any_history(
-        events in events(),
+        events in prop::collection::vec(event(), 1..60),
         troubles in troubles(),
     ) {
         on_a_paused_clock(async { History::new(troubles).runs(events).await });
+    }
+
+    // Feature: fast-path, Property 3: a store whose logs lose their beginnings is, for everybody
+    // who asks and after each restart, the same as one whose logs keep everything.
+    #[test]
+    fn trimming_changes_nothing(
+        events in events_of_workflows(),
+        troubles in troubles(),
+        bound in prop_oneof![
+            3 => (100..3_000_u64, prop_oneof![1..12_u64, Just(1_000)]),
+            1 => (3_000..30_000_u64, 1..12_u64),
+            // No change has to wait here, so a run goes on while a large copy of it is written.
+            2 => (Just(16 * 1024 * 1024), 1..12_u64),
+        ],
+    ) {
+        let mut history = History::kept_short(troubles, bound);
+        on_a_paused_clock(async { history.runs(events).await });
     }
 }
 

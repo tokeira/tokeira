@@ -123,10 +123,11 @@ impl World {
         }
         let ids = updates.iter().map(|update| update.update_id.clone());
         let given = Given {
-            by: answer.by,
+            by: answer.asked.of,
             updates: ids.collect(),
         };
 
+        self.thought_about.send_modify(|tasks| *tasks += 1);
         sleep(plan.thinks).await;
         let mut commands = Vec::new();
         for update in updates {

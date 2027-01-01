@@ -9,7 +9,7 @@ use std::{
 use metrics_util::debugging::{DebugValue, DebuggingRecorder};
 use tokeira_chasm::{ChasmNode, NodeMetadata, VersionedTransition};
 use tokeira_storage::fast_path::{
-    Call, Fault, IdHash, InMemoryFastPathStore, PartKey, RunTable, Step as At, StoreRun,
+    Call, Fault, Faults, IdHash, InMemoryFastPathStore, PartKey, RunTable, Step as At, StoreRun,
 };
 use tokio::{sync::Semaphore, task::JoinHandle};
 
@@ -19,8 +19,9 @@ use crate::{
     residents::Table,
     serving::Serving,
     testing::{
-        Attempt, Lines, NoCopies, Script, State as RunState, Step, Turn, World, counted, frames_of,
-        namespace, never, now, only, running, segments_of, states_of, taken, turns,
+        Attempt, Kept, Lines, NoCopies, Script, State as RunState, Step, Turn, World, counted,
+        frames_of, namespace, never, now, only, read_again, running, segments_of, states_of, taken,
+        turns,
     },
 };
 
@@ -45,6 +46,7 @@ struct Bench {
     world: World,
     /// The same store without the script.
     store: InMemoryFastPathStore,
+    kept: Kept,
     residents: Arc<Residents>,
     state: Arc<State>,
     queue: Queue,
@@ -56,23 +58,25 @@ impl Bench {
     where
         F: Fn(Call<'_>, At) -> Turn + Send + Sync + 'static,
     {
-        let store = InMemoryFastPathStore::default();
-        Self::with(store.clone(), store.with_faults(Arc::new(Script(script)))).await
+        Self::with(InMemoryFastPathStore::default(), Arc::new(Script(script))).await
     }
 
-    async fn with(store: InMemoryFastPathStore, faulty: InMemoryFastPathStore) -> Self {
-        Self::copying(store, faulty, Arc::new(NoCopies), Table::default()).await
+    async fn with(store: InMemoryFastPathStore, faults: Arc<dyn Faults>) -> Self {
+        Self::copying(store, faults, Arc::new(NoCopies), Table::default()).await
     }
 
     /// The same with a source of copies, and with what memory has at the beginning.
     async fn copying(
         store: InMemoryFastPathStore,
-        faulty: InMemoryFastPathStore,
+        faults: Arc<dyn Faults>,
         copies: Arc<dyn CopySource>,
-        table: Table,
+        mut table: Table,
     ) -> Self {
         let next = taken(&store, LOG, OWNER).await;
+        let kept = Kept::default();
+        let faulty = store.with_faults(kept.beside(&store, faults));
         let residents = Arc::new(Residents::default());
+        table.tail = read_again(&store, LOG).await.tail;
         *residents.table(LOG) = table;
         let state = Arc::new(State::new(Serving::Serving));
         let writer = Writer {
@@ -88,6 +92,7 @@ impl Bench {
         Self {
             world: World::default(),
             store,
+            kept,
             residents,
             state,
             queue,
@@ -108,11 +113,12 @@ impl Bench {
         (run, self.send(entry(frame)).await)
     }
 
+    /// Every segment that the log has ever had.
     async fn segments(&self) -> Vec<Segment> {
-        segments_of(&self.store, LOG).await
+        self.kept.segments(&self.store, LOG).await
     }
 
-    /// The frames that the log has as a whole.
+    /// The frames that it has had as a whole.
     async fn frames(&self) -> Vec<Bytes> {
         frames_of(&self.segments().await)
     }
@@ -124,6 +130,11 @@ impl Bench {
     /// Memory is what the log says, by the test's own reckoning and by what a restart makes of
     /// it.
     async fn agrees(&self) {
+        self.runs_agree().await;
+        self.tail_agrees().await;
+    }
+
+    async fn runs_agree(&self) {
         let segments = self.segments().await;
         let first = segments[0].number;
         for (number, segment) in (first..).zip(&segments) {
@@ -140,8 +151,17 @@ impl Bench {
         }
         let mut table = self.residents.table(LOG).clone();
         assert_eq!(states_of(&table), expected);
-        table.tail = Tail::default();
+        table.tail = rebuilt.tail.clone();
         assert_eq!(table, rebuilt);
+    }
+
+    /// Memory knows how much there is in the log, and the log's row what is before that.
+    async fn tail_agrees(&self) {
+        let again = read_again(&self.store, LOG).await.tail;
+        let known = self.residents.table(LOG).tail.clone();
+        assert_eq!(known.says(), again.says());
+        let counted = counted(self.frames().await);
+        assert_eq!((known.running(), known.running_bytes()), counted);
     }
 }
 
@@ -254,9 +274,10 @@ async fn a_change_waits_for_no_company_and_those_that_come_meanwhile_go_together
     let segments = bench.segments().await;
     assert_eq!(segments.len(), 3, "the claim and two appends");
     assert_eq!(bench.frames().await.len(), 4);
-    let tail = bench.residents.table(LOG).tail;
+    // The claim has gone with the first append.
+    let tail = bench.residents.table(LOG).tail.clone();
     let bytes = segments[1].body.len() + segments[2].body.len();
-    assert_eq!((tail.segments, tail.bytes), (2, bytes as u64));
+    assert_eq!((tail.segments(), tail.bytes()), (2, bytes as u64));
     bench.agrees().await;
 }
 
@@ -501,8 +522,7 @@ async fn an_attempt_that_arrives_late_changes_nothing() {
                 None
             })
         };
-        let faulty = store.with_faults(Arc::new(Script(script)));
-        let mut bench = Bench::with(store, faulty).await;
+        let mut bench = Bench::with(store, Arc::new(Script(script))).await;
         let (_, sent) = bench.create("a", SMALL).await;
         assert_eq!(sent.await.unwrap(), Ok(()));
         assert_eq!(appends.pauses(), [ms(5_050)]);
@@ -668,8 +688,7 @@ async fn a_server_that_was_replaced_stops_and_tells_everybody() {
         let _until_then = tracing::subscriber::set_default(lines.clone());
         let store = InMemoryFastPathStore::default();
         let script = taken_over(store.clone(), 0, step, fault);
-        let faulty = store.with_faults(Arc::new(Script(script)));
-        let mut bench = Bench::with(store, faulty).await;
+        let mut bench = Bench::with(store, Arc::new(Script(script))).await;
         let (run, frame) = bench.world.create("a", SMALL, None);
         let (_, other) = bench.world.create("b", SMALL, None);
         let queue = bench.queue.clone();
@@ -702,7 +721,7 @@ async fn a_server_that_seems_to_be_replaced_by_itself_says_so() {
     let _until_then = tracing::subscriber::set_default(lines.clone());
     let store = InMemoryFastPathStore::default();
     let clean = store.clone();
-    let faulty = store.with_faults(Arc::new(Script(move |call: Call<'_>, at| {
+    let script = Script(move |call: Call<'_>, at| {
         let (Call::Append(append), At::Sent) = (call, at) else {
             return now(None);
         };
@@ -713,8 +732,8 @@ async fn a_server_that_seems_to_be_replaced_by_itself_says_so() {
             unknown.arrive(&clean).await.unwrap();
             None
         })
-    })));
-    let mut bench = Bench::with(store, faulty).await;
+    });
+    let mut bench = Bench::with(store, Arc::new(script)).await;
     let (_, sent) = bench.create("a", SMALL).await;
     let reason = StopReason::Replaced { log: LOG, by: None };
     assert_eq!(sent.await.unwrap(), Err(WriteError::Stopped(reason)));

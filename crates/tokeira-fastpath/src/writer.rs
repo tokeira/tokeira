@@ -42,7 +42,8 @@
 //! - **The store refuses the content, or has a row that was taken for new.** The writer sends
 //!   the changes again without the copies of runs that were to go with them, and tells the
 //!   source of the copies if that works. If the store still refuses, it sends the changes one by
-//!   one, so that only the one that is to blame gets an error.
+//!   one, so that only the one that is to blame gets an error. A row that was taken for new it
+//!   looks up and notes in memory (the module `rows`).
 //! - **The log belongs to somebody else.** All writers stop at once. If the store hasn't said by
 //!   then who that is, the writer looks it up once everybody is answered, for the log output.
 //!
@@ -55,7 +56,6 @@
 //! until one works. Those who are in it wait, because nobody knows yet what to tell them.
 
 use std::{
-    collections::VecDeque,
     mem,
     pin::pin,
     sync::{Arc, Weak},
@@ -87,11 +87,15 @@ use crate::{
 };
 
 mod batch;
+mod line;
+mod rows;
 #[cfg(test)]
 mod tests;
 
 use batch::Batch;
-pub use batch::{CopySource, Room, RunCopy};
+pub use batch::{CopySource, Pressure, Room, RunCopy};
+use line::Line;
+use rows::LeftOut;
 
 /// How long one call of the store may take, how long an append may fail before others are
 /// refused, and the longest pause between two attempts.
@@ -107,8 +111,8 @@ pub(crate) const FIRST_PAUSE: Duration = Duration::from_millis(50);
 /// The most segments that one append can have.
 const SEGMENTS: usize = APPEND_BYTES.div_ceil(VALUE_BYTES);
 
-/// The most rows that it can have beside them.
-const ROWS: usize = APPEND_ROWS - SEGMENTS;
+/// The most rows that it can have beside them. A trim changes the log's own row as well.
+const ROWS: usize = APPEND_ROWS - SEGMENTS - 1;
 
 /// After how many changes that are applied the others get the thread. Thousands can be in an
 /// append that an outage has held up.
@@ -269,6 +273,9 @@ pub struct Queue {
     /// How many entries this has got so far, so that a test can wait for one.
     #[cfg(test)]
     pub(crate) sent: Arc<std::sync::atomic::AtomicUsize>,
+    /// Whether the writer waits for work, so that a test can wait for that.
+    #[cfg(test)]
+    waits: watch::Receiver<bool>,
 }
 
 impl Queue {
@@ -304,6 +311,16 @@ impl Queue {
             let (log, why) = (self.log, "its writer has ended".to_owned());
             Err(self.state.stop(StopReason::Diverged { log, why }).into())
         })
+    }
+
+    /// Wait until the writer has nothing left to do of what it was sent and asked for by now, or
+    /// has ended.
+    #[cfg(test)]
+    pub(crate) async fn rests(&self) {
+        crate::testing::turns().await;
+        let mut waits = self.waits.clone();
+        let rests = timeout(Duration::from_secs(600), waits.wait_for(|waits| *waits)).await;
+        assert!(rests.is_ok(), "the writer never comes to an end");
     }
 
     /// Wait until changes of this log are refused, and say why. Whoever waits for a workflow ID
@@ -397,6 +414,8 @@ impl Writer {
     fn task(self) -> (Queue, Task) {
         let (entries, arrivals) = mpsc::unbounded_channel();
         let trouble = watch::Sender::new(None);
+        #[cfg(test)]
+        let waits = watch::Sender::new(false);
         let queue = Queue {
             log: self.log,
             entries,
@@ -405,13 +424,15 @@ impl Writer {
             state: self.state.clone(),
             #[cfg(test)]
             sent: Arc::default(),
+            #[cfg(test)]
+            waits: waits.subscribe(),
         };
         let task = Task {
             label: self.log.to_string(),
             writer: self,
             arrivals,
             copies_wanted: queue.copies_wanted.clone(),
-            waiting: VecDeque::new(),
+            waiting: Line::default(),
             one_by_one: 0,
             at_a_time: SEGMENTS,
             ended: None,
@@ -419,6 +440,8 @@ impl Writer {
             trouble,
             newest_error: None,
             owner_unknown: None,
+            #[cfg(test)]
+            waits,
         };
         (queue, task)
     }
@@ -433,7 +456,7 @@ struct Task {
     /// Says that the source of the copies is to be asked, although no change waits.
     copies_wanted: Arc<Notify>,
     /// What is no longer in the queue, and in no append at the moment.
-    waiting: VecDeque<Waiting>,
+    waiting: Line,
     /// How many of these go alone, from the first on. They were in an append that the store has
     /// refused.
     one_by_one: usize,
@@ -448,6 +471,9 @@ struct Task {
     newest_error: Option<String>,
     /// What showed that another server has the log, if that didn't show which one it is.
     owner_unknown: Option<&'static str>,
+    /// Says for [`Queue::rests`] whether this waits for work.
+    #[cfg(test)]
+    waits: watch::Sender<bool>,
 }
 
 impl Task {
@@ -472,6 +498,8 @@ impl Task {
             }
             // From here on it waits for work.
             self.ended = None;
+            #[cfg(test)]
+            self.waits.send_replace(true);
             tokio::select! {
                 biased;
                 reason = state.until_stopped() => break reason,
@@ -482,8 +510,10 @@ impl Task {
                 },
                 () = self.copies_wanted.notified() => {}
             }
+            #[cfg(test)]
+            self.waits.send_replace(false);
         };
-        for waiting in self.waiting.drain(..) {
+        for waiting in self.waiting.take_all() {
             waiting.answer(Err(reason.clone().into()));
         }
         // Whoever has got past the check before the queue was closed is still answered.
@@ -500,7 +530,9 @@ impl Task {
     /// not hold up those who are here.
     fn take_arrivals(&mut self) {
         for _ in 0..self.arrivals.len() {
-            self.waiting.extend(self.arrivals.try_recv().ok());
+            if let Ok(arrival) = self.arrivals.try_recv() {
+                self.waiting.push_back(arrival);
+            }
         }
     }
 
@@ -509,17 +541,9 @@ impl Task {
     /// Those that go one by one stay. An append has had them, and from then on the caller counts
     /// on it that the change is made or refused, whether or not it is still there.
     fn drop_abandoned(&mut self) {
-        let sent = self.one_by_one.min(self.waiting.len());
-        if !self.waiting.iter().skip(sent).any(Waiting::is_abandoned) {
-            return;
-        }
-        for waiting in self.waiting.split_off(sent) {
-            if waiting.is_abandoned() {
-                // Somebody can still wait for the answer, although not for the change.
-                waiting.answer(Err(WriteError::Abandoned));
-            } else {
-                self.waiting.push_back(waiting);
-            }
+        for waiting in self.waiting.take_abandoned(self.one_by_one) {
+            // Somebody can still wait for the answer, although not for the change.
+            waiting.answer(Err(WriteError::Abandoned));
         }
     }
 
@@ -531,31 +555,59 @@ impl Task {
             self.one_by_one -= 1;
             return Batch::take(&mut self.waiting, 1, log, residents);
         }
-        let mut batch = Batch::take(&mut self.waiting, usize::MAX, log, residents);
         // The rows of the copies can't be spread over several transactions, so an append that
         // has some is no larger than what got through before. One row beside one segment is the
         // least that a copy needs.
         let most = self.at_a_time.max(2) * VALUE_BYTES;
         let most = most.min(APPEND_BYTES);
         let source = &*self.writer.copies;
-        batch.add_copies(source, log, residents, most, &mut self.waiting);
+        let waiting = &mut self.waiting;
+        let next = waiting.front().map_or(0, |next| next.entry.frame.len());
+        let have_to_wait = match source.pressure(log, residents) {
+            Pressure::None => false,
+            Pressure::Large => next > APPEND_BYTES,
+            Pressure::All => true,
+        };
+        if have_to_wait {
+            let mut batch = Batch::default();
+            // Copies could always fill an append, and then no change would ever go.
+            let changes = waiting.bytes().min(most / 2);
+            let room = (most - changes, changes);
+            batch.add_copies(source, log, residents, room, waiting);
+            if batch.makes_room() {
+                batch.take_covered(waiting, log, residents);
+                return batch;
+            }
+            if batch.has_copies() {
+                batch.take_beside(waiting, most, log, residents);
+                // If one has no place there, the copies wait. Otherwise such copies could come
+                // again and again, and it would never go.
+                if !batch.changes.is_empty() || waiting.is_empty() {
+                    return batch;
+                }
+            } else if batch.has_refused {
+                return batch;
+            }
+        }
+        let mut batch = Batch::take(waiting, usize::MAX, log, residents);
+        batch.add_copies(source, log, residents, (most, 0), waiting);
         batch
     }
 
     /// Bring `batch` into the log and into memory, and answer everybody in it. A change that
     /// the store may refuse for another one's sake goes back to those that wait.
     async fn write(&mut self, mut batch: Batch) -> Result<(), StopReason> {
-        let log = self.writer.log;
-        let (copies, residents) = (self.writer.copies.clone(), self.writer.residents.clone());
-        let mut left_out: Option<(Vec<RunKey>, _)> = None;
+        let (log, residents) = (self.writer.log, self.writer.residents.clone());
+        let mut left_out: Option<LeftOut> = None;
         loop {
             batch.decide(log, &residents).await;
+            batch.trims(log, &residents, self.writer.next);
             let (appends, begins) = lay_out(self.writer.next, &batch);
             let why = match self.append(&appends, &batch).await {
                 Ok(()) => {
                     self.apply(batch, &begins).await?;
-                    if let Some((runs, why)) = left_out {
-                        copies.refused(log, &runs, &why);
+                    if let Some(left_out) = left_out {
+                        self.without(left_out).await?;
                     }
                     return Ok(());
                 }
@@ -567,15 +619,19 @@ impl Task {
                     return Err(reason);
                 }
             };
-            if batch.copied.is_empty() {
+            if !batch.has_copies() {
                 return self.refused(batch.changes, why);
             }
-            if batch.changes.is_empty() {
-                copies.refused(log, &batch.copied, &why);
-                return Ok(());
-            }
             // A change can be to blame as well. That shows when it is sent without them.
-            left_out = Some((mem::take(&mut batch.copied), why));
+            let copies = LeftOut {
+                runs: mem::take(&mut batch.copied),
+                stored: mem::take(&mut batch.stored),
+                why,
+            };
+            if batch.changes.is_empty() {
+                return self.without(copies).await;
+            }
+            left_out = Some(copies);
             batch = batch.without_copies();
         }
     }
@@ -651,7 +707,7 @@ impl Task {
                 stored: batch.map_or(&[], |batch| &batch.stored),
                 parts: batch.map_or(&[], |batch| &batch.parts),
                 deleted: batch.map_or(&[], |batch| &batch.deleted),
-                trim: None,
+                trim: batch.and_then(|batch| batch.trim),
             };
             let sent_at = Instant::now();
             let error = match self.answer(patience, store.append(append)).await {
@@ -777,7 +833,7 @@ impl Task {
         self.trouble.send_replace(Some(why.clone()));
         self.take_arrivals();
         self.one_by_one = 0;
-        for waiting in self.waiting.drain(..) {
+        for waiting in self.waiting.take_all() {
             waiting.answer(Err(WriteError::AppendsFailing(why.clone())));
         }
     }
@@ -890,15 +946,19 @@ impl Task {
     /// Bring a durable batch into memory in the order of the log, and answer each entry once it
     /// is there.
     async fn apply(&mut self, batch: Batch, begins: &[u64]) -> Result<(), StopReason> {
-        let log = self.writer.log;
+        let (log, trim) = (self.writer.log, batch.trim);
         let (records, changes) = batch.into_parts();
         let (of_records, begins) = begins.split_at(records.len());
         let mut stopped = None;
-        for (record, from) in records.iter().zip(of_records) {
-            let mut table = self.writer.residents.table(log);
-            if let Err(mismatch) = table.apply(*from, record) {
+        for (index, (record, from)) in records.iter().zip(of_records).enumerate() {
+            let applied = self.writer.residents.table(log).apply(*from, record);
+            if let Err(mismatch) = applied {
                 let why = mismatch.to_string();
                 stopped.get_or_insert(StopReason::Diverged { log, why });
+            }
+            // While nobody can write visibility records, an append can have thousands of these.
+            if index % AT_ONCE == AT_ONCE - 1 {
+                yield_now().await;
             }
         }
         for (index, (waiting, from)) in changes.into_iter().zip(begins).enumerate() {
@@ -913,6 +973,11 @@ impl Task {
             if index % AT_ONCE == AT_ONCE - 1 {
                 yield_now().await;
             }
+        }
+        if let Some(trim) = trim {
+            let mut table = self.writer.residents.table(log);
+            table.tail.begins_at(trim.first_segment);
+            report_tail(&self.label, &table.tail);
         }
         stopped.map_or(Ok(()), Err)
     }
@@ -942,9 +1007,10 @@ impl Task {
         histogram!(LOG_APPEND_CHANGES, "log" => label()).record(changes as f64);
         histogram!(LOG_APPEND_BYTES, "log" => label()).record(bytes as f64);
         let mut table = self.writer.residents.table(self.writer.log);
-        table.tail.segments += segments.len() as u64;
-        table.tail.bytes += bytes as u64;
-        report_tail(&self.label, table.tail);
+        for segment in segments {
+            table.tail.grows(segment);
+        }
+        report_tail(&self.label, &table.tail);
     }
 }
 
@@ -953,9 +1019,9 @@ fn bytes_of(segments: &[Segment]) -> usize {
 }
 
 /// Say how much a log holds.
-pub(crate) fn report_tail(log: &str, tail: Tail) {
-    gauge!(LOG_TAIL_BYTES, "log" => log.to_owned()).set(tail.bytes as f64);
-    gauge!(LOG_TAIL_SEGMENTS, "log" => log.to_owned()).set(tail.segments as f64);
+pub(crate) fn report_tail(log: &str, tail: &Tail) {
+    gauge!(LOG_TAIL_BYTES, "log" => log.to_owned()).set(tail.bytes() as f64);
+    gauge!(LOG_TAIL_SEGMENTS, "log" => log.to_owned()).set(tail.segments() as f64);
 }
 
 /// The segments of the appends that `batch` takes, from number `first` on, and for each record

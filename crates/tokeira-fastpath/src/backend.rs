@@ -36,8 +36,8 @@ use anyhow::{Context as _, Result, anyhow, bail};
 use prost::Message as _;
 use time::OffsetDateTime;
 use tokeira_chasm::{
-    BusinessIdPolicy, ChasmError, ChasmNode, Component, EngineComponent as _, ExecutionKey,
-    MutableContext, Registry, VersionedTransition, archetype_id_for_fqn,
+    BusinessIdPolicy, ChasmError, ChasmNode, EngineComponent as _, ExecutionKey, MutableContext,
+    Registry, VersionedTransition,
 };
 use tokeira_edge::HistoryWaitRegistry;
 use tokeira_kernel::{
@@ -63,7 +63,7 @@ use crate::{
     residents::{Hold, IdGuard, Resident, Stage, Table, id_hash},
     serving::{Logs, StopReason},
     updates::UpdateRegistry,
-    workflow::{FastPathLibrary, WorkflowData, WorkflowError, WorkflowRun, at},
+    workflow::{FastPathLibrary, WorkflowData, WorkflowError, WorkflowRun, at, workflow_archetype},
     writer::WriteError,
 };
 
@@ -79,6 +79,7 @@ mod nexus;
 mod opening;
 mod polls;
 mod queries;
+mod retention;
 #[cfg(test)]
 mod tests;
 mod timers;
@@ -89,16 +90,12 @@ pub use completion::CompletedWorkflowTask;
 use cross_run::found_in_time;
 pub use nexus::NexusDeps;
 use polls::needs;
+pub use retention::NamespaceRetention;
 pub use updates::UpdateCall;
 
 /// The epoch that each token has. One server has all logs, and a log that another one takes over
 /// stops this one, so there is no shard that could change hands.
 const EPOCH: ShardEpoch = ShardEpoch::ZERO;
-
-/// The kind of execution that a workflow's run is.
-fn workflow_archetype() -> u32 {
-    archetype_id_for_fqn(WorkflowRun::FQN)
-}
 
 /// The run `run` if it is a workflow's. The deliveries of its callbacks lie in the same table, and
 /// a client that asks for them by their key doesn't find them.
@@ -131,6 +128,9 @@ pub struct FastPathConfig {
     /// says that a namespace is gone. Without it nothing is counted that has a name, events leave
     /// the names out, and every namespace is there.
     pub namespace_names: Option<Arc<dyn NexusNamespaceResolver>>,
+    /// How long each namespace keeps its workflows once they have closed. Without it that is as if
+    /// nobody knew the namespaces, which is a day.
+    pub retention: Option<Arc<dyn NamespaceRetention>>,
     /// Whether an activity that asks for it may start together with the completion that schedules
     /// it (`system.enableActivityEagerExecution`, on by default,
     /// `common/dynamicconfig/constants.go:203-207 @ v1.32.0`).
@@ -146,6 +146,7 @@ impl Default for FastPathConfig {
         Self {
             buffered_queries: BufferedQueryRegistry::default(),
             namespace_names: None,
+            retention: None,
             eager_activities: true,
             nexus: NexusDeps::default(),
             clock: None,
@@ -157,6 +158,7 @@ impl fmt::Debug for FastPathConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("FastPathConfig")
             .field("namespace_names", &self.namespace_names.is_some())
+            .field("retention", &self.retention.is_some())
             .field("eager_activities", &self.eager_activities)
             .field("nexus", &self.nexus)
             .finish_non_exhaustive()
@@ -174,8 +176,10 @@ pub struct FastPath {
     queries: BufferedQueryRegistry,
     updates: Arc<UpdateRegistry>,
     names: Option<Arc<dyn NexusNamespaceResolver>>,
+    retention: Option<Arc<dyn NamespaceRetention>>,
     eager_activities: bool,
     nexus: NexusDeps,
+    debtors: debts::Debtors,
     turns: timers::Turns,
     jobs: timers::Jobs,
     _stops_timers: DropGuard,
@@ -206,8 +210,11 @@ struct Loaded {
 /// A change that is decided and has all the locks that it needs.
 struct Decided<C> {
     guard: IdGuard,
-    /// The run as the change leaves it.
+    /// The run as the change leaves it. If that closes the run, its data is in `closed`.
     request: UpdateRequest,
+    /// The data of a run that the change closes, and when it does so. When it may be deleted has
+    /// still to be put in.
+    closed: Option<(WorkflowData, OffsetDateTime)>,
     /// If the change closes the run and another one follows, that is this one, and it begins with
     /// the change.
     next: Option<NewExecution>,
@@ -273,8 +280,10 @@ impl FastPath {
             queries: config.buffered_queries,
             updates: Arc::default(),
             names,
+            retention: config.retention,
             eager_activities: config.eager_activities,
             nexus: config.nexus,
+            debtors: debts::Debtors::default(),
             turns: timers::Turns::default(),
             jobs: timers::Jobs::default(),
             _stops_timers: stop_timers.clone().drop_guard(),
@@ -451,14 +460,24 @@ impl FastPath {
             false => chains::next_run(self, &run)?,
             true => None,
         };
+        let closed_at = match run.is_closed()? && !had_closed {
+            true => run.state()?.and_then(|state| state.closed_at),
+            false => None,
+        };
         let is_kept =
             speculative.is_some() && task_of(&run, WorkflowTaskType::Normal)? == speculative;
         let kept = is_kept.then(|| run.take_state()).transpose()?.flatten();
+        let new_lifecycle = run.lifecycle();
+        let data = run.into_data();
+        let (new_root_data, closed) = match closed_at {
+            Some(closed_at) => (Vec::new(), Some((data, closed_at))),
+            None => (data.encode_to_vec(), None),
+        };
         let request = UpdateRequest {
             key: key.clone(),
             expected_execution_vt: version,
-            new_lifecycle: run.lifecycle(),
-            new_root_data: run.into_data().encode_to_vec(),
+            new_lifecycle,
+            new_root_data,
             tasks: ctx.take_staged_tasks(),
             resolved: ctx.take_resolved_tasks(),
             search_attributes: Vec::new(),
@@ -467,6 +486,7 @@ impl FastPath {
         Ok(Some(Box::new(Step::Commit(Decided {
             guard,
             request,
+            closed,
             next,
             kept: kept.map(Box::new),
             done,
@@ -486,7 +506,8 @@ impl FastPath {
     {
         let Decided {
             guard,
-            request,
+            mut request,
+            closed,
             next,
             kept,
             done,
@@ -494,6 +515,16 @@ impl FastPath {
         let fast = Arc::clone(self);
         carried_through(async move {
             let _until_told = guard.clone();
+            // What the close leaves to do is begun one after the other, and the first of it can be
+            // done before the last has begun.
+            let mut owes = None;
+            if let Some((mut data, closed_at)) = closed {
+                let (_, run) = place(&request.key)?;
+                let namespace = timers::namespace_of(&request.key)?;
+                data.delete_at = fast.delete_at(namespace, run, closed_at).await?;
+                request.new_root_data = data.encode_to_vec();
+                owes = Some(fast.debt(&request.key)?);
+            }
             let engine = &fast.engine;
             let written = async {
                 match next {
@@ -502,6 +533,9 @@ impl FastPath {
                 }
             };
             let (outcome, refused) = committing(guard, written).await;
+            if let Some(owes) = owes {
+                owes.done();
+            }
             if let Some(refused) = refused {
                 return Err(refusal(refused));
             }
@@ -711,6 +745,7 @@ impl FastPath {
             let key = self.key_of(run_key).await?;
             let look = |run: &mut WorkflowRun| Ok((take_state(run)?, bytes_of_history(run)?));
             let (mut state, bytes) = self.read(&key, look).await?;
+            self.find_callbacks(&state).await?;
             self.show_callbacks(&mut state)?;
             Ok((state, bytes))
         };

@@ -13,10 +13,12 @@ use tokeira_runtime::{
     UpdateCallbacksWithoutRequestId, UpdateWaitPolicy, WorkflowTaskHeartbeatTimedOut,
     chasm::RebuildStats,
 };
+use tokeira_storage::fast_path::Place;
 use tokeira_types::Uuid;
 
 use super::{
     super::{callbacks::Delivery, debts::Work as _},
+    stored::OVERDUE,
     *,
 };
 use crate::{
@@ -362,11 +364,18 @@ async fn a_callback_that_never_answers_holds_up_no_other_and_is_tried_again() {
 
 #[tokio::test(start_paused = true)]
 async fn a_restart_goes_on_with_the_callbacks_where_they_were() {
+    for tail in TAILS {
+        callbacks_go_on(tail).await;
+    }
+}
+
+async fn callbacks_go_on(tail: TailBound) {
     // One never had an answer, one waits for its next attempt, and one is done.
     const SILENT: &str = "http://silent.test/callback";
     const BUSY: &str = "http://busy.test/callback";
     let receiver = Receiver::silent_at(SILENT);
-    let server = Server::told(&receiver);
+    let store = InMemoryFastPathStore::default();
+    let server = Server::keeps(tail, store, clock(), receiver.hears());
     receiver.answers.lock().unwrap().push_back(busy());
     server.begins_with(&[SILENT, BUSY, URL]).await;
     server.complete(vec![complete_workflow()]).await;
@@ -390,6 +399,61 @@ async fn a_restart_goes_on_with_the_callbacks_where_they_were() {
     server.gets_to(&done).await;
     nothing_follows().await;
     assert_eq!(next.urls(), [SILENT, BUSY]);
+}
+
+// A workflow with a callback that waits isn't finished for the store, so the next server finds it
+// among the active runs and goes on with it. The delivery itself is due at its next attempt, and is
+// deleted together with the workflow.
+#[tokio::test(start_paused = true)]
+async fn a_workflow_is_stored_as_finished_once_its_callbacks_are_done() {
+    let receiver = Receiver::answers([busy()]);
+    let store = InMemoryFastPathStore::default();
+    let server = Server::keeps(SHORT, store, clock(), receiver.hears());
+    server.begins_with(&[URL]).await;
+    server.complete(vec![complete_workflow()]).await;
+    server.gets_to(&[(CallbackState::BackingOff, 1)]).await;
+    let run = run_key(WORKFLOW, RUN);
+    let (log, delivery) = place(&delivery_key(&server.run().await)).unwrap();
+    let is_there = |place: Place| matches!(place, Place::Active { .. });
+    assert!(is_there(server.copied_to(delivery).await));
+    server.another_begins(log).await;
+    assert_eq!(server.copied_to(run).await, OVERDUE);
+
+    server.gets_to(&[(CallbackState::Succeeded, 2)]).await;
+    assert!(server.deletes_at(log, run).await.year() < 9999);
+    let Place::Finished { delete_at } = server.copied_to(delivery).await else {
+        panic!("nobody has anything left to do for it");
+    };
+    assert_eq!(delete_at.year(), 9999);
+}
+
+// The copy of a workflow goes to its right place only with a later change. Until then the store has
+// its deliveries as finished, and says of the workflow that it owes something. The next server
+// begins with that, and has to look the deliveries up before it calls anybody.
+#[tokio::test(start_paused = true)]
+async fn a_callback_that_is_done_is_not_made_again_by_the_next_server() {
+    let receiver = Receiver::answers([busy()]);
+    let store = InMemoryFastPathStore::default();
+    let server = Server::keeps(SHORT, store, clock(), receiver.hears());
+    server.begins_with(&[URL]).await;
+    server.complete(vec![complete_workflow()]).await;
+    server.gets_to(&[(CallbackState::Succeeded, 2)]).await;
+    let before = server.callbacks().await;
+    let (_, delivery) = place(&delivery_key(&server.run().await)).unwrap();
+    let is_done = |place: Place| matches!(place, Place::Finished { .. });
+    assert!(is_done(server.copied_to(delivery).await));
+    assert_eq!(server.copied_to(run_key(WORKFLOW, RUN)).await, OVERDUE);
+
+    let next = Receiver::answers([]);
+    // With room for nothing, the log of a server that makes the call again would never rest.
+    let server = Server {
+        tail: LONG,
+        ..server
+    };
+    let server = server.restarted_with(next.hears()).await;
+    nothing_follows().await;
+    assert!(next.urls().is_empty(), "{:?}", next.urls());
+    assert_eq!(server.callbacks().await, before);
 }
 
 // A finished run has its callbacks for as long as it is in memory, and there can be many. The

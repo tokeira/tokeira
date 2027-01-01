@@ -22,7 +22,7 @@ use tokeira_runtime::{
     UpdateAbortedByServer,
 };
 use tokeira_storage::fast_path::{
-    Call, FastPathStore as _, Fault, InMemoryFastPathStore, LOGS, Step as At,
+    Call, FastPathStore as _, Fault, InMemoryFastPathStore, LOGS, Place, Step as At,
 };
 use tokeira_types::{NamespaceId, RunKey, Uuid, WorkflowTaskToken};
 use tokio::{
@@ -34,7 +34,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::{
     Act, Afterwards, IDS, NAMESPACES, Trouble,
-    answers::Given,
+    answers::{Asked, Given},
     duties::{
         Heard, Sent, are_recorded, calls_for, late_after_close, late_while_open, outcome,
         unsaid_calls,
@@ -44,9 +44,12 @@ use super::{
 use crate::{
     backend::{FastPath, FastPathConfig},
     callback::CallbackData,
+    keeper::Keeper,
+    residents::{Residents, id_of},
     serving::{Logs, Serving},
+    stored,
     testing::{
-        NoCopies, Script, State, Turn, states_of,
+        Script, State, TailBound, Turn, states_of,
         truth::{Name, Truth, Version, Workflow},
     },
     workflow::nanos,
@@ -59,6 +62,7 @@ const HANGOVER: Duration = Duration::from_secs(20);
 
 /// Everything around the clients and workers.
 pub(crate) struct World {
+    tail: TailBound,
     store: InMemoryFastPathStore,
     truth: Mutex<Truth>,
     /// The time at which all this has begun, on the clock of the servers and on that of the tasks.
@@ -82,6 +86,9 @@ pub(crate) struct World {
     heard: Mutex<BTreeMap<String, Vec<Heard>>>,
     /// The tasks that workers have got.
     handed_out: Mutex<HashSet<String>>,
+    /// How many workflow tasks workers have begun to think about, with the updates that were there
+    /// by then.
+    pub(super) thought_about: watch::Sender<usize>,
     /// What was wrong where nobody hears a panic.
     wrong: Mutex<Vec<String>>,
     itself: Weak<Self>,
@@ -207,8 +214,8 @@ impl Known {
 pub(super) struct Answer<T> {
     /// What everybody had been told when it was sent.
     pub(super) known: Known,
-    /// The number of the server that has given it.
-    pub(super) by: u64,
+    /// The server that has given it, and when it was asked.
+    pub(super) asked: Asked,
     /// Whether the call was sent before, and nobody knows what has come of that.
     pub(super) again: bool,
     pub(super) what: Result<T>,
@@ -245,7 +252,7 @@ impl Server {
         let faults = Script(move |call: Call<'_>, step| turn(of.clone(), me.clone(), call, step));
         let logs = Logs::new(
             Arc::new(world.store.with_faults(Arc::new(faults))),
-            Arc::new(NoCopies),
+            Arc::new(Keeper::with_bound(world.tail.0, world.tail.1)),
             move || !claims.replaced.load(Ordering::Relaxed),
         );
         let mut config = FastPathConfig {
@@ -398,26 +405,25 @@ impl NexusCompletionClient for Receiver {
         _token: &str,
         _operation_token: &str,
         completion: NexusCompletion,
-        _links: &[Link],
+        links: &[Link],
     ) -> Result<CompletionDeliveryOutcome> {
         let world = self.world.upgrade();
         let reaches = !self.reach.cut_off.load(Ordering::Relaxed);
         let Some(world) = world.filter(|_| reaches) else {
             return std::future::pending().await;
         };
-        if !world
-            .those_that_call(url)
-            .any(|(_, it)| it == completion.operation_state())
-        {
-            world.is_wrong(format!(
-                "{url} hears {completion:?}, and nothing has ended so"
-            ));
-        }
+        let Some((run, after)) = world.caller(url, links, completion.operation_state()) else {
+            let wrong = format!("{url} hears {completion:?} of {links:?}, which hasn't ended so");
+            world.is_wrong(wrong);
+            return Ok(CompletionDeliveryOutcome::Delivered);
+        };
         let mut heard = lock(&world.heard);
         let calls = heard.entry(url.to_owned()).or_default();
         calls.push(Heard {
             at: nanos(world.now()),
             by: self.by,
+            run,
+            after,
         });
         Ok(match calls.len() < calls_for(url) {
             true => CompletionDeliveryOutcome::RetryableError {
@@ -429,13 +435,15 @@ impl NexusCompletionClient for Receiver {
 }
 
 impl World {
-    pub(super) async fn new() -> Arc<Self> {
+    /// One whose servers have so much room in their tails.
+    pub(super) async fn new(tail: TailBound) -> Arc<Self> {
         let began = (OffsetDateTime::now_utc(), Instant::now());
         let clock = move || {
             let now = began.0 + began.1.elapsed();
             i64::try_from(now.unix_timestamp_nanos()).expect("it is before the year 2262")
         };
         let world = Arc::new_cyclic(|itself| Self {
+            tail,
             store: InMemoryFastPathStore::default(),
             truth: Mutex::default(),
             began,
@@ -450,6 +458,7 @@ impl World {
             sent: Mutex::default(),
             heard: Mutex::default(),
             handed_out: Mutex::default(),
+            thought_about: watch::Sender::default(),
             wrong: Mutex::default(),
             itself: itself.clone(),
         });
@@ -471,7 +480,7 @@ impl World {
             }
             let server = Server::new(&self);
             if self.opens(&server).await {
-                self.agrees(&server);
+                self.agrees(&server).await;
                 // Another server has the logs now, so one of these may come back.
                 for server in before.drain(..) {
                     if server.reach.returns.load(Ordering::Relaxed) {
@@ -508,15 +517,32 @@ impl World {
     }
 
     /// `server` serves from now on. Its memory is what the store holds: each run is what its last
-    /// durable change has made it, and nothing is there that isn't durable.
-    fn agrees(&self, server: &Server) {
-        let truth = lock(&self.truth);
-        let holds = truth.runs();
+    /// durable change has made it, and nothing is there that isn't durable. A run that has finished
+    /// and owes nothing can be in the store alone.
+    async fn agrees(&self, server: &Server) {
+        let holds = self.truth().runs();
         let tables = server.fast.logs().residents();
         let mut memory = BTreeMap::<RunKey, State>::new();
         for log in 0..LOGS {
             memory.append(&mut states_of(&tables.table(log)));
         }
+        for run in holds.keys() {
+            let row = self.store.run(*run).await;
+            let row = row.expect("a store without faults answers");
+            if let Some(row) = row
+                && matches!(row.place, Place::Finished { .. })
+                && !memory.contains_key(run)
+            {
+                let (_, copy, nodes) = stored::read(&row).expect("this release has written it");
+                let version = copy.version;
+                memory.insert(*run, State { version, nodes });
+            }
+        }
+        let names = self.truth().names();
+        for name in &names {
+            self.looks_up(tables, name).await;
+        }
+        let truth = self.truth();
         let runs = holds.keys().chain(memory.keys());
         for run in runs.filter(|run| holds.get(run) != memory.get(run)) {
             let version = |of: &BTreeMap<_, State>| of.get(run).map(|state| state.version);
@@ -533,6 +559,28 @@ impl World {
             known.learn(&truth, run, number);
             known.learn_of_attempts(run, truth.deliveries_of(it).len());
             found.insert(run, number);
+        }
+    }
+
+    /// Memory doesn't know the last run of a workflow if that had finished when it was stored. Its
+    /// row says so. The servers here look for no such row yet, so that is done in their place.
+    async fn looks_up(&self, tables: &Residents, name: &Name) {
+        let last = *self.truth().runs_of(name).last().expect("it has a run");
+        let unknown = |log: u8| {
+            let table = tables.table(log);
+            let id = id_of(table.get(last)?)?;
+            table.last_run(id).is_none().then_some((log, id))
+        };
+        let Some((log, id)) = (0..LOGS).find_map(unknown) else {
+            return;
+        };
+        let rows = self.store.last_runs(&[id]).await;
+        let row = rows.expect("a store without faults answers").remove(0);
+        match row.map(|row| row.run) {
+            Some(run) if run == last => tables.table(log).is_the_last(last),
+            other => self.is_wrong(format!(
+                "nobody knows that {last:?} is the last run of {name:?}, and its row has {other:?}"
+            )),
         }
     }
 
@@ -582,29 +630,19 @@ impl World {
         lock(&self.known).learn_of_attempts(run, number);
     }
 
-    /// The workflows whose end `url` has to hear of now: when each has ended, and how.
-    fn those_that_call(&self, url: &str) -> impl Iterator<Item = (OffsetDateTime, &'static str)> {
+    /// The run that `links` name, and how many attempts at its callbacks are recorded. `None` if
+    /// `url` hasn't to hear now that it has ended as `how`.
+    fn caller(&self, url: &str, links: &[Link], how: &str) -> Option<(RunKey, usize)> {
+        let [Link::WorkflowEvent { run_id, .. }] = links else {
+            return None;
+        };
         let (truth, sent) = (lock(&self.truth), lock(&self.sent));
-        let ended = truth.workflows().map(|(_, it)| it);
-        let ended = ended.filter(|it| it.ends_for_good() && sent.address(&truth, it) == Some(url));
-        let ended: Vec<_> = ended
-            .map(|it| {
-                let state = it.state();
-                let at = state.closed_at.expect("it has ended");
-                (at, outcome(state.status))
-            })
-            .collect();
-        ended.into_iter()
-    }
-
-    /// When the attempts at the callback to `url` were made that are recorded, in Unix nanoseconds.
-    fn recorded_calls(&self, url: &str) -> Vec<i64> {
-        let (truth, sent) = (lock(&self.truth), lock(&self.sent));
-        let ended = truth.workflows().map(|(_, it)| it);
-        let ended = ended.filter(|it| sent.address(&truth, it) == Some(url));
-        let records = ended.flat_map(|it| truth.deliveries_of(it));
-        let callbacks = records.flat_map(|record| &record.callbacks);
-        callbacks.filter_map(|it| it.attempted_at).collect()
+        let mut runs = truth.workflows();
+        let (run, it) = runs.find(|(_, it)| it.state().run_id.0.to_string() == *run_id)?;
+        let calls = it.ends_for_good()
+            && sent.address(&truth, it) == Some(url)
+            && outcome(it.state().status) == how;
+        calls.then(|| (run, truth.deliveries_of(it).len()))
     }
 
     /// Nothing was wrong until now.
@@ -672,11 +710,11 @@ impl World {
     where
         F: Future<Output = Result<T>>,
     {
-        let may_forget = |server: &Server| {
+        let may_forget = |server: &Server, asked: Asked| {
             let lets_go = |(name, id): (&Name, &str)| {
                 let (truth, sent) = (lock(&self.truth), lock(&self.sent));
                 let mut runs = truth.all_of(name);
-                runs.any(|it| sent.answers.has_let_go(it, server.number, id, false))
+                runs.any(|it| sent.answers.has_let_go(it, asked, id, false))
             };
             matches!(server.fast.logs().serving(), Serving::Stopped(_))
                 || update.is_some_and(lets_go)
@@ -686,6 +724,10 @@ impl World {
             let known = lock(&self.known).clone();
             let server = self.server.borrow().clone();
             let server = server.expect("there was one from the beginning");
+            let asked = Asked {
+                of: server.number,
+                since: self.truth().changes(),
+            };
             let answer = tokio::select! {
                 biased;
                 () = server.is_gone() => None,
@@ -693,7 +735,8 @@ impl World {
             };
             match answer {
                 Some(Err(error)) if error.is::<UpdateAbortedByServer>() => {
-                    assert!(may_forget(&server), "{update:?}: {error:?} for no reason");
+                    let may_be = may_forget(&server, asked);
+                    assert!(may_be, "{update:?}: {error:?} for no reason");
                 }
                 Some(Err(error)) if is_outage(&error) => {
                     let now = self.now();
@@ -702,7 +745,7 @@ impl World {
                 Some(what) => {
                     return Answer {
                         known,
-                        by: server.number,
+                        asked,
                         again,
                         what,
                     };
@@ -858,9 +901,18 @@ impl World {
     /// the same, and it has nothing to do.
     pub(super) async fn rests(self: &Arc<Self>) {
         assert_eq!(self.open(), []);
+        let heard = lock(&self.heard).clone();
         {
             let (truth, sent, mut came) = (lock(&self.truth), lock(&self.sent), BTreeSet::new());
             for (run, it) in truth.workflows() {
+                let calls = heard.values().flatten().filter(|call| call.run == run);
+                let calls: Vec<_> = calls.cloned().collect();
+                let records = truth.deliveries_of(it).iter().flat_map(|it| &it.callbacks);
+                let recorded: Vec<_> = records.filter_map(|it| it.attempted_at).collect();
+                assert!(
+                    are_recorded(&calls, &recorded),
+                    "{run:?} has made {calls:?}, and {recorded:?} are recorded"
+                );
                 let was_trouble = |due, at| self.had_trouble(due, at);
                 adds_up(run, it, &sent.answers, &mut came, was_trouble);
                 let closed_at = it.state().closed_at.expect("it has ended");
@@ -869,14 +921,6 @@ impl World {
                     assert!(was_replaced, "{run:?} has closed without a word on {call}");
                 }
             }
-        }
-        let heard = lock(&self.heard).clone();
-        for (url, calls) in &heard {
-            let recorded = self.recorded_calls(url);
-            assert!(
-                are_recorded(calls, recorded.clone()),
-                "{url} has heard {calls:?}, and {recorded:?} are recorded"
-            );
         }
 
         let mut servers = self.server.subscribe();

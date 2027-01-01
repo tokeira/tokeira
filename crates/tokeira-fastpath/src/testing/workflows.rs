@@ -136,8 +136,17 @@ pub(crate) fn completion(
     commands: Vec<WorkflowCommand>,
     now: OffsetDateTime,
 ) -> WorkflowTaskCompletedRequest {
+    completion_of(token(state), commands, now)
+}
+
+/// The completion of the task that has `token`.
+pub(crate) fn completion_of(
+    token: WorkflowTaskToken,
+    commands: Vec<WorkflowCommand>,
+    now: OffsetDateTime,
+) -> WorkflowTaskCompletedRequest {
     WorkflowTaskCompletedRequest {
-        token: token(state),
+        token,
         client_discards_speculative_with_events: false,
         identity: worker(),
         sdk_metadata: None,

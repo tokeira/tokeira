@@ -33,8 +33,8 @@ use crate::{
     residents::{Table, id_hash},
     testing::{
         ARCHETYPE, NAMESPACE, NoCopies, Script, State as RunState, Step, Turn, World, frames_of,
-        namespace, never, now, on_a_paused_clock, only, segments_of, states_of, taken, takes,
-        turns,
+        namespace, never, now, on_a_paused_clock, only, read_again, running, segments_of,
+        states_of, taken, takes, turns,
     },
 };
 
@@ -78,7 +78,8 @@ async fn act(
     act: Act,
 ) -> Option<(Bytes, Result<(), WriteError>)> {
     let log = log_for(NAMESPACE, workflow_id);
-    let id = id_hash(NAMESPACE, ARCHETYPE, workflow_id);
+    let archetype = world.lock().unwrap().archetype;
+    let id = id_hash(NAMESPACE, archetype, workflow_id);
     let guard = logs.lock(log, &[id]).await.ok()?;
     let mut deletes = None;
     let frame = {
@@ -177,11 +178,15 @@ async fn agrees(logs: &Logs, store: &InMemoryFastPathStore, world: &Mutex<World>
             assert_eq!(segment.number, number, "log {log} has a gap");
         }
         let expected = world.lock().unwrap().after(frames_of(&segments));
-        assert_eq!(states_of(&logs.residents().table(log)), expected);
-        let tail = logs.residents().table(log).tail;
+        let table = logs.residents().table(log).clone();
+        assert_eq!(states_of(&table), expected);
+        let runs = (table.tail.running(), table.tail.running_bytes());
+        assert_eq!(runs, running(expected.values()));
         let bytes: usize = segments.iter().map(|segment| segment.body.len()).sum();
-        assert_eq!(tail.segments, segments.len() as u64);
-        assert_eq!(tail.bytes, bytes as u64);
+        assert_eq!(table.tail.segments(), segments.len() as u64);
+        assert_eq!(table.tail.bytes(), bytes as u64);
+        let again = read_again(store, log).await;
+        assert_eq!(table.tail.says(), again.tail.says());
     }
 }
 
@@ -569,9 +574,9 @@ async fn a_server_that_comes_in_between_two_steps_has_the_logs() {
 }
 
 /// The steps of a start on a tail that fits into a page. There are two for the rows, and for
-/// each log three to take it over, two for the page, two for the empty page after it and three
-/// for the claim.
-const STEPS: usize = 2 + 4 * 10;
+/// each log three to take it over, two for the page, two for the empty page after it, three for
+/// the claim and two for the active runs, of which there are none.
+const STEPS: usize = 2 + 4 * 12;
 
 /// Whatever answer of the store is lost, a start comes to its end. Each name that it uses is in
 /// a log once.
@@ -598,11 +603,8 @@ async fn a_start_gets_over_each_answer_that_it_does_not_get() {
                 let claims = segments
                     .iter()
                     .filter(|segment| segment.begins == Begins::Claim);
-                let owners: Vec<_> = claims
-                    .map(|claim| Claim::read(&claim.body).unwrap())
-                    .collect();
-                assert_eq!(owners.len(), 2, "step {number}");
-                assert_ne!(owners[0].owner, owners[1].owner);
+                // That of the server before has gone with the first change.
+                assert_eq!(claims.count(), 1, "step {number}");
             }
         }
     }
@@ -659,7 +661,7 @@ async fn a_claim_that_arrives_late_changes_nothing() {
         let claims = segments
             .iter()
             .filter(|segment| segment.begins == Begins::Claim);
-        assert_eq!(claims.count(), 2);
+        assert_eq!(claims.count(), 1);
     }
     change_all(&logs, &world).await;
     agrees(&logs, &store, &world).await;
@@ -759,9 +761,18 @@ async fn a_start_that_loses_a_log_while_it_reads_begins_again() {
     let world = Arc::new(Mutex::<World>::default());
     let before = served(store.clone());
     fill(&before, &world).await;
+    // So nobody needs anything of log 0 any more.
+    let ids: Vec<_> = IDS
+        .into_iter()
+        .filter(|id| log_for(NAMESPACE, id) == 0)
+        .collect();
+    for id in &ids {
+        done(&before, &world, id, Act::Change(LAST)).await;
+        done(&before, &world, id, Act::Delete).await;
+    }
     before.shut_down().await;
-    let id = IDS.into_iter().find(|id| log_for(NAMESPACE, id) == 0);
-    let frame = world.lock().unwrap().create(id.unwrap(), LAST, None).1;
+    let frame = world.lock().unwrap().create(ids[0], LAST, None).1;
+    let theirs = frame.clone();
     let came = Arc::new(AtomicBool::new(false));
     let (clean, comes) = (store.clone(), came.clone());
     let faulty = store.with_faults(Arc::new(Script(move |call: Call<'_>, at| {
@@ -773,15 +784,14 @@ async fn a_start_that_loses_a_log_while_it_reads_begins_again() {
         Box::pin(async move {
             let owner = Uuid::from_u128(9);
             let next = taken(&clean, 0, owner).await;
-            // The log begins with the claim of the very first server.
-            append(&clean, owner, 0, frame_at(next, &frame), Some(2)).await;
+            append(&clean, owner, 0, frame_at(next, &frame), Some(next)).await;
             None
         })
     })));
     let logs = served(faulty);
     logs.ready().await.unwrap();
     assert!(came.load(Ordering::Relaxed));
-    assert_eq!(segments_of(&store, 0).await[0].number, 2);
+    assert_eq!(segments_of(&store, 0).await[0].body, **theirs);
     agrees(&logs, &store, &world).await;
 }
 
@@ -792,8 +802,10 @@ async fn a_log_with_a_gap_stops_the_fast_path() {
     fill(&first, &Mutex::default()).await;
     first.shut_down().await;
     // Also the one before the last, where the claim would go if the reading ended there.
-    let last = segments_of(&store, 1).await.len() as u64;
-    for (number, short_pages) in (1..last).flat_map(|number| [(number, false), (number, true)]) {
+    let segments = segments_of(&store, 1).await;
+    let numbers = segments[..segments.len() - 1].iter();
+    let numbers = numbers.map(|segment| segment.number);
+    for (number, short_pages) in numbers.flat_map(|number| [(number, false), (number, true)]) {
         let foreign = Foreign {
             breaks: Some((1, number, Break::Missing)),
             ..Foreign::new(store.with_faults(faults(short_pages, |_, _| now(None))))
@@ -935,9 +947,9 @@ async fn a_tail_is_read_over_a_slow_connection() {
     let log = log_for(NAMESPACE, "a");
     // The slowest one takes 15 seconds for a single full segment, the next one 3.75 seconds, and
     // the last one that for four. Half a MiB is less than such a segment, so then only more time
-    // helps: 20 seconds in the end. The page before that has only the claim and comes quickly.
+    // helps: 20 seconds in the end.
     for (speed, expected) in [
-        (MIB / 16, &[16, 8, 4, 2, 1, 2, 1, 1, 1][..]),
+        (MIB / 16, &[16, 8, 4, 2, 1, 1, 1][..]),
         (MIB / 4, &[16, 8, 4, 2, 2, 2]),
         (MIB, &[16, 8, 8, 8, 8, 8]),
     ] {
@@ -1006,9 +1018,9 @@ async fn the_logs_are_opened_side_by_side() {
         })
     })));
     let second = served(faulty);
-    // Taking over, a page, the empty one after it and the claim, each for all four at the same
-    // time.
-    for step in 1..=4 {
+    // Taking over, a page, the empty one after it, the claim and the active runs, each for all
+    // four at the same time.
+    for step in 1..=5 {
         turns().await;
         assert_eq!(waits.load(Ordering::Relaxed), 4 * step);
         gate.add_permits(4);

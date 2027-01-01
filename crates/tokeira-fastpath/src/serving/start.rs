@@ -11,8 +11,15 @@
 //! 4. Read the log until nothing more is there, and apply its records.
 //! 5. Write a claim right after the last segment. The one append that may still have been under
 //!    way can have that number by then. Then read that too, and try again after it.
-//! 6. Once all logs have come so far, look once more whether this server holds the claim of the
+//! 6. Bring the runs into memory that the log doesn't have as a whole: those that still have
+//!    something to do, and those that it knows only in part.
+//! 7. Once all logs have come so far, look once more whether this server holds the claim of the
 //!    node.
+//!
+//! **Step 6 takes longer the more workflows run**, and nobody is answered before it is done. That
+//! is all right only as long as nobody uses the fast path. It goes as soon as such runs are loaded
+//! in the background and when somebody asks for them. Until then nothing may open the logs for a
+//! namespace.
 //!
 //! The claim is the only thing that can end the reading. The store writes it only while the log
 //! names this server, so nobody else can have written or trimmed before that, and everything
@@ -38,9 +45,10 @@ use std::{
 
 use anyhow::Result;
 use tokeira_storage::fast_path::{
-    AppendError, Begins, FORMAT, FastPathStore, LOGS, LogRow, PAGE_BYTES, Segment, VALUE_BYTES,
-    is_unreadable,
+    AppendError, Begins, FORMAT, FastPathStore, LOGS, LogRow, PAGE_BYTES, Segment, StoredRunRow,
+    VALUE_BYTES, is_unreadable,
 };
+use tokeira_types::RunKey;
 use tokio::{
     task::{JoinSet, yield_now},
     time::{Instant, sleep, timeout},
@@ -51,8 +59,12 @@ use super::{Holds, StopReason};
 use crate::{
     record::{Claim, FrameReader},
     residents::{Mismatch, Table},
+    stored,
     writer::{AT_ONCE, FIRST_PAUSE, PATIENCE, longer, no_answer},
 };
+
+/// How many stored runs a page has at most.
+const RUNS: usize = 100;
 
 /// All logs, taken over and read.
 pub(super) struct Opened {
@@ -174,7 +186,7 @@ impl OneLog {
         let taken = Instant::now();
         let mut read = Read {
             frames: FrameReader::default(),
-            table: Table::that_reads(),
+            table: Table::that_reads(&row),
             next: row.first_segment,
             claimed: false,
         };
@@ -194,12 +206,51 @@ impl OneLog {
                 pause = (2 * pause).min(PATIENCE);
             }
         }
+        self.load_active(&mut read.table).await?;
+        self.load_cut(&mut read.table).await?;
         Ok(OpenedLog {
             log: self.log,
             taken,
             next: read.next,
             table: read.table,
         })
+    }
+
+    /// Bring all runs into memory that still have something to do, and on top of each what the
+    /// log has said since its copy.
+    async fn load_active(&self, table: &mut Table) -> Result<(), Failed> {
+        let mut after = None;
+        loop {
+            still(&self.holds)?;
+            let page = || self.store.active_runs(self.log, after, RUNS);
+            // Nobody can ask for less, so each attempt may take longer than the one before.
+            let page = self.ask("read the active runs", page, || true).await?;
+            let Some(last) = page.last() else {
+                return Ok(());
+            };
+            after = last.cursor();
+            for (index, row) in page.iter().enumerate() {
+                load(self.log, table, row);
+                if index % AT_ONCE == AT_ONCE - 1 {
+                    yield_now().await;
+                }
+            }
+        }
+    }
+
+    /// Bring the runs into memory that the log knows only in part, and that weren't among the
+    /// active ones.
+    async fn load_cut(&self, table: &mut Table) -> Result<(), Failed> {
+        let cut: Vec<RunKey> = table.cut().collect();
+        for run in cut {
+            still(&self.holds)?;
+            let row = || self.store.run(run);
+            match self.ask("read a run", row, || true).await? {
+                Some(row) => load(self.log, table, &row),
+                None => set_aside(self.log, table, run, "the store doesn't have its copy"),
+            }
+        }
+        Ok(())
     }
 
     /// Write the claim after what has been read. Gives the error if only the log can say whether
@@ -262,8 +313,7 @@ impl OneLog {
                 read.claimed = claim.owner == self.owner;
             }
             read.next += 1;
-            read.table.tail.segments += 1;
-            read.table.tail.bytes += segment.body.len() as u64;
+            read.table.tail.grows(&segment);
             let frames = read.frames.read(segment);
             for (from, frame) in frames.map_err(|error| self.unreadable(number, error.into()))? {
                 let applied = read.table.apply(from, &frame);
@@ -352,6 +402,26 @@ impl OneLog {
         let answer = ask(what, call, slow).await;
         answer.map_err(|error| self.diverged(error))
     }
+}
+
+/// Put the run of `row` into `table`, which is that of `log`. If that can't be, the others go on
+/// without it.
+pub(super) fn load(log: u8, table: &mut Table, row: &StoredRunRow) {
+    let loaded = stored::read(row).map_err(Mismatch::from);
+    let loaded = loaded.and_then(|(key, copy, nodes)| table.load(row.run, key, copy, nodes));
+    if let Err(why) = loaded {
+        set_aside(log, table, row.run, &why.to_string());
+    }
+}
+
+fn set_aside(log: u8, table: &mut Table, run: RunKey, why: &str) {
+    tracing::error!(
+        log,
+        run = %run.0,
+        why,
+        "a workflow of the fast path is stored, but it can't be read. The others go on without it"
+    );
+    table.set_aside(run, why);
 }
 
 /// What a start has read of a log so far.

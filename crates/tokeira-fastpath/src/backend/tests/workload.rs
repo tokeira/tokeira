@@ -2,11 +2,11 @@
 
 use std::collections::BTreeSet;
 
-use proptest::{prelude::*, strategy::ValueTree as _, test_runner::TestRunner};
+use proptest::{prelude::*, sample::select, strategy::ValueTree as _, test_runner::TestRunner};
 use tokeira_kernel::HistoryEventKind as Kind;
 
 use crate::testing::{
-    on_a_paused_clock,
+    TAILS, TailBound, on_a_paused_clock,
     workload::{Mishap, Mix, run, scripts},
 };
 
@@ -26,15 +26,23 @@ const OUTAGES: Mix = Mix {
     outages: true,
 };
 
+/// All of it holds as well while the log keeps nothing that a copy can have.
+fn tails() -> impl Strategy<Value = TailBound> {
+    select(&TAILS[..])
+}
+
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(100))]
 
     // Feature: fast-path, Property 1: whichever code derived the key of a run, it says that the
     // run is on the fast path, and it is the key that anybody derives for that run.
     #[test]
-    fn every_key_says_that_its_run_is_on_the_fast_path(script in scripts(FAMILIES)) {
+    fn every_key_says_that_its_run_is_on_the_fast_path(
+        script in scripts(FAMILIES),
+        tail in tails(),
+    ) {
         on_a_paused_clock(async {
-            let world = run(&script).await;
+            let world = run(&script, tail).await;
             let truth = world.truth();
             for (key, it) in truth.workflows() {
                 prop_assert!(key.is_on_fast_path());
@@ -47,18 +55,18 @@ proptest! {
     // Feature: fast-path, Property 2: after a restart each run is exactly what its last durable
     // change made it, and every answered change is there.
     #[test]
-    fn a_restart_finds_what_was_durable(script in scripts(RESTARTS)) {
+    fn a_restart_finds_what_was_durable(script in scripts(RESTARTS), tail in tails()) {
         on_a_paused_clock(async {
-            run(&script).await;
+            run(&script, tail).await;
         });
     }
 
     // Feature: fast-path, Property 5: whatever a client, a worker, another workflow or a callback
     // hears rests only on changes that the store has at that moment.
     #[test]
-    fn nobody_hears_of_what_is_not_durable(script in scripts(OUTAGES)) {
+    fn nobody_hears_of_what_is_not_durable(script in scripts(OUTAGES), tail in tails()) {
         on_a_paused_clock(async {
-            run(&script).await;
+            run(&script, tail).await;
         });
     }
 }
@@ -179,18 +187,19 @@ fn a_workload_gets_everywhere() {
     let mut runner = TestRunner::deterministic();
     let (mut reached, mut deliveries) = ([0; AIMS.len()], 0);
     let mut mishaps = BTreeSet::new();
-    let mut mixes = [FAMILIES, RESTARTS, OUTAGES].into_iter().cycle().take(500);
+    let mixes = [FAMILIES, RESTARTS, OUTAGES].into_iter().cycle().take(500);
+    let mut mixes = mixes.zip(TAILS.into_iter().cycle());
     let missed = loop {
         let missed = AIMS.iter().zip(reached).filter(|(_, times)| *times == 0);
         let mut missed: Vec<_> = missed.map(|((aim, _), _)| (*aim).to_owned()).collect();
         missed.extend((deliveries == 0).then(|| "a callback".to_owned()));
         let never = Mishap::ALL.iter().filter(|it| !mishaps.contains(*it));
         missed.extend(never.map(|mishap| format!("{mishap:?}")));
-        let Some(mix) = mixes.next().filter(|_| !missed.is_empty()) else {
+        let Some((mix, tail)) = mixes.next().filter(|_| !missed.is_empty()) else {
             break missed;
         };
         let script = scripts(mix).new_tree(&mut runner).unwrap().current();
-        let world = on_a_paused_clock(run(&script));
+        let world = on_a_paused_clock(run(&script, tail));
         mishaps.extend(world.mishaps());
         let truth = world.truth();
         deliveries += truth.deliveries();

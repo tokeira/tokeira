@@ -349,6 +349,12 @@ impl Truth {
         assert!(self.wrong.is_empty(), "{:#?}", self.wrong);
     }
 
+    /// How many changes the store has. The last one of them has this number as its
+    /// [`Version::order`].
+    pub(crate) fn changes(&self) -> usize {
+        self.changes
+    }
+
     /// What memory should have.
     pub(crate) fn runs(&self) -> BTreeMap<RunKey, State> {
         let runs = self.runs.iter();
@@ -375,6 +381,12 @@ impl Truth {
         let place = place(&delivery_key(it.state()));
         let run = place.ok().and_then(|(_, run)| self.runs.get(&run));
         run.map_or(&[], |run| &run.deliveries)
+    }
+
+    /// The workflows that have a run.
+    pub(crate) fn names(&self) -> Vec<Name> {
+        let names = self.names.iter().filter(|(_, runs)| !runs.is_empty());
+        names.map(|(name, _)| name.clone()).collect()
     }
 
     /// The runs of a workflow, the oldest first.

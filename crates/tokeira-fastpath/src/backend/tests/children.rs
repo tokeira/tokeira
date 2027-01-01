@@ -34,7 +34,12 @@ impl Server {
 
     /// Both run. The parent waits, and a worker has the first task of the child.
     async fn parent_and_child(policy: ParentClosePolicy) -> Self {
-        let server = Self::new();
+        Self::parent_and_child_in(LONG, policy).await
+    }
+
+    /// [`Self::parent_and_child`], with room for so much in the tails of the server.
+    pub(super) async fn parent_and_child_in(tail: TailBound, policy: ParentClosePolicy) -> Self {
+        let server = Self::of(tail);
         server.asks_for_a_child(policy, |_| {}).await;
         let both = vec![run_key(WORKFLOW, RUN), child()];
         server.tasks_go_to(both).await;
@@ -42,7 +47,7 @@ impl Server {
         server
     }
 
-    async fn terminates(&self, run: RunKey) {
+    pub(super) async fn terminates(&self, run: RunKey) {
         let request = self.terminate_request("terminate");
         self.terminate(run, request).await.unwrap();
     }
@@ -56,7 +61,7 @@ impl Server {
 
     /// The parent has closed, and its `policy` has got to the child. That leaves a child alone
     /// which goes on without its parent, so then there is nothing to see.
-    async fn policy_arrives(&self, policy: ParentClosePolicy) {
+    pub(super) async fn policy_arrives(&self, policy: ParentClosePolicy) {
         let is_so = async || {
             let child = self.state_of(child()).await;
             match policy {
@@ -108,7 +113,7 @@ impl Server {
 }
 
 /// The run that [`WORKFLOW`] gets if it asks for [`CHILD`].
-fn child() -> RunKey {
+pub(super) fn child() -> RunKey {
     let run = child_run(run_key(WORKFLOW, RUN), INITIATED);
     RunKey::derive(NAMESPACE_ID, &WorkflowId(CHILD.into()), run).on_fast_path()
 }
@@ -382,21 +387,23 @@ async fn restart_changes_nothing(server: Server, runs: &[RunKey]) {
 #[tokio::test(start_paused = true)]
 async fn a_restart_repeats_nothing_that_a_closed_run_has_done() {
     let runs = [run_key(WORKFLOW, RUN), child()];
-    for policy in POLICIES {
-        let server = Server::parent_and_child(policy).await;
-        server.terminates(runs[0]).await;
-        server.policy_arrives(policy).await;
+    for tail in TAILS {
+        for policy in POLICIES {
+            let server = Server::parent_and_child_in(tail, policy).await;
+            server.terminates(runs[0]).await;
+            server.policy_arrives(policy).await;
+            restart_changes_nothing(server, &runs).await;
+        }
+        let server = Server::parent_and_child_in(tail, ParentClosePolicy::Terminate).await;
+        server.terminates(runs[1]).await;
+        let told = [
+            "ChildWorkflowExecutionTerminatedV2",
+            "WorkflowTaskScheduled",
+        ];
+        server.has(runs[0], told[0]).await;
+        server.ends_with(runs[0], &told).await;
         restart_changes_nothing(server, &runs).await;
     }
-    let server = Server::parent_and_child(ParentClosePolicy::Terminate).await;
-    server.terminates(runs[1]).await;
-    let told = [
-        "ChildWorkflowExecutionTerminatedV2",
-        "WorkflowTaskScheduled",
-    ];
-    server.has(runs[0], told[0]).await;
-    server.ends_with(runs[0], &told).await;
-    restart_changes_nothing(server, &runs).await;
 }
 
 // The last run of the child doesn't show the request, because an earlier one had it.
@@ -420,7 +427,7 @@ async fn a_child_that_goes_on_after_a_request_to_cancel_gets_no_second_one() {
 
 impl Server {
     /// A client asks the child to cancel itself. Its worker sees that.
-    async fn a_client_asks_the_child(&self) {
+    pub(super) async fn a_client_asks_the_child(&self) {
         let request = self.cancel_request("cancel");
         self.request_cancel(child(), request).await.unwrap();
         let asked = self.state_of(child()).await;
@@ -429,7 +436,7 @@ impl Server {
     }
 
     /// The child goes on in another run, which waits then.
-    async fn child_goes_on(&self) -> RunKey {
+    pub(super) async fn child_goes_on(&self) -> RunKey {
         let goes_on = vec![continue_as_new(None)];
         self.complete_run(child(), goes_on).await;
         let next = run_key(CHILD, NEXT);
@@ -461,14 +468,16 @@ async fn a_client_that_has_asked_a_child_to_cancel_does_not_stand_for_its_parent
 // known that it was applied.
 #[tokio::test(start_paused = true)]
 async fn a_policy_for_a_child_that_was_asked_already_is_not_repeated_either() {
-    let server = Server::parent_and_child(ParentClosePolicy::RequestCancel).await;
-    server.a_client_asks_the_child().await;
-    server.terminates(run_key(WORKFLOW, RUN)).await;
-    let is_noted = async || server.notes(child()).await == 1;
-    server.until("the policy of the parent", is_noted).await;
-    let next = server.child_goes_on().await;
-    assert!(!server.state_of(next).await.cancel_requested);
-    restart_changes_nothing(server, &[child(), next]).await;
+    for tail in TAILS {
+        let server = Server::parent_and_child_in(tail, ParentClosePolicy::RequestCancel).await;
+        server.a_client_asks_the_child().await;
+        server.terminates(run_key(WORKFLOW, RUN)).await;
+        let is_noted = async || server.notes(child()).await == 1;
+        server.until("the policy of the parent", is_noted).await;
+        let next = server.child_goes_on().await;
+        assert!(!server.state_of(next).await.cancel_requested);
+        restart_changes_nothing(server, &[child(), next]).await;
+    }
 }
 
 // The parent hears only from the run that ends the chain

@@ -2,6 +2,7 @@
 
 use std::{
     collections::{BTreeSet, HashSet},
+    ops::RangeInclusive,
     time::Duration,
 };
 
@@ -82,17 +83,8 @@ pub(super) fn has_done(
     token: &WorkflowTaskToken,
     commands: &[WorkflowCommand],
 ) -> bool {
-    let since = usize::try_from(token.started_event_id).expect("it is a number of an event");
-    let events = it.history.get(since..version.events).unwrap_or_default();
-    // What comes after the start of the next task is no longer of this one.
-    let events = events.iter().map(|event| &event.kind);
-    let mut events = events.take_while(|kind| !matches!(kind, Kind::WorkflowTaskStarted { .. }));
     let mut commands = commands.iter().filter(|it| !is_refusal(it)).peekable();
-    // A task that has left nothing doesn't keep the numbers of its events. The next one can have the
-    // same.
-    let is_over = matches!(events.next(), Some(Kind::WorkflowTaskCompleted { logical_seq, .. })
-        if *logical_seq == token.logical_seq);
-    if !is_over {
+    if !is_completed(it, version, token) {
         // A task that was only there for an update, and whose worker has refused that, leaves
         // nothing (`skipWorkflowTaskCompletedEvent`, `workflow_task_state_machine.go:687-749`
         // @ v1.32.0).
@@ -102,7 +94,27 @@ pub(super) fn has_done(
         let speculative = task.is_some_and(|it| it.task_type == WorkflowTaskType::Speculative);
         return speculative && commands.peek().is_none();
     }
+    let events = &it.history[after_the_start_of(token) + 1..version.events];
+    // What comes after the start of the next task is no longer of this one.
+    let events = events.iter().map(|event| &event.kind);
+    let mut events = events.take_while(|kind| !matches!(kind, Kind::WorkflowTaskStarted { .. }));
     commands.all(|command| events.any(|kind| shows(kind, command)))
+}
+
+/// The index of the event that comes after the start of the task `token`.
+fn after_the_start_of(token: &WorkflowTaskToken) -> usize {
+    usize::try_from(token.started_event_id).expect("it is a number of an event")
+}
+
+/// Whether the history of `it` says at `version` that a worker has done the task `token`. A task
+/// that has left nothing doesn't keep the numbers of its events, so the next one can have the same.
+fn is_completed(it: &Workflow, version: &Version, token: &WorkflowTaskToken) -> bool {
+    let events = &it.history[..version.events];
+    let end = events
+        .get(after_the_start_of(token))
+        .map(|event| &event.kind);
+    matches!(end, Some(Kind::WorkflowTaskCompleted { logical_seq, .. })
+        if *logical_seq == token.logical_seq)
 }
 
 /// Whether `command` refuses an update. History never hears of that.
@@ -271,21 +283,25 @@ pub(super) fn has_failed(it: &Workflow, version: &Version, token: &WorkflowTaskT
     !runs(&version.state, token) && (has_an_event || token.attempt > 1)
 }
 
-/// Whether the update `id` of `it` stopped waiting for a worker with a change that was made while
-/// the task `token` ran, by the time of `version`. If a task times out, its updates go on waiting.
+/// Whether the answer to the task `token` of `it` has ended the wait of the update `id` with one of
+/// the changes `during`, by their place among all changes of the store. If a task times out, its
+/// updates go on waiting.
 pub(super) fn waits_until(
     it: &Workflow,
-    version: &Version,
+    during: &RangeInclusive<usize>,
     token: &WorkflowTaskToken,
     id: &str,
 ) -> bool {
-    let changes = it.versions.windows(2);
-    let mut changes = changes.take_while(|change| !std::ptr::eq(&raw const change[0], version));
+    let mut changes = it.versions.windows(2);
     changes.any(|change| {
-        let (before, after) = (&change[0].state, &change[1].state);
-        runs(before, token)
-            && before.admitted_updates.contains(id)
-            && !after.admitted_updates.contains(id)
+        let (before, after) = (&change[0], &change[1]);
+        during.contains(&after.order)
+            && runs(&before.state, token)
+            && before.state.admitted_updates.contains(id)
+            && !after.state.admitted_updates.contains(id)
+            // Somebody else can close the run while a worker has its task. That ends the wait as
+            // well, and says nothing of the worker's answer.
+            && (after.state.is_open() || is_completed(it, after, token))
     })
 }
 

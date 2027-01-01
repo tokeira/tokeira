@@ -96,7 +96,12 @@ impl Turns {
 /// A run whose end is overdue can wait a long time for it, as long as one of its calls to others
 /// is under way. Until then every change of the run comes with the same deadline once more.
 #[derive(Default)]
-pub(super) struct Jobs(Mutex<HashMap<RunKey, watch::Sender<VersionedTransition>>>);
+pub(super) struct Jobs {
+    runs: Mutex<HashMap<RunKey, watch::Sender<VersionedTransition>>>,
+    /// The run of each job that has begun.
+    #[cfg(test)]
+    begun: Mutex<Vec<RunKey>>,
+}
 
 impl Jobs {
     /// Something is due in `version` of `run`. If that has a job, it hears of it. If not, this
@@ -106,7 +111,7 @@ impl Jobs {
         run: RunKey,
         version: VersionedTransition,
     ) -> Option<watch::Receiver<VersionedTransition>> {
-        match self.0.lock().expect("jobs lock poisoned").entry(run) {
+        match self.runs.lock().expect("jobs lock poisoned").entry(run) {
             hash_map::Entry::Occupied(job) => {
                 job.get().send_replace(version);
                 None
@@ -120,13 +125,25 @@ impl Jobs {
     /// Whether the job of `run`, which hears `versions`, is done. It isn't if something has come
     /// since it has looked at them.
     fn is_done(&self, run: RunKey, versions: &watch::Receiver<VersionedTransition>) -> bool {
-        let mut jobs = self.0.lock().expect("jobs lock poisoned");
+        let mut jobs = self.runs.lock().expect("jobs lock poisoned");
         // Compared under the lock. What comes after this finds no job, and begins one.
         let done = !versions.has_changed().is_ok_and(|changed| changed);
         if done {
             jobs.remove(&run);
         }
         done
+    }
+
+    /// How many jobs have begun for `run`, and how many of them there are.
+    #[cfg(test)]
+    pub(super) fn of(&self, run: RunKey) -> (usize, usize) {
+        let begun = self.begun.lock().expect("jobs lock poisoned");
+        let begun = begun.iter().filter(|it| **it == run).count();
+        let runs = self.runs.lock().expect("jobs lock poisoned");
+        (
+            begun,
+            runs.get(&run).map_or(0, watch::Sender::receiver_count),
+        )
     }
 }
 
@@ -155,6 +172,11 @@ impl TimeoutEvaluator for Deadlines {
             return Ok(None);
         };
         if let Some(versions) = fast.jobs.is_due(run, version) {
+            #[cfg(test)]
+            {
+                let mut begun = fast.jobs.begun.lock().expect("jobs lock poisoned");
+                begun.push(run);
+            }
             let due = Due {
                 key: key.clone(),
                 log,
@@ -415,7 +437,7 @@ mod tests {
         assert!(!jobs.is_done(run, &versions));
         assert_eq!(*versions.borrow_and_update(), version(3));
         assert!(jobs.is_done(run, &versions));
-        assert!(jobs.0.lock().unwrap().is_empty());
+        assert!(jobs.runs.lock().unwrap().is_empty());
         assert!(jobs.is_due(run, version(4)).is_some());
     }
 }

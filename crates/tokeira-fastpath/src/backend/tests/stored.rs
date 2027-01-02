@@ -51,15 +51,23 @@ impl Server {
         })
     }
 
+    /// What memory has `run` as. `None` if it is only in the store.
+    pub(super) fn version_in_memory(&self, run: RunKey) -> Option<u64> {
+        let tables = (0..LOGS).map(|log| self.logs().residents().table(log));
+        let mut found = tables.filter_map(|table| table.get(run).map(Resident::version));
+        found.next()
+    }
+
     /// Where the copy of `run` is, once there is one of the run as it is now.
     pub(super) async fn copied_to(&self, run: RunKey) -> Place {
-        let now = || {
-            let tables = (0..LOGS).map(|log| self.logs().residents().table(log));
-            let mut found = tables.filter_map(|table| table.get(run).map(Resident::version));
-            found.next().expect("the run is in memory")
-        };
         let copy = async || self.store.run(run).await.unwrap();
-        let is_there = async || copy().await.is_some_and(|row| row.version == now());
+        let is_there = async || {
+            // It can only have left memory once there is such a copy.
+            let now = self.version_in_memory(run);
+            copy()
+                .await
+                .is_some_and(|row| now.is_none_or(|now| row.version == now))
+        };
         self.until("the copy of a run", is_there).await;
         copy().await.unwrap().place
     }
@@ -74,16 +82,37 @@ impl Server {
 
     /// A new workflow begins in `log`. A copy goes to its next place only together with a change.
     pub(super) async fn another_begins(&self, log: u8) {
-        let is_new = |id: &&String| {
-            let table = self.logs().residents().table(log);
-            table.get(run_key(id, RUN)).is_none()
-        };
-        let id = ids_in(log, 20).iter().find(is_new).cloned().unwrap();
-        let start = StartRequest {
-            task_queue: TaskQueueName(OTHERS.into()),
-            ..start_request(&id, RUN, self.now())
-        };
-        self.send(start).await.unwrap();
+        for id in ids_in(log, 200) {
+            let run = run_key(&id, RUN);
+            let is_stored = self.store.run(run).await.unwrap().is_some();
+            if is_stored || self.version_in_memory(run).is_some() {
+                continue;
+            }
+            let start = StartRequest {
+                task_queue: TaskQueueName(OTHERS.into()),
+                ..start_request(&id, RUN, self.now())
+            };
+            self.send(start).await.unwrap();
+            return;
+        }
+        panic!("all of them have run");
+    }
+
+    /// What the store's row of `workflow_id`, whose last run is `run`, has for a start.
+    pub(super) async fn decides(&self, workflow_id: &str, run: RunKey) -> Decides {
+        let rows = self.store.last_runs(&[hash_of(workflow_id)]).await.unwrap();
+        let row = rows.into_iter().next().unwrap().unwrap();
+        assert_eq!(row.run, run);
+        let LastRunBody { key, decides } = LastRunBody::read(&row.body).unwrap();
+        assert_eq!(key.business_id, workflow_id);
+        decides.unwrap()
+    }
+
+    /// `run` has finished and is in `log`. Let it leave memory, so that only the store has it.
+    pub(super) async fn forgets(&self, log: u8, run: RunKey) {
+        self.deletes_at(log, run).await;
+        self.logs().residents().let_go(log).await;
+        assert_eq!(self.version_in_memory(run), None, "somebody uses it");
     }
 
     /// When the store may delete `run`, which has finished and is in `log`. Its visibility record is
@@ -285,12 +314,7 @@ async fn the_row_of_a_workflow_id_says_what_a_start_decides_by() {
     let workflow = async || {
         let run = run_key(WORKFLOW, RUN);
         server.copied_to(run).await;
-        let rows = server.store.last_runs(&[hash_of(WORKFLOW)]).await.unwrap();
-        let row = rows.into_iter().next().unwrap().unwrap();
-        assert_eq!(row.run, run);
-        let LastRunBody { key, decides } = LastRunBody::read(&row.body).unwrap();
-        assert_eq!(key.business_id, WORKFLOW);
-        (decides.unwrap(), server.run().await)
+        (server.decides(WORKFLOW, run).await, server.run().await)
     };
     let start = server.start_request();
     let started_by = start.request.request_id.0.clone();

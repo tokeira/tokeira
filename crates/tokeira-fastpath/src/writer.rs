@@ -39,11 +39,11 @@
 //!   So if an attempt had no more than that, or had rows, the next one may take twice as long,
 //!   up to a minute. The first that works ends this. Everybody else is refused after five
 //!   seconds all the same, and a server that stops waits for no attempt that has taken longer.
-//! - **The store refuses the content, or has a row that was taken for new.** The writer sends
-//!   the changes again without the copies of runs that were to go with them, and tells the
-//!   source of the copies if that works. If the store still refuses, it sends the changes one by
-//!   one, so that only the one that is to blame gets an error. A row that was taken for new it
-//!   looks up and notes in memory (the module `rows`).
+//! - **The store refuses the content.** The writer sends the changes again without the copies of
+//!   runs that were to go with them, and tells the source of the copies if that works. If the
+//!   store still refuses, it sends the changes one by one, so that only the one that is to blame
+//!   gets an error (the module `rows`). A row that was taken for new and exists is the same to
+//!   it.
 //! - **The log belongs to somebody else.** All writers stop at once. If the store hasn't said by
 //!   then who that is, the writer looks it up once everybody is answered, for the log output.
 //!
@@ -95,7 +95,6 @@ mod tests;
 use batch::Batch;
 pub use batch::{CopySource, Pressure, Room, RunCopy};
 use line::Line;
-use rows::LeftOut;
 
 /// How long one call of the store may take, how long an append may fail before others are
 /// refused, and the longest pause between two attempts.
@@ -598,7 +597,8 @@ impl Task {
     /// the store may refuse for another one's sake goes back to those that wait.
     async fn write(&mut self, mut batch: Batch) -> Result<(), StopReason> {
         let (log, residents) = (self.writer.log, self.writer.residents.clone());
-        let mut left_out: Option<LeftOut> = None;
+        // The copies that the store has refused, and why.
+        let mut left_out: Option<(Vec<RunKey>, AppendError)> = None;
         loop {
             batch.decide(log, &residents).await;
             batch.trims(log, &residents, self.writer.next);
@@ -606,9 +606,10 @@ impl Task {
             let why = match self.append(&appends, &batch).await {
                 Ok(()) => {
                     self.apply(batch, &begins).await?;
-                    if let Some(left_out) = left_out {
-                        self.without(left_out).await?;
+                    if let Some((runs, why)) = left_out {
+                        self.without(&runs, &why);
                     }
+                    residents.let_go(log).await;
                     return Ok(());
                 }
                 Err(NotDurable::Never(why)) => why,
@@ -623,41 +624,14 @@ impl Task {
                 return self.refused(batch.changes, why);
             }
             // A change can be to blame as well. That shows when it is sent without them.
-            let copies = LeftOut {
-                runs: mem::take(&mut batch.copied),
-                stored: mem::take(&mut batch.stored),
-                why,
-            };
+            let runs = mem::take(&mut batch.copied);
             if batch.changes.is_empty() {
-                return self.without(copies).await;
+                self.without(&runs, &why);
+                return Ok(());
             }
-            left_out = Some(copies);
+            left_out = Some((runs, why));
             batch = batch.without_copies();
         }
-    }
-
-    /// Find out which of `changes` it is that the store won't take.
-    fn refused(&mut self, mut changes: Vec<Waiting>, why: AppendError) -> Result<(), StopReason> {
-        let AppendError::Refused(why) = why else {
-            let why = "the store has a row for an append that adds none".to_owned();
-            let log = self.writer.log;
-            let reason = StopReason::Diverged { log, why };
-            for change in changes {
-                change.answer(Err(reason.clone().into()));
-            }
-            return Err(reason);
-        };
-        if let [_] = changes.as_slice() {
-            for change in changes {
-                change.answer(Err(WriteError::ChangeRefused(why.clone())));
-            }
-            return Ok(());
-        }
-        self.one_by_one = changes.len();
-        for change in changes.drain(..).rev() {
-            self.waiting.push_front(change);
-        }
-        Ok(())
     }
 
     /// Make all `appends` durable, and with the last segment what `batch` does to other rows.

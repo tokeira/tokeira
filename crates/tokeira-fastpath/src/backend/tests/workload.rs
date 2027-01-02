@@ -6,8 +6,8 @@ use proptest::{prelude::*, sample::select, strategy::ValueTree as _, test_runner
 use tokeira_kernel::HistoryEventKind as Kind;
 
 use crate::testing::{
-    TAILS, TailBound, on_a_paused_clock,
-    workload::{Mishap, Mix, run, scripts},
+    LONG, TAILS, TailBound, on_a_paused_clock,
+    workload::{Mishap, Mix, run, scripts, until_all_has_ended},
 };
 
 const FAMILIES: Mix = Mix {
@@ -67,6 +67,19 @@ proptest! {
     fn nobody_hears_of_what_is_not_durable(script in scripts(OUTAGES), tail in tails()) {
         on_a_paused_clock(async {
             run(&script, tail).await;
+        });
+    }
+
+    // Feature: fast-path, Property 8: a call for a run is answered the same whether the run is in
+    // memory, has left it and is read back, or was only in the store when the server started. All
+    // who ask at the same time cause one read, and a call for a run in memory causes none.
+    #[test]
+    fn nobody_can_tell_where_a_run_is(
+        script in select(&[FAMILIES, RESTARTS, OUTAGES][..]).prop_flat_map(scripts),
+    ) {
+        on_a_paused_clock(async {
+            let world = until_all_has_ended(&script, LONG).await;
+            world.asks_everything().await;
         });
     }
 }

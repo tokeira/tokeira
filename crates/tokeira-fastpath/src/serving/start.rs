@@ -55,7 +55,7 @@ use tokio::{
 };
 use uuid::Uuid;
 
-use super::{Holds, StopReason};
+use super::{Holds, StopReason, find::set_aside};
 use crate::{
     record::{Claim, FrameReader},
     residents::{Mismatch, Table},
@@ -406,22 +406,12 @@ impl OneLog {
 
 /// Put the run of `row` into `table`, which is that of `log`. If that can't be, the others go on
 /// without it.
-pub(super) fn load(log: u8, table: &mut Table, row: &StoredRunRow) {
+fn load(log: u8, table: &mut Table, row: &StoredRunRow) {
     let loaded = stored::read(row).map_err(Mismatch::from);
     let loaded = loaded.and_then(|(key, copy, nodes)| table.load(row.run, key, copy, nodes));
     if let Err(why) = loaded {
         set_aside(log, table, row.run, &why.to_string());
     }
-}
-
-fn set_aside(log: u8, table: &mut Table, run: RunKey, why: &str) {
-    tracing::error!(
-        log,
-        run = %run.0,
-        why,
-        "a workflow of the fast path is stored, but it can't be read. The others go on without it"
-    );
-    table.set_aside(run, why);
 }
 
 /// What a start has read of a log so far.

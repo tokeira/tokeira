@@ -1179,6 +1179,11 @@ impl ChasmEngine {
     /// deadline may be an earlier one. So an older version changes nothing here. The same
     /// version may replace itself: a sweep may have its deadline from the state itself, and
     /// that one counts more than the timer tasks'.
+    ///
+    /// Without a deadline and without an entry there is nothing to do. An entry made then
+    /// would stay for ever if the timer was dropped because the execution has ended. An
+    /// older version that comes after that finds no newer one and can arm its deadline. That
+    /// costs one sweep, which finds nothing due.
     pub(crate) fn arm_timer(
         &self,
         key: &ExecutionKey,
@@ -1189,10 +1194,11 @@ impl ChasmEngine {
             return false;
         };
         // Compared under the lock, so that nothing newer comes in between.
-        if timers
-            .get(key)
-            .is_some_and(|armed| version.staleness_check(&armed.version) == Staleness::Behind)
-        {
+        let counts = match timers.get(key) {
+            Some(armed) => version.staleness_check(&armed.version) != Staleness::Behind,
+            None => deadline.is_some(),
+        };
+        if !counts {
             return false;
         }
         timers.insert(
@@ -1217,10 +1223,13 @@ impl ChasmEngine {
     }
 
     /// Drop the timer of an execution that the store no longer has, whatever its version.
+    /// An embedder can also call this for one that has ended. Such a one waits for nothing
+    /// any more, and the engine would keep an entry without a deadline for it.
     ///
-    /// A commit from before the deletion that is announced only now arms it again. That
-    /// does no harm: the sweep then finds no execution, and drops the timer once more.
-    pub(crate) fn drop_timer(&self, key: &ExecutionKey) {
+    /// Whoever has read the execution before that, such as a commit that is announced only
+    /// now, can still arm a deadline. That does no harm: once it is due, the sweep finds no
+    /// execution, or one that has ended, and drops the timer once more.
+    pub fn drop_timer(&self, key: &ExecutionKey) {
         if let Ok(mut timers) = self.timers.lock() {
             timers.remove(key);
         }
@@ -2316,6 +2325,69 @@ mod tests {
                 .is_err()
         );
         assert_eq!(repo.load_execution(&key).await.unwrap(), before);
+    }
+}
+
+#[cfg(test)]
+mod timer_tests {
+    use std::sync::atomic::AtomicI64;
+
+    use async_trait::async_trait;
+    use tokeira_chasm::{Component as _, archetype_id_for_fqn};
+    use tokeira_storage::InMemoryChasmNodeStore;
+
+    use super::*;
+    use crate::chasm::{
+        ChasmTimerSweeper, TimeoutEvaluator,
+        test_support::{self as ts, Root},
+    };
+
+    const VERSION: VersionedTransition = VersionedTransition::new(0, 1);
+
+    /// Sees the state from before the end of an execution, which comes before it has answered.
+    struct SeesTheOldState(Arc<ChasmEngine>);
+
+    #[async_trait]
+    impl TimeoutEvaluator for SeesTheOldState {
+        async fn evaluate_timeouts(
+            &self,
+            key: &ExecutionKey,
+            _: i64,
+        ) -> anyhow::Result<Option<(VersionedTransition, Option<i64>)>> {
+            self.0.drop_timer(key);
+            Ok(Some((VERSION, None)))
+        }
+    }
+
+    #[tokio::test]
+    async fn an_execution_that_ends_during_a_sweep_keeps_no_entry() {
+        let engine = ts::engine(
+            Arc::new(InMemoryChasmNodeStore::new()),
+            Arc::new(AtomicI64::new(5)),
+            ts::sink(),
+        );
+        let key = ts::key(0);
+        ts::start(&engine, key.clone()).await;
+        ts::arm(&engine, &key, 5);
+        let sweeper = ChasmTimerSweeper::new(engine.clone()).with_evaluator(
+            archetype_id_for_fqn(Root::FQN),
+            Arc::new(SeesTheOldState(engine.clone())),
+        );
+        assert_eq!(sweeper.sweep_once().await, 1);
+        assert!(engine.timers.lock().unwrap().is_empty());
+    }
+
+    // The store doesn't have this one any more.
+    #[tokio::test]
+    async fn a_deadline_armed_after_the_end_goes_when_it_is_due() {
+        let engine = ts::engine(
+            Arc::new(InMemoryChasmNodeStore::new()),
+            Arc::new(AtomicI64::new(5)),
+            ts::sink(),
+        );
+        assert!(engine.arm_timer(&ts::key(0), VERSION, Some(5)));
+        assert_eq!(ChasmTimerSweeper::new(engine.clone()).sweep_once().await, 1);
+        assert!(engine.timers.lock().unwrap().is_empty());
     }
 }
 

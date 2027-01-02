@@ -19,7 +19,7 @@ use tokeira_runtime::{
     CompletionDeployment, QueryResult, StartWorkflowResult, StartedActivityTask,
     StartedWorkflowTask, WorkflowActivation,
 };
-use tokeira_storage::fast_path::{Append, Call, Fault, InMemoryFastPathStore, Step as At};
+use tokeira_storage::fast_path::{Append, Call, Fault, InMemoryFastPathStore, LOGS, Step as At};
 use tokeira_types::{ExecutionStatus, QueueKey, TaskKind, TaskQueueName};
 use tokio::{
     sync::watch,
@@ -32,7 +32,7 @@ use crate::{
     keeper::Keeper,
     record::Record,
     testing::{
-        LONG, SHORT, Script, TAILS, TailBound, Turn, frames_of, turns,
+        LONG, SHORT, Script, TAILS, TailBound, Turn, frames_of, residents_beside, turns,
         workflows::{
             self, NAMESPACE_ID, QUEUE, completion, kinds_of, payloads, request, run_key,
             signal_request, worker,
@@ -49,6 +49,7 @@ mod closes;
 mod completion;
 mod cross_run;
 mod large;
+mod memory;
 mod nexus;
 mod polls;
 mod queries;
@@ -67,6 +68,9 @@ const STICKY: &str = "worker-sticky-queue";
 
 /// The queue of workflows that are only there to be many.
 const OTHERS: &str = "others-queue";
+
+/// What [`Server::log_down`] says if no log can be reached.
+const EVERY_LOG: u8 = u8::MAX;
 
 /// The log of a workflow ID.
 fn log_of(workflow_id: &str) -> u8 {
@@ -181,7 +185,8 @@ struct Server {
     store: InMemoryFastPathStore,
     /// Whether the store can't be reached at the moment.
     down: Arc<AtomicBool>,
-    /// The one log that can't be reached at the moment, or [`LOGS`] if there is none.
+    /// The log that can't be reached at the moment, or [`EVERY_LOG`], or [`LOGS`] if there is none.
+    /// The rows beside the logs can be read, so a start finds out that its workflow ID is free.
     log_down: Arc<AtomicU8>,
     /// Whether the store can't be reached any more once it has written something.
     loses_an_answer: Arc<AtomicBool>,
@@ -197,6 +202,11 @@ struct Server {
     holds: Arc<AtomicBool>,
     /// How often this server has called it.
     calls: Arc<AtomicUsize>,
+    /// How many of these calls were for the row of a workflow ID, and how many for a run.
+    reads: Arc<[AtomicUsize; 2]>,
+    /// Whether the store says nothing to these at the moment. Those that it gets then are never
+    /// answered.
+    silent: Arc<[AtomicBool; 2]>,
     /// Changes whenever a call of this server gets on.
     steps: Arc<watch::Sender<()>>,
     clock: Clock,
@@ -246,6 +256,10 @@ impl Server {
         let calls = Arc::<AtomicUsize>::default();
         let (down, loses_an_answer) = <(Arc<AtomicBool>, Arc<AtomicBool>)>::default();
         let (is_down, count) = (down.clone(), calls.clone());
+        let reads = Arc::<[AtomicUsize; 2]>::default();
+        let counts = reads.clone();
+        let silent = Arc::<[AtomicBool; 2]>::default();
+        let says_nothing = silent.clone();
         let loses = loses_an_answer.clone();
         let loses_only_an_answer = Arc::<AtomicBool>::default();
         let loses_only = loses_only_an_answer.clone();
@@ -263,17 +277,29 @@ impl Server {
         let gets_on = steps.clone();
         let faults = Script(move |call: Call<'_>, step| -> Turn {
             gets_on.send_replace(());
+            let mut is_silent = false;
             if step == At::Sent {
                 count.fetch_add(1, Ordering::Relaxed);
+                let row = match call {
+                    Call::LastRuns(_) => Some(0),
+                    Call::Run(_) => Some(1),
+                    _ => None,
+                };
+                if let Some(row) = row {
+                    counts[row].fetch_add(1, Ordering::Relaxed);
+                    is_silent = says_nothing[row].load(Ordering::Relaxed);
+                }
             }
             if step == At::Written && loses.swap(false, Ordering::Relaxed) {
                 is_down.store(true, Ordering::Relaxed);
             }
-            let mut lost = step == At::Written && loses_only.swap(false, Ordering::Relaxed);
+            let is_append = matches!(call, Call::Append(_));
+            let is_written = is_append && step == At::Written;
+            let mut lost = is_written && loses_only.swap(false, Ordering::Relaxed);
             if let Call::Append(Append { log, .. }) | Call::Segments { log, .. } = call {
-                lost |= log == down_log.load(Ordering::Relaxed);
+                lost |= [log, EVERY_LOG].contains(&down_log.load(Ordering::Relaxed));
             }
-            let on_its_way = step == At::Sent && matches!(call, Call::Append(_));
+            let on_its_way = step == At::Sent && is_append;
             let takes = on_its_way && slow.load(Ordering::Relaxed);
             let one_less = |left: usize| left.checked_sub(1);
             let mut refused = on_its_way
@@ -285,6 +311,9 @@ impl Server {
             }
             let is_down = is_down.clone();
             Box::pin(async move {
+                if is_silent {
+                    std::future::pending::<()>().await;
+                }
                 if takes {
                     sleep(Duration::from_millis(10)).await;
                 }
@@ -297,6 +326,7 @@ impl Server {
         let logs = Logs::new(
             Arc::new(store.with_faults(Arc::new(faults))),
             Arc::new(Keeper::with_bound(tail.0, tail.1)),
+            residents_beside(tail),
             move || claim.load(Ordering::Relaxed),
         );
         let queries = BufferedQueryRegistry::default();
@@ -322,6 +352,8 @@ impl Server {
             refused_run,
             holds,
             calls,
+            reads,
+            silent,
             steps,
             clock,
             queries,

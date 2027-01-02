@@ -30,9 +30,12 @@ use tokeira_runtime::{
 use tokeira_types::RunId;
 
 use super::{
-    Arc, FastPath, IdGuard, Step, WorkflowRun, clients::cancel_answered,
-    cross_run::policy_of_the_parent, decided, execution_key, id_of, is_missing, log_of, state_of,
-    take_state, timers::namespace_of, unless_missing,
+    Arc, FastPath, IdGuard, Step, WorkflowRun,
+    clients::{cancel_answered, prepare_start},
+    cross_run::policy_of_the_parent,
+    decided, execution_key, id_of, is_missing, log_of, state_of, take_state,
+    timers::namespace_of,
+    unless_missing,
 };
 use crate::{
     child::{child_run, start_request},
@@ -96,20 +99,22 @@ impl FastPath {
         if gone {
             return failed("NAMESPACE_NOT_FOUND");
         }
-        let start = start_request(parent, event, namespace, self.now())?;
+        let mut start = start_request(parent, event, namespace, self.now())?;
+        let key = prepare_start(&mut start, true)?;
         let started = ChildStartResult::Started {
             child_run_id: child,
             workflow_type: start.workflow_type.clone(),
         };
-        // The child can have gone on in another run by now, and then its start, sent again, would
-        // find that one.
-        let begun = self
-            .resolve(start.namespace_id, &start.workflow_id, Some(child))
-            .await?;
-        if begun.is_some() {
+        let (guard, last) = self.lock_to_start(&key, &start).await?;
+        // An earlier attempt can have begun the child, and the child can have gone on in another run
+        // by now. Then its start would find that one, so the child's own run is looked for as well.
+        // Nearly all children have a workflow ID that no run had before. For those one look is
+        // enough.
+        if last.is_some() && unless_missing(self.in_memory(&key).await)?.is_some() {
             return Ok(started);
         }
-        match self.start(start, None, None).await? {
+        let begun = self.start_after(last, guard, key, start, None, None);
+        match begun.await? {
             StartWorkflowResult::Started { .. } => Ok(started),
             // Another attempt has been faster.
             StartWorkflowResult::Rejected {

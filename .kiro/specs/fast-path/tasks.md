@@ -132,7 +132,7 @@ The order follows two risks:
     refused at the end of the log as a whole, add the bytes of such records to the tail's bound, and try to store the
     run again only if that frees something else or the run has changed.
     - _Requirements: 8.6, 9.2, 9.8_
-  - [ ] 6.4 Drop settled runs from memory, and read a run or a workflow ID from the store when memory doesn't know it:
+  - [x] 6.4 Drop settled runs from memory, and read a run or a workflow ID from the store when memory doesn't know it:
     one read for all who wait, and an unknown ID never treated as a free one. Write into the last-run row whether the
     run has taken calls that other runs may repeat (`WorkflowData::taken`), and give those to the next run of its ID.
     - _Requirements: 8.1, 8.2, 8.3, 8.5, 8.7, 10.3, 10.6_

@@ -316,7 +316,7 @@ async fn a_poll_ends_in_time_although_its_task_is_starting() {
 async fn a_start_that_was_never_sent_is_not_made_after_the_end_of_its_poll() {
     let server = Server::new();
     server.begin().await;
-    server.down.store(true, Ordering::Relaxed);
+    server.log_down.store(EVERY_LOG, Ordering::Relaxed);
     let other = start_request(&ids_in(log_of(WORKFLOW), 1)[0], RUN, server.now());
     let fast = server.fast.clone();
     let other = tokio::spawn(async move { fast.start(other, None, None).await });
@@ -325,7 +325,7 @@ async fn a_start_that_was_never_sent_is_not_made_after_the_end_of_its_poll() {
     let polled = server.poll_at(QUEUE, Duration::from_secs(1)).await;
     assert!(polled.is_none());
     assert_eq!(began.elapsed(), Duration::from_secs(2));
-    server.down.store(false, Ordering::Relaxed);
+    server.log_down.store(LOGS, Ordering::Relaxed);
     other.await.unwrap().unwrap();
     let task = server.task().await;
     assert_eq!(task.run_key, run_key(WORKFLOW, RUN));
@@ -384,7 +384,7 @@ async fn a_poll_takes_no_further_task_after_its_time() {
 async fn a_task_that_cant_start_during_an_outage_goes_back_into_its_queue() {
     let server = Server::new();
     server.begin().await;
-    server.down.store(true, Ordering::Relaxed);
+    server.log_down.store(EVERY_LOG, Ordering::Relaxed);
     let queue = queue_of(QUEUE, TaskKind::Workflow);
     let poll = async || {
         let (wait, never) = (Duration::from_secs(20), std::future::pending());
@@ -400,7 +400,7 @@ async fn a_task_that_cant_start_during_an_outage_goes_back_into_its_queue() {
     turns().await;
     assert!(poll().await.unwrap().is_none());
     assert_eq!(server.waiting(QUEUE, TaskKind::Workflow), 1);
-    server.down.store(false, Ordering::Relaxed);
+    server.log_down.store(LOGS, Ordering::Relaxed);
     other.await.unwrap().unwrap();
     let mut found = [
         task_of(poll().await.unwrap()).run_key,

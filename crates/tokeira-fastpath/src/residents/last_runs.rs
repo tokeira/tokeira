@@ -7,12 +7,12 @@
 
 use std::{
     mem,
-    sync::{Arc, Mutex, PoisonError},
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
     time::Duration,
 };
 
 use tokeira_storage::fast_path::{FastPathStore, IdHash, LOGS, LastRunRow};
-use tokio::{sync::oneshot, time::timeout};
+use tokio::{runtime::Handle, sync::oneshot, time::timeout};
 
 /// The most workflow IDs in one read.
 const TOGETHER: usize = 500;
@@ -59,20 +59,26 @@ impl LastRuns {
     /// The answer stays true only while the caller has the lock of the workflow ID. It also
     /// says nothing about runs that the store has no copy of yet, so memory comes first.
     ///
+    /// The read runs on `runtime`, which should live as long as anybody can ask.
+    ///
     /// # Errors
     ///
     /// If the store can't be read, or takes too long.
-    pub async fn get(&self, log: u8, id: IdHash) -> Answer {
+    pub async fn get(&self, runtime: &Handle, log: u8, id: IdHash) -> Answer {
         let (answer, answered) = oneshot::channel();
         let waiting = &self.logs[usize::from(log)];
         let begin = {
-            let mut waiting = waiting.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut waiting = lock(waiting);
             waiting.callers.push((id, answer));
             !mem::replace(&mut waiting.reading, true)
         };
         if begin {
             // Not in this call, which can be dropped at any time and has others waiting for it.
-            tokio::spawn(read(self.store.clone(), waiting.clone()));
+            let reader = Reader {
+                waiting: waiting.clone(),
+                is_over: false,
+            };
+            runtime.spawn(read(self.store.clone(), reader));
         }
         // The time runs from here on, so that the reads before one's own count as well.
         match timeout(PATIENCE, answered).await {
@@ -87,15 +93,38 @@ fn no_answer() -> StoreUnavailable {
     StoreUnavailable(format!("no answer after {PATIENCE:?}"))
 }
 
+fn lock(waiting: &Mutex<Waiting>) -> MutexGuard<'_, Waiting> {
+    waiting.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The one who reads for those who wait.
+///
+/// It can end at any time, because its task ends with its runtime. So it says when it is dropped
+/// that nobody reads any more. Otherwise all who come would wait for it in vain.
+struct Reader {
+    waiting: Arc<Mutex<Waiting>>,
+    /// It has said so, and the next one can read by now.
+    is_over: bool,
+}
+
+impl Drop for Reader {
+    fn drop(&mut self) {
+        if !self.is_over {
+            *lock(&self.waiting) = Waiting::default();
+        }
+    }
+}
+
 /// Read for all who wait, until nobody does.
-async fn read(store: Arc<dyn FastPathStore>, waiting: Arc<Mutex<Waiting>>) {
+async fn read(store: Arc<dyn FastPathStore>, mut reader: Reader) {
     loop {
         let callers: Vec<_> = {
-            let mut waiting = waiting.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut waiting = lock(&reader.waiting);
             // Nothing is read for a caller that is gone.
             waiting.callers.retain(|(_, answer)| !answer.is_closed());
             if waiting.callers.is_empty() {
                 waiting.reading = false;
+                reader.is_over = true;
                 return;
             }
             let together = waiting.callers.len().min(TOGETHER);
@@ -140,7 +169,7 @@ mod tests {
     use uuid::Uuid;
 
     use super::*;
-    use crate::testing::{Script, now, taken};
+    use crate::testing::{Script, now, paused_runtime, taken};
 
     fn id(number: usize) -> IdHash {
         IdHash(Uuid::from_u128(number as u128))
@@ -170,6 +199,11 @@ mod tests {
         (Arc::new(LastRuns::new(Arc::new(store))), gate, reads)
     }
 
+    /// Ask for one ID. If that begins a read, it runs where the test does.
+    async fn get(lookups: &LastRuns, number: usize) -> Answer {
+        lookups.get(&Handle::current(), 1, id(number)).await
+    }
+
     /// Ask for `ids` side by side, and come back once all of them wait.
     async fn ask(
         lookups: &Arc<LastRuns>,
@@ -177,7 +211,7 @@ mod tests {
     ) -> Vec<tokio::task::JoinHandle<Answer>> {
         let tasks = ids.map(|number| {
             let lookups = lookups.clone();
-            tokio::spawn(async move { lookups.get(1, id(number)).await })
+            tokio::spawn(async move { get(&lookups, number).await })
         });
         let tasks: Vec<_> = tasks.collect();
         for _ in 0..tasks.len() + 2 {
@@ -198,7 +232,36 @@ mod tests {
         }
         assert_eq!(*reads.lock().unwrap(), [1, 500, 500, 199]);
         // Nothing is left behind that would keep the next one waiting.
-        assert_eq!(lookups.get(1, id(0)).await, Ok(None));
+        assert_eq!(get(&lookups, 0).await, Ok(None));
+    }
+
+    // The runtime of the one who reads ends, before or while he does.
+    #[test]
+    fn a_read_that_ends_with_its_runtime_strands_nobody() {
+        for begins in [false, true] {
+            let (lookups, gate, reads) = held(None);
+            let [stays, ends] = [(); 2].map(|()| paused_runtime());
+            let began = stays.block_on(async { Instant::now() });
+            let asked = [0, 1].map(|number| {
+                let (lookups, ends) = (lookups.clone(), ends.handle().clone());
+                stays.spawn(async move { lookups.get(&ends, 1, id(number)).await })
+            });
+            stays.block_on(yield_now());
+            if begins {
+                ends.block_on(yield_now());
+            }
+            assert_eq!(*reads.lock().unwrap(), vec![2; usize::from(begins)]);
+            drop(ends);
+            stays.block_on(async {
+                for asked in asked {
+                    let error = asked.await.unwrap().unwrap_err();
+                    assert_eq!(error.0, "the read was given up");
+                }
+                assert_eq!(began.elapsed(), Duration::ZERO);
+                gate.add_permits(1);
+                assert_eq!(get(&lookups, 0).await, Ok(None));
+            });
+        }
     }
 
     #[tokio::test(start_paused = true)]
@@ -233,7 +296,7 @@ mod tests {
     async fn a_store_without_an_answer_is_given_up_after_five_seconds() {
         let (lookups, _gate, _) = held(None);
         let begun = Instant::now();
-        let error = lookups.get(1, id(0)).await.unwrap_err();
+        let error = get(&lookups, 0).await.unwrap_err();
         assert_eq!(begun.elapsed(), PATIENCE);
         assert_eq!(error.0, "no answer after 5s");
     }

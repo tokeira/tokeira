@@ -432,8 +432,14 @@ impl Workflow {
         let closing = now.closing()?;
         let taken = now.taken()?.to_vec();
         now.forget_volatile()?;
+        let recalled = now.take_state()?.context("it only forgets")?;
+        // It can leave memory and come back at any time, and nobody may notice that.
+        ensure!(
+            state.is_open() || recalled == state,
+            "{run:?} has ended with something that isn't stored"
+        );
         self.versions.push(Version {
-            recalled: now.take_state()?.context("it only forgets")?,
+            recalled,
             state,
             events: history.len(),
             closing,

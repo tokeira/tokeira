@@ -38,6 +38,7 @@ use crate::{
     },
 };
 
+mod find;
 mod history;
 mod stopping;
 
@@ -81,12 +82,17 @@ async fn act(
     let archetype = world.lock().unwrap().archetype;
     let id = id_hash(NAMESPACE, archetype, workflow_id);
     let guard = logs.lock(log, &[id]).await.ok()?;
+    // The run stays in memory until the change is durable.
+    let last = logs.last_run(log, id, Some(&guard)).await.ok()?;
     let mut deletes = None;
     let frame = {
         let table = logs.residents().table(log);
-        let last = table.last_run(id);
-        let state = last.and_then(|last| states_of(&table).remove(&last.run));
-        let last = last.map(|last| (last.run, state.unwrap()));
+        let row = table.last_run(id).and_then(|last| last.row);
+        let last = last.as_ref().map(|(run, _)| {
+            let resident = table.get(*run).expect("it is pinned");
+            let (version, nodes) = (resident.version(), resident.nodes().clone());
+            (*run, RunState { version, nodes })
+        });
         let runs = |state: &RunState| {
             let root = state.nodes[b"".as_slice()].metadata.lifecycle_state;
             !root.unwrap().is_closed()
@@ -94,12 +100,12 @@ async fn act(
         let mut world = world.lock().unwrap();
         match (act, last) {
             (Act::Start(_), Some((_, state))) if runs(&state) => return None,
-            (Act::Start(step), _) => world.create(workflow_id, step, None).1,
+            (Act::Start(step), _) => world.create(workflow_id, step, row).1,
             (Act::Change(step), Some((run, state))) if runs(&state) => {
                 world.change(run, &state, step)
             }
             (Act::Chain, Some((run, state))) if runs(&state) => {
-                world.close_and_start(run, &state, None).1
+                world.close_and_start(run, &state, row).1
             }
             (Act::Delete, Some((run, state))) if !runs(&state) => {
                 deletes = Some(only(run));
@@ -129,7 +135,7 @@ fn logs_of(
     store: Arc<dyn FastPathStore>,
     holds: impl Fn() -> bool + Send + Sync + 'static,
 ) -> Arc<Logs> {
-    Logs::new(store, Arc::new(NoCopies), holds)
+    Logs::new(store, Arc::new(NoCopies), Residents::default(), holds)
 }
 
 /// Do as a client asks. It has to work.
@@ -1081,8 +1087,10 @@ async fn who_waits_for_a_workflow_id_is_refused_with_all_others() {
     let store = InMemoryFastPathStore::default();
     let down = Arc::new(AtomicBool::new(false));
     let is_down = down.clone();
-    let faulty = store.with_faults(Arc::new(Script(move |_: Call<'_>, _| {
-        now(is_down.load(Ordering::Relaxed).then_some(Fault::NoAnswer))
+    // The row of the ID can be read, so the start gets as far as its append.
+    let faulty = store.with_faults(Arc::new(Script(move |call: Call<'_>, _| {
+        let is_down = is_down.load(Ordering::Relaxed) && !matches!(call, Call::LastRuns(_));
+        now(is_down.then_some(Fault::NoAnswer))
     })));
     let logs = served(faulty);
     logs.ready().await.unwrap();

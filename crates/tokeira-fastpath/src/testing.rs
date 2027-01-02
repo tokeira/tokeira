@@ -23,7 +23,8 @@ use tokeira_storage::{
     ExpectedVersion, NodeWrite,
     fast_path::{
         Append, AppendError, Begins, Call, DeleteRun, FastPathStore, Fault, Faults,
-        InMemoryFastPathStore, RunPart, Segment, Step as At, StoreRun, Trim,
+        InMemoryFastPathStore, LOGS, Place, RunPart, RunTable, Segment, Step as At, StoreRun,
+        StoredRunRow, Trim,
     },
 };
 use tokeira_types::{NamespaceId, RunKey};
@@ -35,10 +36,12 @@ use tracing::{Subscriber, field::Field, span};
 use uuid::Uuid;
 
 use crate::{
+    nodes::place,
     record::{
         Change, Claim, Create, Frame, FrameReader, NodeChange, Nodes, Record, StoredCopy, Whole,
     },
     residents::{Residents, Table},
+    serving::Logs,
     stored,
     workflow::workflow_archetype,
     writer::{CopySource, Room, RunCopy},
@@ -62,6 +65,31 @@ pub(crate) const LONG: TailBound = (16 * 1024 * 1024, 4_096);
 pub(crate) const SHORT: TailBound = (0, 0);
 /// It makes no difference where a server finds the runs.
 pub(crate) const TAILS: [TailBound; 2] = [LONG, SHORT];
+
+/// The memory of a server with such a tail. If the log keeps nothing that a copy can have, memory
+/// keeps no run that it can do without.
+pub(crate) fn residents_beside(tail: TailBound) -> Residents {
+    match tail {
+        SHORT => Residents::with_bound(0),
+        _ => Residents::default(),
+    }
+}
+
+/// Say of each run in the memory of `logs` that its visibility record is written, and let those go
+/// that memory can do without then. Nobody writes these records yet.
+pub(crate) async fn visibility_is_written(logs: &Logs) {
+    for log in 0..LOGS {
+        {
+            let mut table = logs.residents().table(log);
+            let owing = table.runs().filter(|(_, run)| run.owes_visibility());
+            let owing: Vec<RunKey> = owing.map(|(run, _)| run).collect();
+            for run in owing {
+                table.visibility_written(run);
+            }
+        }
+        logs.residents().let_go(log).await;
+    }
+}
 
 /// [`NAMESPACE`] as the store has it.
 pub(crate) fn namespace() -> NamespaceId {
@@ -283,6 +311,42 @@ impl World {
         last_runs
     }
 
+    /// Which run the row of each workflow ID names if a log holds these frames, in this order. An ID
+    /// without a row isn't in there. This goes by what happened to the runs, and not by what the
+    /// frames say of rows.
+    pub(crate) fn last_run_rows(&self, frames: &[Bytes]) -> BTreeMap<&str, RunKey> {
+        let (mut last_runs, mut rows) = (BTreeMap::new(), BTreeMap::new());
+        for frame in frames {
+            match Record::read(frame).unwrap() {
+                Record::Create(start) | Record::CloseAndStart { start, .. } => {
+                    let id = self.keys[&start.run].business_id.as_str();
+                    last_runs.insert(id, start.run);
+                }
+                // A copy of the last run brings the row with it. One of an earlier run doesn't.
+                Record::Stored { run, .. } => {
+                    let id = self.keys[&run].business_id.as_str();
+                    if last_runs.get(id) == Some(&run) {
+                        rows.insert(id, run);
+                    }
+                }
+                Record::Deleted { run, .. } => {
+                    let id = self.keys[&run].business_id.as_str();
+                    let was_the_last = last_runs.get(id) == Some(&run);
+                    // Whichever the row names, the ID has no run any more. Otherwise a later start
+                    // would find an earlier run.
+                    if was_the_last || rows.get(id) == Some(&run) {
+                        rows.remove(id);
+                    }
+                    if was_the_last {
+                        last_runs.remove(id);
+                    }
+                }
+                _ => {}
+            }
+        }
+        rows
+    }
+
     fn remember(&mut self, frame: &Bytes, effects: Vec<Effect>) {
         let before = self.effects.insert(bare(frame), effects);
         assert!(before.is_none(), "no two changes are the same");
@@ -291,8 +355,9 @@ impl World {
     fn begin(&mut self, workflow_id: &str, step: Step) -> (RunKey, Vec<NodeWrite>) {
         self.made += 1;
         let id = Uuid::from_u128(u128::from(self.made));
-        let run = RunKey(id);
         let key = ExecutionKey::new(NAMESPACE, workflow_id, id.to_string());
+        // Whoever reads a run from the store sees whether it is the one that its key says.
+        let (_, run) = place(&key).unwrap();
         self.keys.insert(run, key);
         (run, self.write(None, step))
     }
@@ -744,6 +809,60 @@ pub(crate) async fn taken(store: &InMemoryFastPathStore, log: u8, owner: Uuid) -
     number + 1
 }
 
+/// The row of `run` has `body` in it from now on, whatever that is, and no parts. No server may
+/// have the log of the run.
+pub(crate) async fn replace_row(store: &InMemoryFastPathStore, run: RunKey, body: Vec<u8>) {
+    let row = store.run(run).await.unwrap().unwrap();
+    let StoredRunRow {
+        log,
+        namespace,
+        version,
+        place,
+        ..
+    } = row;
+    let owner = Uuid::from_u128(1);
+    let first = taken(store, log, owner).await;
+    let finished = matches!(place, Place::Finished { .. });
+    let record = Record::Stored {
+        run,
+        copy: StoredCopy {
+            version,
+            finished,
+            parts: Vec::new(),
+        },
+        last_run: true,
+        visibility_owed: false,
+    };
+    let row = StoreRun {
+        run,
+        namespace,
+        version,
+        place,
+        parts: 0,
+        body,
+        replaces: Some(match finished {
+            true => RunTable::Finished,
+            false => RunTable::Active,
+        }),
+        last_run: None,
+    };
+    let append = Append {
+        log,
+        owner,
+        first,
+        segments: &[Segment {
+            number: first,
+            begins: Begins::Frame,
+            body: record.frame().unwrap().to_vec(),
+        }],
+        stored: &[row],
+        parts: &[],
+        deleted: &[],
+        trim: None,
+    };
+    store.append(append).await.unwrap();
+}
+
 /// The runs of a table as this module sees them.
 pub(crate) fn states_of(table: &Table) -> BTreeMap<RunKey, State> {
     let runs = table.runs().map(|(run, resident)| {
@@ -801,9 +920,13 @@ impl Subscriber for Lines {
 
 /// Run `test` on a paused clock.
 pub(crate) fn on_a_paused_clock<T>(test: impl Future<Output = T>) -> T {
+    paused_runtime().block_on(test)
+}
+
+/// A runtime of one thread with a paused clock of its own.
+pub(crate) fn paused_runtime() -> tokio::runtime::Runtime {
     let mut runtime = tokio::runtime::Builder::new_current_thread();
-    let runtime = runtime.enable_time().start_paused(true).build().unwrap();
-    runtime.block_on(test)
+    runtime.enable_time().start_paused(true).build().unwrap()
 }
 
 /// Let `time` pass on the paused clock, in steps, so that what falls due in between has happened

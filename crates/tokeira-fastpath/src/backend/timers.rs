@@ -234,13 +234,13 @@ impl Work for Due {
 }
 
 impl FastPath {
-    /// The version of a run and its earliest deadline. A run that has closed has none.
+    /// The version of a run and its earliest deadline. `None` if it doesn't run any more, and then
+    /// the engine keeps no entry for it.
     fn next_deadline(&self, log: u8, run: RunKey) -> Option<(VersionedTransition, Option<i64>)> {
         let table = self.logs.residents().table(log);
-        let resident = table.get(run)?;
+        let resident = table.get(run).filter(|it| *it.stage() == Stage::Running)?;
         let root = &resident.nodes().get(ROOT)?.metadata;
-        let runs = *resident.stage() == Stage::Running;
-        let next = runs.then(|| root.outbox.earliest_pure_deadline()).flatten();
+        let next = root.outbox.earliest_pure_deadline();
         Some((root.versioned_transition, next))
     }
 

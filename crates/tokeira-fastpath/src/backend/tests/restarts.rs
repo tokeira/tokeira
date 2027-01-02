@@ -411,7 +411,7 @@ async fn deadlines_that_fall_due_while_the_store_is_away_are_done_after_that() {
     for id in &ids {
         server.begin_with_a_second(id).await;
     }
-    server.down.store(true, Ordering::Relaxed);
+    server.log_down.store(EVERY_LOG, Ordering::Relaxed);
     let history = server.waits.receiver(run_key(&ids[0], RUN), 2).await;
     // Nobody knows whether these appends came through, so their callers wait. What comes to the
     // same logs after them is refused.
@@ -429,7 +429,7 @@ async fn deadlines_that_fall_due_while_the_store_is_away_are_done_after_that() {
     }
     assert!(!history.has_changed().unwrap());
 
-    server.down.store(false, Ordering::Relaxed);
+    server.log_down.store(LOGS, Ordering::Relaxed);
     // The longest pause of a deadline is five seconds, and so is the one of the writer.
     let all = async {
         for id in &ids {
@@ -567,9 +567,9 @@ async fn a_deadline_that_was_stored_without_an_answer_is_kept() {
         server.calls.load(Ordering::Relaxed)
     };
     // The write was sent once, its answer got lost, and then the log was read.
-    let has_read_the_log = |server: &Server, calls: usize| {
+    let has_read_the_log = |server: &Server, before: usize| {
         assert!(!server.loses_only_an_answer.load(Ordering::Relaxed));
-        assert_eq!(server.calls.load(Ordering::Relaxed), calls + 2);
+        assert_eq!(server.calls.load(Ordering::Relaxed), before + 2);
     };
     // The event that the deadline has brought came at that time.
     let comes = async |server: &Server, kind: &str, began: OffsetDateTime, after: i64| {
@@ -613,7 +613,8 @@ async fn a_deadline_that_was_stored_without_an_answer_is_kept() {
     server.ready().await.unwrap();
     let calls = loses_the_next_answer(&server);
     server.begin_with_a_second(WORKFLOW).await;
-    has_read_the_log(&server, calls);
+    // It has asked for the row of its workflow ID before that.
+    has_read_the_log(&server, calls + 1);
     let began = server.now();
     comes(&server, "WorkflowExecutionTimedOut", began, 1).await;
 }
@@ -624,16 +625,16 @@ async fn a_deadline_that_was_stored_without_an_answer_is_kept() {
 async fn a_start_counts_also_if_its_client_has_gone() {
     let server = Server::new();
     server.ready().await.unwrap();
-    server.down.store(true, Ordering::Relaxed);
+    server.log_down.store(EVERY_LOG, Ordering::Relaxed);
     let (fast, start) = (server.fast.clone(), server.start_request());
-    let calls = server.calls.load(Ordering::Relaxed);
     let client = tokio::spawn(async move { fast.start(start, None, None).await });
-    server.calls_after(calls).await;
+    turns().await;
+    assert_eq!(server.logs().sent(log_of(WORKFLOW)), 1);
     let run = run_key(WORKFLOW, RUN);
     assert!(server.load_run(run).await.unwrap().is_none());
     client.abort();
     assert!(client.await.unwrap_err().is_cancelled());
-    server.down.store(false, Ordering::Relaxed);
+    server.log_down.store(LOGS, Ordering::Relaxed);
     assert_eq!(server.task().await.run_key, run);
 }
 

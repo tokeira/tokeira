@@ -44,7 +44,7 @@ fn next_to(token: &ActivityTaskToken) -> Attempt {
 
 impl Server {
     /// [`WORKFLOW`] waits for its activity, which no worker has started.
-    async fn begin_an_activity(&self) {
+    pub(super) async fn begin_an_activity(&self) {
         self.begin().await;
         self.task().await;
         self.complete(vec![schedule_activity()]).await;
@@ -56,7 +56,7 @@ impl Server {
             .await
     }
 
-    async fn finish(&self, attempt: Attempt, who: &str) -> Result<WorkflowState> {
+    pub(super) async fn finish(&self, attempt: Attempt, who: &str) -> Result<WorkflowState> {
         let (result, who) = (payloads("done"), WorkerIdentity(who.into()));
         let request = request("complete", self.now());
         self.complete_activity(attempt, result, Some(who), request)

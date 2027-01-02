@@ -5,7 +5,10 @@ use tokeira_chasm::{
 use tokeira_storage::fast_path::InMemoryFastPathStore;
 
 use super::*;
-use crate::testing::{ARCHETYPE, NAMESPACE, NoCopies, metadata, segments_of};
+use crate::{
+    residents::Residents,
+    testing::{ARCHETYPE, NAMESPACE, NoCopies, metadata, segments_of},
+};
 
 /// The logs of one store as the engine sees them.
 struct Engine {
@@ -52,7 +55,13 @@ fn pointer(run: u128, status: LifecycleState) -> CurrentRun {
 impl Engine {
     async fn new() -> Self {
         let store = InMemoryFastPathStore::default();
-        let logs = Logs::new(Arc::new(store.clone()), Arc::new(NoCopies), || true);
+        let residents = Residents::default();
+        let logs = Logs::new(
+            Arc::new(store.clone()),
+            Arc::new(NoCopies),
+            residents,
+            || true,
+        );
         logs.open();
         logs.ready().await.unwrap();
         let nodes = LogNodes::new(logs.clone());

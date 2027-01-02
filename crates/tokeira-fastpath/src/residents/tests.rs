@@ -14,6 +14,8 @@ use crate::{
     testing::{self, ARCHETYPE, NAMESPACE, State, Step, World, counted, counted_on, running},
 };
 
+mod idle;
+
 const SMALL: Step = Step {
     bytes: 40,
     closes: false,
@@ -41,12 +43,16 @@ impl Tail {
 }
 
 impl Table {
-    /// Forget who has made what of this, and what of it is handed out. A server that has only just
-    /// read its logs has the same runs as the one before it, and differs in this.
+    /// Forget who has made what of this, what of it is handed out, and who has used what. A server
+    /// that has only just read its logs has the same runs as the one before it, and differs in this.
     pub(crate) fn is_as_found(&mut self) {
+        assert!(self.has_idle());
         self.found = Found::default();
+        self.idle = Idle::default();
         for resident in self.runs.values_mut() {
             resident.is_found();
+            resident.used = 0;
+            resident.deliveries = None;
         }
     }
 
@@ -708,7 +714,7 @@ fn a_run_that_was_written_again_as_a_whole_is_needed_from_there() {
     frames.push(again.clone());
     let residents = Arc::new(Residents::default());
     *residents.table(2) = table(1, &frames[..6]);
-    let _pinned = residents.pin(2, run).unwrap();
+    let _pinned = residents.table(2).pin(run).unwrap();
     residents.table(2).apply(7, &again).unwrap();
     let table = residents.table(2);
     let resident = table.get(run).unwrap();
@@ -838,72 +844,6 @@ fn a_run_without_a_root_is_refused() {
     let child: Nodes = BTreeMap::<Vec<u8>, ChasmNode>::new();
     let loaded = Table::default().load(run, key, copy(1), child);
     assert_eq!(loaded, Err(Mismatch::NoRoot(run)));
-}
-
-#[test]
-fn a_finished_run_may_leave_once_nobody_needs_it() {
-    let mut world = World::default();
-    let (run, frames, _) = story(&mut world);
-    let residents = Arc::new(Residents::default());
-    *residents.table(1) = table(1, &frames);
-    let may_leave = || residents.table(1).get(run).unwrap().may_leave();
-    let finished = StoredCopy {
-        finished: true,
-        ..copy(6)
-    };
-    residents
-        .table(1)
-        .apply(7, &stored(run, copy(6), false, false))
-        .unwrap();
-    assert!(!may_leave(), "something may still be owed");
-    residents.table(1).settle(run);
-    assert!(!may_leave(), "its copy is still among the active runs");
-    residents
-        .table(1)
-        .apply(8, &stored(run, finished, false, false))
-        .unwrap();
-    assert!(may_leave());
-    let pinned = residents.pin(1, run).unwrap();
-    assert!(!may_leave(), "somebody uses it");
-    drop(pinned);
-    assert!(may_leave());
-}
-
-#[test]
-fn a_pin_outlives_its_run() {
-    let mut world = World::default();
-    let (run, frames, _) = story(&mut world);
-    let residents = Arc::new(Residents::default());
-    *residents.table(0) = table(1, &frames);
-    let pinned = residents.pin(0, run).unwrap();
-    residents
-        .table(0)
-        .apply(7, &world.deleted(run, None))
-        .unwrap();
-    assert!(residents.pin(0, run).is_none());
-    // The same key again. What was pinned before isn't this run.
-    *residents.table(0) = table(8, &frames);
-    let shares = || Arc::strong_count(&residents.table(0).get(run).unwrap().pins) - 1;
-    assert_eq!(shares(), 0);
-    let again = residents.pin(0, run).unwrap();
-    drop(pinned);
-    assert_eq!(shares(), 1);
-    drop(again);
-    assert_eq!(shares(), 0);
-}
-
-/// Memory lets no run go that somebody uses, and somebody can let go while memory is looked
-/// at.
-#[test]
-fn a_pin_needs_no_lock_to_be_dropped() {
-    let mut world = World::default();
-    let (run, frames, _) = story(&mut world);
-    let residents = Residents::default();
-    *residents.table(0) = table(1, &frames);
-    let pinned = residents.pin(0, run).unwrap();
-    let table = residents.table(0);
-    drop(pinned);
-    assert_eq!(Arc::strong_count(&table.get(run).unwrap().pins), 1);
 }
 
 #[test]

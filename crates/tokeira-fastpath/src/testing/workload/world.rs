@@ -45,14 +45,16 @@ use crate::{
     backend::{FastPath, FastPathConfig},
     callback::CallbackData,
     keeper::Keeper,
-    residents::{Residents, id_of},
+    record::log_for,
+    residents::{Residents, id_hash},
     serving::{Logs, Serving},
     stored,
     testing::{
-        Script, State, TailBound, Turn, states_of,
+        Script, State, TailBound, Turn, residents_beside, states_of,
         truth::{Name, Truth, Version, Workflow},
+        visibility_is_written,
     },
-    workflow::nanos,
+    workflow::{nanos, workflow_archetype},
     writer::WriteError,
 };
 
@@ -62,7 +64,8 @@ const HANGOVER: Duration = Duration::from_secs(20);
 
 /// Everything around the clients and workers.
 pub(crate) struct World {
-    tail: TailBound,
+    /// How much room the next server has in its tails.
+    tail: Mutex<TailBound>,
     store: InMemoryFastPathStore,
     truth: Mutex<Truth>,
     /// The time at which all this has begun, on the clock of the servers and on that of the tasks.
@@ -80,6 +83,8 @@ pub(crate) struct World {
     made: AtomicU64,
     /// How often the store was called.
     calls: AtomicU64,
+    /// How often each run was read from it.
+    reads: Mutex<BTreeMap<RunKey, usize>>,
     /// What clients and workers have sent.
     sent: Mutex<Sent>,
     /// The calls to each address.
@@ -250,9 +255,11 @@ impl Server {
         let reach = Arc::<Reach>::default();
         let (of, me, claims) = (world.itself.clone(), reach.clone(), reach.clone());
         let faults = Script(move |call: Call<'_>, step| turn(of.clone(), me.clone(), call, step));
+        let tail = *lock(&world.tail);
         let logs = Logs::new(
             Arc::new(world.store.with_faults(Arc::new(faults))),
-            Arc::new(Keeper::with_bound(world.tail.0, world.tail.1)),
+            Arc::new(Keeper::with_bound(tail.0, tail.1)),
+            residents_beside(tail),
             move || !claims.replaced.load(Ordering::Relaxed),
         );
         let mut config = FastPathConfig {
@@ -286,11 +293,18 @@ fn turn(world: Weak<World>, reach: Arc<Reach>, call: Call<'_>, step: At) -> Turn
         Call::Append(append) => Some((append.log, append.first)),
         _ => None,
     };
+    let read = match call {
+        Call::Run(run) if step == At::Sent => Some(run),
+        _ => None,
+    };
     Box::pin(async move {
         let world = world.upgrade()?;
         // One without the claim asks for the logs now and then, until its process is stopped.
         if !reach.replaced.load(Ordering::Relaxed) {
             world.calls.fetch_add(1, Ordering::Relaxed);
+        }
+        if let Some(run) = read {
+            *lock(&world.reads).entry(run).or_default() += 1;
         }
         let mut is_new = false;
         match (append, step) {
@@ -443,7 +457,7 @@ impl World {
             i64::try_from(now.unix_timestamp_nanos()).expect("it is before the year 2262")
         };
         let world = Arc::new_cyclic(|itself| Self {
-            tail,
+            tail: Mutex::new(tail),
             store: InMemoryFastPathStore::default(),
             truth: Mutex::default(),
             began,
@@ -455,6 +469,7 @@ impl World {
             busy: Mutex::default(),
             made: AtomicU64::default(),
             calls: AtomicU64::default(),
+            reads: Mutex::default(),
             sent: Mutex::default(),
             heard: Mutex::default(),
             handed_out: Mutex::default(),
@@ -468,6 +483,11 @@ impl World {
         assert!(first.is_ok(), "the world has the sender");
         drop(first);
         world
+    }
+
+    /// The servers from the next one on have so much room in their tails.
+    pub(super) fn next_servers_have(&self, tail: TailBound) {
+        *lock(&self.tail) = tail;
     }
 
     /// Have a server at all times. If it is gone, somebody notices, and another one comes.
@@ -540,7 +560,7 @@ impl World {
         }
         let names = self.truth().names();
         for name in &names {
-            self.looks_up(tables, name).await;
+            self.names_the_last_run(tables, name).await;
         }
         let truth = self.truth();
         let runs = holds.keys().chain(memory.keys());
@@ -562,25 +582,27 @@ impl World {
         }
     }
 
-    /// Memory doesn't know the last run of a workflow if that had finished when it was stored. Its
-    /// row says so. The servers here look for no such row yet, so that is done in their place.
-    async fn looks_up(&self, tables: &Residents, name: &Name) {
+    /// Memory knows the last run of a workflow after a start, or the row of its ID does. A server
+    /// looks at the row only if memory says nothing.
+    async fn names_the_last_run(&self, tables: &Residents, name: &Name) {
         let last = *self.truth().runs_of(name).last().expect("it has a run");
-        let unknown = |log: u8| {
-            let table = tables.table(log);
-            let id = id_of(table.get(last)?)?;
-            table.last_run(id).is_none().then_some((log, id))
+        let (namespace, workflow_id) = (name.0.0.to_string(), &name.1);
+        let log = log_for(&namespace, workflow_id);
+        let id = id_hash(&namespace, workflow_archetype(), workflow_id);
+        let known = tables.table(log).last_run(id);
+        let named = match known {
+            Some(known) => Some(known.run),
+            None => {
+                let rows = self.store.last_runs(&[id]).await;
+                let row = rows.expect("a store without faults answers").remove(0);
+                row.map(|row| row.run)
+            }
         };
-        let Some((log, id)) = (0..LOGS).find_map(unknown) else {
-            return;
-        };
-        let rows = self.store.last_runs(&[id]).await;
-        let row = rows.expect("a store without faults answers").remove(0);
-        match row.map(|row| row.run) {
-            Some(run) if run == last => tables.table(log).is_the_last(last),
-            other => self.is_wrong(format!(
-                "nobody knows that {last:?} is the last run of {name:?}, and its row has {other:?}"
-            )),
+        if named != Some(last) {
+            self.is_wrong(format!(
+                "{last:?} is the last run of {name:?}, and memory says {known:?} and in the end \
+                 {named:?}"
+            ));
         }
     }
 
@@ -667,6 +689,22 @@ impl World {
         lock(&self.truth)
     }
 
+    /// The server that clients reach, or the last one that they did.
+    pub(super) fn server(&self) -> Arc<Server> {
+        let server = self.server.borrow().clone();
+        server.expect("there was one from the beginning")
+    }
+
+    /// How often the store was called by now.
+    pub(super) fn calls(&self) -> u64 {
+        self.calls.load(Ordering::Relaxed)
+    }
+
+    /// How often each run was read from the store since the last time that somebody asked this.
+    pub(super) fn takes_reads(&self) -> BTreeMap<RunKey, usize> {
+        mem::take(&mut *lock(&self.reads))
+    }
+
     /// What has gone wrong.
     pub(crate) fn mishaps(&self) -> BTreeSet<Mishap> {
         let weather = lock(&self.weather);
@@ -722,8 +760,9 @@ impl World {
         let mut again = false;
         loop {
             let known = lock(&self.known).clone();
-            let server = self.server.borrow().clone();
-            let server = server.expect("there was one from the beginning");
+            let server = self.server();
+            // So any call can be the first one that finds its run only in the store.
+            visibility_is_written(server.fast.logs()).await;
             let asked = Asked {
                 of: server.number,
                 since: self.truth().changes(),
@@ -831,8 +870,7 @@ impl World {
 
     /// The server stops in good order.
     async fn restarts(self: Arc<Self>) {
-        let server = self.server.borrow().clone();
-        let server = server.expect("there was one from the beginning");
+        let server = self.server();
         lock(&self.weather).has(Mishap::Restart);
         tokio::select! {
             () = server.is_gone() => {}
@@ -840,6 +878,16 @@ impl World {
         }
         lock(&self.weather).has(Mishap::Restart);
         server.reach.gone.cancel();
+    }
+
+    /// The server stops in good order, and the next one serves.
+    pub(super) async fn has_another_server(self: &Arc<Self>) {
+        let mut servers = self.server.subscribe();
+        servers.mark_unchanged();
+        self.clone().restarts().await;
+        let changed = servers.changed().await;
+        assert!(changed.is_ok(), "the world has the sender");
+        self.check();
     }
 
     /// Nothing goes wrong any more.
@@ -923,20 +971,17 @@ impl World {
             }
         }
 
-        let mut servers = self.server.subscribe();
-        servers.mark_unchanged();
-        self.clone().restarts().await;
-        let changed = servers.changed().await;
-        assert!(changed.is_ok(), "the world has the sender");
-        self.check();
+        self.has_another_server().await;
         // It has read all of the store, so it has to show how everything has ended.
         let runs: Vec<_> = self.truth().workflows().map(|(run, _)| run).collect();
         for run in runs {
             self.reads(run).await;
         }
-        let calls = self.calls.load(Ordering::Relaxed);
+        // What the others have left of the log goes, now that nobody needs it.
+        self.server().fast.logs().rests().await;
+        let calls = self.calls();
         sleep(Duration::from_secs(3600)).await;
-        let more = self.calls.load(Ordering::Relaxed) - calls;
+        let more = self.calls() - calls;
         assert_eq!(more, 0, "the store is called although nothing happens");
         assert_eq!(*lock(&self.heard), heard, "somebody is called once more");
         self.check();

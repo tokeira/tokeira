@@ -84,13 +84,13 @@ async fn the_first_task_of_the_new_run_has_the_update() {
 async fn no_run_begins_without_its_update() {
     let server = Server::new();
     server.ready().await.unwrap();
-    server.down.store(true, Ordering::Relaxed);
+    server.log_down.store(EVERY_LOG, Ordering::Relaxed);
     let sent = server.starts_and_updates(server.start_request(), "u1");
     let sent = sent.await;
     assert!(!server.has_run(RUN));
     sent.abort();
     assert!(sent.await.unwrap_err().is_cancelled());
-    server.down.store(false, Ordering::Relaxed);
+    server.log_down.store(LOGS, Ordering::Relaxed);
     assert_eq!(server.next_updates().await, ["u1"]);
 }
 
@@ -100,7 +100,7 @@ async fn no_run_begins_without_its_update() {
 async fn a_call_ends_in_time_although_its_start_is_in_doubt() {
     let server = Server::new();
     server.ready().await.unwrap();
-    server.down.store(true, Ordering::Relaxed);
+    server.log_down.store(EVERY_LOG, Ordering::Relaxed);
     let (began, second) = (Instant::now(), Duration::from_secs(1));
     let call = UpdateCall {
         timeout: second,
@@ -110,7 +110,7 @@ async fn a_call_ends_in_time_although_its_start_is_in_doubt() {
     let sent = server.start_and_update(start, call, NewRunRefusals::default());
     asks_to_try_again(sent.await);
     assert_eq!(began.elapsed(), second);
-    server.down.store(false, Ordering::Relaxed);
+    server.log_down.store(LOGS, Ordering::Relaxed);
     let start = server.another_start(3, "start");
     let sent = server.starts_and_updates(start, "u1").await;
     // The writer tries again after a pause.

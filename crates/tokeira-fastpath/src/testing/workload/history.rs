@@ -69,6 +69,12 @@ fn accepted(kind: &Kind) -> Option<&String> {
     }
 }
 
+/// All updates that a worker of `it` has taken on.
+pub(super) fn updates_of(it: &Workflow) -> Vec<String> {
+    let taken = it.history.iter().filter_map(|event| accepted(&event.kind));
+    taken.cloned().collect()
+}
+
 pub(super) fn is_accepted(it: &Workflow, version: &Version, update_id: &str) -> bool {
     it.has(version, |kind| {
         accepted(kind).is_some_and(|id| id == update_id)

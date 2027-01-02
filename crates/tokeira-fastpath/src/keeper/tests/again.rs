@@ -1,8 +1,5 @@
-//! What is done once more, and when: a record that goes to the end of the log, a copy that the store
-//! has refused, and a question that it hasn't answered. None of that goes on for ever, and no
-//! change waits for it.
-
-use tokio::time::Instant;
+//! What is done once more, and when: a record that goes to the end of the log, and a copy that the
+//! store has refused. None of that goes on for ever, and no change waits for it.
 
 use super::*;
 
@@ -175,48 +172,6 @@ async fn a_move_that_was_refused_is_tried_again_after_a_turn_of_the_log() {
         }
     }
     assert_eq!(bench.table().to_move().next(), None);
-    bench.agrees().await;
-}
-
-/// The store doesn't say which run has the row of a workflow ID. The copy of the ID's next run waits
-/// for that, and nothing else does.
-#[tokio::test(start_paused = true)]
-async fn a_question_without_an_answer_holds_up_no_change() {
-    let bound = (8 * KIB, 1_000);
-    let mut bench = Bench::new(bound).await;
-    let mut ids = ids();
-    let workflow_id = ids.next().unwrap();
-    bench.short(&workflow_id).await;
-    for workflow_id in ids.by_ref().take(40) {
-        bench.short(&workflow_id).await;
-    }
-    let mut bench = bench.next(bound).await;
-    bench.is_silent.store(true, Ordering::Relaxed);
-    let second = bench.short(&workflow_id).await;
-    let begun = Instant::now();
-    let mut others = Vec::new();
-    // Each of these changes is answered well.
-    for workflow_id in ids.by_ref().take(40) {
-        others.push(bench.short(&workflow_id).await);
-    }
-    assert!(
-        begun.elapsed() < Duration::from_secs(60),
-        "{:?}",
-        begun.elapsed()
-    );
-    assert_eq!(bench.place(second).await, None);
-    assert!(bench.place(others[0]).await.is_some());
-    assert!(bench.table().tail.bytes() < 2 * bound.0);
-
-    bench.is_silent.store(false, Ordering::Relaxed);
-    for workflow_id in ids.by_ref().take(40) {
-        bench.short(&workflow_id).await;
-    }
-    let place = bench.place(second).await;
-    assert!(matches!(place, Some(Place::Finished { .. })), "{place:?}");
-    let id = id_hash(NAMESPACE, workflow_archetype(), &workflow_id);
-    let rows = bench.store.last_runs(&[id]).await.unwrap();
-    assert_eq!(rows[0].as_ref().map(|row| row.run), Some(second));
     bench.agrees().await;
 }
 

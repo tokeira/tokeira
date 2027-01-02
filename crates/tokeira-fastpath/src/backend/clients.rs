@@ -14,8 +14,8 @@ use tokeira_runtime::{
 use tokeira_types::{ExecutionStatus, QueueKey, RunKey, TaskKind, WorkerIdentity};
 
 use super::{
-    Arc, ExecutionKey, FastPath, IdGuard, NotOnFastPath, Step, WorkflowRun, decided, execution_key,
-    place, polls::started_workflow_task, state_of,
+    Arc, ExecutionKey, FastPath, IdGuard, Loaded, NotOnFastPath, Step, WorkflowRun, decided,
+    execution_key, place, polls::started_workflow_task, state_of,
 };
 
 /// What a client or a parent asks for that would end a workflow to use its ID.
@@ -41,13 +41,23 @@ impl FastPath {
         callback_limit: Option<usize>,
         refuse_new: Option<String>,
     ) -> Result<StartWorkflowResult> {
-        refuse_start(&req)?;
-        prepare_start(&mut req, true)?;
-        let key = execution_key(req.namespace_id, &req.workflow_id, req.run_id);
-        (_, req.run_key) = place(&key)?;
-        self.ready().await?;
-        let guard = self.lock(&key).await?;
-        let last = self.last_run(req.namespace_id, &req.workflow_id)?;
+        let key = prepare_start(&mut req, true)?;
+        let (guard, last) = self.lock_to_start(&key, &req).await?;
+        self.start_after(last, guard, key, req, callback_limit, refuse_new)
+            .await
+    }
+
+    /// [`Self::start`] once it is prepared, for a caller that has the lock of its ID. `key` is that
+    /// of the new run, and `last` the run that had the ID before.
+    pub(super) async fn start_after(
+        self: &Arc<Self>,
+        last: Option<(ExecutionKey, Loaded)>,
+        guard: IdGuard,
+        key: ExecutionKey,
+        req: StartRequest,
+        callback_limit: Option<usize>,
+        refuse_new: Option<String>,
+    ) -> Result<StartWorkflowResult> {
         if let Some((last, loaded)) = &last {
             let state = state_of(&loaded.run)?;
             match resolve_conflict(state, loaded.run.start_request_id()?, &req)? {
@@ -232,7 +242,7 @@ pub(super) fn cancel_answered(run: &WorkflowRun, chain: &str) -> Result<Option<W
 ///
 /// A start that names a version would need its tasks to go only to workers of that version, and
 /// the fast path has one queue for a name.
-pub(super) fn refuse_start(req: &StartRequest) -> Result<(), NotOnFastPath> {
+fn refuse_start(req: &StartRequest) -> Result<(), NotOnFastPath> {
     let names_a_version = req.versioning_override.is_some()
         || req.deployment.is_some()
         || req.build_id.is_some()
@@ -248,15 +258,23 @@ pub(super) fn refuse_start(req: &StartRequest) -> Result<(), NotOnFastPath> {
 /// Settle what a start decides before any workflow is looked up, and name the caller of an eager
 /// one as the worker that its first task starts for. v1.32.0 writes the identity of the request
 /// into that task's event, also an empty one (`create_workflow_util.go @ v1.32.0`). The kernel
-/// starts the task together with the workflow if somebody is named.
+/// starts the task together with the workflow if somebody is named. Gives the key of the run that
+/// is to begin.
 ///
 /// `answers_eagerly` is false for a call whose answer has no place for the task.
-pub(super) fn prepare_start(req: &mut StartRequest, answers_eagerly: bool) -> Result<()> {
+///
+/// # Errors
+///
+/// If the fast path can't carry it out ([`NotOnFastPath`]), or the request is wrong.
+pub(super) fn prepare_start(req: &mut StartRequest, answers_eagerly: bool) -> Result<ExecutionKey> {
+    refuse_start(req)?;
     prepare_start_request(req, answers_eagerly)?;
     req.reserved_poller_identity = req
         .eager_execution_accepted
         .then(|| WorkerIdentity(req.request.caller_identity.clone().unwrap_or_default()).into());
-    Ok(())
+    let key = execution_key(req.namespace_id, &req.workflow_id, req.run_id);
+    (_, req.run_key) = place(&key)?;
+    Ok(key)
 }
 
 /// What becomes of the start `req` if `state` is the last run of its workflow ID, and

@@ -534,12 +534,10 @@ before. It gains the following.
   it sends the changes one by one, also those whose callers have gone, and each keeps its lock until its turn is over.
   The one that is refused again gets an error and nothing of it is applied. All columns are numbers, times, UUIDs and
   bytes, so no text of a workflow can cause this. It is the safety net for a limit that nobody has thought of.
-- **A row that exists already.** After `RowExists` the writer sends the append again without its copies, so changes
-  don't wait. Once that has worked, it looks the last-run rows up that it took for new, and puts what it finds into
-  memory, so that the next copies of those runs are updates. It does so itself and before the next append, because
-  nobody else can change the rows then. If it finds nothing that memory didn't know, the keeper hears of it, as it does
-  after `Refused`. The changes that come meanwhile wait, so the look-up ends after 5 seconds if the store doesn't answer
-  it. The keeper hears of that too, and the changes go on. None is refused because of a look-up.
+- **A row that exists already.** `RowExists` is the same to the writer as `Refused`: the append goes again without its
+  copies, and the keeper hears of it. A workflow ID that was taken for new can't cause it. Whoever begins a run asks for
+  the row of the ID first if memory doesn't know the ID, and the records of the log keep that right from then on. So the
+  writer looks up no row, and no change waits for a look-up.
 - **Being replaced.** `NotOwner`, or other bytes under this server's number, stops all four writers at once. If those
   bytes are a claim, they name the new owner. Otherwise the writer looks it up afterwards, when everybody is answered,
   and only the log output gets it. If the log row still names this server, the log output says that as a defect.
@@ -569,6 +567,11 @@ struct Resident {
     bytes: usize,
     /// Each pin is a share of it. Dropping one needs no lock and can't count for a later run.
     pins: Arc<()>,
+    /// Its last use, as a number that grows with each, while memory could do without it. Otherwise 0.
+    used: u64,
+    /// The deliveries of its callbacks, pinned, once somebody has looked for them. `Some(None)` if
+    /// there are none.
+    deliveries: Option<Option<Pinned>>,
 }
 
 enum Stage {
@@ -593,9 +596,24 @@ struct LastRun {
 ```
 
 - **Dropping.** A run may leave memory when it is `Settled`, the log needs nothing of it, its copy is in the table of
-  finished runs, nobody has it pinned, and nobody has the lock of its workflow ID, because what memory knows of the ID
-  goes with it. Dropping also clears it from the CHASM engine's timers and from the run index. The least recently used
-  go first, when the cache of settled runs passes its bound.
+  finished runs, and nobody has it pinned. If it is the last run of its workflow ID, the row of the ID has to say so as
+  well. What memory knows of the ID goes with that run, so nobody may have the lock of the ID either. An earlier run
+  leaves all the same, because an ID in use can have its lock taken all the time. Whoever needs an earlier run for more
+  than one look pins it. Nobody can pin the first record of a callback delivery before it is there, so the deliveries of
+  each workflow have a lock of their own. The least recently used go first, when the cache of settled runs passes its
+  bound.
+- **When runs are dropped.** Each append and each read of a run ends with a look at the cache, and nothing else does. A
+  run that a call has pinned then stays, and goes after the next append or read of its log once the call is through. So
+  only the calls that are under way can keep more in memory than the bound says. A poll of a run that has closed is
+  answered at once, so clients that wait for old runs keep none there.
+- **Timers go at the close.** The CHASM engine has an entry for each run that had a deadline. A run that has ended waits
+  for nothing any more, so its entry goes when it closes, and not only when the run leaves memory. Somebody can have read
+  the run just before that and set its timer just after. If the run had no deadline then, that makes no entry. If it had
+  one, the entry goes when it is due.
+- **Callback deliveries go after their workflow.** They are stored as a run of their own, but nobody asks for them
+  except on behalf of their workflow. So no last-run row names them, and the workflow has them pinned while it is in
+  memory itself. If a workflow is read back, the first who needs its callbacks looks for their deliveries. If these
+  can't be read, he gets an error. To say that no attempt was made would be wrong.
 - **Owing.** A finished run that owes something stays in memory, and counts with the running workflows towards their
   share. So a visibility store that falls behind leads to refused starts and not to full memory.
 - **When nothing is owed any more.** The change that ends a run leaves a task for each thing that the run owes. Most
@@ -609,16 +627,33 @@ struct LastRun {
   is 6 KiB. Measured in a release build with 100,000 workflows, each with 0.6 to 2 KiB of data, one takes 4.7 KiB beside
   them if it waits for a timer, 5.4 KiB if it waits for a worker, and 5.6 KiB if it waits for an activity.
 - **Looking up.** Every read of a run goes through one place. If the run isn't there, that place reads the store, once
-  for all who ask at the same time, and keeps the run pinned while they use it.
+  for all who ask at the same time, and keeps the run pinned while they use it. The read is a task of its own and ends
+  after 5 seconds at most, so a caller who gives up takes it from nobody and leaves nothing behind. It runs on the Tokio
+  runtime on which the fast path was opened, because that of a caller can end sooner. However it ends, its entry and its
+  marks end with it. All of this holds for the lookups of workflow IDs as well. A query that waits for a worker doesn't
+  pin its run. If the run has left by the time a worker takes the query, that costs one more read, and the answer is the
+  same.
+- **What comes back can be too old.** While a run is read it can be deleted, or it can begin, end, be stored and leave
+  memory. So each read has a mark in memory, and a run that leaves sets the mark of its read. Then what the store has
+  said doesn't count, and it is asked again. The mark goes with its read, so none are left however many reads overlap.
+- **A run that can't be read.** Whoever asks for it gets an error that names it, and its workflow ID stays taken. If it
+  still has something to do, memory notes the reason, and the log keeps what it has of the run. If it had finished,
+  nothing of it stays in memory, because there can be any number of those, and the next call reads it again. The key in
+  the body is compared with the row. Otherwise a run with a damaged key would stand for another workflow, and its own
+  ID would be free. The log output names each such run once.
 - **Unknown isn't absent.** If memory doesn't know a workflow ID, the answer is "unknown" until the store has been
   asked. The start's lock on the workflow ID is held from the lookup until the new run is durable. Nobody else can own
-  the logs meanwhile, so what the start decided by is still true then. The prototype shares 4,096 locks among all runs.
-  Here each log has 16,384 of its own. At high rates some 1,800 are held at any moment in all, and lookups hold theirs
-  longer. IDs of two logs never share a lock. Otherwise a change of one log could wait for an append of another that is
-  in doubt, and nobody would tell it.
+  the logs meanwhile, so what the start decided by is still true then. A new ID costs this one read of its row, and the
+  workflow causes no other read until it has left memory. Whoever only asks which run is the last has no lock, so memory
+  learns nothing about the ID from him, and for an ID that it doesn't know each such call reads the row. The prototype
+  shares 4,096 locks among all runs. Here each log has 16,384 of its own. At high rates some 1,800 are held at any
+  moment in all, and lookups hold theirs longer. IDs of two logs never share a lock. Otherwise a change of one log could
+  wait for an append of another that is in doubt, and nobody would tell it.
 - **Lookups travel together.** Each log has at most one lookup of workflow IDs in flight. IDs that arrive meanwhile go
-  with the next one, up to 500 at a time. At 3,000 starts a second that is a handful of IDs in about a millisecond. A
-  start waits five seconds at most, the lookup before its own included.
+  with the next one, up to 500 at a time. At 3,000 starts a second that is a handful of IDs in about a millisecond.
+- **A start has five seconds to find out.** They begin before it waits for the lock of its ID, and end once the last run
+  of the ID is read. After that the answer is `UNAVAILABLE`, and nothing was submitted. If each start had the time of a
+  whole read, those of one ID that wait for each other would wait the longer the more they are.
 
 A run that is loaded forgets what v1.32.0 also keeps only in memory, such as a speculative workflow task. Its timers are
 set and its waiting tasks are handed to matching again. This is what the prototype does after a replay (`reset_volatile`
@@ -836,6 +871,10 @@ the note stays. A sender that has closed can still repeat its close policy, also
 that starts does it again unless the copy of the sender is among the finished runs. So that note stays until the store
 has that copy. That is safe because the copy never goes back to the active runs (see The keeper). The list is empty for
 a run that nobody has called, and a start reads nothing more for it.
+
+A parent repeats the start of a child if it crashed before it had recorded the first one. The child can have gone on in
+another run by then, and the start would find that one. So it also looks for the run that it was to begin, but only if
+the workflow ID has had a run at all. Nearly every child has an ID of its own, and for that the one lookup is enough.
 
 The notes of a sender that is open stay until it closes, also those of calls whose answer it has recorded. Senders on
 the fast path are short-lived, so the list stays short. If one workflow asks another to cancel and that changes nothing,
@@ -1492,8 +1531,8 @@ nothing.
 | A growth limit | As in `run-growth-limits` | As in `run-growth-limits` |
 | Overload, memory or tail over its bound | `StartRefusedForLoad` | As in `load-driven-admission` |
 | No memory left to load a further running workflow | `NoRoomToLoad` | `UNAVAILABLE` |
-| A stored run that can't be read | `RunSetAside { run, reason }` | `DATA_LOSS` naming the run |
-| The store can't be read for a lookup | `StoreUnavailable` | `UNAVAILABLE` |
+| A stored run that can't be read | `LookupError::SetAside { run, why }` | `DATA_LOSS` naming the run, which the edge turns into what v1.32.0 sends, as for the normal engine |
+| The store can't be read for a lookup | `LookupError::Store` | `UNAVAILABLE` |
 | A run that is neither in memory nor stored | `RunNotFound` | `NOT_FOUND`, as v1.32.0 |
 
 ## Testing Strategy

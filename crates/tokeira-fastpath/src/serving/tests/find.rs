@@ -290,6 +290,27 @@ async fn an_answer_from_before_a_run_has_left_memory_doesnt_count() {
     bench.is_quiet();
 }
 
+// Somebody always has the ID, and somebody else reads what its earlier runs did, one after the
+// other.
+#[tokio::test(start_paused = true)]
+async fn a_workflow_id_in_use_keeps_none_of_its_earlier_runs_in_memory() {
+    let bench = Bench::new().await;
+    let mut runs = Vec::new();
+    for _ in 0..10 {
+        runs.push(bench.has_run("a").await);
+    }
+    let (log, id) = place_of("a");
+    let _in_use = bench.logs.lock(log, &[id]).await.unwrap();
+    for run in &runs {
+        drop(bench.logs.find(None, *run).await.unwrap().unwrap());
+        turns().await;
+        // A reader still has his run when its read ends, so it goes with the next one.
+        let others = runs.iter().filter(|it| *it != run);
+        assert_eq!(others.filter(|it| bench.has_in_memory(**it)).count(), 0);
+    }
+    bench.is_quiet();
+}
+
 // The row of the workflow ID can't be read, or it names a run that can't be.
 #[tokio::test(start_paused = true)]
 async fn a_workflow_id_that_nobody_can_look_up_is_not_free() {

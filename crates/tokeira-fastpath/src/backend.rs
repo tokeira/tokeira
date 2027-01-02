@@ -422,8 +422,9 @@ impl FastPath {
         F: Future<Output = A> + Send + 'static,
     {
         // Most callers have had it in memory just now, to find out whose run it is. So this seldom
-        // reads, and what it reads is a run that has finished.
-        let _until_through = self.in_memory(key).await?;
+        // reads, and what it reads is a run that has finished. The lock of the ID keeps only the
+        // ID's last run there, and this can be an earlier one.
+        let until_through = self.in_memory(key).await?;
         // This has the lock of the ID, and a call can need that before it is over. So here nobody
         // waits for one. If there is none, as for nearly all changes, one round is enough, and
         // nothing has to be copied for another.
@@ -440,7 +441,7 @@ impl FastPath {
         };
         match *decided {
             Step::Keep(answer) => Ok(answer),
-            Step::Commit(change) => self.commit(change, then).await,
+            Step::Commit(change) => self.commit(change, until_through, then).await,
         }
     }
 
@@ -511,10 +512,12 @@ impl FastPath {
         }))))
     }
 
-    /// Make `change` durable, and go on with `then`.
+    /// Make `change` durable, and go on with `then`. Its run is `pinned` until that is done, also if
+    /// nobody waits for it any more.
     async fn commit<C, A, F>(
         self: &Arc<Self>,
         change: Decided<C>,
+        pinned: Pinned,
         then: impl FnOnce(Arc<Self>, C) -> F + Send + 'static,
     ) -> Result<A>
     where
@@ -532,7 +535,7 @@ impl FastPath {
         } = change;
         let fast = Arc::clone(self);
         carried_through(async move {
-            let _until_told = guard.clone();
+            let _until_told = (guard.clone(), pinned);
             // What the close leaves to do is begun one after the other, and the first of it can be
             // done before the last has begun.
             let mut closes = None;

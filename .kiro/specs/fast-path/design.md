@@ -597,8 +597,11 @@ struct LastRun {
 
 - **Dropping.** A run may leave memory when it is `Settled`, the log needs nothing of it, its copy is in the table of
   finished runs, and nobody has it pinned. If it is the last run of its workflow ID, the row of the ID has to say so as
-  well. What memory knows of the ID goes with the run, so nobody may have the lock of the ID either. The least recently
-  used go first, when the cache of settled runs passes its bound.
+  well. What memory knows of the ID goes with that run, so nobody may have the lock of the ID either. An earlier run
+  leaves all the same, because an ID in use can have its lock taken all the time. Whoever needs an earlier run for more
+  than one look pins it. Nobody can pin the first record of a callback delivery before it is there, so the deliveries of
+  each workflow have a lock of their own. The least recently used go first, when the cache of settled runs passes its
+  bound.
 - **When runs are dropped.** Each append and each read of a run ends with a look at the cache, and nothing else does. A
   run that a call has pinned then stays, and goes after the next append or read of its log once the call is through. So
   only the calls that are under way can keep more in memory than the bound says. A poll of a run that has closed is

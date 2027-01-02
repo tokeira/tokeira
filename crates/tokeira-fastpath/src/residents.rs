@@ -100,6 +100,7 @@ pub use calls::Hold;
 use found::{Found, Places};
 pub(crate) use found::{Order, version_of};
 use idle::Idle;
+pub(crate) use idle::lock_of_deliveries;
 pub use last_runs::{LastRuns, StoreUnavailable};
 pub use tail::Tail;
 

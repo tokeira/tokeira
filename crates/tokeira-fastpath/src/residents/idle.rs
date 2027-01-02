@@ -5,10 +5,12 @@
 //! owes nothing, and its copy among the finished runs is of its last version. They stay until they
 //! take more than they may. Then those go first that nobody has used for the longest time.
 //!
-//! **What memory knows of the workflow ID goes with its last run.** So a run goes only while nobody
-//! has the lock of its ID. A start or a deletion that is on its way to the log has decided by it,
-//! and the writer looks at it once more. The lock also stays with a change until all who wait for
-//! that are told, and the tasks are out of the queues that the run doesn't need any more.
+//! **What memory knows of the workflow ID goes with its last run.** So that one goes only while
+//! nobody has the lock of its ID. A start or a deletion that is on its way to the log has decided
+//! by it, and the writer looks at it once more. The ID's earlier runs take nothing along, and
+//! somebody can have the lock for as long as the ID is in use. So they don't wait for it. Whoever
+//! needs one of them for more than one look keeps it pinned, as a change does until all who wait
+//! for it are told ([`Table::pin`]).
 //!
 //! **What comes back can be too old.** To read a run from the store takes a while. Meanwhile it can
 //! be deleted, or it can begin, end, be stored and go. What the read brings then is of an earlier
@@ -25,7 +27,7 @@ use tokeira_storage::fast_path::{IdHash, LOGS};
 use tokeira_types::RunKey;
 use tokio::task::yield_now;
 
-use super::{LastRun, Pinned, Resident, Residents, Stage, Table, id_hash, place};
+use super::{LastRun, Pinned, Resident, Residents, Stage, Table, place};
 use crate::writer::AT_ONCE;
 
 /// The least that they may take in all logs together, in bytes.
@@ -47,6 +49,12 @@ impl Idle {
     fn next(&self) -> u64 {
         self.order.last().map_or(1, |(used, _)| used + 1)
     }
+}
+
+/// What whoever changes `deliveries`, the deliveries of the callbacks of one run, locks for that
+/// ([`Residents::lock`]). Those of another run of the same workflow have another one.
+pub(crate) fn lock_of_deliveries(deliveries: RunKey) -> IdHash {
+    IdHash(deliveries.0)
 }
 
 impl Resident {
@@ -79,8 +87,9 @@ impl Residents {
     /// Let runs of `log` go that memory can do without, until the others of them take no more than
     /// they may. Each append and each read ends with this, and nothing else makes them more.
     ///
-    /// One that somebody uses, or whose workflow ID somebody has, counts as used now. So this looks
-    /// at each of them once at most, and leaves the rest for the next time.
+    /// One that somebody uses counts as used now, and so does the last run of a workflow ID that
+    /// somebody has. So this looks at each of them once at most, and leaves the rest for the next
+    /// time. Only the callers that are there at the moment can make it leave any.
     pub(crate) async fn let_go(&self, log: u8) {
         let mut left = self.table(log).idle.order.len();
         let mut looked = 0;
@@ -107,12 +116,12 @@ impl Residents {
             let lock = self.locks[usize::from(log)][lock].clone();
             lock.try_lock_owned()
         });
-        let gone = match lock {
-            Some(Ok(_nobody_decides_by_it)) if table.can_leave(run) => table.leave(run),
-            _ => {
-                table.used_now(run);
-                None
-            }
+        let nobody_decides_by_it = lock.as_ref().is_none_or(Result::is_ok);
+        let gone = if nobody_decides_by_it && table.can_leave(run) {
+            table.leave(run)
+        } else {
+            table.used_now(run);
+            None
         };
         // A run can be large, and others need the table.
         drop(table);
@@ -166,16 +175,20 @@ impl Table {
         }
     }
 
-    /// The number of the lock that whoever changes `run` has. For the deliveries of callbacks that
-    /// is one of their own.
+    /// The number of the lock that nobody may have when `run` leaves. That is the one of its
+    /// workflow ID if it is the ID's last run. `None` if it is an earlier one.
     fn lock_of(&self, run: RunKey) -> Option<usize> {
-        let resident = self.get(run)?;
-        let (key, archetype) = (resident.key()?, resident.archetype()?);
-        Some(place(id_hash(
-            &key.namespace_id,
-            archetype,
-            &key.business_id,
-        )))
+        match super::id_of(self.get(run)?) {
+            Some(id) => self.is_last(id, run).map(|_| place(id)),
+            // Deliveries of callbacks have one of their own. Whoever records the first attempt has
+            // nothing that he could pin before that.
+            None => Some(place(lock_of_deliveries(run))),
+        }
+    }
+
+    /// What memory knows of the workflow ID `id`, if `run` is its last run.
+    fn is_last(&self, id: IdHash, run: RunKey) -> Option<LastRun> {
+        self.last_run(id).filter(|last| last.run == run)
     }
 
     /// Whether nobody uses `run`, and the store says as well that it is the last run of its
@@ -184,8 +197,7 @@ impl Table {
         let Some(resident) = self.get(run) else {
             return false;
         };
-        let last = super::id_of(resident).and_then(|id| self.last_run(id));
-        let last = last.filter(|last| last.run == run);
+        let last = super::id_of(resident).and_then(|id| self.is_last(id, run));
         !resident.is_pinned() && last.is_none_or(|last| last.row == Some(run))
     }
 

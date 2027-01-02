@@ -111,6 +111,32 @@ async fn a_run_in_use_holds_up_no_other() {
     assert_eq!(there(), [false; 3]);
 }
 
+// While an ID is in use, its lock can go from one caller to the next without a pause.
+#[tokio::test]
+async fn earlier_runs_of_an_id_leave_while_somebody_has_its_lock() {
+    let mut world = World::default();
+    let (mut frames, mut row) = (Vec::new(), None);
+    let runs = [(); 3].map(|()| {
+        let (run, frame) = world.create("a", LAST, row);
+        frames.extend([frame, stored(run, finished(1), true, false)]);
+        row = Some(run);
+        run
+    });
+    let residents = Residents::with_bound(0);
+    *residents.table(2) = table(1, &frames);
+    let there = || runs.map(|run| residents.table(2).get(run).is_some());
+    let pinned = residents.table(2).pin(runs[0]);
+    let guard = residents.lock(2, &[id("a")]).await;
+    residents.let_go(2).await;
+    assert_eq!(there(), [true, false, true]);
+    drop(pinned);
+    residents.let_go(2).await;
+    assert_eq!(there(), [false, false, true], "the ID goes with the last");
+    drop(guard);
+    residents.let_go(2).await;
+    assert_eq!(there(), [false; 3]);
+}
+
 /// What the store says can be of the time before the run has left.
 #[test]
 fn a_read_hears_that_its_run_has_left_meanwhile() {

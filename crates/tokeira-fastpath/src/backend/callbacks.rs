@@ -47,7 +47,7 @@ use crate::{
     callback::{CallbackData, CallbackDelivery, delivery_archetype, delivery_key, is_owed},
     nodes::committing,
     record::ROOT,
-    residents::{Stage, id_hash},
+    residents::{Stage, lock_of_deliveries},
     workflow::CrossRunEffect,
 };
 
@@ -302,9 +302,10 @@ impl FastPath {
     ) -> Result<Option<CompletionCallback>> {
         let key = delivery_key(closed);
         let (log, run) = place(&key)?;
-        let id = id_hash(&key.namespace_id, delivery_archetype(), &key.business_id);
+        let id = lock_of_deliveries(run);
         let guard = self.logs.lock(log, &[id]).await.map_err(refusal)?;
-        // The record of the first attempt has nobody else who keeps it in memory until then.
+        // Nobody can pin the record of the first attempt before it is there. Until it is pinned,
+        // this lock keeps it in memory.
         let _until_kept = guard.clone();
         let known = self.logs.residents().table(log).get(run).is_some();
         let deliveries = TypedEngine::<CallbackDelivery>::new(self.engine.clone());

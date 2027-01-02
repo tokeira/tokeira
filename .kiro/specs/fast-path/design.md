@@ -607,7 +607,9 @@ struct LastRun {
   only the calls that are under way can keep more in memory than the bound says. A poll of a run that has closed is
   answered at once, so clients that wait for old runs keep none there.
 - **Timers go at the close.** The CHASM engine has an entry for each run that had a deadline. A run that has ended waits
-  for nothing any more, so its entry goes when it closes, and not only when the run leaves memory.
+  for nothing any more, so its entry goes when it closes, and not only when the run leaves memory. Somebody can have read
+  the run just before that and set its timer just after. If the run had no deadline then, that makes no entry. If it had
+  one, the entry goes when it is due.
 - **Callback deliveries go after their workflow.** They are stored as a run of their own, but nobody asks for them
   except on behalf of their workflow. So no last-run row names them, and the workflow has them pinned while it is in
   memory itself. If a workflow is read back, the first who needs its callbacks looks for their deliveries. If these

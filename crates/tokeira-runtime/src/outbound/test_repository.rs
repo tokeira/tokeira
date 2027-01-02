@@ -9,6 +9,7 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering},
     },
+    time::Duration,
 };
 use time::OffsetDateTime;
 use tokeira_kernel::{HistoryEvent, HistoryEventKind, LoadedRun, Transition};
@@ -26,7 +27,28 @@ use tokeira_types::{
     ExecutionRef, NamespaceId, QueueKey, RequestId, RunId, RunKey, ShardId, TransitionSeq,
     WorkflowId,
 };
-use tokio::sync::mpsc;
+use tokio::{
+    sync::{Barrier, mpsc},
+    time::timeout,
+};
+
+/// The next call for this run that waits twice once it has its result: until the test knows, and
+/// until the test lets it go on.
+type HeldCall = Mutex<Option<(RunKey, Arc<Barrier>)>>;
+
+/// Meet the other side of a held call, or say after a minute what nobody came for.
+pub(crate) async fn meets(other: &Barrier, what: &str) {
+    let met = timeout(Duration::from_secs(60), other.wait()).await;
+    assert!(met.is_ok(), "nobody came within a minute: {what}");
+}
+
+async fn waits_if_held(next: &HeldCall, run: RunKey, call: &str) {
+    let test = next.lock().unwrap().take_if(|(key, _)| *key == run);
+    if let Some((_, test)) = test {
+        meets(&test, &format!("{call} has its result")).await;
+        meets(&test, &format!("{call} may go on")).await;
+    }
+}
 
 /// What becomes of one commit that carries a request ID.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -37,6 +59,16 @@ pub(crate) enum RequestFault {
     LoseReply,
     /// The home's lease was lost before the write.
     NotOwner,
+}
+
+/// What becomes of a commit that gets no answer. The caller sees an error in either case.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Unanswered {
+    /// The store has applied it.
+    Applied,
+    /// The store can still apply it. The test does so with what it finds in
+    /// [`TestRepository::late`], or it never happens.
+    Late,
 }
 
 pub(crate) type Repository = TestRepository<InMemoryStore>;
@@ -75,6 +107,17 @@ pub(crate) struct TestRepository<R> {
     pub(crate) missed_load: Mutex<Option<RunKey>>,
     /// These commit right after the next load of this run.
     pub(crate) after_load: Mutex<Option<(RunKey, Vec<Transition>)>>,
+    /// Holds the next load of a run.
+    pub(crate) held_load: HeldCall,
+    /// Holds the next commit that closes a run and starts the one after it.
+    pub(crate) held_pair: HeldCall,
+    /// Holds the next commit to a run that comes from another one.
+    pub(crate) held_outbound: HeldCall,
+    /// The next commit of a lane to this run gets no answer, alone or with the run that
+    /// follows it.
+    pub(crate) unanswered: Mutex<Option<(RunKey, Unanswered)>>,
+    /// The commit that the store hasn't applied yet.
+    pub(crate) late: Mutex<Option<Transition>>,
     /// The state of this run is damaged, for the reads that outbound work makes.
     pub(super) damaged: Mutex<Option<RunKey>>,
     /// What this node can't read, as one of 0.9.1.
@@ -265,6 +308,11 @@ impl<R> TestRepository<R> {
             transition_before_destination: Default::default(),
             missed_load: Default::default(),
             after_load: Default::default(),
+            held_load: Default::default(),
+            held_pair: Default::default(),
+            held_outbound: Default::default(),
+            unanswered: Default::default(),
+            late: Default::default(),
             damaged: Default::default(),
             older_reader: Default::default(),
             writes: Default::default(),
@@ -273,6 +321,15 @@ impl<R> TestRepository<R> {
             silent_lookups: Default::default(),
             looks: Default::default(),
         }
+    }
+
+    fn takes_unanswered(&self, run: RunKey) -> Option<Unanswered> {
+        let planned = self
+            .unanswered
+            .lock()
+            .unwrap()
+            .take_if(|(key, _)| *key == run);
+        planned.map(|(_, what)| what)
     }
 
     /// Tell the test that a look has read.
@@ -553,6 +610,7 @@ impl<R: RunRepository + 'static> RunRepository for TestRepository<R> {
         if bit != 0 && self.lose_outbound_reply.fetch_and(!bit, Ordering::SeqCst) & bit != 0 {
             bail!("injected lost outbound commit reply");
         }
+        waits_if_held(&self.held_outbound, run, "the commit from another run").await;
         Ok(result)
     }
 
@@ -621,9 +679,18 @@ impl<R: RunRepository + 'static> RunRepository for TestRepository<R> {
         if self.refuse_pair.load(Ordering::SeqCst) {
             return Ok(PairCommitResult::SizeRefused);
         }
-        self.inner
+        let unanswered = self.takes_unanswered(run_key);
+        assert_ne!(unanswered, Some(Unanswered::Late), "`late` has one run");
+        let result = self
+            .inner
             .commit_transition_pair(run_key, closing, successor_run_key, successor, fence)
-            .await
+            .await?;
+        if unanswered.is_some() {
+            assert!(matches!(result, PairCommitResult::Applied { .. }));
+            bail!("injected lost pair commit reply");
+        }
+        waits_if_held(&self.held_pair, run_key, "the commit of both runs").await;
+        Ok(result)
     }
 
     async fn commit_transition_for_bundle(
@@ -644,6 +711,11 @@ impl<R: RunRepository + 'static> RunRepository for TestRepository<R> {
             }
             Some(RequestFault::LoseReply) | None => {}
         }
+        let unanswered = self.takes_unanswered(run_key);
+        if unanswered == Some(Unanswered::Late) {
+            *self.late.lock().unwrap() = Some(transition);
+            bail!("injected broken connection before the commit is applied");
+        }
         let result = self
             .inner
             .commit_transition_for_bundle(run_key, home, transition, fence)
@@ -651,7 +723,7 @@ impl<R: RunRepository + 'static> RunRepository for TestRepository<R> {
         if matches!(result, CommitResult::Applied { .. }) {
             self.wrote(run_key, leases);
         }
-        if fault == Some(RequestFault::LoseReply) {
+        if unanswered.is_some() || fault == Some(RequestFault::LoseReply) {
             bail!("injected lost commit reply");
         }
         Ok(result)
@@ -717,6 +789,7 @@ impl<R: RunRepository + 'static> RunRepository for TestRepository<R> {
                 .await?;
             assert!(matches!(result, CommitResult::Applied { .. }));
         }
+        waits_if_held(&self.held_load, run_key, "the load").await;
         Ok(loaded)
     }
 

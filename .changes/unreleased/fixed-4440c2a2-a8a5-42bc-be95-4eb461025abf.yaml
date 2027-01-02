@@ -1,0 +1,5 @@
+kind: fixed
+body: On a busy server, a workflow task or an activity now keeps its timeout if it starts before an earlier call for the same run has returned.
+time: 2027-01-02T14:00:54+00:00
+custom:
+    Slice: 4440c2a2-a8a5-42bc-be95-4eb461025abf

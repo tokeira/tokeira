@@ -182,37 +182,85 @@ impl Server {
         history.iter().any(|event| is(&event.kind))
     }
 
-    /// Start the workflow task that the run offers.
-    async fn starts_task(&self, run: RunKey) {
+    /// The start of the workflow task that the run offers.
+    async fn task_start(&self, run: RunKey) -> Command {
         let state = self.of(run).await;
         let task = state.pending_workflow_task.as_ref().expect("a task");
-        self.submit(
-            run,
-            Command::WorkflowTaskStarted(StartWorkflowTaskRequest {
-                worker_version: None,
-                logical_seq: task.logical_seq,
-                worker_identity: WorkerIdentity("worker".into()),
-                request_id: format!("task-{}", task.logical_seq.0),
-                history_size_bytes: 0,
-                advice_policy: tokeira_kernel::ContinueAsNewAdvicePolicy::V1_31_0,
-                deployment_transition: None,
-                deployment_transition_revision_number: None,
-                polled_task_queue: state.task_queue.clone(),
-                now: self.clock.now(),
-                target_version_changed_enabled: false,
-                target_revision_number: 0,
-                target_deployment_version: None,
-            }),
-        )
-        .await;
+        Command::WorkflowTaskStarted(StartWorkflowTaskRequest {
+            worker_version: None,
+            logical_seq: task.logical_seq,
+            worker_identity: WorkerIdentity("worker".into()),
+            request_id: format!("task-{}", task.logical_seq.0),
+            history_size_bytes: 0,
+            advice_policy: tokeira_kernel::ContinueAsNewAdvicePolicy::V1_31_0,
+            deployment_transition: None,
+            deployment_transition_revision_number: None,
+            polled_task_queue: state.task_queue.clone(),
+            now: self.clock.now(),
+            target_version_changed_enabled: false,
+            target_revision_number: 0,
+            target_deployment_version: None,
+        })
     }
 
-    /// Answer the workflow task that the run has started. `next` starts the one after it
-    /// in the same commit.
-    async fn answers_task(&self, run: RunKey, commands: Vec<WorkflowCommand>, next: bool) {
+    async fn starts_task(&self, run: RunKey) {
+        let start = self.task_start(run).await;
+        self.submit(run, start).await;
+    }
+
+    /// The answer to the workflow task that the run has started. `next` starts the one after
+    /// it in the same commit.
+    async fn task_answer(
+        &self,
+        run: RunKey,
+        commands: Vec<WorkflowCommand>,
+        next: bool,
+    ) -> WorkflowTaskCompletedRequest {
         let state = self.of(run).await;
         let task = state.pending_workflow_task.as_ref().expect("a task");
-        let continues = commands
+        WorkflowTaskCompletedRequest {
+            client_discards_speculative_with_events: false,
+            token: WorkflowTaskToken {
+                run_key: run,
+                logical_seq: task.logical_seq,
+                started_event_id: task.started_event_id.expect("a started task"),
+                attempt: task.attempt,
+                shard_epoch: ShardEpoch::ZERO,
+            },
+            identity: WorkerIdentity("worker".into()),
+            sdk_metadata: None,
+            metering_metadata: None,
+            worker_version: None,
+            versioning_behavior: Default::default(),
+            deployment_version: None,
+            worker_deployment_name: None,
+            sticky: None,
+            commands,
+            eager_activities: Default::default(),
+            inline_workflow_task: next.then_some(CompletionWorkflowTaskStart {
+                scope: None,
+                history_size_bytes: 0,
+                advice_policy: tokeira_kernel::ContinueAsNewAdvicePolicy::V1_31_0,
+            }),
+            heartbeat: Default::default(),
+            force_new_workflow_task: next,
+            limits: Default::default(),
+            delivered_update_ids: Vec::new(),
+            request: RequestContext::unattributed(self.clock.now()),
+            now: self.clock.now(),
+            command_annotations: Default::default(),
+            command_sizes: Vec::new(),
+        }
+    }
+
+    /// What comes of the answer to a workflow task.
+    async fn completes_task(
+        &self,
+        run: RunKey,
+        answer: WorkflowTaskCompletedRequest,
+    ) -> anyhow::Result<CommitResult> {
+        let continues = answer
+            .commands
             .iter()
             .any(|command| matches!(command, WorkflowCommand::ContinueAsNew { .. }));
         let plan = continues.then(|| SuccessorPlan::ContinueAsNew {
@@ -220,47 +268,14 @@ impl Server {
             recorded_expiration: None,
             zero_execution_timeout: false,
         });
+        let answer = Command::WorkflowTaskCompleted(answer);
         let lane = self.runtime.pick_lane(run);
-        let done = lane
-            .submit_with_successor(
-                run,
-                Command::WorkflowTaskCompleted(WorkflowTaskCompletedRequest {
-                    client_discards_speculative_with_events: false,
-                    token: WorkflowTaskToken {
-                        run_key: run,
-                        logical_seq: task.logical_seq,
-                        started_event_id: task.started_event_id.expect("a started task"),
-                        attempt: task.attempt,
-                        shard_epoch: ShardEpoch::ZERO,
-                    },
-                    identity: WorkerIdentity("worker".into()),
-                    sdk_metadata: None,
-                    metering_metadata: None,
-                    worker_version: None,
-                    versioning_behavior: Default::default(),
-                    deployment_version: None,
-                    worker_deployment_name: None,
-                    sticky: None,
-                    commands,
-                    eager_activities: Default::default(),
-                    inline_workflow_task: next.then_some(CompletionWorkflowTaskStart {
-                        scope: None,
-                        history_size_bytes: 0,
-                        advice_policy: tokeira_kernel::ContinueAsNewAdvicePolicy::V1_31_0,
-                    }),
-                    heartbeat: Default::default(),
-                    force_new_workflow_task: next,
-                    limits: Default::default(),
-                    delivered_update_ids: Vec::new(),
-                    request: RequestContext::unattributed(self.clock.now()),
-                    now: self.clock.now(),
-                    command_annotations: Default::default(),
-                    command_sizes: Vec::new(),
-                }),
-                plan,
-            )
-            .await
-            .unwrap();
+        lane.submit_with_successor(run, answer, plan).await
+    }
+
+    async fn answers_task(&self, run: RunKey, commands: Vec<WorkflowCommand>, next: bool) {
+        let answer = self.task_answer(run, commands, next).await;
+        let done = self.completes_task(run, answer).await.unwrap();
         assert!(matches!(done, CommitResult::Applied { .. }), "{done:?}");
     }
 
@@ -313,6 +328,8 @@ macro_rules! took {
 #[cfg(feature = "test-support")]
 #[path = "gate_tests.rs"]
 mod gate;
+#[path = "lost_answer_tests.rs"]
+mod lost_answer;
 
 impl Server {
     /// Let `parent` ask for `child` while its next workflow task runs already, and wait
@@ -343,6 +360,10 @@ impl Server {
 
     /// Reset the run of `workflow` to the end of a workflow task, the first one being 0.
     async fn resets(&self, workflow: &StartRequest, task: usize) -> RunKey {
+        self.tries_reset(workflow, task).await.unwrap()
+    }
+
+    async fn tries_reset(&self, workflow: &StartRequest, task: usize) -> anyhow::Result<RunKey> {
         let history = self.store.read_history(workflow.run_key, 0, 100).await;
         let history = history.unwrap();
         let ends = history
@@ -374,9 +395,8 @@ impl Server {
                     now: self.clock.now(),
                 },
             )
-            .await
-            .unwrap();
-        reset.successor_run_key
+            .await?;
+        Ok(reset.successor_run_key)
     }
 
     /// What closed runs with their home on `shard` owe.

@@ -21,7 +21,7 @@ use tokeira_kernel::{
     Command, WorkflowTaskTimedOutRequest, WorkflowTaskTimeoutType, deadline_after,
 };
 use tokeira_observability::OutcomeLabel;
-use tokeira_types::{LogicalTaskSeq, RunKey, ShardId};
+use tokeira_types::{LogicalTaskSeq, RunKey, ShardId, TransitionSeq};
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
@@ -58,6 +58,8 @@ pub struct WftTimeoutEntry {
     pub run_key: RunKey,
     /// Owning shard, so a handoff can evict this node's entries selectively.
     pub shard_id: ShardId,
+    /// The stored state of the run that has this deadline.
+    pub transition_seq: TransitionSeq,
     pub logical_seq: LogicalTaskSeq,
     pub started_event_id: i64,
     pub started_at: OffsetDateTime,
@@ -175,6 +177,10 @@ impl WftTimeoutTrackingState {
 
     /// Track this task only under the current local acquisition. Recovery uses
     /// a captured acquisition; committed transitions use the current one.
+    ///
+    /// What this acquisition tracks from the same or a later state stays. States come here in
+    /// any order, because a commit can be found while an older read or answer is under way.
+    /// Each stored change of a run has a higher number than the one before.
     pub fn insert(&self, entry: WftTimeoutEntry) {
         let owner = self
             .owner
@@ -196,6 +202,13 @@ impl WftTimeoutTrackingState {
         // Ownership read lock precedes the tracking lock everywhere, including
         // cleanup. Replacement cannot interleave validation with installation.
         let mut inner = self.inner.lock().expect("inner lock poisoned");
+        let generation = |of: &Option<ShardAcquisition>| of.as_ref().map(|it| it.generation);
+        if inner.entries.get(&entry.run_key).is_some_and(|held| {
+            generation(&held.acquisition) == generation(&acquisition)
+                && held.entry.transition_seq >= entry.transition_seq
+        }) {
+            return;
+        }
         inner.revision = inner
             .revision
             .checked_add(1)
@@ -269,8 +282,17 @@ impl WftTimeoutTrackingState {
             .len()
     }
 
-    /// Stop tracking a run's workflow task, called when it completes or times out
-    /// so a finished task is never scanned again.
+    /// Stop tracking the task of a run whose state `seq` has none with a deadline. An entry of
+    /// a later state stays, as in [`Self::insert`].
+    pub(crate) fn remove_up_to(&self, run_key: RunKey, seq: TransitionSeq) {
+        let mut inner = self.inner.lock().expect("inner lock poisoned");
+        let held = inner.entries.get(&run_key);
+        if held.is_some_and(|held| held.entry.transition_seq <= seq) {
+            inner.entries.remove(&run_key);
+        }
+    }
+
+    /// Stop tracking a run that is closed or deleted. It has no later state with a task.
     pub fn remove(&self, run_key: RunKey) {
         self.inner
             .lock()
@@ -722,6 +744,7 @@ mod tests {
                 tracking.insert(original.clone());
                 let mut replacement = original.clone();
                 replacement.kind = WftTimeoutKind::StartToClose;
+                replacement.transition_seq.0 += 1;
                 replacement.started_event_id = 9;
                 replacement.started_at = now;
                 replacement.workflow_task_timeout = Duration::seconds(30);
@@ -810,10 +833,50 @@ mod tests {
             kind: WftTimeoutKind::StartToClose,
             run_key,
             shard_id: ShardId(0),
+            transition_seq: TransitionSeq(1),
             logical_seq: LogicalTaskSeq(7),
             started_event_id: 42,
             started_at,
             workflow_task_timeout: Duration::seconds(5),
+        }
+    }
+
+    /// Three states of one run come in every order, each with a deadline or without one. The
+    /// latest so far decides. Only if it has no deadline, an older one that comes after it is
+    /// tracked, and the kernel refuses that timeout.
+    #[test]
+    fn an_older_state_never_changes_what_a_later_one_left() {
+        let orders = [
+            [1, 2, 3],
+            [1, 3, 2],
+            [2, 1, 3],
+            [2, 3, 1],
+            [3, 1, 2],
+            [3, 2, 1],
+        ];
+        for (order, deadlines) in orders
+            .into_iter()
+            .flat_map(|order| (0..8).map(move |deadlines| (order, deadlines)))
+        {
+            let has_deadline = |seq: u64| deadlines >> (seq - 1) & 1 == 1;
+            let tracking = WftTimeoutTrackingState::default();
+            let mut entry = sample_entry(RunKey::new(), fixed_now());
+            let mut latest = 0;
+            for seq in order {
+                entry.transition_seq = TransitionSeq(seq);
+                if has_deadline(seq) {
+                    tracking.insert(entry.clone());
+                } else {
+                    tracking.remove_up_to(entry.run_key, entry.transition_seq);
+                }
+                latest = latest.max(seq);
+                let tracked = tracking.snapshot().pop().map(|it| it.transition_seq.0);
+                if has_deadline(latest) {
+                    assert_eq!(tracked, Some(latest), "{order:?} {deadlines:03b}");
+                } else if seq == latest {
+                    assert_eq!(tracked, None, "{order:?} {deadlines:03b}");
+                }
+            }
         }
     }
 

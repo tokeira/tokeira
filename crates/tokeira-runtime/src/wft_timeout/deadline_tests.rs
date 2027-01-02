@@ -301,6 +301,8 @@ async fn scan_delay_keeps_the_interval_for_a_pre_scan_entry_whose_submission_fai
         |_, _| async { Err(anyhow::anyhow!("submission failed")) },
     )
     .await;
+    // Another look at the same state doesn't make the timeout due again.
+    tracking.insert(entry.clone());
     assert_eq!(tracking.snapshot(), vec![entry]);
     let maximum = std::time::Duration::from_secs(10);
     assert_eq!(

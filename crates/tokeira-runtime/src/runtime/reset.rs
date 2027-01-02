@@ -332,6 +332,10 @@ impl<R: RunRepository + 'static> TokeiraRuntime<R> {
             ));
         }
         let timer_due = crate::scanner::earliest_timer_write(&successor.timer_ops);
+        let changed = participants
+            .iter()
+            .map(|part| (part.next_state.run_key, part.next_state.transition_seq))
+            .collect();
         let preparation = RunPreparation {
             request_key,
             expected_current: current_key,
@@ -345,7 +349,8 @@ impl<R: RunRepository + 'static> TokeiraRuntime<R> {
             .prepare_run_publication(Box::new(preparation), attempt.fence.clone())
             .await
             .map_err(|error| crate::errors::lease_loss(error, &self.shard_owner))?;
-        self.publish_reset(token, attempt, added, timer_due).await
+        self.publish_reset(token, attempt, added, timer_due, changed)
+            .await
     }
 
     async fn reset_state(&self, key: RunKey) -> Result<WorkflowState> {
@@ -393,6 +398,7 @@ impl<R: RunRepository + 'static> TokeiraRuntime<R> {
         attempt: Attempt,
         added: Vec<Work>,
         timer_due: Option<OffsetDateTime>,
+        changed: Vec<(RunKey, TransitionSeq)>,
     ) -> Result<ResetWorkflowResult> {
         let exclusive =
             crate::serving_gate::quiesce(&self.shard_owner, &attempt.acquisition).await?;
@@ -428,6 +434,11 @@ impl<R: RunRepository + 'static> TokeiraRuntime<R> {
                     // them before anything below can fail or take long.
                     if let Some(due) = timer_due {
                         owner.timer_wake.changed(token.home, due);
+                    }
+                    // The new run is tracked from its publication's row. The callbacks of the
+                    // run that ends for it are found only like this.
+                    if result.is_err() && crate::errors::may_be_written(&result) {
+                        owner.lost_answers.note(changed, &attempt.acquisition);
                     }
                 }
                 let result = result.map_err(|error| crate::errors::lease_loss(error, &owner));

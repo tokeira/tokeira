@@ -77,6 +77,7 @@ impl OwnedShard {
 #[derive(Debug)]
 pub struct ShardOwner {
     pub(crate) timer_wake: crate::scanner::TimerWake,
+    pub(crate) lost_answers: crate::lost_answers::LostAnswers,
     /// Ordered, because every sweep of the node goes through its shards in this
     /// order and a simulation replays a run from its seed. A node usually has at
     /// most a few hundred, so a lookup costs no more than a hash.
@@ -176,6 +177,7 @@ impl ShardOwner {
         assert!(shard_count > 0, "shard_count must be > 0");
         Self {
             timer_wake: crate::scanner::TimerWake::default(),
+            lost_answers: Default::default(),
             shards: BTreeMap::new(),
             shard_count,
             next_generation: 0,

@@ -1363,6 +1363,38 @@ where
                 runtime_shutdown.cancellation_token(),
                 runtime_shutdown.clone(),
             ));
+            let owner = shard_owner.read().expect("shard owner lock poisoned");
+            let lost_answers = owner.lost_answers.clone();
+            drop(owner);
+            let workflow = workflow_timeout_tracking.clone();
+            let workflow_task = wft_timeout_tracking.clone();
+            let activity = activity_tracking.clone();
+            let nexus = nexus_timeout_tracking.clone();
+            let callbacks = completion_callback_tracking.clone();
+            let clock = clock.clone();
+            let track = move |state: &WorkflowState, held: &crate::shard::ShardAcquisition| {
+                crate::recovery::track_stored_waits(
+                    state,
+                    held.shard_id,
+                    &workflow.for_acquisition(held.clone()),
+                    &workflow_task.for_acquisition(held.clone()),
+                    &activity.for_acquisition(held.clone()),
+                    &nexus.for_acquisition(held.clone()),
+                    &callbacks.for_acquisition(held.clone()),
+                    clock.now(),
+                );
+            };
+            let repo = repo.clone();
+            let read = move |run| {
+                let repo = repo.clone();
+                async move { repo.load_run(run).await }
+            };
+            let _lost_answers = runtime_shutdown.spawn(lost_answers.run(
+                shard_owner.clone(),
+                read,
+                track,
+                runtime_shutdown.cancellation_token(),
+            ));
         }
         let completion_callback_scanner_cancel = CancellationToken::new();
         runtime_shutdown.register_cancellation(completion_callback_scanner_cancel.clone());

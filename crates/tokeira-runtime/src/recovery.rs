@@ -610,9 +610,11 @@ where
 ///
 /// The sweep of a shard does this for each run, and [`crate::lost_answers`] for a run whose
 /// commit has no answer. The latter reads the state while the run goes on, so a later commit can
-/// be tracked by now. What this acquisition tracks stays therefore, except that a workflow task's
-/// deadline gives way to a later one. The rest needs no comparison. The timeouts of a run never
-/// change, and the scanners of the others read each tracked entry again every second.
+/// be tracked by now. What this acquisition tracks stays therefore, with two exceptions. A
+/// workflow task's deadline gives way to a later one. An activity takes `state` if that is later
+/// than the state it has, since an earlier activity can have had its ID. A scanner that read the
+/// run between the two then doesn't remove it. The rest needs no comparison. The timeouts of a
+/// run never change, and an operation or a callback never gets the key of an earlier one.
 ///
 /// Each deadline counts from its stored time, so one that is past is due at once. If the run has
 /// gone on since `state`, an entry can be left over. It costs one refused command or one read.
@@ -696,7 +698,15 @@ pub(crate) fn track_stored_waits(
         let key = (run_key, entry.activity_id);
         activity_tracking
             .inner
-            .insert_missing(key, shard_id, tracked);
+            .upsert_if(key, shard_id, |held| match held.zip(activity) {
+                // The same state again must not make a timeout due that failed just now. It waits
+                // for the scanner's next full pass.
+                Some((held, _)) if held.image >= Some(state.transition_seq) => None,
+                Some((mut held, activity)) => {
+                    held.adopt(state.transition_seq, activity).then_some(held)
+                }
+                None => Some(tracked),
+            });
         result.activity_tracking_entries_reconstructed += 1;
     }
     let eligibility = activity_tracking.eligibility.recovery();

@@ -176,6 +176,9 @@ impl ActivityTrackingEntry {
         self.last_dispatched_at = activity
             .current_attempt_scheduled_at
             .unwrap_or(activity.scheduled_at);
+        // The entry can be of an earlier activity with the same ID. Its
+        // request to cancel isn't meant for this one.
+        self.cancel_requested = activity.cancel_requested;
     }
 }
 
@@ -188,8 +191,8 @@ impl ActivityTrackingEntry {
 pub(crate) struct TrackedActivity {
     pub(crate) entry: ActivityTrackingEntry,
     /// The latest image taken, or `None` while only writers without an image
-    /// (schedule records, recovery and the lane's own inserts and resets) have
-    /// set the entry. Those writers never change it.
+    /// (schedule records and the lane's own inserts and resets) have set the
+    /// entry. Those writers never change it.
     pub(crate) image: Option<TransitionSeq>,
 }
 
@@ -299,8 +302,9 @@ impl ActivityTrackingState {
     }
 
     /// Insert a fully-formed entry, replacing any existing one for the same key.
-    /// Used by shard recovery to rebuild tracking from durable state. The entry
-    /// carries no image, so it keeps the image the key already holds.
+    /// The lane does this for an activity that started with the commit which
+    /// scheduled it. The entry carries no image, so it keeps the image the key
+    /// already holds.
     pub fn insert(&self, entry: ActivityTrackingEntry) {
         let key = (entry.run_key, entry.activity_id.clone());
         let home = entry.shard_id;

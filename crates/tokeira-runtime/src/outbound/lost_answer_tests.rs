@@ -19,8 +19,8 @@ use tokeira_kernel::{
     NexusResolution, StickySpec, WorkflowTaskTimeoutType,
 };
 use tokeira_storage::{DeleteRunRequest, WriteFence, codec::decode_workflow_state};
-use tokeira_types::{QueueKey, TaskKind, TaskQueueName, TransitionSeq};
-use tokio::time::timeout;
+use tokeira_types::{ActivityTaskToken, QueueKey, TaskKind, TaskQueueName, TransitionSeq};
+use tokio::{sync::Barrier, time::timeout};
 use tokio_util::sync::CancellationToken;
 
 use super::*;
@@ -371,6 +371,46 @@ fn is_activity_timeout(event: &HistoryEventKind) -> bool {
     matches!(event, HistoryEventKind::ActivityTaskTimedOut { .. })
 }
 
+impl Server {
+    async fn asks_for_work(&self, run: &StartRequest) -> Result<Option<ActivityTaskToken>> {
+        let queue = QueueKey {
+            namespace_id: run.namespace_id,
+            task_queue: run.task_queue.clone(),
+            task_kind: TaskKind::Activity,
+            deployment: None,
+            build_id: None,
+        };
+        let worker = WorkerIdentity("worker".into());
+        let wait = Duration::from_secs(1);
+        let asked = self.runtime.poll_activity_task(queue, worker, wait).await?;
+        Ok(asked.map(|task| task.token))
+    }
+
+    async fn starts_work(&self, run: &StartRequest) -> ActivityTaskToken {
+        self.asks_for_work(run).await.unwrap().expect("an activity")
+    }
+
+    /// The activity completes, and the commit gets no answer.
+    async fn completes_unanswered(&self, token: ActivityTaskToken) {
+        *self.repo.unanswered.lock().unwrap() = Some((token.run_key, Unanswered::Applied));
+        let request = RequestContext::unattributed(self.clock.now());
+        let result = Payloads::default();
+        let done = self
+            .runtime
+            .complete_activity_task(token, result, None, request);
+        done.await.unwrap_err();
+        self.has_lost_it();
+    }
+
+    /// The workflow asks to cancel the activity that `token` names.
+    async fn cancels_work(&self, token: &ActivityTaskToken) {
+        let scheduled_event_id = token.schedule_event_id;
+        self.submit(token.run_key, self.signal()).await;
+        let cancels = WorkflowCommand::RequestCancelActivity { scheduled_event_id };
+        self.does(token.run_key, vec![cancels]).await;
+    }
+}
+
 #[test]
 fn an_activity_times_out_though_its_schedule_has_no_answer() {
     paused().block_on(async {
@@ -397,25 +437,62 @@ fn an_activity_times_out_though_its_start_has_no_answer() {
         server.does(run.run_key, vec![work]).await;
         sleep(Duration::from_secs(5)).await;
         assert_eq!(server.runtime.activity_tracking().snapshot().len(), 1);
-        let queue = QueueKey {
-            namespace_id: run.namespace_id,
-            task_queue: run.task_queue.clone(),
-            task_kind: TaskKind::Activity,
-            deployment: None,
-            build_id: None,
-        };
         *server.repo.unanswered.lock().unwrap() = Some((run.run_key, Unanswered::Applied));
-        let worker = WorkerIdentity("worker".into());
-        let asked = server
-            .runtime
-            .poll_activity_task(queue, worker, Duration::from_secs(1));
-        assert!(!matches!(asked.await, Ok(Some(_))));
+        let asked = server.asks_for_work(&run).await;
+        assert!(!matches!(asked, Ok(Some(_))));
         server.has_lost_it();
         let state = server.of(run.run_key).await;
         let started = state.activities["work"].started_at.expect("it has started");
         server
             .comes_in_time(run.run_key, started + LIMIT, is_activity_timeout)
             .await;
+    });
+}
+
+/// The scanner has read the run while it had no activity. It goes on when the next one with
+/// the ID of the first is tracked.
+#[test]
+fn an_activity_with_an_earlier_ones_id_times_out_though_its_schedule_has_no_answer() {
+    paused().block_on(async {
+        let server = Server::start().await;
+        let workflow = server.opens("asks", 3).await;
+        let run = workflow.run_key;
+        server.does(run, vec![activity(&workflow, LONG_WAIT)]).await;
+        let first = server.starts_work(&workflow).await;
+        server.completes_unanswered(first).await;
+        sleep(LOOK).await;
+        assert!(!server.unsettled(run));
+        let scanner = Arc::new(Barrier::new(2));
+        *server.repo.held_load.lock().unwrap() = Some((run, scanner.clone()));
+        scanner.wait().await;
+
+        server.starts_task(run).await;
+        let due = server.clock.now() + LIMIT;
+        server
+            .unanswered_task(run, vec![activity(&workflow, LIMIT)])
+            .await;
+        sleep(LOOK).await;
+        assert!(!server.unsettled(run));
+        scanner.wait().await;
+        server.comes_in_time(run, due, is_activity_timeout).await;
+    });
+}
+
+/// The first one was to be canceled. Its entry is still there when the next one starts.
+#[test]
+fn an_activity_with_an_earlier_ones_id_is_not_told_to_cancel() {
+    paused().block_on(async {
+        let server = Server::start().await;
+        let workflow = server.opens("asks", 3).await;
+        let run = workflow.run_key;
+        server.does(run, vec![activity(&workflow, LONG_WAIT)]).await;
+        let first = server.starts_work(&workflow).await;
+        server.cancels_work(&first).await;
+        server.completes_unanswered(first).await;
+        server.does(run, vec![activity(&workflow, LONG_WAIT)]).await;
+        let next = server.starts_work(&workflow).await;
+        let told = server.runtime.record_activity_heartbeat(next, None, None);
+        assert!(!told.await.unwrap().cancel_requested);
     });
 }
 

@@ -85,6 +85,9 @@ pub(crate) struct TestRepository<R> {
     pub(crate) missed_load: Mutex<Option<RunKey>>,
     /// These commit right after the next load of this run.
     pub(crate) after_load: Mutex<Option<(RunKey, Vec<Transition>)>>,
+    /// Once it has read, the next load of this run waits here twice: until the test knows, and
+    /// until the test lets it go on.
+    pub(crate) held_load: Mutex<Option<(RunKey, Arc<tokio::sync::Barrier>)>>,
     /// The next commit of a lane to this run gets no answer, alone or with the run that
     /// follows it.
     pub(crate) unanswered: Mutex<Option<(RunKey, Unanswered)>>,
@@ -280,6 +283,7 @@ impl<R> TestRepository<R> {
             transition_before_destination: Default::default(),
             missed_load: Default::default(),
             after_load: Default::default(),
+            held_load: Default::default(),
             unanswered: Default::default(),
             late: Default::default(),
             damaged: Default::default(),
@@ -755,6 +759,15 @@ impl<R: RunRepository + 'static> RunRepository for TestRepository<R> {
                 .commit_transition(run, transition, WriteFence::Unfenced)
                 .await?;
             assert!(matches!(result, CommitResult::Applied { .. }));
+        }
+        let held = self
+            .held_load
+            .lock()
+            .unwrap()
+            .take_if(|(key, _)| *key == run_key);
+        if let Some((_, test)) = held {
+            test.wait().await;
+            test.wait().await;
         }
         Ok(loaded)
     }

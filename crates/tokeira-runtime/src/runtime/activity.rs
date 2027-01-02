@@ -847,13 +847,6 @@ where
                 runtime_metrics::record_activity_task_completed(OutcomeLabel::Failure);
             }
         }
-        if matches!(
-            result,
-            CommitResult::Applied { .. } | CommitResult::Duplicate
-        ) {
-            self.activity_tracking
-                .remove(token.run_key, &token.activity_id);
-        }
         Ok(result)
     }
 
@@ -919,6 +912,11 @@ where
                         .await,
                     Ok(Some(_))
                 ) {
+                    // What is tracked stays, because another activity can have
+                    // the ID by now. If the commit had no answer, the entry of
+                    // this one goes with the run's next commit, with its close
+                    // or with the shard. Only a run that never commits again
+                    // keeps it until then.
                     CommitResult::Duplicate
                 } else {
                     return Err(error);
@@ -928,7 +926,6 @@ where
         match &committed {
             CommitResult::Applied { .. } | CommitResult::Duplicate => {
                 runtime_metrics::record_activity_task_completed(OutcomeLabel::Success);
-                self.activity_tracking.remove(run_key, activity_id);
             }
             CommitResult::Conflict { .. } | CommitResult::CurrentExecutionConflict { .. } => {
                 runtime_metrics::record_activity_task_completed(OutcomeLabel::Failure);
@@ -1058,8 +1055,6 @@ where
             }
         }
         result?;
-        self.activity_tracking
-            .remove(token.run_key, &token.activity_id);
         Ok(())
     }
 
@@ -1068,9 +1063,9 @@ where
     /// Rejects an unsolicited response against the fenced durable cancel bit,
     /// before recording any history (service/history/api/respondactivitytaskcanceled/api.go:81-95 @ v1.32.0).
     /// `details` are the worker-reported cancellation payloads recorded on the
-    /// resolution. Like the other resolutions, the in-memory tracking entry is
-    /// only removed once the kernel actually applies the transition (Applied or
-    /// Duplicate); on a Conflict the entry is left so a retry can still resolve.
+    /// resolution. As for the other resolutions, the lane stops tracking the
+    /// activity once the commit that removes it is applied. This call doesn't:
+    /// by the time that it goes on, another activity can have the same ID.
     pub async fn cancel_activity_task(
         &self,
         token: ActivityTaskToken,
@@ -1095,28 +1090,19 @@ where
     ) -> Result<CommitResult> {
         let activity_id = token.activity_id.clone();
         let (_, home) = self.validate_activity_token(&token).await?;
-        let result = self
-            .submit_activity_response(
-                &token,
-                home,
-                ActivityResolvedRequest {
-                    worker_version: None,
-                    activity_id,
-                    resolution: ActivityResolution::Canceled { details },
-                    worker_identity,
-                    request,
-                    now: self.clock.now(),
-                },
-            )
-            .await?;
-        if matches!(
-            result,
-            CommitResult::Applied { .. } | CommitResult::Duplicate
-        ) {
-            self.activity_tracking
-                .remove(token.run_key, &token.activity_id);
-        }
-        Ok(result)
+        self.submit_activity_response(
+            &token,
+            home,
+            ActivityResolvedRequest {
+                worker_version: None,
+                activity_id,
+                resolution: ActivityResolution::Canceled { details },
+                worker_identity,
+                request,
+                now: self.clock.now(),
+            },
+        )
+        .await
     }
 
     /// Record an activity heartbeat and return the independent worker-control

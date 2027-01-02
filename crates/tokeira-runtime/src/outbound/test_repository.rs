@@ -9,6 +9,7 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering},
     },
+    time::Duration,
 };
 use time::OffsetDateTime;
 use tokeira_kernel::{HistoryEvent, HistoryEventKind, LoadedRun, Transition};
@@ -26,7 +27,28 @@ use tokeira_types::{
     ExecutionRef, NamespaceId, QueueKey, RequestId, RunId, RunKey, ShardId, TransitionSeq,
     WorkflowId,
 };
-use tokio::sync::mpsc;
+use tokio::{
+    sync::{Barrier, mpsc},
+    time::timeout,
+};
+
+/// The next call for this run that waits twice once it has its result: until the test knows, and
+/// until the test lets it go on.
+type HeldCall = Mutex<Option<(RunKey, Arc<Barrier>)>>;
+
+/// Meet the other side of a held call, or say after a minute what nobody came for.
+pub(crate) async fn meets(other: &Barrier, what: &str) {
+    let met = timeout(Duration::from_secs(60), other.wait()).await;
+    assert!(met.is_ok(), "nobody came within a minute: {what}");
+}
+
+async fn waits_if_held(next: &HeldCall, run: RunKey, call: &str) {
+    let test = next.lock().unwrap().take_if(|(key, _)| *key == run);
+    if let Some((_, test)) = test {
+        meets(&test, &format!("{call} has its result")).await;
+        meets(&test, &format!("{call} may go on")).await;
+    }
+}
 
 /// What becomes of one commit that carries a request ID.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -85,9 +107,12 @@ pub(crate) struct TestRepository<R> {
     pub(crate) missed_load: Mutex<Option<RunKey>>,
     /// These commit right after the next load of this run.
     pub(crate) after_load: Mutex<Option<(RunKey, Vec<Transition>)>>,
-    /// Once it has read, the next load of this run waits here twice: until the test knows, and
-    /// until the test lets it go on.
-    pub(crate) held_load: Mutex<Option<(RunKey, Arc<tokio::sync::Barrier>)>>,
+    /// Holds the next load of a run.
+    pub(crate) held_load: HeldCall,
+    /// Holds the next commit that closes a run and starts the one after it.
+    pub(crate) held_pair: HeldCall,
+    /// Holds the next commit to a run that comes from another one.
+    pub(crate) held_outbound: HeldCall,
     /// The next commit of a lane to this run gets no answer, alone or with the run that
     /// follows it.
     pub(crate) unanswered: Mutex<Option<(RunKey, Unanswered)>>,
@@ -284,6 +309,8 @@ impl<R> TestRepository<R> {
             missed_load: Default::default(),
             after_load: Default::default(),
             held_load: Default::default(),
+            held_pair: Default::default(),
+            held_outbound: Default::default(),
             unanswered: Default::default(),
             late: Default::default(),
             damaged: Default::default(),
@@ -583,6 +610,7 @@ impl<R: RunRepository + 'static> RunRepository for TestRepository<R> {
         if bit != 0 && self.lose_outbound_reply.fetch_and(!bit, Ordering::SeqCst) & bit != 0 {
             bail!("injected lost outbound commit reply");
         }
+        waits_if_held(&self.held_outbound, run, "the commit from another run").await;
         Ok(result)
     }
 
@@ -661,6 +689,7 @@ impl<R: RunRepository + 'static> RunRepository for TestRepository<R> {
             assert!(matches!(result, PairCommitResult::Applied { .. }));
             bail!("injected lost pair commit reply");
         }
+        waits_if_held(&self.held_pair, run_key, "the commit of both runs").await;
         Ok(result)
     }
 
@@ -760,15 +789,7 @@ impl<R: RunRepository + 'static> RunRepository for TestRepository<R> {
                 .await?;
             assert!(matches!(result, CommitResult::Applied { .. }));
         }
-        let held = self
-            .held_load
-            .lock()
-            .unwrap()
-            .take_if(|(key, _)| *key == run_key);
-        if let Some((_, test)) = held {
-            test.wait().await;
-            test.wait().await;
-        }
+        waits_if_held(&self.held_load, run_key, "the load").await;
         Ok(loaded)
     }
 

@@ -648,10 +648,11 @@ pub(crate) fn track_stored_waits(
         result.workflow_timeout_entries_reconstructed += 1;
     }
     if let Some(entry) = entries.started_workflow_task {
-        wft_timeout_tracking.insert_later(WftTimeoutEntry {
+        wft_timeout_tracking.insert(WftTimeoutEntry {
             kind: WftTimeoutKind::StartToClose,
             run_key,
             shard_id,
+            transition_seq: state.transition_seq,
             logical_seq: entry.logical_seq,
             started_event_id: entry.started_event_id,
             started_at: entry.started_at,
@@ -663,10 +664,11 @@ pub(crate) fn track_stored_waits(
         // Recovery must not grant a fresh sticky window, even for an overdue task. The deadline
         // is fixed at schedule time
         // (service/history/workflow/task_generator.go:433-446 @ v1.32.0).
-        wft_timeout_tracking.insert_later(WftTimeoutEntry {
+        wft_timeout_tracking.insert(WftTimeoutEntry {
             kind: WftTimeoutKind::ScheduleToStart,
             run_key,
             shard_id,
+            transition_seq: state.transition_seq,
             logical_seq: entry.logical_seq,
             started_event_id: 0,
             started_at: entry.deadline,

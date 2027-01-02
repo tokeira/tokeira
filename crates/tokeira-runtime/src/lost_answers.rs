@@ -54,6 +54,9 @@ const READS_AT_ONCE: NonZeroUsize = NonZeroUsize::new(8).expect("the loop reads"
 pub(crate) struct LostAnswers {
     runs: Arc<Mutex<HashMap<RunKey, LostAnswer>>>,
     noted: Arc<Notify>,
+    /// Tells a test that the loop has looked.
+    #[cfg(test)]
+    pub(crate) looked: Arc<Notify>,
 }
 
 #[derive(Clone, Debug)]
@@ -138,6 +141,8 @@ impl LostAnswers {
                     Some(_) => {
                         pace.begin(Instant::now());
                         let answered = self.look(&owner, &read, &track).await;
+                        #[cfg(test)]
+                        self.looked.notify_one();
                         let now = Instant::now();
                         match answered {
                             Ok(()) => pace.busy(now),

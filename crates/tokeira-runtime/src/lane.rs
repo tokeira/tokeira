@@ -2062,11 +2062,13 @@ async fn run_activation_with_cache<K, R, P, C>(
                     .is_some_and(|effects| effects.had_nexus)
             });
             let result = result.map(|mut outcome| {
-                let outbound = outcome
-                    .effects
-                    .as_mut()
-                    .map(|it| std::mem::take(&mut it.outbound));
-                (outcome.into_effects(), outbound.unwrap_or_default())
+                let lists = outcome.effects.as_mut().map(|it| {
+                    (
+                        std::mem::take(&mut it.activity_ends),
+                        std::mem::take(&mut it.outbound),
+                    )
+                });
+                (outcome.into_effects(), lists.unwrap_or_default())
             });
             let stop_draining = result.is_err() || breach.is_some();
             let mut replacement_state = None;
@@ -2079,7 +2081,7 @@ async fn run_activation_with_cache<K, R, P, C>(
                         activity_starts,
                         heartbeat_timed_out,
                     ),
-                    outbound,
+                    (activity_ends, outbound),
                 )) => {
                     // Only an applied transition has post-commit effects. Derive
                     // their home from that state, with no run-hash fallback for a
@@ -2200,6 +2202,20 @@ async fn run_activation_with_cache<K, R, P, C>(
                                 }
                             }
                         }
+                        // By activity and not by event: the event of an end can wait for the
+                        // workflow task in hand. By the time that it is written, another
+                        // activity can have the ID, even one that starts with this commit.
+                        for activity_id in activity_ends {
+                            activity_tracking.remove(message.run_key, &activity_id);
+                        }
+                        // A started speculative task keeps what is tracked. A look can have made
+                        // that for it, and its own timer tries only once: a full lane refuses it.
+                        if new_state.pending_workflow_task.as_ref().is_none_or(|task| {
+                            task.started_at.is_none() && task.schedule_to_start_deadline.is_none()
+                        }) {
+                            wft_timeout_tracking
+                                .remove_up_to(message.run_key, new_state.transition_seq);
+                        }
                         // Option updates, pause and reset may move a deadline without
                         // starting an attempt. Unchanged caches do not rearm failed work.
                         activity_tracking.refresh_timeouts(new_state);
@@ -2242,12 +2258,6 @@ async fn run_activation_with_cache<K, R, P, C>(
                                     ..
                                 } => activity_tracking
                                     .mark_cancel_requested(message.run_key, activity_id),
-                                HistoryEventKind::ActivityTaskCompleted { activity_id, .. }
-                                | HistoryEventKind::ActivityTaskFailed { activity_id, .. }
-                                | HistoryEventKind::ActivityTaskTimedOut { activity_id, .. }
-                                | HistoryEventKind::ActivityTaskCanceled { activity_id, .. } => {
-                                    activity_tracking.remove(message.run_key, activity_id)
-                                }
                                 HistoryEventKind::WorkflowExecutionUpdateAccepted {
                                     update_id,
                                     ..
@@ -2851,6 +2861,8 @@ struct CommitEffects {
     dispatch_ops: SmallVec<[DispatchOp; 4]>,
     history_events: SmallVec<[HistoryEvent; 1]>,
     activity_starts: SmallVec<[String; 4]>,
+    // The activities that the commit removes from the run.
+    activity_ends: Vec<String>,
     fabricated_activity_start: bool,
     heartbeat_timed_out: bool,
     // What the commit adds for the outbound driver.
@@ -2946,6 +2958,14 @@ fn commit_effects(
         dispatch_ops: transition.dispatch_ops.clone(),
         history_events: transition.history_events.clone(),
         activity_starts: newly_started_activity_ids(&transition.activity_ops),
+        activity_ends: transition
+            .activity_ops
+            .iter()
+            .filter_map(|op| match op {
+                ActivityOp::Delete { activity_id } => Some(activity_id.clone()),
+                ActivityOp::Upsert(_) => None,
+            })
+            .collect(),
         // Use the final attempted transition, not a pre-lane read or emitted
         // history: OCC may observe a real start, and fabricated events may buffer.
         fabricated_activity_start: matches!(command, Command::ActivityCompletedById(_))
@@ -3490,6 +3510,7 @@ where
             break;
         }
         let written = transition.next_state.transition_seq;
+        let unchanged = transition.is_noop();
         let mut new_run = None;
         let mut timer_due = effects.timer_due;
         // The scanner hears of the commit's timers while the commit waits for its answer. The
@@ -3642,7 +3663,11 @@ where
                         tokeira_observability::OutcomeLabel::Success,
                     );
                 }
-                cache.insert(run_key, LoadedRun::Existing(new_state.clone()));
+                // Since the store compared the number of an unchanged run, a commit without an
+                // answer can have been applied and found. This image is then too old to keep.
+                if !unchanged {
+                    cache.insert(run_key, LoadedRun::Existing(new_state.clone()));
+                }
                 if attempts > 0 {
                     storage_metrics::record_dsql_retry(
                         tokeira_observability::StorageOperationLabel::CommitTransitionForBundle,
@@ -4299,6 +4324,7 @@ pub(crate) fn track_committed_run(
                 wft_timeout_tracking.insert(crate::wft_timeout::WftTimeoutEntry {
                     run_key: new_state.run_key,
                     shard_id: home,
+                    transition_seq: new_state.transition_seq,
                     logical_seq: pending.logical_seq,
                     started_event_id,
                     started_at,

@@ -26,7 +26,10 @@ use tokio_util::sync::CancellationToken;
 use super::*;
 use crate::{
     lost_answers::LostAnswers,
-    outbound::{bug_condition_exploration_tests::SILENT, test_repository::Unanswered},
+    outbound::{
+        bug_condition_exploration_tests::SILENT,
+        test_repository::{Unanswered, meets},
+    },
     recovery::track_stored_waits,
     runtime::WorkflowActivation,
     shard::{ShardAcquisition, ShardOwner},
@@ -74,6 +77,22 @@ impl Server {
         let owner = self.runtime.shard_ownership();
         let owner = owner.read().unwrap();
         owner.lost_answers.unsettled(run)
+    }
+
+    /// Wait until the loop has looked once more.
+    async fn looks(&self) {
+        let owner = self.runtime.shard_ownership();
+        let looked = owner.read().unwrap().lost_answers.looked.clone();
+        let looks = timeout(Duration::from_secs(60), looked.notified()).await;
+        assert!(looks.is_ok(), "the loop doesn't look within a minute");
+    }
+
+    /// Wait until the loop has found the commit to `run` that got no answer.
+    async fn finds(&self, run: RunKey) {
+        self.looks().await;
+        while self.unsettled(run) {
+            self.looks().await;
+        }
     }
 
     /// When the first event was written that `is` accepts.
@@ -246,8 +265,8 @@ fn a_workflow_task_whose_start_has_no_answer_is_given_out_again() {
     });
 }
 
-/// The start has the number of the schedule before it. So the number alone doesn't say that
-/// the deadline which is tracked by then is over.
+/// A task keeps its number when it starts. So the task doesn't say that the deadline which is
+/// tracked by then is over, only the state does.
 #[test]
 fn a_start_without_an_answer_takes_the_place_of_the_deadline_of_its_schedule() {
     paused().block_on(async {
@@ -460,20 +479,18 @@ fn an_activity_with_an_earlier_ones_id_times_out_though_its_schedule_has_no_answ
         server.does(run, vec![activity(&workflow, LONG_WAIT)]).await;
         let first = server.starts_work(&workflow).await;
         server.completes_unanswered(first).await;
-        sleep(LOOK).await;
-        assert!(!server.unsettled(run));
+        server.finds(run).await;
         let scanner = Arc::new(Barrier::new(2));
         *server.repo.held_load.lock().unwrap() = Some((run, scanner.clone()));
-        scanner.wait().await;
+        meets(&scanner, "the scanner reads the run").await;
 
         server.starts_task(run).await;
         let due = server.clock.now() + LIMIT;
         server
             .unanswered_task(run, vec![activity(&workflow, LIMIT)])
             .await;
-        sleep(LOOK).await;
-        assert!(!server.unsettled(run));
-        scanner.wait().await;
+        server.finds(run).await;
+        meets(&scanner, "the scanner goes on").await;
         server.comes_in_time(run, due, is_activity_timeout).await;
     });
 }
@@ -653,7 +670,7 @@ fn a_workflow_task_times_out_though_the_commit_after_its_start_never_comes() {
         // The first look finds nothing, so the signal's commit comes before the second one.
         *server.repo.missed_load.lock().unwrap() = Some(run);
         server.unanswered(run, Unanswered::Applied, start).await;
-        sleep(LOOK).await;
+        server.looks().await;
         assert!(server.repo.missed_load.lock().unwrap().is_none());
         assert!(server.tracked_task(run).is_none());
         server
@@ -1043,3 +1060,6 @@ fn the_loop_has_no_clock_while_nothing_is_noted() {
         assert!(polls <= 3, "{polls} polls in an hour");
     });
 }
+
+#[path = "late_caller_tests.rs"]
+mod late_caller;

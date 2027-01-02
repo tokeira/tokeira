@@ -25,7 +25,7 @@ use super::{
 use crate::{
     keeper::Keeper,
     record::log_for,
-    residents::{Resident, Stage, Table, id_hash},
+    residents::{LastRun, Resident, Residents, Stage, Table, id_hash},
     testing::{
         Kept, NAMESPACE, Script, Step, Turn, World, bare, found_again, frames_of, namespace, never,
         on_a_paused_clock, pass, running, segments_of, states_of, turns,
@@ -150,6 +150,8 @@ struct History {
     /// For how many bytes and segments a tail has room. `None` if nobody copies any run, and then
     /// nothing is trimmed that a run is in.
     bound: Option<(u64, u64)>,
+    /// How many bytes the runs of a log may take that memory can do without.
+    idle: usize,
     /// The runs that have left nothing to do, and those whose visibility records are written.
     paid: HashSet<RunKey>,
     visible: HashSet<RunKey>,
@@ -168,16 +170,19 @@ impl History {
             asked: Vec::new(),
             answers: Vec::new(),
             bound: None,
+            idle: usize::MAX,
             paid: HashSet::new(),
             visible: HashSet::new(),
         }
     }
 
-    /// One of workflows, with a keeper for tails that have room for so much.
-    fn kept_short(troubles: Vec<Trouble>, bound: (u64, u64)) -> Self {
+    /// One of workflows, with a keeper for tails that have room for so much. The runs of a log that
+    /// memory can do without may take `idle` bytes.
+    fn kept_short(troubles: Vec<Trouble>, bound: (u64, u64), idle: usize) -> Self {
         Self {
             world: Arc::new(Mutex::new(World::of_workflows(true))),
             bound: Some(bound),
+            idle,
             ..Self::new(troubles)
         }
     }
@@ -242,7 +247,8 @@ impl History {
             None => logs_of(store, holds),
             Some((bytes, segments)) => {
                 let keeper = Keeper::with_bound(bytes, segments);
-                Logs::new(store, Arc::new(keeper), holds)
+                let residents = Residents::with_bound(self.idle);
+                Logs::new(store, Arc::new(keeper), residents, holds)
             }
         };
         own.set(Arc::downgrade(&server)).unwrap();
@@ -310,6 +316,8 @@ impl History {
         let expected = self.world.lock().unwrap().after(frames_of(&all));
         let again = found_again(&self.store, log).await;
         let table = logs.residents().table(log).clone();
+        assert!(table.has_idle());
+        assert_eq!(table.reading(), 0, "a read has left its mark behind");
         for server in [&table, &again] {
             self.names_the_last_runs(server, log, &frames_of(&all))
                 .await;
@@ -349,22 +357,23 @@ impl History {
     /// two agree with `frames`, which are all that `log` has ever held.
     async fn names_the_last_runs(&self, table: &Table, log: u8, frames: &[Bytes]) {
         for id in IDS.iter().filter(|id| log_for(NAMESPACE, id) == log) {
-            let (expected, hash) = {
+            let (last_run, row, hash) = {
                 let world = self.world.lock().unwrap();
-                let expected = world.last_runs(frames).get(id).copied();
-                (expected, id_hash(NAMESPACE, world.archetype, id))
+                let last_run = world.last_runs(frames).get(id).copied();
+                let row = world.last_run_rows(frames).get(id).copied();
+                (last_run, row, id_hash(NAMESPACE, world.archetype, id))
             };
             let rows = self.store.last_runs(&[hash]).await.unwrap();
-            let row = rows[0].as_ref().map(|row| row.run);
-            let Some(last) = table.last_run(hash) else {
-                assert_eq!(row, expected, "the row of {id:?}");
-                continue;
-            };
-            assert_eq!(Some(last.run), expected, "{id:?} in memory");
-            // A server that has read the ID nowhere takes it that there is no row, until it copies a
-            // run of it. The row is of an earlier run then. They are numbered as they come.
-            let is_unknown = last.row.is_none() && row.is_some_and(|row| row.0 < last.run.0);
-            assert!(last.row == row || is_unknown, "{id:?}: {last:?}, {row:?}");
+            let there = rows[0].as_ref().map(|row| row.run);
+            // Memory can know the last run while the row is of an earlier one that should be gone,
+            // and only the next server would find that.
+            assert_eq!(there, row, "the row of {id:?}");
+            let known = table.last_run(hash);
+            let expected = last_run.map(|run| LastRun { run, row });
+            match known {
+                Some(_) => assert_eq!(known, expected, "{id:?} in memory"),
+                None => assert_eq!(row, last_run, "nobody knows the last run of {id:?}"),
+            }
         }
     }
 
@@ -522,8 +531,10 @@ proptest! {
             // No change has to wait here, so a run goes on while a large copy of it is written.
             2 => (Just(16 * 1024 * 1024), 1..12_u64),
         ],
+        // For no run, for a few of them, and for all.
+        idle in prop_oneof![2 => Just(0), 1 => 0..40_000_usize, 1 => Just(usize::MAX)],
     ) {
-        let mut history = History::kept_short(troubles, bound);
+        let mut history = History::kept_short(troubles, bound, idle);
         on_a_paused_clock(async { history.runs(events).await });
     }
 }
@@ -541,8 +552,9 @@ async fn a_deletion_that_was_refused_can_be_asked_for_again() {
     let events = [
         ask(0, Act::Start(SMALL)),
         ask(0, Act::Change(LAST)),
-        [Event::Outage(6_000), Event::Pause(50)],
         ask(other, Act::Start(SMALL)),
+        [Event::Outage(6_000), Event::Pause(50)],
+        ask(other, Act::Change(SMALL)),
         ask(0, Act::Delete),
         [Event::Answers, Event::Pause(50)],
         ask(0, Act::Delete),

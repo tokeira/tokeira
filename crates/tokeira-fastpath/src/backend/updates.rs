@@ -35,8 +35,8 @@ use tokio::{
 
 use super::{
     Arc, ExecutionKey, FastPath, IdGuard, Loaded, Step, WorkflowRun,
-    clients::{prepare_start, refuse_start, resolve_conflict},
-    decided, execution_key, place, state_of,
+    clients::{prepare_start, resolve_conflict},
+    decided, state_of,
 };
 use crate::updates::UpdateResolution;
 
@@ -108,6 +108,7 @@ impl FastPath {
     ) -> Result<UpdateLifecycleSnapshot> {
         let deadline = Instant::now() + timeout;
         let key = in_time(deadline, self.key_of(run_key)).await?;
+        let _until_joined = in_time(deadline, self.in_memory(&key)).await?;
         let find = || {
             let run = self.loaded(&key)?.run;
             let found = self.look_up_update(&run, state_of(&run)?, update_id)?;
@@ -178,11 +179,8 @@ impl FastPath {
         call: UpdateCall,
         refusals: NewRunRefusals,
     ) -> Result<MultiOperationResult> {
-        refuse_start(&start)?;
         // The answer has no place for a first workflow task.
-        prepare_start(&mut start, false)?;
-        let key = execution_key(start.namespace_id, &start.workflow_id, start.run_id);
-        (_, start.run_key) = place(&key)?;
+        let key = prepare_start(&mut start, false)?;
         let deadline = Instant::now() + call.timeout;
         retry_closing_update(|| {
             self.start_and_update_once(&key, start.clone(), call.clone(), &refusals, deadline)
@@ -198,9 +196,9 @@ impl FastPath {
         refusals: &NewRunRefusals,
         deadline: Instant,
     ) -> Result<MultiOperationResult> {
-        in_time(deadline, self.ready()).await?;
         let guard = in_time(deadline, self.lock(key)).await?;
-        let last = self.last_run(start.namespace_id, &start.workflow_id)?;
+        let last = self.last_run(start.namespace_id, &start.workflow_id, &guard);
+        let last = in_time(deadline, last).await?;
         if let Some((last, Loaded { run, .. })) = &last {
             let state = state_of(run)?;
             let result = |update, update_already_completed| MultiOperationResult {

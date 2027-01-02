@@ -10,6 +10,11 @@
 //! has read still holds when it decides, and v1.32.0's checks can be made in its order, which it
 //! makes under a lock as well.
 //!
+//! **A run that has finished can be in the store alone.** Then the first call for it brings it back
+//! into memory. Each call keeps its run there until it is through (`FastPath::in_memory`), so what
+//! it looks at doesn't go between two looks. A run that goes on, or that owes something, is always
+//! in memory, and what works for such a run only looks there (`FastPath::loaded`).
+//!
 //! **A change that has gone to the log is carried through.** Once it is durable, its tasks have
 //! to get to the workers, its timers have to run, and its waiters have to be told, whether or not
 //! the caller is still there. So the commit and all of that is a task of its own.
@@ -51,7 +56,7 @@ use tokeira_runtime::{
     },
     record_speculative_workflow_task_outcome,
 };
-use tokeira_storage::fast_path::{IdHash, LOGS};
+use tokeira_storage::fast_path::IdHash;
 use tokeira_types::{EventPrincipal, NamespaceId, RunId, RunKey, ShardEpoch, WorkflowId};
 use tokio_util::sync::{CancellationToken, DropGuard};
 use tracing::Instrument as _;
@@ -60,8 +65,8 @@ use crate::{
     matching::Matching,
     nodes::{CALLER, LogNodes, committing, place},
     record::{ROOT, log_for},
-    residents::{Hold, IdGuard, Resident, Stage, Table, id_hash},
-    serving::{Logs, StopReason},
+    residents::{Hold, IdGuard, Pinned, Resident, Table, id_hash},
+    serving::{Logs, LookupError, StopReason},
     updates::UpdateRegistry,
     workflow::{FastPathLibrary, WorkflowData, WorkflowError, WorkflowRun, at, workflow_archetype},
     writer::WriteError,
@@ -328,7 +333,17 @@ impl FastPath {
         self.logs.closing(log, id_of(key)).await.map_err(refusal)
     }
 
-    /// The run `key` as memory has it.
+    /// Have the run `key` in memory for as long as the answer lives.
+    async fn in_memory(&self, key: &ExecutionKey) -> Result<Pinned> {
+        let (log, run) = place(key)?;
+        let found = self.logs.find(Some(log), run).await;
+        let found = found.map_err(|error| unfound(error, Some(&key.business_id)))?;
+        let (_, pinned) = found.ok_or(KernelRejected(Reject::MissingRun))?;
+        Ok(pinned)
+    }
+
+    /// The run `key` as memory has it. The caller knows that it is there if it exists
+    /// ([`Self::in_memory`]).
     fn loaded(&self, key: &ExecutionKey) -> Result<Loaded> {
         let (log, run) = place(key)?;
         let table = self.logs.residents().table(log);
@@ -406,6 +421,9 @@ impl FastPath {
         A: Send + 'static,
         F: Future<Output = A> + Send + 'static,
     {
+        // Most callers have had it in memory just now, to find out whose run it is. So this seldom
+        // reads, and what it reads is a run that has finished.
+        let _until_through = self.in_memory(key).await?;
         // This has the lock of the ID, and a call can need that before it is over. So here nobody
         // waits for one. If there is none, as for nearly all changes, one round is enough, and
         // nothing has to be copied for another.
@@ -517,13 +535,13 @@ impl FastPath {
             let _until_told = guard.clone();
             // What the close leaves to do is begun one after the other, and the first of it can be
             // done before the last has begun.
-            let mut owes = None;
+            let mut closes = None;
             if let Some((mut data, closed_at)) = closed {
                 let (_, run) = place(&request.key)?;
                 let namespace = timers::namespace_of(&request.key)?;
                 data.delete_at = fast.delete_at(namespace, run, closed_at).await?;
                 request.new_root_data = data.encode_to_vec();
-                owes = Some(fast.debt(&request.key)?);
+                closes = Some((request.key.clone(), fast.debt(&request.key)?));
             }
             let engine = &fast.engine;
             let written = async {
@@ -533,14 +551,18 @@ impl FastPath {
                 }
             };
             let (outcome, refused) = committing(guard, written).await;
-            if let Some(owes) = owes {
+            let closed = closes.map(|(key, owes)| {
                 owes.done();
-            }
+                key
+            });
             if let Some(refused) = refused {
                 return Err(refusal(refused));
             }
             match outcome? {
                 CommitOutcome::Applied(_) => {
+                    if let Some(key) = closed {
+                        fast.engine.drop_timer(&key);
+                    }
                     if let Some(state) = kept {
                         fast.waits.notify(state.run_key, state.last_event_id).await;
                         // v1.32.0 counts it here and not when the task ends.
@@ -695,7 +717,7 @@ impl FastPath {
         key: &ExecutionKey,
         look: impl FnOnce(&mut WorkflowRun) -> Result<T>,
     ) -> Result<T> {
-        self.ready().await?;
+        let _until_seen = self.in_memory(key).await?;
         look(&mut self.loaded(key)?.run)
     }
 
@@ -705,32 +727,47 @@ impl FastPath {
 
     /// Whose run `run_key` is. A key says that the run is on the fast path, but not in which log.
     async fn key_of(&self, run_key: RunKey) -> Result<ExecutionKey> {
-        self.ready().await?;
-        for log in 0..LOGS {
-            if let Some(resident) = workflow(&self.logs.residents().table(log), run_key) {
-                return resident.key().cloned().ok_or_else(|| not_loaded(run_key));
-            }
-        }
-        Err(KernelRejected(Reject::MissingRun).into())
+        let found = self.logs.find(None, run_key).await;
+        let found = found.map_err(|error| unfound(error, None))?;
+        let (log, _until_seen) = found.ok_or(KernelRejected(Reject::MissingRun))?;
+        let table = self.logs.residents().table(log);
+        let resident = workflow(&table, run_key).ok_or(KernelRejected(Reject::MissingRun))?;
+        resident.key().cloned().ok_or_else(|| not_loaded(run_key))
     }
 
-    /// The last run of a workflow, whether or not it has closed.
-    fn last_run(
+    /// The last run of a workflow, in memory for as long as the answer lives ([`Logs::last_run`]).
+    async fn find_last(
         &self,
         namespace_id: NamespaceId,
         workflow_id: &WorkflowId,
-    ) -> Result<Option<(ExecutionKey, Loaded)>> {
-        let namespace = namespace_id.0.to_string();
-        let log = log_of(namespace_id, workflow_id);
-        let table = self.logs.residents().table(log);
+        guard: Option<&IdGuard>,
+    ) -> Result<Option<(RunKey, Pinned)>> {
+        let (namespace, log) = (
+            namespace_id.0.to_string(),
+            log_of(namespace_id, workflow_id),
+        );
         let id = id_hash(&namespace, workflow_archetype(), &workflow_id.0);
-        let Some(last) = table.last_run(id) else {
+        let last = self.logs.last_run(log, id, guard).await;
+        last.map_err(|error| unfound(error, Some(&workflow_id.0)))
+    }
+
+    /// The last run of a workflow, whether or not it has closed. `guard` is the lock of its ID, and
+    /// as long as the caller has that, `None` says that the ID is free.
+    async fn last_run(
+        &self,
+        namespace_id: NamespaceId,
+        workflow_id: &WorkflowId,
+        guard: &IdGuard,
+    ) -> Result<Option<(ExecutionKey, Loaded)>> {
+        let last = self.find_last(namespace_id, workflow_id, Some(guard));
+        let Some((run, _until_seen)) = last.await? else {
             return Ok(None);
         };
-        let resident = table.get(last.run).ok_or_else(|| not_loaded(last.run))?;
-        let loaded = load(last.run, resident)?;
-        let key = resident.key().ok_or_else(|| not_loaded(last.run))?;
-        Ok(Some((key.clone(), loaded)))
+        let log = log_of(namespace_id, workflow_id);
+        let table = self.logs.residents().table(log);
+        let resident = table.get(run).ok_or_else(|| not_loaded(run))?;
+        let key = resident.key().ok_or_else(|| not_loaded(run))?;
+        Ok(Some((key.clone(), load(run, resident)?)))
     }
 
     /// A run's state and the bytes of its history, or `None` if there is no such run.
@@ -743,6 +780,8 @@ impl FastPath {
     pub async fn load_run(&self, run_key: RunKey) -> Result<Option<(WorkflowState, i64)>> {
         let found = async {
             let key = self.key_of(run_key).await?;
+            // Its callbacks are found by it, so it stays until they are.
+            let _until_shown = self.in_memory(&key).await?;
             let look = |run: &mut WorkflowRun| Ok((take_state(run)?, bytes_of_history(run)?));
             let (mut state, bytes) = self.read(&key, look).await?;
             self.find_callbacks(&state).await?;
@@ -775,14 +814,17 @@ impl FastPath {
         workflow_id: &WorkflowId,
         run_id: Option<RunId>,
     ) -> Result<Option<RunKey>> {
-        self.ready().await?;
         let Some(run_id) = run_id else {
-            let last = self.last_run(namespace_id, workflow_id)?;
-            return Ok(last.map(|(_, loaded)| loaded.run.run_key()).transpose()?);
+            let last = self.find_last(namespace_id, workflow_id, None).await?;
+            return Ok(last.map(|(run, _)| run));
         };
-        let (log, run) = place(&execution_key(namespace_id, workflow_id, run_id))?;
-        let known = workflow(&self.logs.residents().table(log), run).is_some();
-        Ok(known.then_some(run))
+        let key = execution_key(namespace_id, workflow_id, run_id);
+        let Some(_until_seen) = unless_missing(self.in_memory(&key).await)? else {
+            return Ok(None);
+        };
+        let (log, run) = place(&key)?;
+        let is_one = workflow(&self.logs.residents().table(log), run).is_some();
+        Ok(is_one.then_some(run))
     }
 }
 
@@ -809,13 +851,6 @@ async fn carried_through<T: Send + 'static>(
 /// What `resident` is as a workflow. If an earlier server has left it so, that is without what
 /// v1.32.0 would have forgotten.
 fn load(run: RunKey, resident: &Resident) -> Result<Loaded> {
-    if let Stage::Aside(why) = resident.stage() {
-        return Err(tonic::Status::data_loss(format!(
-            "run {} is stored, but it can't be read: {why}",
-            run.0
-        ))
-        .into());
-    }
     let root = resident.nodes().get(ROOT).ok_or_else(|| not_loaded(run))?;
     Ok(Loaded {
         run: read_root(run, root, resident.inherited())?,
@@ -835,13 +870,28 @@ fn read_root(run: RunKey, root: &ChasmNode, inherited: bool) -> Result<WorkflowR
     Ok(run)
 }
 
-/// Memory knows that the run exists, and nothing else of it yet.
+/// Memory knows that the run exists, and nothing else of it.
 fn not_loaded(run: RunKey) -> anyhow::Error {
     tonic::Status::unavailable(format!(
         "run {} isn't loaded yet. Try again in a few seconds",
         run.0
     ))
     .into()
+}
+
+/// What a client hears if nobody can say what a run is, or whether there is one. `workflow` is its
+/// workflow ID, if the caller knows that.
+fn unfound(error: LookupError, workflow: Option<&str>) -> anyhow::Error {
+    let status = match (error, workflow) {
+        (LookupError::Closed(error), _) => return refusal(error),
+        (LookupError::Store(error), _) => tonic::Status::unavailable(error.to_string()),
+        (LookupError::SetAside { run, why }, Some(workflow)) => tonic::Status::data_loss(format!(
+            "run {} of workflow {workflow} is stored, but it can't be read: {why}",
+            run.0
+        )),
+        (error @ LookupError::SetAside { .. }, None) => tonic::Status::data_loss(error.to_string()),
+    };
+    status.into()
 }
 
 fn execution_key(

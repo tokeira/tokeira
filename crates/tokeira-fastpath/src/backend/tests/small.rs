@@ -44,7 +44,7 @@ fn process() -> (i64, Duration) {
 /// The fast path with nothing between it and its store.
 async fn plain(copies: Arc<dyn CopySource>) -> Arc<FastPath> {
     let store = Arc::new(InMemoryFastPathStore::default());
-    let logs = Logs::new(store, copies, || true);
+    let logs = Logs::new(store, copies, Residents::default(), || true);
     let config = FastPathConfig::default();
     let fast = FastPath::new(logs.clone(), config, HistoryWaitRegistry::default()).unwrap();
     logs.open();

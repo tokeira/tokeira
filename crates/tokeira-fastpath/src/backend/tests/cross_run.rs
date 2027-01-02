@@ -37,7 +37,12 @@ impl NexusNamespaceResolver for NoNames {
 impl Server {
     /// [`TARGET`] runs and waits, and a worker has a task of [`WORKFLOW`].
     pub(super) async fn with_a_target() -> (Self, RunKey) {
-        let server = Self::new();
+        Self::with_a_target_in(LONG).await
+    }
+
+    /// [`Self::with_a_target`], with room for so much in its tails.
+    async fn with_a_target_in(tail: TailBound) -> (Self, RunKey) {
+        let server = Self::of(tail);
         let target = server.gets_a_target().await;
         (server, target)
     }
@@ -436,18 +441,28 @@ async fn a_crash_between_the_two_changes_repeats_no_call() {
 impl Server {
     /// [`WORKFLOW`] has made the call `command`, and [`TARGET`] has taken it. The server is gone
     /// before it could record that. The next one makes the call again once the sender says so.
-    async fn with_a_call_to_repeat(command: WorkflowCommand) -> (Self, watch::Sender<bool>) {
-        let (server, _) = Self::with_a_target().await;
+    async fn with_a_call_to_repeat(
+        tail: TailBound,
+        command: WorkflowCommand,
+        arrives: &str,
+    ) -> (Self, watch::Sender<bool>) {
+        let (server, target) = Self::with_a_target_in(tail).await;
         server.takes_time.store(true, Ordering::Relaxed);
         server.complete(vec![command]).await;
-        server.loses_an_answer.store(true, Ordering::Relaxed);
-        server.breaks_off().await;
+        *server.refused_run.lock().unwrap() = Some(run_key(WORKFLOW, RUN));
+        server.has(target, arrives).await;
+        server.down.store(true, Ordering::Relaxed);
+        server.followed_by_one_that_calls_nobody().await
+    }
+
+    /// The next server has the store. It makes the calls of its workflows once the sender says so.
+    async fn followed_by_one_that_calls_nobody(self) -> (Self, watch::Sender<bool>) {
         let (goes_on, names) = watch::channel(false);
-        let server = Self::with(server.store, server.clock, |config| {
+        let next = Self::keeps(self.tail, self.store, self.clock, |config| {
             config.namespace_names = Some(Arc::new(SlowNames(names)));
         });
-        server.ready().await.unwrap();
-        (server, goes_on)
+        next.ready().await.unwrap();
+        (next, goes_on)
     }
 }
 
@@ -456,18 +471,35 @@ impl Server {
 #[tokio::test(start_paused = true)]
 async fn a_repeated_call_changes_nothing_if_its_target_has_gone_on_in_another_run() {
     for (command, arrives, recorded) in calls() {
-        for continues in [false, true] {
-            let (server, goes_on) = Server::with_a_call_to_repeat(command.clone()).await;
+        for (tail, continues, restarts) in [
+            (LONG, false, false),
+            (LONG, true, false),
+            // By then only the store has the run that took the call.
+            (SHORT, false, false),
+            (SHORT, false, true),
+            (SHORT, true, true),
+        ] {
+            let call = Server::with_a_call_to_repeat(tail, command.clone(), arrives);
+            let (mut server, mut goes_on) = call.await;
             let (source, target) = (run_key(WORKFLOW, RUN), run_key(TARGET, TARGET_RUN));
             assert_eq!(server.count_of(target, arrives).await, 1);
             assert_eq!(server.count_of(source, recorded).await, 0);
+            let last = match continues {
+                true => continue_as_new(None),
+                false => complete_workflow(),
+            };
+            server.complete_run(target, vec![last]).await;
+            if tail == SHORT {
+                server.forgets(log_of(TARGET), target).await;
+            }
+            if restarts {
+                server.logs().shut_down().await;
+                (server, goes_on) = server.followed_by_one_that_calls_nobody().await;
+                assert_eq!(server.version_in_memory(target), None);
+            }
             let next = if continues {
-                server
-                    .complete_run(target, vec![continue_as_new(None)])
-                    .await;
                 run_key(TARGET, NEXT)
             } else {
-                server.complete_run(target, vec![complete_workflow()]).await;
                 let start = StartRequest {
                     request: request_with("start-again", &server),
                     ..start_request(TARGET, 5, server.now())
@@ -478,6 +510,7 @@ async fn a_repeated_call_changes_nothing_if_its_target_has_gone_on_in_another_ru
             // A workflow that goes on within its first second gets a task only after that.
             time_passes(Duration::from_secs(1)).await;
             let before = server.kinds_in(next).await;
+            assert_eq!(server.notes(next).await, 1);
             goes_on.send(true).unwrap();
             server.knows_of(source, 1).await;
             nothing_follows().await;
@@ -493,37 +526,42 @@ async fn a_repeated_call_changes_nothing_if_its_target_has_gone_on_in_another_ru
 #[tokio::test(start_paused = true)]
 async fn a_caller_that_is_gone_leaves_no_note() {
     const CALLERS: u128 = 20;
-    let (server, target) = Server::with_a_target().await;
-    for caller in 0..CALLERS {
-        let name = format!("caller-{caller}");
-        let start = start_request(&name, RUN, server.now());
-        server.send(start).await.unwrap();
-        let run = run_key(&name, RUN);
-        let task = async || loop {
-            if server.task().await.run_key == run {
-                break;
+    for tail in TAILS {
+        let (server, target) = Server::with_a_target_in(tail).await;
+        for caller in 0..CALLERS {
+            let name = format!("caller-{caller}");
+            let start = start_request(&name, RUN, server.now());
+            server.send(start).await.unwrap();
+            let run = run_key(&name, RUN);
+            let task = async || loop {
+                if server.task().await.run_key == run {
+                    break;
+                }
+            };
+            for command in [signal(TARGET, None, false), complete_workflow()] {
+                task().await;
+                let done = completion(&server.state_of(run).await, vec![command], server.now());
+                server.answer(done).await.unwrap();
+                server.knows_of(run, 1).await;
+                assert_eq!(server.notes(target).await, 1);
             }
-        };
-        for command in [signal(TARGET, None, false), complete_workflow()] {
-            task().await;
-            let done = completion(&server.state_of(run).await, vec![command], server.now());
-            server.answer(done).await.unwrap();
-            server.knows_of(run, 1).await;
-            assert_eq!(server.notes(target).await, 1);
+            assert!(!server.state_of(run).await.is_open());
+            if tail == SHORT {
+                server.forgets(log_of(&name), run).await;
+            }
         }
-        assert!(!server.state_of(run).await.is_open());
+        // Some wait for the end of the task that a worker has, so they aren't in the history yet.
+        let arrived = server.state_of(target).await.signal_count;
+        assert_eq!(u128::from(arrived), CALLERS);
+        let request = server.terminate_request("terminate");
+        server.terminate(target, request).await.unwrap();
+        let start = StartRequest {
+            request: request_with("start-again", &server),
+            ..start_request(TARGET, 5, server.now())
+        };
+        server.send(start).await.unwrap();
+        assert_eq!(server.notes(run_key(TARGET, 5)).await, 0);
     }
-    // Some wait for the end of the task that a worker has, so they aren't in the history yet.
-    let arrived = server.state_of(target).await.signal_count;
-    assert_eq!(u128::from(arrived), CALLERS);
-    let request = server.terminate_request("terminate");
-    server.terminate(target, request).await.unwrap();
-    let start = StartRequest {
-        request: request_with("start-again", &server),
-        ..start_request(TARGET, 5, server.now())
-    };
-    server.send(start).await.unwrap();
-    assert_eq!(server.notes(run_key(TARGET, 5)).await, 0);
 }
 
 // The request ID of such a signal can be guessed. v1.32.0 draws it, and forgets it once the sender

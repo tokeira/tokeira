@@ -2,8 +2,8 @@
 //!
 //! [`Logs`] is closed until the first namespace asks for the fast path. Then it takes the logs
 //! over and reads them. Calls wait for that, for at most five seconds. Once it serves, a call
-//! takes the lock of its workflow ID ([`Logs::lock`]), looks at what memory knows
-//! ([`Logs::residents`]), and hands its change over ([`Logs::write`]).
+//! takes the lock of its workflow ID ([`Logs::lock`]), finds its run, which need not be in memory
+//! (`find`), and hands its change over ([`Logs::write`]).
 //!
 //! It ends in one of two ways. The server stops ([`Logs::shut_down`]), or it finds out that it
 //! can't go on ([`StopReason`]). In both cases it ends for all logs, and for good. A new start
@@ -18,7 +18,6 @@ use std::{
 
 use metrics::gauge;
 use tokeira_storage::fast_path::{FORMAT, FastPathStore, IdHash, LOGS};
-use tokeira_types::RunKey;
 use tokio::{
     sync::watch,
     task::JoinSet,
@@ -28,15 +27,17 @@ use uuid::Uuid;
 
 use crate::{
     metrics::START_PHASE_SECONDS,
-    residents::{Hold, IdGuard, Residents},
-    writer::{
-        CopySource, Entry, FIRST_PAUSE, PATIENCE, Queue, WriteError, Writer, no_answer, report_tail,
-    },
+    residents::{Hold, IdGuard, LastRuns, Residents},
+    writer::{CopySource, Entry, FIRST_PAUSE, PATIENCE, Queue, WriteError, Writer, report_tail},
 };
 
+mod find;
 mod start;
 #[cfg(test)]
 mod tests;
+
+pub use find::LookupError;
+use find::Reads;
 
 /// How far the fast path is in this process.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -116,6 +117,10 @@ pub struct Logs {
     holds: Arc<Holds>,
     state: Arc<State>,
     residents: Arc<Residents>,
+    /// What isn't in memory comes from the store with these: the runs, and which run is the last
+    /// one of a workflow ID.
+    reads: Arc<Reads>,
+    last_runs: LastRuns,
     /// The ways into the logs, once they are open.
     queues: OnceLock<Vec<Queue>>,
     /// Has a receiver for as long as the one task runs that has the start and then the writers.
@@ -138,19 +143,24 @@ impl Logs {
     /// The logs of `store`, closed. `holds` says whether this server still holds the claim of
     /// the node. A start asks it before it takes anything over, before each page that it reads,
     /// and once more before it serves. After that, each call to somebody outside asks it. `copies`
-    /// says which runs the writers copy into the store.
+    /// says which runs the writers copy into the store, and `residents`, which is empty, how much
+    /// of what is there stays in memory all the same.
     #[must_use]
     pub fn new(
         store: Arc<dyn FastPathStore>,
         copies: Arc<dyn CopySource>,
+        residents: Residents,
         holds: impl Fn() -> bool + Send + Sync + 'static,
     ) -> Arc<Self> {
+        let residents = Arc::new(residents);
         Arc::new(Self {
+            reads: Arc::new(Reads::new(store.clone(), residents.clone())),
+            last_runs: LastRuns::new(store.clone()),
             store,
             copies,
             holds: Arc::new(holds),
             state: Arc::new(State::new(Serving::Closed)),
-            residents: Arc::default(),
+            residents,
             queues: OnceLock::new(),
             running: watch::Sender::new(()),
             #[cfg(test)]
@@ -200,7 +210,8 @@ impl Logs {
         self.serving() == Serving::Serving && (self.holds)()
     }
 
-    /// What memory knows. It is empty until the logs are open.
+    /// What memory knows. It is empty until the logs are open, and never says that there is no such
+    /// run.
     #[must_use]
     pub fn residents(&self) -> &Arc<Residents> {
         &self.residents
@@ -323,24 +334,6 @@ impl Logs {
     /// If the fast path doesn't serve, or as [`Queue::write`] says.
     pub async fn write(&self, log: u8, entry: Entry) -> Result<(), WriteError> {
         self.queue(log).await?.write(entry).await
-    }
-
-    /// Bring `run` of `log` into memory, if the store has it and memory doesn't. The caller knows
-    /// that nobody changes or deletes it meanwhile.
-    ///
-    /// # Errors
-    ///
-    /// If the store doesn't say within five seconds whether it has the run.
-    pub(crate) async fn load(&self, log: u8, run: RunKey) -> anyhow::Result<()> {
-        if self.residents.table(log).get(run).is_some() {
-            return Ok(());
-        }
-        let row = timeout(PATIENCE, self.store.run(run)).await;
-        let row = row.unwrap_or_else(|_| Err(anyhow::Error::msg(no_answer(PATIENCE))))?;
-        if let Some(row) = row {
-            start::load(log, &mut self.residents.table(log), &row);
-        }
-        Ok(())
     }
 
     /// Have the writer of `log` ask the [`CopySource`] now, although no change may come for a

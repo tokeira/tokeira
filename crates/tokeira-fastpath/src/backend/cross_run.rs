@@ -175,7 +175,8 @@ impl FastPath {
     /// The calls that `run` has taken, without those that can't come again.
     ///
     /// Only a run that is in memory can make a call, and all that can are there once the fast path
-    /// serves. If a server ever serves before it has them all, a note has to stay until then.
+    /// serves. A run leaves memory only when the store says that it has finished and owes nothing.
+    /// If a server ever serves before it has them all, a note has to stay until then.
     fn taken_and_not_over(&self, run: &WorkflowRun) -> Result<Vec<Taken>> {
         let mut again = Vec::new();
         for call in run.taken()? {
@@ -221,9 +222,8 @@ impl FastPath {
         if run_id.is_some() {
             return Ok((guard, named));
         }
-        let (last, _) = self
-            .last_run(namespace_id, workflow_id)?
-            .ok_or(KernelRejected(Reject::MissingRun))?;
+        let last = self.last_run(namespace_id, workflow_id, &guard).await?;
+        let (last, _) = last.ok_or(KernelRejected(Reject::MissingRun))?;
         Ok((guard, last))
     }
 

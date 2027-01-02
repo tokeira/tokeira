@@ -207,6 +207,32 @@ impl World {
         }
     }
 
+    pub(super) fn cancel_of(&self, id: &str) -> CancelRequest {
+        let now = self.now();
+        CancelRequest {
+            first_execution_run_id: None,
+            reason: id.into(),
+            external_initiator: None,
+            external_initiated_event_id: 0,
+            links: Vec::new(),
+            request: request(id, now),
+            now,
+        }
+    }
+
+    pub(super) fn terminate_of(&self, id: &str) -> TerminateRequest {
+        let now = self.now();
+        TerminateRequest {
+            first_execution_run_id: None,
+            reason: id.into(),
+            details: None,
+            identity: "tester".into(),
+            links: Vec::new(),
+            request: request(id, now),
+            now,
+        }
+    }
+
     pub(super) async fn cancels(self: Arc<Self>, number: usize) {
         let Some(run) = self.finds_the_last(&name(number)).await else {
             return;
@@ -214,16 +240,7 @@ impl World {
         let id = format!("cancel-{}", self.makes());
         let answer = self
             .ask(|fast| {
-                let now = self.now();
-                let cancel = CancelRequest {
-                    first_execution_run_id: None,
-                    reason: id.clone(),
-                    external_initiator: None,
-                    external_initiated_event_id: 0,
-                    links: Vec::new(),
-                    request: request(&id, now),
-                    now,
-                };
+                let cancel = self.cancel_of(&id);
                 async move { fast.request_cancel(run, cancel).await }
             })
             .await;
@@ -242,16 +259,7 @@ impl World {
         let id = format!("terminate-{}", self.makes());
         let answer = self
             .ask(|fast| {
-                let now = self.now();
-                let terminate = TerminateRequest {
-                    first_execution_run_id: None,
-                    reason: id.clone(),
-                    details: None,
-                    identity: "tester".into(),
-                    links: Vec::new(),
-                    request: request(&id, now),
-                    now,
-                };
+                let terminate = self.terminate_of(&id);
                 async move { fast.terminate(run, terminate).await }
             })
             .await;

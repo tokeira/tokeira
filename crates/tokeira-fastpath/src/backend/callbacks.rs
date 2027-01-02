@@ -12,6 +12,12 @@
 //! **An attempt is made at least once.** Its outcome is recorded after it. A crash in between
 //! makes the next server repeat it, as in v1.32.0. If only the store is away, the outcome is kept
 //! until it can be recorded, so that the receiver isn't told the same again and again.
+//!
+//! **The records of the attempts stay in memory as long as their run does.** Whoever wants them
+//! comes by the run, and to him a record that isn't there means that no attempt was made
+//! ([`Table::has_deliveries`]).
+//!
+//! [`Table::has_deliveries`]: crate::residents::Table
 
 use std::time::Duration;
 
@@ -35,13 +41,13 @@ use tokio::time::timeout;
 use super::{
     Arc, FastPath,
     debts::{Next, Work, spawn_owed},
-    place, refusal, take_state, unless_missing,
+    not_loaded, place, refusal, take_state, unfound, unless_missing,
 };
 use crate::{
     callback::{CallbackData, CallbackDelivery, delivery_archetype, delivery_key, is_owed},
     nodes::committing,
     record::ROOT,
-    residents::{Resident, id_hash},
+    residents::{Stage, id_hash},
     workflow::CrossRunEffect,
 };
 
@@ -107,27 +113,29 @@ impl FastPath {
         Ok(())
     }
 
-    /// Have the deliveries of `run` in memory if there are any. Those of a run that has closed here
-    /// are. But if an earlier server has closed it, they can be stored, and memory knows nothing of
-    /// them. An attempt that isn't found would be made again.
+    /// Have the deliveries of `run`, which is in memory, there as well, if there are any. Those of a
+    /// run that has closed here are. But if the run comes from the store, or from an earlier server,
+    /// they can be stored, and memory knows nothing of them. An attempt that isn't found would be
+    /// made again.
     pub(super) async fn find_callbacks(&self, run: &WorkflowState) -> Result<()> {
         if run.is_open() || run.completion_callbacks.is_empty() {
             return Ok(());
         }
         // They have the workflow ID of the run, so they are in the same log.
         let (log, deliveries) = place(&delivery_key(run))?;
-        let inherited = {
+        let is_unknown = {
             let table = self.logs.residents().table(log);
-            table.get(run.run_key).is_some_and(Resident::inherited)
+            let run = table.get(run.run_key);
+            run.is_some_and(|run| run.inherited() && run.deliveries().is_none())
         };
-        if inherited {
-            let loaded = self.logs.load(log, deliveries).await;
-            loaded.map_err(|why| {
-                let run = run.run_key.0;
-                let what = "nobody can say at the moment how far the callbacks of run";
-                tonic::Status::unavailable(format!("{what} {run} are: {why:#}"))
-            })?;
+        if !is_unknown {
+            return Ok(());
         }
+        let found = self.logs.find(Some(log), deliveries).await;
+        let found = found.map_err(|error| unfound(error, Some(&run.workflow_id.0)))?;
+        let pinned = found.map(|(_, pinned)| pinned);
+        let mut table = self.logs.residents().table(log);
+        table.has_deliveries(run.run_key, pinned);
         Ok(())
     }
 
@@ -139,10 +147,13 @@ impl FastPath {
         }
         let (log, key) = place(&delivery_key(run))?;
         let table = self.logs.residents().table(log);
-        let Some(deliveries) = table.get(key).and_then(|it| it.nodes().get(ROOT)) else {
+        let Some(deliveries) = table.get(key) else {
             return Ok(());
         };
-        let data = CallbackData::decode(deliveries.data.as_deref().unwrap_or_default())?;
+        // It is there, so attempts were made, also if nobody can read them.
+        let root = deliveries.nodes().get(ROOT);
+        let root = root.ok_or_else(|| not_loaded(key))?;
+        let data = CallbackData::decode(root.data.as_deref().unwrap_or_default())?;
         drop(table);
         CallbackDelivery::from_data(data).show(run)
     }
@@ -293,6 +304,8 @@ impl FastPath {
         let (log, run) = place(&key)?;
         let id = id_hash(&key.namespace_id, delivery_archetype(), &key.business_id);
         let guard = self.logs.lock(log, &[id]).await.map_err(refusal)?;
+        // The record of the first attempt has nobody else who keeps it in memory until then.
+        let _until_kept = guard.clone();
         let known = self.logs.residents().table(log).get(run).is_some();
         let deliveries = TypedEngine::<CallbackDelivery>::new(self.engine.clone());
         let record = |delivery: &mut CallbackDelivery| {
@@ -303,7 +316,7 @@ impl FastPath {
         let change = async {
             if known {
                 let place = ComponentRef::new(
-                    key,
+                    key.clone(),
                     delivery_archetype(),
                     Default::default(),
                     Vec::new(),
@@ -315,7 +328,7 @@ impl FastPath {
             let (mut recorded, policy) = (None, BusinessIdPolicy::default());
             let first = CallbackDelivery::initial(closed);
             deliveries
-                .start_with(key, first, None, policy, |delivery, _| {
+                .start_with(key.clone(), first, None, policy, |delivery, _| {
                     recorded = record(delivery)?;
                     Ok(())
                 })
@@ -323,9 +336,20 @@ impl FastPath {
             Ok::<_, ChasmError>(recorded)
         };
         let (recorded, refused) = committing(guard, change).await;
-        match refused {
-            Some(refused) => Err(refusal(refused)),
-            None => Ok(recorded?),
+        if let Some(refused) = refused {
+            return Err(refusal(refused));
         }
+        let recorded = recorded?;
+        let runs = {
+            let mut table = self.logs.residents().table(log);
+            let deliveries = table.pin(run);
+            table.has_deliveries(closed.run_key, deliveries);
+            let deliveries = table.get(run);
+            deliveries.is_some_and(|it| *it.stage() == Stage::Running)
+        };
+        if !runs {
+            self.engine.drop_timer(&key);
+        }
+        Ok(recorded)
     }
 }

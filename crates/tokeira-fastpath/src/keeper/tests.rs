@@ -1,18 +1,11 @@
 //! What the keeper has stored and when, with a server, its writers and a store in memory.
 
-use std::{
-    collections::HashMap,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
-    time::Duration,
-};
+use std::{collections::HashMap, sync::Arc, time::Duration};
 
 use bytes::Bytes;
 use tokeira_storage::fast_path::{
-    Append, Begins, Call, FastPathStore, Fault, InMemoryFastPathStore, RunTable, Segment,
-    Step as At, StoreRun, VALUE_BYTES,
+    Append, Begins, Call, FastPathStore, Fault, InMemoryFastPathStore, Segment, Step as At,
+    StoreRun, VALUE_BYTES,
 };
 use tokio::{
     join,
@@ -27,8 +20,8 @@ use crate::{
     residents::id_hash,
     serving::Logs,
     testing::{
-        Kept, Lines, NAMESPACE, Script, State, Step, World, found_again, frames_of, namespace,
-        never, now, only, running, segments_of, states_of, taken, takes,
+        Kept, Lines, NAMESPACE, Script, State, Step, World, found_again, frames_of, namespace, now,
+        only, replace_row, running, segments_of, states_of, takes,
     },
     workflow::workflow_archetype,
     writer::Entry,
@@ -86,8 +79,6 @@ struct Bench {
     appends: Arc<Mutex<Vec<Appended>>>,
     /// The runs whose copies the store refuses, and how often it has got one of each.
     bad: Arc<Mutex<HashMap<RunKey, usize>>>,
-    /// Whether nobody hears what the rows of workflow IDs say.
-    is_silent: Arc<AtomicBool>,
     /// How many appends have come to the store.
     sent: watch::Receiver<usize>,
     /// How long an append takes.
@@ -116,14 +107,11 @@ impl Bench {
     ) -> Self {
         let (kept, appends) = (Kept::default(), Arc::<Mutex<Vec<Appended>>>::default());
         let bad = Arc::<Mutex<HashMap<RunKey, usize>>>::default();
-        let is_silent = Arc::<AtomicBool>::default();
         let (comes, sent) = watch::channel(0);
-        let (noted, refuses, silent) = (appends.clone(), bad.clone(), is_silent.clone());
+        let (noted, refuses) = (appends.clone(), bad.clone());
         let script = Script(move |call: Call<'_>, at| {
-            let append = match call {
-                Call::Append(append) => append,
-                Call::LastRuns(_) if silent.load(Ordering::Relaxed) => return never(),
-                _ => return now(None),
+            let Call::Append(append) = call else {
+                return now(None);
             };
             match at {
                 At::Sent => {
@@ -152,7 +140,8 @@ impl Bench {
         });
         let faulty = store.with_faults(kept.beside(&store, Arc::new(script)));
         let keeper = Keeper::with_bound(bytes, segments);
-        let logs = Logs::new(Arc::new(faulty), Arc::new(keeper), || true);
+        let residents = Residents::default();
+        let logs = Logs::new(Arc::new(faulty), Arc::new(keeper), residents, || true);
         logs.open();
         logs.ready().await.unwrap();
         Self {
@@ -161,7 +150,6 @@ impl Bench {
             kept,
             appends,
             bad,
-            is_silent,
             sent,
             needs,
             logs,
@@ -179,45 +167,7 @@ impl Bench {
     /// The same, and nobody can read the copy of `run` any more, which still runs.
     async fn next_without(self, run: RunKey, bound: (u64, u64)) -> Self {
         self.logs.shut_down().await;
-        let owner = Uuid::from_u128(1);
-        let first = taken(&self.store, LOG, owner).await;
-        let row = self.store.run(run).await.unwrap().unwrap();
-        let copy = StoredCopy {
-            version: row.version,
-            finished: false,
-            parts: Vec::new(),
-        };
-        let record = Record::Stored {
-            run,
-            copy,
-            last_run: true,
-            visibility_owed: false,
-        };
-        let damaged = StoreRun {
-            run,
-            namespace: row.namespace,
-            version: row.version,
-            place: row.place,
-            parts: 0,
-            body: vec![0xff],
-            replaces: Some(RunTable::Active),
-            last_run: None,
-        };
-        let append = Append {
-            log: LOG,
-            owner,
-            first,
-            segments: &[Segment {
-                number: first,
-                begins: Begins::Frame,
-                body: record.frame().unwrap().to_vec(),
-            }],
-            stored: &[damaged],
-            parts: &[],
-            deleted: &[],
-            trim: None,
-        };
-        self.store.append(append).await.unwrap();
+        replace_row(&self.store, run, vec![0xff]).await;
         self.next(bound).await
     }
 
@@ -235,8 +185,13 @@ impl Bench {
     }
 
     async fn start(&mut self, workflow_id: &str) -> RunKey {
-        let (run, frame) = self.world.create(workflow_id, SMALL, None);
+        let id = id_hash(NAMESPACE, workflow_archetype(), workflow_id);
+        let guard = self.logs.lock(LOG, &[id]).await.unwrap();
+        let last = self.logs.last_run(LOG, id, Some(&guard)).await.unwrap();
+        let row = self.table().last_run(id).and_then(|last| last.row);
+        let (run, frame) = self.world.create(workflow_id, SMALL, row);
         self.write(frame).await;
+        drop(last);
         run
     }
 
@@ -855,7 +810,7 @@ async fn the_copies_of_tiny_runs_make_up_for_their_own_records() {
 }
 
 /// A server that has just started doesn't know the last run of a workflow ID if that is stored and
-/// owes nothing. The store says so when the next run of the ID is stored.
+/// owes nothing. Whoever starts the next one asks the store, and the row goes on to that run.
 #[tokio::test(start_paused = true)]
 async fn the_next_run_of_an_id_that_only_the_store_knows_takes_its_row() {
     let bound = (8 * KIB, 1_000);

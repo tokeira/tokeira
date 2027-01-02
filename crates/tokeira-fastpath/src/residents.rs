@@ -4,8 +4,12 @@
 //! The writer calls it when an append is durable, and a start calls it for what it reads. So a
 //! run is the same before and after a restart.
 //!
-//! **Unknown isn't absent.** Memory has the runs of the logs' tails, and those that somebody has
-//! asked for. A run or a workflow ID that it doesn't know may be in the store.
+//! **Unknown isn't absent.** Memory has the runs that still have something to do, those of the logs'
+//! tails, and those that somebody has asked for not long ago. A run or a workflow ID that it doesn't
+//! know may be in the store. So nobody takes "not here" for an answer: [`Logs`] finds a run and the
+//! last run of an ID, wherever they are. How finished runs go is in `idle`.
+//!
+//! [`Logs`]: crate::serving::Logs
 //!
 //! # What the log is needed for
 //!
@@ -57,9 +61,10 @@
 //! 3. **The table of one log** ([`Residents::table`]). It is held for a few steps, never over an
 //!    `await`, and never together with that of another log.
 //!
-//! The writer takes no lock of a workflow ID. So a caller that has one can wait for it. The
+//! The writer waits for no lock of a workflow ID. So a caller that has one can wait for it. The
 //! queue of [`LastRuns`] has a lock inside, which is like that of a table: held for a few steps,
-//! with nothing else taken meanwhile.
+//! with nothing else taken meanwhile. The list of the reads of runs has one as well, which comes
+//! before that of a table.
 
 use std::{
     collections::{BTreeSet, HashMap, VecDeque},
@@ -74,6 +79,7 @@ use tokeira_types::{RunKey, spread::dsql_spread_uuid};
 use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
 
 use crate::{
+    callback::delivery_archetype,
     record::{
         Change, Create, NodeChange, Nodes, ROOT, Record, RecordError, StoredCopy, Whole, has_ended,
     },
@@ -82,6 +88,7 @@ use crate::{
 
 mod calls;
 mod found;
+mod idle;
 mod last_runs;
 mod needed;
 mod tail;
@@ -92,6 +99,7 @@ use calls::Calls;
 pub use calls::Hold;
 use found::{Found, Places};
 pub(crate) use found::{Order, version_of};
+use idle::Idle;
 pub use last_runs::{LastRuns, StoreUnavailable};
 pub use tail::Tail;
 
@@ -106,6 +114,8 @@ pub struct Residents {
     /// would hear nothing if the change that has the lock were in another log.
     locks: [Box<[Arc<AsyncMutex<()>>]>; LOGS as usize],
     calls: Calls,
+    /// How many bytes the runs of one log may take that memory can do without.
+    most_idle_bytes: usize,
 }
 
 impl fmt::Debug for Residents {
@@ -114,13 +124,10 @@ impl fmt::Debug for Residents {
     }
 }
 
+/// As on a server with little memory ([`Residents::new`]).
 impl Default for Residents {
     fn default() -> Self {
-        Self {
-            tables: Default::default(),
-            locks: std::array::from_fn(|_| (0..LOCKS).map(|_| Arc::default()).collect()),
-            calls: Calls::default(),
-        }
+        Self::new(0)
     }
 }
 
@@ -145,6 +152,16 @@ impl IdGuard {
 }
 
 impl Residents {
+    /// One in which the runs of a log that memory can do without take so many bytes at most.
+    pub(crate) fn with_bound(most_idle_bytes: usize) -> Self {
+        Self {
+            tables: Default::default(),
+            locks: std::array::from_fn(|_| (0..LOCKS).map(|_| Arc::default()).collect()),
+            calls: Calls::default(),
+            most_idle_bytes,
+        }
+    }
+
     /// The table of `log`.
     ///
     /// # Panics
@@ -202,13 +219,6 @@ impl Residents {
     pub(crate) fn under_way(&self, id: IdHash) -> usize {
         self.calls.holders(id)
     }
-
-    /// Keep a run in memory for as long as the answer lives. `None` if memory doesn't know it.
-    #[must_use]
-    pub fn pin(&self, log: u8, run: RunKey) -> Option<Pinned> {
-        let pins = self.table(log).runs.get(&run)?.pins.clone();
-        Some(Pinned { _share: pins })
-    }
 }
 
 /// The lock that `id` has among those of its log.
@@ -232,9 +242,9 @@ pub fn id_hash(namespace_id: &str, archetype: u32, workflow_id: &str) -> IdHash 
     ]))
 }
 
-/// A run that stays in memory while somebody uses it, unless it is deleted. Dropping this takes
-/// no lock.
-#[derive(Debug)]
+/// A run that stays in memory while somebody uses it, unless it is deleted. Dropping this and its
+/// clones takes no lock.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Pinned {
     /// A share in `Resident::pins` of the run that was pinned. It counts for no other one, not
     /// even for one with the same key that comes after a deletion.
@@ -364,6 +374,12 @@ pub struct Resident {
     /// Shared with everybody who has pinned the run. New shares are only made under the lock of
     /// the table, so whoever has that and finds no other share can let the run go.
     pins: Arc<()>,
+    /// The number of its last use while it is among the runs that memory can do without, and
+    /// otherwise 0.
+    used: u64,
+    /// The deliveries of its callbacks, once somebody has looked for them. `Some(None)` if there
+    /// are none ([`Table::has_deliveries`]).
+    deliveries: Option<Option<Pinned>>,
 }
 
 impl Resident {
@@ -384,6 +400,8 @@ impl Resident {
             has_to_go_out: false,
             bytes: 0,
             pins: Arc::default(),
+            used: 0,
+            deliveries: None,
         }
     }
 
@@ -463,20 +481,6 @@ impl Resident {
     #[must_use]
     pub fn bytes(&self) -> usize {
         RUN_BYTES + self.bytes
-    }
-
-    /// Whether memory can do without it: it has finished and owes nothing, its copy says all of
-    /// that, and nobody uses it.
-    ///
-    /// What memory knows of its workflow ID leaves with it. So it can leave only while nobody
-    /// else has the lock of that ID: a start or a deletion that is on its way to the log has
-    /// decided by it, and the writer looks at it once more.
-    #[must_use]
-    pub fn may_leave(&self) -> bool {
-        self.stage == Stage::Settled
-            && Arc::strong_count(&self.pins) == 1
-            && self.needed_from().is_none()
-            && self.copy.as_ref().is_some_and(|copy| copy.finished)
     }
 
     /// Make the nodes what `changes` say, and the stage what the root says then.
@@ -570,6 +574,9 @@ pub struct LastRun {
     pub run: RunKey,
     /// The run that the ID's row in the store names, if there is one. That is this run once a
     /// copy of it is stored, and an earlier one until then.
+    ///
+    /// It is never a guess. Whoever begins a run of an ID that memory doesn't know has asked the
+    /// store before.
     pub row: Option<RunKey>,
 }
 
@@ -591,6 +598,11 @@ pub struct Table {
     /// Those that a start has found and that still have something to hand out. Only a start needs
     /// it, and it is empty afterwards.
     found: Found,
+    /// Those that memory can do without.
+    idle: Idle,
+    /// Those that somebody reads from the store at the moment, each with whether it has left
+    /// memory since then.
+    reading: HashMap<RunKey, bool>,
     /// Whether a start is still reading the log.
     reads: bool,
     /// How much the log holds.
@@ -898,6 +910,7 @@ impl Table {
             was_settled |= known.stage == Stage::Settled;
             resident.visibility_written = known.visibility_written;
             resident.pins = known.pins.clone();
+            resident.deliveries = known.deliveries.clone();
             resident.followed = known.followed;
             resident.found = known.found;
             resident.has_to_go_out = known.has_to_go_out;
@@ -979,17 +992,6 @@ impl Table {
         self.know(id, Some(LastRun { run, row }));
     }
 
-    /// The row of the workflow ID `id` names `run`, as the store says. Tells whether memory didn't
-    /// know that.
-    pub(crate) fn has_row(&mut self, id: IdHash, run: RunKey) -> bool {
-        let row = Some(run);
-        let last = self.last_run(id).filter(|last| last.row != row);
-        if let Some(last) = last {
-            self.know(id, Some(LastRun { row, ..last }));
-        }
-        last.is_some()
-    }
-
     /// `last` is what is known of a workflow ID from now on.
     fn know(&mut self, id: IdHash, last: Option<LastRun>) {
         let before = match last {
@@ -1035,32 +1037,36 @@ impl Table {
     }
 
     /// `run` isn't in memory any more. If it was the last one of its workflow ID, memory doesn't
-    /// know the ID any more either.
-    fn leave(&mut self, run: RunKey) {
-        let Some(resident) = self.runs.remove(&run) else {
-            return;
-        };
+    /// know the ID any more either. Gives what memory had of it.
+    fn leave(&mut self, run: RunKey) -> Option<Resident> {
+        self.has_left(run);
+        let resident = self.runs.remove(&run)?;
         self.move_places(run, resident.places(self.reads), Places::default());
         if let Some(id) = id_of(&resident)
             && self.last_run(id).is_some_and(|last| last.run == run)
         {
             self.know(id, None);
         }
+        Some(resident)
     }
 }
 
-/// The workflow ID of a run, if memory knows it.
+/// The workflow ID of a run, if memory knows it. `None` for deliveries of callbacks.
 pub(crate) fn id_of(resident: &Resident) -> Option<IdHash> {
-    let key = resident.key()?;
-    let archetype = resident.archetype()?;
-    Some(id_hash(&key.namespace_id, archetype, &key.business_id))
+    id_with_a_last_run(resident.key()?, resident.archetype()?)
 }
 
 /// The workflow ID of a run that begins. `None` if it has no root, which says of what kind it
-/// is.
+/// is, and for deliveries of callbacks.
 pub(crate) fn id_of_start(start: &Create<'_>) -> Option<IdHash> {
     let root = start.nodes.iter().find(|node| node.path == ROOT)?;
-    let archetype = root.metadata.component_type_id;
-    let key = &start.key;
-    Some(id_hash(&key.namespace_id, archetype, &key.business_id))
+    id_with_a_last_run(&start.key, root.metadata.component_type_id)
+}
+
+/// The workflow ID of `key`, if anybody asks for the last run that it has. Deliveries of callbacks
+/// have the ID of their workflow, but whoever wants them asks for the workflow and knows their run
+/// ([`crate::callback`]). To keep a row for them would be for nobody.
+fn id_with_a_last_run(key: &ExecutionKey, archetype: u32) -> Option<IdHash> {
+    let id = || id_hash(&key.namespace_id, archetype, &key.business_id);
+    (archetype != delivery_archetype()).then(id)
 }

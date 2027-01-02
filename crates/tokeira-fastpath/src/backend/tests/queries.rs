@@ -10,7 +10,7 @@ use tokeira_runtime::{
 use super::*;
 use crate::testing::workflows::complete_workflow;
 
-fn query_of(activation: Option<WorkflowActivation>) -> QueryTask {
+pub(super) fn query_of(activation: Option<WorkflowActivation>) -> QueryTask {
     match activation {
         Some(WorkflowActivation::QueryTask(query)) => query,
         other => panic!("expected a query and got {other:?}"),
@@ -18,7 +18,7 @@ fn query_of(activation: Option<WorkflowActivation>) -> QueryTask {
 }
 
 /// A worker answers `query`, and the client gets that.
-async fn answered(query: QueryTask, asked: JoinHandle<Result<QueryResult>>) {
+pub(super) async fn answered(query: QueryTask, asked: JoinHandle<Result<QueryResult>>) {
     assert_eq!(query.query_type, "state");
     let result = payloads("answer");
     let answer = QueryResult::Completed { result };

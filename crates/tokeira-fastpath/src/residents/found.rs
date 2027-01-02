@@ -56,6 +56,8 @@ pub(super) struct Places {
     pub(super) moves: Option<u64>,
     /// The bytes of the log that say only that its visibility record is owed.
     pub(super) visibility_owed: usize,
+    /// If memory can do without it, its last use and what it takes in memory.
+    pub(super) idle: Option<(u64, usize)>,
 }
 
 impl Resident {
@@ -65,6 +67,7 @@ impl Resident {
             needed: self.needed_from(),
             moves: self.has_to_move().then_some(self.refused_at),
             visibility_owed: self.visibility_owed.map_or(0, |(_, bytes)| bytes),
+            idle: self.is_idle().then(|| (self.used, self.bytes())),
             ..Places::default()
         };
         let Some(root) = self.nodes.get(ROOT).filter(|_| reads) else {
@@ -123,16 +126,6 @@ impl Table {
             .flatten()
     }
 
-    /// The store's row of a workflow ID says that `run`, which is in memory and has finished, is
-    /// its last run. A start doesn't look at those rows, and no call does so yet. So a test that
-    /// asks for a workflow after a start has to do it.
-    #[cfg(test)]
-    pub(crate) fn is_the_last(&mut self, run: RunKey) {
-        let id = super::id_of(&self.runs[&run]).expect("a run in memory has its key");
-        let row = Some(run);
-        self.know(id, Some(super::LastRun { run, row }));
-    }
-
     /// `run` was at `before` in the orders of this table, and is at `after` now.
     pub(super) fn move_places(&mut self, run: RunKey, before: Places, after: Places) {
         move_in(&mut self.needed, run, before.needed, after.needed);
@@ -142,6 +135,7 @@ impl Table {
         move_in(&mut self.to_move, run, before.moves, after.moves);
         self.visibility_owed -= before.visibility_owed;
         self.visibility_owed += after.visibility_owed;
+        self.moves_idle(run, before.idle, after.idle);
     }
 }
 

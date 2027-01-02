@@ -1,5 +1,5 @@
 kind: changed
-body: `tkr image build` runs on stock Dagger v1.0.1 through tokeira-dagger-sdk 1.0.0.
+body: '`tkr image build` runs on stock Dagger v1.0.1 through tokeira-dagger-sdk 1.0.0.'
 time: 2027-01-02T01:44:59+00:00
 custom:
     Slice: aa02df88-02e5-46ce-ba46-7834de4bd52e

@@ -161,27 +161,42 @@ fn writes_nothing_and_leaves_a_workflow_task_its_timeout(kept_by_its_worker: boo
     });
 }
 
-/// The parent hasn't heard that its child was released, and releases it once more. That changes
-/// nothing. After the store has compared the child's number, it applies the start of the
-/// child's task, and the server finds that.
+/// The bit of [`TestRepository::lose_outbound_reply`] for the release of a child.
+const RELEASE: u8 = 4;
+
+impl Server {
+    /// A parent and its child, which can run. The parent hasn't heard that the child was released,
+    /// and releases it once more. That changes nothing.
+    async fn releases_again(&self) -> (RunKey, RunKey) {
+        let parent = self.opens("parent", 3).await.run_key;
+        let mut child = self.request("child", 20);
+        child.workflow_task_timeout = LIMIT;
+        self.repo
+            .lose_outbound_reply
+            .store(RELEASE, Ordering::SeqCst);
+        let command = child_of(&child, ParentClosePolicy::Abandon);
+        self.does(parent, vec![command]).await;
+        took!(
+            "the child can run",
+            can_run(self.state(&child).await.as_ref())
+        );
+        assert!(!self.loses_a_release());
+        (parent, self.state(&child).await.unwrap().run_key)
+    }
+
+    /// Whether the answer to the next release will be lost.
+    fn loses_a_release(&self) -> bool {
+        self.repo.lose_outbound_reply.load(Ordering::SeqCst) == RELEASE
+    }
+}
+
+/// After the store has compared the child's number, it applies the start of the child's task,
+/// and the server finds that.
 #[test]
 fn a_child_that_is_released_twice_keeps_the_timeout_of_its_task() {
     paused().block_on(async {
         let server = Server::start().await;
-        let parent = server.opens("parent", 3).await.run_key;
-        let mut child = server.request("child", 20);
-        child.workflow_task_timeout = LIMIT;
-        let released = 4;
-        let lost = &server.repo.lose_outbound_reply;
-        lost.store(released, Ordering::SeqCst);
-        let command = child_of(&child, ParentClosePolicy::Abandon);
-        server.does(parent, vec![command]).await;
-        took!(
-            "the child can run",
-            can_run(server.state(&child).await.as_ref())
-        );
-        assert_eq!(lost.load(Ordering::SeqCst), 0);
-        let run = server.state(&child).await.unwrap().run_key;
+        let (_, run) = server.releases_again().await;
 
         let again = Arc::new(Barrier::new(2));
         *server.repo.held_outbound.lock().unwrap() = Some((run, again.clone()));
@@ -193,6 +208,35 @@ fn a_child_that_is_released_twice_keeps_the_timeout_of_its_task() {
         server.finds(run).await;
         assert!(server.tracked_task(run).is_some());
         meets(&again, "the lane goes on").await;
+        server.comes_in_time(run, due, is_task_timeout).await;
+    });
+}
+
+/// The second release has no answer either. The server still looks for the start of the child's
+/// task, which the store applies only after the parent is done. So no later release finds it.
+#[test]
+fn a_release_without_an_answer_leaves_the_search_for_the_start_of_a_task() {
+    paused().block_on(async {
+        let server = Server::start().await;
+        let (parent, run) = server.releases_again().await;
+
+        let lost = &server.repo.lose_outbound_reply;
+        lost.store(RELEASE, Ordering::SeqCst);
+        let due = server.clock.now() + LIMIT;
+        let start = server.task_start(run).await;
+        server.unanswered(run, Unanswered::Late, start).await;
+        // At once, and after one second. The third look is two seconds later.
+        server.looks().await;
+        server.looks().await;
+        assert!(server.loses_a_release());
+        let release = took!("the second release", !server.loses_a_release());
+        assert!(release < Duration::from_secs(2), "{release:?}");
+        server.looks().await;
+        took!("the parent is done", {
+            let outbound = server.of(parent).await.outbound;
+            outbound.is_some_and(|it| it.child_releases.is_empty())
+        });
+        server.applies_late(run).await;
         server.comes_in_time(run, due, is_task_timeout).await;
     });
 }

@@ -3652,8 +3652,12 @@ where
             //
             // A loop of its own finds the commit's timeouts. The runs are noted before the
             // image goes, so that no lookup keeps an older one from here on.
-            let unanswered = [Some((run_key, written)), new_run].into_iter().flatten();
-            lost_answers.note(unanswered, acquisition);
+            //
+            // A commit that changes nothing has lost nothing. Its note would take the place of
+            // the one for an earlier commit, which the store can still apply, and the next look
+            // would end the search for that one.
+            let changed = (!unchanged).then_some((run_key, written));
+            lost_answers.note([changed, new_run].into_iter().flatten(), acquisition);
             cache.evict(run_key);
         }
         match commit_result.map_err(|error| crate::errors::lease_loss(error, shard_owner))? {

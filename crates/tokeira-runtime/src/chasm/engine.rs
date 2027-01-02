@@ -1217,10 +1217,12 @@ impl ChasmEngine {
     }
 
     /// Drop the timer of an execution that the store no longer has, whatever its version.
+    /// An embedder can also call this for one that has ended. Such a one waits for nothing
+    /// any more, and the engine would keep an entry without a deadline for it.
     ///
     /// A commit from before the deletion that is announced only now arms it again. That
     /// does no harm: the sweep then finds no execution, and drops the timer once more.
-    pub(crate) fn drop_timer(&self, key: &ExecutionKey) {
+    pub fn drop_timer(&self, key: &ExecutionKey) {
         if let Ok(mut timers) = self.timers.lock() {
             timers.remove(key);
         }

@@ -920,9 +920,13 @@ impl Subscriber for Lines {
 
 /// Run `test` on a paused clock.
 pub(crate) fn on_a_paused_clock<T>(test: impl Future<Output = T>) -> T {
+    paused_runtime().block_on(test)
+}
+
+/// A runtime of one thread with a paused clock of its own.
+pub(crate) fn paused_runtime() -> tokio::runtime::Runtime {
     let mut runtime = tokio::runtime::Builder::new_current_thread();
-    let runtime = runtime.enable_time().start_paused(true).build().unwrap();
-    runtime.block_on(test)
+    runtime.enable_time().start_paused(true).build().unwrap()
 }
 
 /// Let `time` pass on the paused clock, in steps, so that what falls due in between has happened

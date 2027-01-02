@@ -626,7 +626,11 @@ struct LastRun {
   them if it waits for a timer, 5.4 KiB if it waits for a worker, and 5.6 KiB if it waits for an activity.
 - **Looking up.** Every read of a run goes through one place. If the run isn't there, that place reads the store, once
   for all who ask at the same time, and keeps the run pinned while they use it. The read is a task of its own and ends
-  after 5 seconds at most, so a caller who gives up takes it from nobody and leaves nothing behind.
+  after 5 seconds at most, so a caller who gives up takes it from nobody and leaves nothing behind. It runs on the Tokio
+  runtime on which the fast path was opened, because that of a caller can end sooner. However it ends, its entry and its
+  marks end with it. All of this holds for the lookups of workflow IDs as well. A query that waits for a worker doesn't
+  pin its run. If the run has left by the time a worker takes the query, that costs one more read, and the answer is the
+  same.
 - **What comes back can be too old.** While a run is read it can be deleted, or it can begin, end, be stored and leave
   memory. So each read has a mark in memory, and a run that leaves sets the mark of its read. Then what the store has
   said doesn't count, and it is asked again. The mark goes with its read, so none are left however many reads overlap.

@@ -8,7 +8,9 @@
 //! **One read for all.** The first one who asks for a run that memory doesn't have begins a read,
 //! and those who come while it is under way wait for the same one. The read is a task of its own
 //! and has a deadline. So a caller who gives up takes it from nobody, and a read that nobody waits
-//! for any more comes to its end all the same. A call for a run in memory reads nothing.
+//! for any more comes to its end all the same. It runs where the fast path was opened and not where
+//! the caller is, because his runtime can end before the server's. A call for a run in memory reads
+//! nothing.
 //!
 //! **Unknown isn't absent.** A workflow ID is free only if the store says so. If the store doesn't
 //! answer, or names a run that can't be read, that is an error and never "there is none". A start
@@ -29,6 +31,7 @@ use tokeira_chasm::ExecutionKey;
 use tokeira_storage::fast_path::{FastPathStore, IdHash, LOGS, Place, StoredRunRow, is_unreadable};
 use tokeira_types::RunKey;
 use tokio::{
+    runtime::Handle,
     sync::watch,
     time::{Instant, timeout_at},
 };
@@ -121,27 +124,41 @@ impl Reads {
         logs.find_map(|log| in_table(log, &mut self.residents.table(log), run))
     }
 
-    /// [`Logs::find`].
-    async fn find(self: &Arc<Self>, log: Option<u8>, run: RunKey) -> Found {
+    /// [`Logs::find`]. A read that begins here runs on `runtime`.
+    pub(super) async fn find(
+        self: &Arc<Self>,
+        runtime: &Handle,
+        log: Option<u8>,
+        run: RunKey,
+    ) -> Found {
         if let Some(found) = self.in_memory(log, run) {
             return found;
         }
-        let mut comes = {
+        let (mut comes, begins) = {
             let mut under_way = self.under_way();
             // A read of it can have ended since that look. From here on none does.
             if let Some(found) = self.in_memory(log, run) {
                 return found;
             }
             match under_way.entry(run) {
-                Entry::Occupied(read) => read.get().clone(),
+                Entry::Occupied(read) => (read.get().clone(), None),
                 Entry::Vacant(place) => {
                     let (tells, comes) = watch::channel(None);
                     self.begins(run);
-                    tokio::spawn(self.clone().read(run, tells));
-                    place.insert(comes).clone()
+                    let read = Read {
+                        reads: self.clone(),
+                        run,
+                        tells,
+                        is_over: false,
+                    };
+                    (place.insert(comes).clone(), Some(read))
                 }
             }
         };
+        // Without the lock, because a runtime that has ended drops the read at once.
+        if let Some(read) = begins {
+            runtime.spawn(read.carry_out());
+        }
         // The read has a deadline, so this has none of its own.
         let found = comes.wait_for(Option::is_some).await;
         let found = found.ok().and_then(|found| found.clone());
@@ -155,28 +172,6 @@ impl Reads {
     fn begins(&self, run: RunKey) {
         for log in 0..LOGS {
             self.residents.table(log).read_begins(run);
-        }
-    }
-
-    /// Read `run` and tell those who wait.
-    async fn read(self: Arc<Self>, run: RunKey, tells: watch::Sender<Option<Found>>) {
-        let until = Instant::now() + PATIENCE;
-        let found = loop {
-            let row = self.row(run, until).await;
-            let mut under_way = self.under_way();
-            if let Some(found) = self.takes(run, row) {
-                // From here on it is in memory, or the next one who asks looks for himself.
-                under_way.remove(&run);
-                break found;
-            }
-            self.begins(run);
-        };
-        let log = found.iter().flatten().map(|(log, _)| *log).next();
-        // The share in the run goes with those who wait.
-        tells.send_replace(Some(found));
-        drop(tells);
-        if let Some(log) = log {
-            self.residents.let_go(log).await;
         }
     }
 
@@ -294,6 +289,57 @@ impl Reads {
     }
 }
 
+/// The read of a run that is under way.
+///
+/// It can end at any time, because its task ends with its runtime. So it gives its place in the
+/// lists back when it is dropped. Otherwise the run could never be read again.
+struct Read {
+    reads: Arc<Reads>,
+    run: RunKey,
+    tells: watch::Sender<Option<Found>>,
+    /// It has given its place back, and the next read of the run can have taken it.
+    is_over: bool,
+}
+
+impl Read {
+    /// Read the run and tell those who wait.
+    async fn carry_out(mut self) {
+        let until = Instant::now() + PATIENCE;
+        let found = loop {
+            let row = self.reads.row(self.run, until).await;
+            let mut under_way = self.reads.under_way();
+            if let Some(found) = self.reads.takes(self.run, row) {
+                // From here on it is in memory, or the next one who asks looks for himself.
+                under_way.remove(&self.run);
+                self.is_over = true;
+                break found;
+            }
+            self.reads.begins(self.run);
+        };
+        let log = found.iter().flatten().map(|(log, _)| *log).next();
+        let reads = self.reads.clone();
+        // The share in the run goes with those who wait.
+        self.tells.send_replace(Some(found));
+        drop(self);
+        if let Some(log) = log {
+            reads.residents.let_go(log).await;
+        }
+    }
+}
+
+impl Drop for Read {
+    fn drop(&mut self) {
+        if self.is_over {
+            return;
+        }
+        let mut under_way = self.reads.under_way();
+        for log in 0..LOGS {
+            self.reads.residents.table(log).read_ends(self.run);
+        }
+        under_way.remove(&self.run);
+    }
+}
+
 /// What `table`, which is that of `log`, says of `run`. `None` if it doesn't have all of it.
 fn in_table(log: u8, table: &mut Table, run: RunKey) -> Option<Found> {
     match table.get(run)?.stage() {
@@ -367,7 +413,7 @@ impl Logs {
     ) -> Result<Option<(u8, Pinned)>, LookupError> {
         // What the store says while an earlier server may still write is of no use.
         self.ready().await?;
-        self.reads.find(log, run).await
+        self.reads.find(self.runtime(), log, run).await
     }
 
     /// The last run of the workflow ID `id`, whose runs belong to `log`. It stays in memory for as
@@ -389,12 +435,13 @@ impl Logs {
         let known = self.residents.table(log).last_run(id);
         let run = match known {
             Some(last) => last.run,
-            None => match self.last_runs.get(log, id).await? {
+            None => match self.last_runs.get(self.runtime(), log, id).await? {
                 Some(row) => row.run,
                 None => return Ok(None),
             },
         };
-        let Some((_, pinned)) = self.reads.find(Some(log), run).await? else {
+        let found = self.reads.find(self.runtime(), Some(log), run).await?;
+        let Some((_, pinned)) = found else {
             let why = "it is the last run of its workflow ID, but the store doesn't have it";
             return Err(self.reads.unreadable(run, None, why));
         };

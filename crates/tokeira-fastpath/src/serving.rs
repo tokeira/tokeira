@@ -19,6 +19,7 @@ use std::{
 use metrics::gauge;
 use tokeira_storage::fast_path::{FORMAT, FastPathStore, IdHash, LOGS};
 use tokio::{
+    runtime::Handle,
     sync::watch,
     task::JoinSet,
     time::{sleep, timeout},
@@ -121,6 +122,9 @@ pub struct Logs {
     /// one of a workflow ID.
     reads: Arc<Reads>,
     last_runs: LastRuns,
+    /// Where the logs were opened. A read for several callers runs there, because each of them can
+    /// have a runtime of his own, and that can end before the others'.
+    runtime: OnceLock<Handle>,
     /// The ways into the logs, once they are open.
     queues: OnceLock<Vec<Queue>>,
     /// Has a receiver for as long as the one task runs that has the start and then the writers.
@@ -161,6 +165,7 @@ impl Logs {
             holds: Arc::new(holds),
             state: Arc::new(State::new(Serving::Closed)),
             residents,
+            runtime: OnceLock::new(),
             queues: OnceLock::new(),
             running: watch::Sender::new(()),
             #[cfg(test)]
@@ -170,12 +175,17 @@ impl Logs {
 
     /// Begin to open the logs, unless that was done before. It goes on in the background until
     /// the logs are open or the fast path has stopped, whatever the store does meanwhile.
+    ///
+    /// The Tokio runtime of this call has to live as long as the fast path serves.
     pub fn open(self: &Arc<Self>) {
         // First of all, so that a shutdown at any moment from here on waits for the task.
         let running = self.running.subscribe();
         if !self.state.moves(&Serving::Closed, Serving::Opening) {
             return;
         }
+        self.runtime
+            .set(Handle::current())
+            .expect("the logs are opened only once");
         let logs = self.clone();
         let task = tokio::spawn(async move {
             let mut writers = logs.start().await;
@@ -370,6 +380,11 @@ impl Logs {
         for queue in self.queues.get().expect("the logs are open") {
             queue.rests().await;
         }
+    }
+
+    /// Where the reads run. The caller has waited until the fast path serves.
+    fn runtime(&self) -> &Handle {
+        self.runtime.get().expect("it serves, so it was opened")
     }
 
     async fn queue(&self, log: u8) -> Result<&Queue, WriteError> {

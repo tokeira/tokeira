@@ -8,7 +8,7 @@ use crate::{
     record::Record,
     residents::Pinned,
     serving::find::LookupError,
-    testing::{Lines, replace_row},
+    testing::{Lines, paused_runtime, replace_row},
 };
 
 /// What comes of a read. The store has looked by then.
@@ -222,6 +222,71 @@ async fn a_caller_who_gives_up_takes_the_read_from_nobody() {
         assert!(one_stays || !bench.has_in_memory(run));
         assert_eq!(bench.asked(Row::Run), 1);
         bench.is_quiet();
+    }
+}
+
+// The server and the caller have a runtime each, and the caller's ends while he waits.
+#[test]
+fn a_read_outlives_the_runtime_of_the_one_who_began_it() {
+    for row in ROWS {
+        let [serves, calls] = [(); 2].map(|()| paused_runtime());
+        let bench = serves.block_on(Bench::new());
+        let run = serves.block_on(bench.has_run("a"));
+        let before = bench.asked(row);
+        bench.reads(row, How::Waits);
+        let asks = || {
+            let logs = bench.logs.clone();
+            async move {
+                let (log, id) = place_of("a");
+                match row {
+                    Row::Run => logs.find(None, run).await.unwrap().is_some(),
+                    Row::WorkflowId => logs.last_run(log, id, None).await.unwrap().is_some(),
+                }
+            }
+        };
+        let gone = calls.spawn(asks());
+        calls.block_on(turns());
+        let stays = serves.spawn(asks());
+        serves.block_on(turns());
+        assert_eq!(bench.asked(row) - before, 1);
+        drop(calls);
+        assert!(serves.block_on(gone).unwrap_err().is_cancelled());
+        bench.reads(row, How::Answers);
+        assert!(serves.block_on(stays).unwrap());
+        // Those who ask for a run wait for the read that is under way, and for an ID for the next.
+        let reads = 1 + usize::from(row == Row::WorkflowId);
+        assert_eq!(bench.asked(row) - before, reads);
+        bench.is_quiet();
+    }
+}
+
+// Nothing but the end of the server does that.
+#[test]
+fn a_read_that_ends_with_its_runtime_leaves_nothing_behind() {
+    for begins in [false, true] {
+        let [serves, ends] = [(); 2].map(|()| paused_runtime());
+        let bench = serves.block_on(Bench::new());
+        let run = serves.block_on(bench.has_run("a"));
+        bench.reads(Row::Run, How::Waits);
+        let callers = [(); 2].map(|()| {
+            let (reads, ends) = (bench.logs.reads.clone(), ends.handle().clone());
+            serves.spawn(async move { reads.find(&ends, None, run).await })
+        });
+        serves.block_on(turns());
+        if begins {
+            ends.block_on(turns());
+        }
+        assert_eq!(bench.asked(Row::Run), usize::from(begins));
+        assert_eq!(bench.logs.reads.count(), 1);
+        drop(ends);
+        bench.is_quiet();
+        for caller in callers {
+            let error = serves.block_on(caller).unwrap().unwrap_err();
+            assert!(matches!(error, LookupError::Store(_)), "{error:?}");
+        }
+        bench.reads(Row::Run, How::Answers);
+        let found = serves.block_on(bench.logs.find(None, run));
+        assert!(found.unwrap().is_some());
     }
 }
 

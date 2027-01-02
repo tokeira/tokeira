@@ -2,5 +2,6 @@
 # Any Dagger command may update this file; always commit it with your changes.
 # Run `dagger lock update` to refresh the pinned versions.
 [["version","2"]]
-["","git-latest",["github.com/tokeira/dagger-rust-toolchain",["version","v0.3.2"]],"refs/tags/v0.3.2"]
-["","git-sha",["github.com/tokeira/dagger-rust-toolchain","refs/tags/v0.3.2"],"4cd5e34bc7ce7def0dc7fb1bf0e141b1e5431c96"]
+["","git-latest",["github.com/tokeira/dagger-rust-toolchain",["version","v0.4.0"]],"refs/tags/v0.4.0"]
+["","git-sha",["github.com/tokeira/dagger-rust-toolchain","refs/tags/v0.4.0"],"7ffce647447357348bd861da8147466630d3a387"]
+["","oci-sha",["docker.io/library/alpine:3.22"],"sha256:49340b346798875b5592e5d420241f2f9cfba5f47e62ebb1446a1b34734e898f"]

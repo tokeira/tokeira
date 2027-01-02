@@ -291,7 +291,7 @@ Every task follows one lifecycle:
 
 #### §10.4 Finish green — the Enforced Commands bar
 
-Run before any push or PR. `dagger check` (stock Dagger v1.0.0-beta.27 or later; see
+Run before any push or PR. `dagger check` (stock Dagger v1.0.1 or later; see
 `dagger.toml`) runs the same bar in containers. The per-turn hook (`tkw hook stop` →
 `cargo check --workspace`) is a compile gate, not this bar.
 

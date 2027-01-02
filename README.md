@@ -5,7 +5,7 @@
 [![docs.rs](https://img.shields.io/docsrs/tokeira-engine)](https://docs.rs/tokeira-engine)
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
 [![MSRV 1.101](https://img.shields.io/badge/MSRV-1.101-orange?logo=rust)](Cargo.toml)
-[![Dagger v1.0.0-beta.27 or later](https://img.shields.io/badge/Dagger-v1.0.0--beta.27%20or%20later-informational)](dagger.toml)
+[![Dagger v1.0.1 or later](https://img.shields.io/badge/Dagger-v1.0.1%20or%20later-informational)](dagger.toml)
 [![Built with Claude, Codex & Kiro](https://img.shields.io/badge/built%20with-Claude%2C%20Codex%20%26%20Kiro-blueviolet)](#built-with-claude-codex-and-kiro)
 
 <p align="center">

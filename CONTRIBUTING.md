@@ -33,7 +33,7 @@ RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked
 ```
 
 `dagger check` runs the same bar in containers, on stock Dagger
-v1.0.0-beta.27 or later. It adds `cargo-deny` (bans/licenses/sources, and
+v1.0.1 or later. It adds `cargo-deny` (bans/licenses/sources, and
 advisories as a check of their own), an offline link check over every Markdown
 file, and the AGENTS.md size limit. `dagger check -l` lists the checks;
 `dagger.toml` holds their settings.

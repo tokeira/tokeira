@@ -452,7 +452,7 @@ mod tests {
 
     fn block_on_ready<F: Future>(future: F) -> F::Output {
         let mut context = Context::from_waker(Waker::noop());
-        let mut future = Box::pin(future);
+        let mut future = std::pin::pin!(future);
         match future.as_mut().poll(&mut context) {
             Poll::Ready(output) => output,
             Poll::Pending => panic!("future unexpectedly pending in synchronous test"),

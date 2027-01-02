@@ -576,7 +576,11 @@ mod tests {
         for run in ["one", "two"] {
             let engine = fx.engine.clone();
             let barrier = barrier.clone();
-            starts.push(tokio::spawn(async move {
+            let handle = tokio::runtime::Handle::current();
+            // The initializer can't await, so each start blocks a thread in the barrier and needs
+            // one of its own. As tasks, one worker could take both and block with the second in
+            // its queue, while the other worker sleeps.
+            let start = async move {
                 TypedEngine::<Counter>::new(engine)
                     .start_with(
                         ExecutionKey::new("ns", "counter-1", run),
@@ -598,7 +602,8 @@ mod tests {
                         },
                     )
                     .await
-            }));
+            };
+            starts.push(tokio::task::spawn_blocking(move || handle.block_on(start)));
         }
         let first = starts.remove(0).await.unwrap();
         let second = starts.remove(0).await.unwrap();

@@ -59,20 +59,6 @@ impl TryFrom<i16> for TaskKind {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::TaskKind;
-
-    #[test]
-    fn task_kind_database_mapping_is_stable() {
-        assert_eq!(TaskKind::Workflow.to_db_smallint(), 0);
-        assert_eq!(TaskKind::Activity.to_db_smallint(), 1);
-        assert_eq!(TaskKind::try_from(0), Ok(TaskKind::Workflow));
-        assert_eq!(TaskKind::try_from(1), Ok(TaskKind::Activity));
-        assert!(TaskKind::try_from(2).is_err());
-    }
-}
-
 /// Logical task-queue name as seen by workers and the SDK.
 ///
 /// Workers poll a named queue; the runtime matches incoming
@@ -164,4 +150,18 @@ pub struct StickyAffinity {
     /// normal queue.
     #[serde(default)]
     pub schedule_to_start_timeout: Duration,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::TaskKind;
+
+    #[test]
+    fn task_kind_database_mapping_is_stable() {
+        assert_eq!(TaskKind::Workflow.to_db_smallint(), 0);
+        assert_eq!(TaskKind::Activity.to_db_smallint(), 1);
+        assert_eq!(TaskKind::try_from(0), Ok(TaskKind::Workflow));
+        assert_eq!(TaskKind::try_from(1), Ok(TaskKind::Activity));
+        assert!(TaskKind::try_from(2).is_err());
+    }
 }

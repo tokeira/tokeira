@@ -5,19 +5,19 @@
 #   eval "$(.dagger/engine.sh cli)"  put the CLI on PATH without starting an engine
 #   .dagger/engine.sh stop           stop the engine and remove its container, keeping its state
 #
-# This is the script of github.com/tokeira/dagger-rust-sdk (.dagger/engine.sh at 509e7c55),
+# This is the script of github.com/tokeira/dagger-rust-sdk (.dagger/engine.sh at v1.0.0),
 # with tokeira's names and cache cap. The release is the one the ci module's
-# `engineVersion` and the rust module declare. The CLI archive is checked against its
-# SHA-256 before it is unpacked, and the engine image is pulled by digest. Only the export
-# lines go to standard output, so the result can be evaluated.
+# `engineVersion` declares; the rust module needs v1.0.0 or later. The CLI archive is
+# checked against its SHA-256 before it is unpacked, and the engine image is pulled by
+# digest. Only the export lines go to standard output, so the result can be evaluated.
 #
 # The engine keeps its state, build cache included, in the `<container>-state` volume. A CI
 # system that keeps a directory between jobs sets TOKEIRA_ENGINE_STATE to that directory's
 # absolute path, and the state is kept there instead.
 set -euo pipefail
 
-version=1.0.0-beta.27
-image=registry.dagger.io/engine:v$version@sha256:ad121f720ed9bfb8e740f99dd783fa8472965a5e262fc64ff3ef2634cea1e6dd
+version=1.0.1
+image=registry.dagger.io/engine:v$version@sha256:cf36530e20fcc60306aaaeb2c77506ea72ceb8d630e4862506f7e03f91a57a3f
 # The CLI removes other releases' `dagger-engine-*` containers, so this name avoids the prefix.
 container=tokeira-engine-v$version
 state=${TOKEIRA_ENGINE_STATE:-$container-state}
@@ -39,9 +39,9 @@ case $state in
 esac
 
 case "$(uname -s)/$(uname -m)" in
-Darwin/arm64) platform=darwin_arm64 sha256=5efd7f5cec39093dd10d4035aae8ee87f82403606c0a6d958d74a0edee04171a ;;
-Linux/x86_64) platform=linux_amd64 sha256=de2a3ca569c3a955d5ce98d2c4879b67a4459c394a7e1684261ba7152bdb6865 ;;
-Linux/aarch64) platform=linux_arm64 sha256=1ef003a4522d4f39c862d6dd360bc2916a605f87aad3dce4988c01f4bcd73358 ;;
+Darwin/arm64) platform=darwin_arm64 sha256=d25ab5b6da6dcf26e8f37734f664c019e84a4eb64239cfc358d32213ccdd1d2f ;;
+Linux/x86_64) platform=linux_amd64 sha256=786a1e168683b44cbd98f7a1a53f22d5ee8883cdcfcf0bf99b62af702d80349f ;;
+Linux/aarch64) platform=linux_arm64 sha256=0406957995ae64066d90215cb7e8508e42a267c40c49e612753b989560809e4b ;;
 *)
 	echo "engine.sh: no pinned Dagger CLI for $(uname -s)/$(uname -m)" >&2
 	exit 1
@@ -62,10 +62,7 @@ start_engine() {
 	local settings="$image $state $gc"
 	if [ "$(docker inspect -f '{{.State.Running}} {{index .Config.Labels "tokeira.engine"}}' "$container" 2>/dev/null)" != "true $settings" ]; then
 		stop_engine
-		# An expired cache entry among those the image ships fails every start of this release,
-		# so an empty directory hides them.
 		docker run -d --privileged --name "$container" --label "tokeira.engine=$settings" \
-			--tmpfs /usr/local/share/dagger/entries \
 			-v "$state:/var/lib/dagger" "$image" --oci-worker-gc-keepstorage "$gc" >/dev/null
 	fi
 }

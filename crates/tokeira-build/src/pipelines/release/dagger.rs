@@ -260,10 +260,10 @@ async fn execute_publish_and_parity(
     // proof that only release-owned paths changed. Local work, no agent, no secret.
     let workspace = builder_toolchain(&query, &plan.toolchain.rust)
         .map_err(|source| executor_error(source.to_string()))?
-        .with_mounted_cache(registry_cache, "/usr/local/cargo/registry")
+        .with_mounted_cache("/usr/local/cargo/registry", registry_cache)
         .with_directory("/workspace", prepared)
         .with_directory("/repo.git", git)
-        .with_new_file(&layout.worktree_pointer, "/workspace/.git")
+        .with_new_file("/workspace/.git", &layout.worktree_pointer)
         .with_workdir("/workspace")
         .with_env_variable(NONCE_ENV, &nonce)
         .with_env_variable("RELEASE_TAG", &plan.tag)
@@ -274,8 +274,8 @@ async fn execute_publish_and_parity(
         .with_env_variable("GIT_AUTHOR_EMAIL", &author_email)
         .with_env_variable("GIT_COMMITTER_NAME", &author_name)
         .with_env_variable("GIT_COMMITTER_EMAIL", &author_email)
-        .with_new_file(allowed_paths(plan, &config), "/tmp/release-allowed-paths")
-        .with_new_file(fragment_paths(plan), "/tmp/release-fragments")
+        .with_new_file("/tmp/release-allowed-paths", allowed_paths(plan, &config))
+        .with_new_file("/tmp/release-fragments", fragment_paths(plan))
         .with_exec(vec!["sh", "-c", &acquisition])
         .with_exec(vec![
             "/tmp/changie",
@@ -338,7 +338,7 @@ async fn execute_publish_and_parity(
     // the agent removed before any dependency build script can run.
     let packaged = without_agent(
         prepared_source
-            .with_mounted_cache(target_cache, "/release-source/target")
+            .with_mounted_cache("/release-source/target", target_cache)
             .with_workdir("/release-source"),
     )
     .with_exec_opts(cargo_argv(cargo_package_arguments(plan)), &expect_any());
@@ -614,7 +614,7 @@ gh api -H 'Accept: application/vnd.github.raw+json' "repos/$REPOSITORY/contents/
         ReleaseNotesOutcome::ExistingVerified
     } else {
         let created = fetched
-            .with_new_file(&notes_text, "/release/notes.md")
+            .with_new_file("/release/notes.md", &notes_text)
             .with_exec_opts(
                 gh_argv(gh_release_create_arguments(
                     repository,
@@ -677,7 +677,7 @@ async fn execute_verify(
     .map_err(|source| executor_error(source.to_string()))?
     .with_directory("/workspace", source)
     .with_directory("/repo.git", git)
-    .with_new_file(&layout.worktree_pointer, "/workspace/.git")
+    .with_new_file("/workspace/.git", &layout.worktree_pointer)
     .with_workdir("/workspace")
     .with_env_variable(NONCE_ENV, invocation_nonce())
     .with_env_variable("RELEASE_TAG", &request.tag)
@@ -1081,7 +1081,7 @@ fn rewritten_source_directory(
     );
     let mut prepared = source;
     for (path, text) in rewritten_files {
-        prepared = prepared.with_new_file(text, path.display().to_string());
+        prepared = prepared.with_new_file(path.display().to_string(), text);
     }
     Ok(prepared)
 }
@@ -1338,7 +1338,7 @@ pub async fn observe_release_inputs(
         .with_exec(vec!["sh", "-c", OBSERVATION_APT])
         .with_directory("/workspace", source)
         .with_directory("/repo.git", git)
-        .with_new_file(&layout.worktree_pointer, "/workspace/.git")
+        .with_new_file("/workspace/.git", &layout.worktree_pointer)
         .with_workdir("/workspace")
         .with_env_variable(NONCE_ENV, invocation_nonce());
     let git_output = with_agent(client, container.with_env_variable("BASE_REF", base_ref))
@@ -1498,7 +1498,7 @@ pub async fn observe_planned_artifacts(
     );
     let mut prepared = source;
     for (path, text) in rewritten_files {
-        prepared = prepared.with_new_file(text, path.display().to_string());
+        prepared = prepared.with_new_file(path.display().to_string(), text);
     }
 
     let toolchain = rust_toolchain_version(workspace_root)?;
@@ -1510,8 +1510,8 @@ pub async fn observe_planned_artifacts(
         .map(|node| node.name.as_str())
         .collect::<Vec<_>>();
     let execution = builder_toolchain(&query, &toolchain)?
-        .with_mounted_cache(registry, "/usr/local/cargo/registry")
-        .with_mounted_cache(target, "/workspace/target")
+        .with_mounted_cache("/usr/local/cargo/registry", registry)
+        .with_mounted_cache("/workspace/target", target)
         .with_directory("/workspace", prepared)
         .with_workdir("/workspace")
         .with_exec(vec!["sh", "-c", &acquisition])

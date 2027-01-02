@@ -70,7 +70,7 @@ Per-crate boundary contracts (state stores, provider-agnosticism, config ownersh
 
 ### §1. Rust standards
 
-- Edition 2024; stable toolchain pinned to 1.100.1 (`rust-toolchain.toml`). Formatting uses
+- Edition 2024; stable toolchain pinned to 1.101.0 (`rust-toolchain.toml`). Formatting uses
   nightly-only options: run `cargo +nightly fmt --all` — don't check first. (CI pins a
   dated nightly for fmt — advance together.)
 - **The lint wall is compiler-enforced** in `[workspace.lints]` — prose rules drift;
@@ -291,7 +291,7 @@ Every task follows one lifecycle:
 
 #### §10.4 Finish green — the Enforced Commands bar
 
-Run before any push or PR. `dagger check` (stock Dagger v1.0.0-beta.27 or later; see
+Run before any push or PR. `dagger check` (stock Dagger v1.0.1 or later; see
 `dagger.toml`) runs the same bar in containers. The per-turn hook (`tkw hook stop` →
 `cargo check --workspace`) is a compile gate, not this bar.
 

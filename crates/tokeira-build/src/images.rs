@@ -14,10 +14,10 @@ use crate::BuildError;
 
 /// The Rust release in [`RUST_BUILDER_IMAGE`]. `rust-toolchain.toml` must
 /// name it.
-pub(crate) const RUST_BUILDER_TOOLCHAIN: &str = "1.100.1";
+pub(crate) const RUST_BUILDER_TOOLCHAIN: &str = "1.101.0";
 
 /// The builder for the tokeirad image and the release train's Cargo steps.
-pub(crate) const RUST_BUILDER_IMAGE: &str = "rust:1.100.1-slim-bookworm@sha256:2894403668800b13e1f4fb1bc7ef3e24698c7521f25881f689eca511ee1a961e";
+pub(crate) const RUST_BUILDER_IMAGE: &str = "rust:1.101.0-slim-bookworm@sha256:caa025454039d15b7ee1b7b546feda744fd691614fb9a9299c92b33459e0d7de";
 
 /// The runtime base of the tokeirad image.
 pub(crate) const TOKEIRAD_RUNTIME_IMAGE: &str = "cgr.dev/chainguard/glibc-dynamic:latest@sha256:48ce6d7d3006f17054a54ef41aac5222ac308282db6d67ed508cf024a6df04de";
@@ -77,7 +77,7 @@ mod tests {
                 "{name} is not pinned by digest: {reference}"
             );
         }
-        assert!(!digest_pinned("rust:1.100.1-slim-bookworm"));
+        assert!(!digest_pinned("rust:1.101.0-slim-bookworm"));
         assert!(!digest_pinned("rust@sha256:abc"));
     }
 

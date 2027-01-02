@@ -144,9 +144,10 @@ async fn a_repeat_after_an_abort_waits_for_the_original_job() {
     let (mut model, mut lease, files) = fixture();
     {
         let mut holder = model.clone();
-        let mut attempt = Box::pin(prepare_steps(&mut holder, &mut lease, files.iter(), || {
-            false
-        }));
+        let mut attempt =
+            std::pin::pin!(prepare_steps(&mut holder, &mut lease, files.iter(), || {
+                false
+            }));
         // Renewal and execution each yield once. The next renewal yields
         // after the first job commits, before any other statement can start.
         for _ in 0..3 {

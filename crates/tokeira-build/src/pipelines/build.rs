@@ -150,8 +150,8 @@ pub async fn build_tokeirad_image(
     let built_path = format!("target/{rust_target}/release/tokeirad");
     let source = builder_toolchain(&query, &toolchain)?
         .with_exec(vec!["rustup", "target", "add", rust_target])
-        .with_mounted_cache(registry_cache, "/usr/local/cargo/registry")
-        .with_mounted_cache(target_cache, "/app/target")
+        .with_mounted_cache("/usr/local/cargo/registry", registry_cache)
+        .with_mounted_cache("/app/target", target_cache)
         .with_directory("/app", workspace)
         .with_workdir("/app");
 
@@ -165,7 +165,7 @@ pub async fn build_tokeirad_image(
         tokeira_deployment::sha256_hex(manifest_text.as_bytes())
     );
     let builder = source
-        .with_new_file(manifest_text, manifest_path.as_str())
+        .with_new_file(manifest_path.as_str(), manifest_text)
         // The build script treats release+CI as the fail-closed provenance
         // path; with a manifest, every embedded value comes from it.
         .with_env_variable("CI", "true")

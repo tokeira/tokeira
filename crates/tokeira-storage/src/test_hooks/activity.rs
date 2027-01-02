@@ -177,7 +177,7 @@ mod tests {
         let activity = TaskActivity::default();
         let saved = Mutex::new(None);
         let polls = Mutex::new(0);
-        let mut task = Box::pin(activity.track(poll_fn(|cx| {
+        let mut task = std::pin::pin!(activity.track(poll_fn(|cx| {
             *saved.lock().unwrap() = Some(cx.waker().clone());
             *polls.lock().unwrap() += 1;
             Poll::<()>::Pending
@@ -223,7 +223,7 @@ mod tests {
         drop(unpolled);
         assert!(activity.is_quiescent());
         assert!(
-            Box::pin(activity.track(async {}))
+            std::pin::pin!(activity.track(async {}))
                 .as_mut()
                 .poll(&mut cx)
                 .is_ready()

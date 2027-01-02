@@ -349,7 +349,7 @@ impl ErrorRatioSignal {
                 (commits.saturating_add(c), failed.saturating_add(f))
             });
         // Each commit is one sample of the ratio.
-        let value = (commits >= FEWEST_SAMPLES).then(|| failed as f64 / commits as f64);
+        let value = (commits >= FEWEST_SAMPLES).then_some(failed as f64 / commits as f64);
         SignalReading {
             signal: COMMIT_FAILURES,
             value,

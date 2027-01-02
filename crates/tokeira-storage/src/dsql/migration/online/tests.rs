@@ -772,7 +772,7 @@ fn a_store_of_0_10_0_gets_the_later_tables_beside_0_10_0() {
         .collect();
     assert!(!later.is_empty());
 
-    let mut new_process = Box::pin(process(model.clone()));
+    let mut new_process = std::pin::pin!(process(model.clone()));
     let prepared = loop {
         assert!(matches!(
             decision_of(&before, &model),
@@ -845,7 +845,7 @@ fn recording_is_atomic_retries_the_loser_and_closes_the_previous_release() {
     model.borrow_mut().observed = prepared.clone();
     {
         let mut other = model.clone();
-        let mut interrupted = Box::pin(runner.record_with(&mut other, None));
+        let mut interrupted = std::pin::pin!(runner.record_with(&mut other, None));
         for _ in 0..count + 3 {
             assert!(poll(interrupted.as_mut()).is_pending());
         }

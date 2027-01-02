@@ -285,7 +285,7 @@ async fn filled_node(connections: usize, lifetime: time::Duration) -> Node {
 
 /// The value of a future that is ready at once.
 fn at_once<F: Future>(future: F) -> Option<F::Output> {
-    let mut future = Box::pin(future);
+    let mut future = std::pin::pin!(future);
     match future
         .as_mut()
         .poll(&mut Context::from_waker(Waker::noop()))

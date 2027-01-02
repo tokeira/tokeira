@@ -9,8 +9,9 @@
 //!
 //! So whoever commits notes the run here and goes on. One loop reads each noted run, and tracks
 //! what the stored state waits for as the sweep does. DSQL can apply a commit after its connection
-//! has gone, for as long as a transaction may run. So a state without the commit is read again,
-//! at growing distances, until that time is over.
+//! has gone, for as long as a transaction may run. So a run whose state lacks the commit is read
+//! again, at growing distances, until that time is over. What such a state waits for is tracked
+//! as well: an earlier commit can be in it that had no answer either.
 //!
 //! An entry ends with the state that has the commit, with the end of that time, with the shard's
 //! acquisition or with a state that can't be decoded. Only a store that doesn't answer keeps it
@@ -78,7 +79,9 @@ impl LostAnswers {
     /// A commit has no answer that would bring each of `runs` to the state with this number.
     ///
     /// A run has one entry, since a look tracks all that its state waits for. The next commit
-    /// without an answer replaces it, and gets the whole time to be applied.
+    /// without an answer replaces it, and gets the whole time to be applied. The one before loses
+    /// nothing by that, even if the store has it and never gets the next: each look tracks the
+    /// state that it reads, whatever its number.
     pub(crate) fn note(
         &self,
         runs: impl IntoIterator<Item = (RunKey, TransitionSeq)>,
@@ -187,7 +190,9 @@ impl LostAnswers {
         looks.await.into_iter().try_for_each(|over| over.map(drop))
     }
 
-    /// Whether nothing is open about `run` any more, after a look at its state.
+    /// Track what the stored state of `run` waits for, and say whether the run needs no further
+    /// look. A state without the noted commit is tracked too, for the sake of the commits before
+    /// it.
     async fn settles<Reading>(
         &self,
         run: RunKey,
@@ -202,16 +207,16 @@ impl LostAnswers {
         if crate::serving_gate::validate(owner, &lost.acquisition).is_err() {
             return Ok(true);
         }
-        let asked = lost.since.elapsed();
+        let too_late = lost.since.elapsed() >= DSQL_MAX_TRANSACTION.unsigned_abs();
         let state = answer_within(ANSWER_LIMIT, read(run))
             .await
             .unwrap_or_else(|| Err(anyhow!("no answer within {ANSWER_LIMIT:?}")));
         match state {
-            Ok(LoadedRun::Existing(state)) if state.transition_seq >= lost.written => {
+            Ok(LoadedRun::Existing(state)) => {
                 track(&state, &lost.acquisition);
-                Ok(true)
+                Ok(state.transition_seq >= lost.written || too_late)
             }
-            Ok(_) => Ok(asked >= DSQL_MAX_TRANSACTION.unsigned_abs()),
+            Ok(LoadedRun::Absent) => Ok(too_late),
             Err(error) if skip_unreadable_run(run, "track an unanswered commit", &error) => {
                 Ok(true)
             }

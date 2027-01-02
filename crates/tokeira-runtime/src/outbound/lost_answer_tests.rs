@@ -8,6 +8,7 @@ use std::{
     cell::{Cell, RefCell},
     collections::BTreeMap,
     future::Future,
+    pin::pin,
     sync::RwLock,
 };
 
@@ -562,6 +563,31 @@ fn a_commit_that_is_applied_later_is_found_too() {
     }
 }
 
+/// The signal waits behind the task and has the next number, which the store never gets. The
+/// task has started in what the store has.
+#[test]
+fn a_workflow_task_times_out_though_the_commit_after_its_start_never_comes() {
+    paused().block_on(async {
+        let server = Server::start().await;
+        let run = server.opens_with(|start| start.workflow_task_timeout = LIMIT);
+        let run = run.await.run_key;
+        let started = server.clock.now();
+        let start = server.task_start(run).await;
+        // The first look finds nothing, so the signal's commit comes before the second one.
+        *server.repo.missed_load.lock().unwrap() = Some(run);
+        server.unanswered(run, Unanswered::Applied, start).await;
+        sleep(LOOK).await;
+        assert!(server.repo.missed_load.lock().unwrap().is_none());
+        assert!(server.tracked_task(run).is_none());
+        server
+            .unanswered(run, Unanswered::Late, server.signal())
+            .await;
+        server
+            .comes_in_time(run, started + LIMIT, is_task_timeout)
+            .await;
+    });
+}
+
 /// DSQL fails a transaction after five minutes. So the server doesn't look for ever.
 #[test]
 fn a_commit_that_is_never_applied_is_given_up() {
@@ -887,9 +913,10 @@ fn the_next_lost_answer_begins_the_five_minutes_again() {
             assert!(looks.lost.unsettled(run));
             sleep(Duration::from_secs(4)).await;
             assert!(!looks.lost.unsettled(run));
-            assert_eq!(looks.tracked.get(), 0);
             // After 0, 1, 3, 7, 15, 31 and 63 seconds, then each minute until 243 or 303.
             assert_eq!(looks.read.borrow().len(), 10 + 11);
+            // Each state is tracked, because a commit before the noted ones can be in it.
+            assert_eq!(looks.tracked.get(), 10 + 11);
         };
         looks.during(store, test).await;
     });
@@ -927,12 +954,8 @@ fn the_loop_has_no_clock_while_nothing_is_noted() {
         let track = |_: &WorkflowState, _: &ShardAcquisition| {};
         let read = |_| async { looks.known() };
         let owner = looks.owner.clone();
-        let mut idle = Box::pin(looks.lost.clone().run(
-            owner,
-            read,
-            track,
-            CancellationToken::new(),
-        ));
+        let lost = looks.lost.clone();
+        let mut idle = pin!(lost.run(owner, read, track, CancellationToken::new()));
         let mut polls = 0;
         let idle = poll_fn(|context| {
             polls += 1;

@@ -644,8 +644,10 @@ struct LastRun {
   moment in all, and lookups hold theirs longer. IDs of two logs never share a lock. Otherwise a change of one log could
   wait for an append of another that is in doubt, and nobody would tell it.
 - **Lookups travel together.** Each log has at most one lookup of workflow IDs in flight. IDs that arrive meanwhile go
-  with the next one, up to 500 at a time. At 3,000 starts a second that is a handful of IDs in about a millisecond. A
-  start waits five seconds at most, the lookup before its own included.
+  with the next one, up to 500 at a time. At 3,000 starts a second that is a handful of IDs in about a millisecond.
+- **A start has five seconds to find out.** They begin before it waits for the lock of its ID, and end once the last run
+  of the ID is read. After that the answer is `UNAVAILABLE`, and nothing was submitted. If each start had the time of a
+  whole read, those of one ID that wait for each other would wait the longer the more they are.
 
 A run that is loaded forgets what v1.32.0 also keeps only in memory, such as a speculative workflow task. Its timers are
 set and its waiting tasks are handed to matching again. This is what the prototype does after a replay (`reset_volatile`

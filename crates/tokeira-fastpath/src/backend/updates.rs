@@ -196,9 +196,7 @@ impl FastPath {
         refusals: &NewRunRefusals,
         deadline: Instant,
     ) -> Result<MultiOperationResult> {
-        let guard = in_time(deadline, self.lock(key)).await?;
-        let last = self.last_run(start.namespace_id, &start.workflow_id, &guard);
-        let last = in_time(deadline, last).await?;
+        let (guard, last) = in_time(deadline, self.lock_to_start(key, &start)).await?;
         if let Some((last, Loaded { run, .. })) = &last {
             let state = state_of(run)?;
             let result = |update, update_already_completed| MultiOperationResult {

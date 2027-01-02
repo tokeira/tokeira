@@ -204,6 +204,9 @@ struct Server {
     calls: Arc<AtomicUsize>,
     /// How many of these calls were for the row of a workflow ID, and how many for a run.
     reads: Arc<[AtomicUsize; 2]>,
+    /// Whether the store says nothing to these at the moment. Those that it gets then are never
+    /// answered.
+    silent: Arc<[AtomicBool; 2]>,
     /// Changes whenever a call of this server gets on.
     steps: Arc<watch::Sender<()>>,
     clock: Clock,
@@ -255,6 +258,8 @@ impl Server {
         let (is_down, count) = (down.clone(), calls.clone());
         let reads = Arc::<[AtomicUsize; 2]>::default();
         let counts = reads.clone();
+        let silent = Arc::<[AtomicBool; 2]>::default();
+        let says_nothing = silent.clone();
         let loses = loses_an_answer.clone();
         let loses_only_an_answer = Arc::<AtomicBool>::default();
         let loses_only = loses_only_an_answer.clone();
@@ -272,6 +277,7 @@ impl Server {
         let gets_on = steps.clone();
         let faults = Script(move |call: Call<'_>, step| -> Turn {
             gets_on.send_replace(());
+            let mut is_silent = false;
             if step == At::Sent {
                 count.fetch_add(1, Ordering::Relaxed);
                 let row = match call {
@@ -281,6 +287,7 @@ impl Server {
                 };
                 if let Some(row) = row {
                     counts[row].fetch_add(1, Ordering::Relaxed);
+                    is_silent = says_nothing[row].load(Ordering::Relaxed);
                 }
             }
             if step == At::Written && loses.swap(false, Ordering::Relaxed) {
@@ -304,6 +311,9 @@ impl Server {
             }
             let is_down = is_down.clone();
             Box::pin(async move {
+                if is_silent {
+                    std::future::pending::<()>().await;
+                }
                 if takes {
                     sleep(Duration::from_millis(10)).await;
                 }
@@ -343,6 +353,7 @@ impl Server {
             holds,
             calls,
             reads,
+            silent,
             steps,
             clock,
             queries,

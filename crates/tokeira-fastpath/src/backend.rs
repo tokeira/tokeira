@@ -46,7 +46,8 @@ use tokeira_chasm::{
 };
 use tokeira_edge::HistoryWaitRegistry;
 use tokeira_kernel::{
-    Command, DispatchOp, HistoryEvent, Reject, Transition, WorkflowState, WorkflowTaskType,
+    Command, DispatchOp, HistoryEvent, Reject, StartRequest, Transition, WorkflowState,
+    WorkflowTaskType,
 };
 use tokeira_runtime::{
     BufferedQueryRegistry, KernelRejected, NexusNamespaceResolver, QueryAnswers,
@@ -58,6 +59,7 @@ use tokeira_runtime::{
 };
 use tokeira_storage::fast_path::IdHash;
 use tokeira_types::{EventPrincipal, NamespaceId, RunId, RunKey, ShardEpoch, WorkflowId};
+use tokio::time::timeout;
 use tokio_util::sync::{CancellationToken, DropGuard};
 use tracing::Instrument as _;
 
@@ -69,7 +71,7 @@ use crate::{
     serving::{Logs, LookupError, StopReason},
     updates::UpdateRegistry,
     workflow::{FastPathLibrary, WorkflowData, WorkflowError, WorkflowRun, at, workflow_archetype},
-    writer::WriteError,
+    writer::{PATIENCE, WriteError},
 };
 
 mod activities;
@@ -771,6 +773,33 @@ impl FastPath {
         let resident = table.get(run).ok_or_else(|| not_loaded(run))?;
         let key = resident.key().ok_or_else(|| not_loaded(run))?;
         Ok(Some((key.clone(), load(run, resident)?)))
+    }
+
+    /// The lock of the workflow ID that `start` wants to use, and the last run that has the ID.
+    /// `key` is that of the run to begin.
+    ///
+    /// Both together have the time of one read. The starts of an ID come one after the other. If
+    /// each had that time for its own look-up, a store without an answer would keep the last of
+    /// them waiting as often as others are before it.
+    async fn lock_to_start(
+        &self,
+        key: &ExecutionKey,
+        start: &StartRequest,
+    ) -> Result<(IdGuard, Option<(ExecutionKey, Loaded)>)> {
+        let id = &start.workflow_id;
+        let found = async {
+            let guard = self.lock(key).await?;
+            let last = self.last_run(start.namespace_id, id, &guard).await?;
+            Ok((guard, last))
+        };
+        timeout(PATIENCE, found).await.unwrap_or_else(|_| {
+            let message = format!(
+                "nobody could say within {PATIENCE:?} whether workflow ID {} is free. Nothing was \
+                 started. Try again in a few seconds",
+                id.0
+            );
+            Err(tonic::Status::unavailable(message).into())
+        })
     }
 
     /// A run's state and the bytes of its history, or `None` if there is no such run.

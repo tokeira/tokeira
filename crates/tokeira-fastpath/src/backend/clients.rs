@@ -42,9 +42,7 @@ impl FastPath {
         refuse_new: Option<String>,
     ) -> Result<StartWorkflowResult> {
         let key = prepare_start(&mut req, true)?;
-        let guard = self.lock(&key).await?;
-        let last = self.last_run(req.namespace_id, &req.workflow_id, &guard);
-        let last = last.await?;
+        let (guard, last) = self.lock_to_start(&key, &req).await?;
         self.start_after(last, guard, key, req, callback_limit, refuse_new)
             .await
     }

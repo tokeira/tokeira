@@ -58,6 +58,43 @@ async fn a_short_workflow_costs_one_read_of_its_id_row() {
     assert_eq!(server.has_read(), [4, 2]);
 }
 
+// One has the lock of the ID, and the other waits for it. The store has no answer, first for the row
+// of the ID, and then for the run that the row names.
+#[tokio::test(start_paused = true)]
+async fn starts_that_wait_for_each_other_wait_no_longer_than_one() {
+    for row in [0, 1] {
+        let server = Server::of(SHORT);
+        let run = run_key(WORKFLOW, RUN);
+        server.begin().await;
+        server.terminates(run).await;
+        server.forgets(log_of(WORKFLOW), run).await;
+        server.silent[row].store(true, Ordering::Relaxed);
+        let sent = server.logs().sent(log_of(WORKFLOW));
+        let began = Instant::now();
+        let starts = [8, 9].map(|run| {
+            let (fast, start) = (
+                server.fast.clone(),
+                start_request(WORKFLOW, run, server.now()),
+            );
+            tokio::spawn(async move {
+                let started = fast.start(start, None, None).await;
+                (started.map(drop), began.elapsed())
+            })
+        });
+        for start in starts {
+            let (started, waited) = start.await.unwrap();
+            let error = started.unwrap_err();
+            let status = error.downcast_ref::<tonic::Status>().unwrap();
+            assert_eq!(status.code(), tonic::Code::Unavailable, "{status:?}");
+            assert_eq!(waited, PATIENCE);
+        }
+        assert_eq!(server.logs().sent(log_of(WORKFLOW)), sent);
+        server.silent[row].store(false, Ordering::Relaxed);
+        server.begins_again(10).await;
+        assert_eq!(began.elapsed(), PATIENCE);
+    }
+}
+
 // The worker needs the history for the answer, so the run has to come back for it.
 #[tokio::test(start_paused = true)]
 async fn a_workflow_that_only_the_store_has_answers_queries() {

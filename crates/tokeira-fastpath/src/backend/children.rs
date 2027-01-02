@@ -105,9 +105,7 @@ impl FastPath {
             child_run_id: child,
             workflow_type: start.workflow_type.clone(),
         };
-        let guard = self.lock(&key).await?;
-        let last = self.last_run(start.namespace_id, &start.workflow_id, &guard);
-        let last = last.await?;
+        let (guard, last) = self.lock_to_start(&key, &start).await?;
         // An earlier attempt can have begun the child, and the child can have gone on in another run
         // by now. Then its start would find that one, so the child's own run is looked for as well.
         // Nearly all children have a workflow ID that no run had before. For those one look is

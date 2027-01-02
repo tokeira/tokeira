@@ -6,8 +6,8 @@ use proptest::{prelude::*, sample::select, strategy::ValueTree as _, test_runner
 use tokeira_kernel::HistoryEventKind as Kind;
 
 use crate::testing::{
-    SHORT, TAILS, TailBound, on_a_paused_clock,
-    workload::{Mishap, Mix, run, scripts},
+    LONG, TAILS, TailBound, on_a_paused_clock,
+    workload::{Mishap, Mix, run, scripts, until_all_has_ended},
 };
 
 const FAMILIES: Mix = Mix {
@@ -78,7 +78,8 @@ proptest! {
         script in select(&[FAMILIES, RESTARTS, OUTAGES][..]).prop_flat_map(scripts),
     ) {
         on_a_paused_clock(async {
-            run(&script, SHORT).await.asks_everything().await;
+            let world = until_all_has_ended(&script, LONG).await;
+            world.asks_everything().await;
         });
     }
 }

@@ -491,6 +491,8 @@ async fn a_repeated_call_changes_nothing_if_its_target_has_gone_on_in_another_ru
             server.complete_run(target, vec![last]).await;
             if tail == SHORT {
                 server.forgets(log_of(TARGET), target).await;
+                // The next start goes by this.
+                assert!(continues || server.decides(TARGET, target).await.has_taken);
             }
             if restarts {
                 server.logs().shut_down().await;

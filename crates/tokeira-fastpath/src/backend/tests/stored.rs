@@ -98,6 +98,16 @@ impl Server {
         panic!("all of them have run");
     }
 
+    /// What the store's row of `workflow_id`, whose last run is `run`, has for a start.
+    pub(super) async fn decides(&self, workflow_id: &str, run: RunKey) -> Decides {
+        let rows = self.store.last_runs(&[hash_of(workflow_id)]).await.unwrap();
+        let row = rows.into_iter().next().unwrap().unwrap();
+        assert_eq!(row.run, run);
+        let LastRunBody { key, decides } = LastRunBody::read(&row.body).unwrap();
+        assert_eq!(key.business_id, workflow_id);
+        decides.unwrap()
+    }
+
     /// `run` has finished and is in `log`. Let it leave memory, so that only the store has it.
     pub(super) async fn forgets(&self, log: u8, run: RunKey) {
         self.deletes_at(log, run).await;
@@ -304,12 +314,7 @@ async fn the_row_of_a_workflow_id_says_what_a_start_decides_by() {
     let workflow = async || {
         let run = run_key(WORKFLOW, RUN);
         server.copied_to(run).await;
-        let rows = server.store.last_runs(&[hash_of(WORKFLOW)]).await.unwrap();
-        let row = rows.into_iter().next().unwrap().unwrap();
-        assert_eq!(row.run, run);
-        let LastRunBody { key, decides } = LastRunBody::read(&row.body).unwrap();
-        assert_eq!(key.business_id, WORKFLOW);
-        (decides.unwrap(), server.run().await)
+        (server.decides(WORKFLOW, run).await, server.run().await)
     };
     let start = server.start_request();
     let started_by = start.request.request_id.0.clone();

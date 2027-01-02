@@ -306,6 +306,13 @@ pub(crate) fn scripts(mix: Mix) -> impl Strategy<Value = Script> {
 /// Carry `script` out, check every answer, and see everything through to its end. The servers have
 /// so much room in their tails. Gives what has come of it.
 pub(crate) async fn run(script: &Script, tail: TailBound) -> Arc<World> {
+    let world = until_all_has_ended(script, tail).await;
+    in_time(&world, world.rests()).await;
+    world
+}
+
+/// The first part of [`run`]. The last server that the script has had is still there.
+pub(crate) async fn until_all_has_ended(script: &Script, tail: TailBound) -> Arc<World> {
     let world = World::new(tail).await;
     let whole = async {
         for (act, pause) in script {
@@ -317,10 +324,13 @@ pub(crate) async fn run(script: &Script, tail: TailBound) -> Arc<World> {
         world.has_nothing_overdue().await;
         world.finishes().await;
         world.has_nothing_overdue().await;
-        world.rests().await;
     };
-    // Nothing in a script takes that long, so whoever is still at it waits for ever.
-    let in_time = timeout(Duration::from_secs(24 * 3600), whole).await;
-    assert!(in_time.is_ok(), "it never ends: {:#?}", world.open());
+    in_time(&world, whole).await;
     world
+}
+
+/// Nothing in a script takes that long, so whoever is still at it waits for ever.
+async fn in_time(world: &World, work: impl Future<Output = ()>) {
+    let in_time = timeout(Duration::from_secs(24 * 3600), work).await;
+    assert!(in_time.is_ok(), "it never ends: {:#?}", world.open());
 }

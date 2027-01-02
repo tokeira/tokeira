@@ -31,7 +31,7 @@ use crate::{
     record::log_for,
     residents::{Pinned, id_hash},
     testing::{
-        visibility_is_written,
+        SHORT, visibility_is_written,
         workflows::{
             boom, completion_of, payloads, request, signal_request, start_request, worker,
         },
@@ -323,14 +323,18 @@ impl World {
         fast.terminate(run, terminate).await.unwrap();
     }
 
-    /// Everything has ended. Ask all of it about each run wherever the server can find that: after
-    /// a start, in memory, in the store alone, and there after another start.
+    /// Everything has ended, and memory has had all of it until now. Ask all of it about each run,
+    /// first there, and then wherever the next servers can find the run: in memory, in the store
+    /// alone, and there after another start.
     pub(crate) async fn asks_everything(self: &Arc<Self>) {
         let runs: Vec<_> = self.truth().workflows().map(|(run, _)| run).collect();
+        assert!(runs.iter().all(|run| self.has_in_memory(*run)));
         let mut expected = BTreeMap::new();
         for run in &runs {
             expected.insert(*run, self.asks_one_by_one(*run).await);
         }
+        self.next_servers_have(SHORT);
+        self.rests().await;
         for run in &runs {
             let _in_memory = self.keeps(*run).await;
             let calls = self.calls();

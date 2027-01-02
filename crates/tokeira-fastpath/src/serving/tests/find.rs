@@ -1,6 +1,6 @@
 //! Runs and workflow IDs that only the store has, and what those hear who ask for them.
 
-use tokio::{sync::watch, task::JoinHandle, time::sleep};
+use tokio::{sync::watch, task::JoinHandle};
 
 use super::*;
 use crate::{
@@ -18,7 +18,8 @@ enum How {
     /// It is under way until this changes.
     Waits,
     Fails,
-    Takes(Duration),
+    /// It is under way until the test lets the next one go, and this is the oldest.
+    InTurn,
 }
 
 /// What is read.
@@ -40,8 +41,10 @@ struct Bench {
     world: Mutex<World>,
     /// What comes of the reads of each kind.
     how: [watch::Sender<How>; 2],
+    /// Lets the next of those go that wait for their turn.
+    next: Arc<Semaphore>,
     /// How often the store was asked for each kind.
-    asked: Arc<[AtomicUsize; 2]>,
+    asked: Arc<[watch::Sender<usize>; 2]>,
 }
 
 impl Bench {
@@ -54,7 +57,9 @@ impl Bench {
     async fn on(store: InMemoryFastPathStore, world: Mutex<World>) -> Self {
         let how = ROWS.map(|_| watch::Sender::new(How::Answers));
         let hears = [how[0].subscribe(), how[1].subscribe()];
-        let asked = Arc::<[AtomicUsize; 2]>::default();
+        let next = Arc::new(Semaphore::new(0));
+        let turn = next.clone();
+        let asked = Arc::<[watch::Sender<usize>; 2]>::default();
         let counts = asked.clone();
         let faults = Script(move |call: Call<'_>, step| {
             let row = match call {
@@ -63,15 +68,15 @@ impl Bench {
                 _ => return now(None),
             };
             if step == At::Sent {
-                counts[row as usize].fetch_add(1, Ordering::Relaxed);
+                counts[row as usize].send_modify(|asked| *asked += 1);
                 return now(None);
             }
-            let mut how = hears[row as usize].clone();
+            let (mut how, turn) = (hears[row as usize].clone(), turn.clone());
             Box::pin(async move {
                 let how = *how.wait_for(|how| *how != How::Waits).await.unwrap();
                 match how {
                     How::Fails => return Some(Fault::NoAnswer),
-                    How::Takes(time) => sleep(time).await,
+                    How::InTurn => turn.acquire().await.unwrap().forget(),
                     How::Answers | How::Waits => {}
                 }
                 None
@@ -90,6 +95,7 @@ impl Bench {
             store,
             world,
             how,
+            next,
             asked,
         }
     }
@@ -107,7 +113,7 @@ impl Bench {
     }
 
     fn asked(&self, row: Row) -> usize {
-        self.asked[row as usize].load(Ordering::Relaxed)
+        *self.asked[row as usize].borrow()
     }
 
     /// A run of `workflow_id` begins and ends, and then only the store has it.
@@ -321,22 +327,30 @@ async fn reads_that_always_overlap_leave_nothing_behind() {
     for workflow_id in IDS {
         runs.push(bench.has_run(workflow_id).await);
     }
-    bench.reads(Row::Run, How::Takes(Duration::from_millis(10)));
-    let mut callers = JoinSet::new();
-    for run in runs.iter().cycle().take(100) {
-        let (logs, run) = (bench.logs.clone(), *run);
-        callers.spawn(async move { logs.find(None, run).await.unwrap().is_some() });
-        sleep(Duration::from_millis(4)).await;
-        assert!((1..=3).contains(&bench.logs.reads.count()));
+    bench.reads(Row::Run, How::InTurn);
+    let ends = async |read: JoinHandle<Found>| {
+        bench.next.add_permits(1);
+        let (log, share) = read.await.unwrap().unwrap().unwrap();
+        drop(share);
+        bench.logs.residents().let_go(log).await;
+    };
+    let mut asked = bench.asked[Row::Run as usize].subscribe();
+    let mut before = None;
+    for (count, run) in (1..=100).zip(runs.iter().cycle()) {
+        let read = bench.asks(*run);
+        asked.wait_for(|asked| *asked == count).await.unwrap();
+        if let Some(before) = before.replace(read) {
+            assert_eq!(bench.logs.reads.count(), 2);
+            ends(before).await;
+        }
+        assert_eq!(bench.logs.reads.count(), 1);
         for log in 0..LOGS {
-            assert!(bench.logs.residents().table(log).reading() <= 3);
+            assert_eq!(bench.logs.residents().table(log).reading(), 1);
         }
     }
-    assert!(callers.join_all().await.into_iter().all(|found| found));
+    ends(before.unwrap()).await;
     bench.is_quiet();
-    // One that somebody still had when the last read of its log ended goes with the next one.
-    let in_memory = runs.iter().filter(|run| bench.has_in_memory(**run));
-    assert!(in_memory.count() <= usize::from(LOGS));
+    assert!(runs.iter().all(|run| !bench.has_in_memory(*run)));
 }
 
 // The store has said that there is no such run. That is still on its way when the run begins, ends

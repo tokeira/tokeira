@@ -64,7 +64,8 @@ const HANGOVER: Duration = Duration::from_secs(20);
 
 /// Everything around the clients and workers.
 pub(crate) struct World {
-    tail: TailBound,
+    /// How much room the next server has in its tails.
+    tail: Mutex<TailBound>,
     store: InMemoryFastPathStore,
     truth: Mutex<Truth>,
     /// The time at which all this has begun, on the clock of the servers and on that of the tasks.
@@ -254,10 +255,11 @@ impl Server {
         let reach = Arc::<Reach>::default();
         let (of, me, claims) = (world.itself.clone(), reach.clone(), reach.clone());
         let faults = Script(move |call: Call<'_>, step| turn(of.clone(), me.clone(), call, step));
+        let tail = *lock(&world.tail);
         let logs = Logs::new(
             Arc::new(world.store.with_faults(Arc::new(faults))),
-            Arc::new(Keeper::with_bound(world.tail.0, world.tail.1)),
-            residents_beside(world.tail),
+            Arc::new(Keeper::with_bound(tail.0, tail.1)),
+            residents_beside(tail),
             move || !claims.replaced.load(Ordering::Relaxed),
         );
         let mut config = FastPathConfig {
@@ -455,7 +457,7 @@ impl World {
             i64::try_from(now.unix_timestamp_nanos()).expect("it is before the year 2262")
         };
         let world = Arc::new_cyclic(|itself| Self {
-            tail,
+            tail: Mutex::new(tail),
             store: InMemoryFastPathStore::default(),
             truth: Mutex::default(),
             began,
@@ -481,6 +483,11 @@ impl World {
         assert!(first.is_ok(), "the world has the sender");
         drop(first);
         world
+    }
+
+    /// The servers from the next one on have so much room in their tails.
+    pub(super) fn next_servers_have(&self, tail: TailBound) {
+        *lock(&self.tail) = tail;
     }
 
     /// Have a server at all times. If it is gone, somebody notices, and another one comes.

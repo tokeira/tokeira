@@ -154,7 +154,7 @@ impl ReferenceRatio {
         let failed: u64 = window.iter().map(|(_, failed)| failed).sum();
         SignalReading {
             signal: "commit_failures",
-            value: (commits >= 100).then(|| failed as f64 / commits as f64),
+            value: (commits >= 100).then_some(failed as f64 / commits as f64),
             target: Some(0.01),
         }
     }

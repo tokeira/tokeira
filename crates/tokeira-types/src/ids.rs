@@ -166,119 +166,6 @@ const VERSION_BYTE: usize = 6;
 /// The version digit of a run key on the fast path.
 const FAST_PATH_MARK: u8 = 0xf0;
 
-#[cfg(test)]
-mod tests {
-    use proptest::prelude::*;
-    use uuid::Uuid;
-
-    use super::{
-        GenerationCounter, IncarnationId, NamespaceId, NodeReachability, PlacementConfig,
-        QueuePartition, RunId, RunKey, ShardEpoch, ShardId,
-    };
-    use crate::WorkflowId;
-
-    #[test]
-    fn run_key_derive_is_deterministic() {
-        let namespace_id = NamespaceId::new();
-        let workflow_id = WorkflowId("workflow".to_owned());
-        let run_id = RunId::new();
-
-        assert_eq!(
-            RunKey::derive(namespace_id, &workflow_id, run_id),
-            RunKey::derive(namespace_id, &workflow_id, run_id)
-        );
-    }
-
-    #[test]
-    fn run_key_derive_changes_with_identity() {
-        let namespace_id = NamespaceId::new();
-        let workflow_id = WorkflowId("workflow".to_owned());
-        let run_id = RunId::new();
-
-        assert_ne!(
-            RunKey::derive(namespace_id, &workflow_id, run_id),
-            RunKey::derive(namespace_id, &WorkflowId("other".to_owned()), run_id)
-        );
-    }
-
-    #[test]
-    fn incarnation_id_new_generates_unique_ids() {
-        assert_ne!(IncarnationId::new(), IncarnationId::new());
-    }
-
-    #[test]
-    fn incarnation_id_display_round_trips() {
-        let node_id = IncarnationId::new();
-        let parsed = node_id.to_string().parse::<IncarnationId>().unwrap();
-        assert_eq!(parsed, node_id);
-    }
-
-    #[test]
-    fn placement_counter_and_partition_types_behave_as_values() {
-        assert_eq!(GenerationCounter::ZERO.next(), GenerationCounter(1));
-        assert_eq!(QueuePartition(7), QueuePartition(7));
-        assert_eq!(ShardId(3), ShardId(3));
-    }
-
-    #[test]
-    fn placement_config_and_reachability_are_plain_value_types() {
-        let config = PlacementConfig {
-            shard_count: 4,
-            bundle_count: 4,
-            partition_count: 16,
-            hash_version: 1,
-        };
-        assert_eq!(config, config);
-        assert_eq!(NodeReachability::Healthy, NodeReachability::Healthy);
-        assert_ne!(NodeReachability::Suspect, NodeReachability::Unavailable);
-    }
-
-    #[test]
-    fn shard_epoch_advances_monotonically() {
-        assert_eq!(ShardEpoch::ZERO.next(), ShardEpoch(1));
-    }
-
-    proptest! {
-        #[test]
-        fn run_key_derive_round_trip(
-            namespace in any::<u128>(),
-            workflow_id in "[a-z0-9-]{1,64}",
-            run_id in any::<u128>(),
-        ) {
-            let namespace_id = NamespaceId(Uuid::from_u128(namespace));
-            let workflow_id = WorkflowId(workflow_id);
-            let run_id = RunId(Uuid::from_u128(run_id));
-
-            prop_assert_eq!(
-                RunKey::derive(namespace_id, &workflow_id, run_id),
-                RunKey::derive(namespace_id, &workflow_id, run_id)
-            );
-        }
-
-        // Feature: fast-path, Property 1: no derived key carries the mark, and marking a key changes nothing else
-        #[test]
-        fn only_a_marked_run_key_is_on_the_fast_path(
-            namespace in any::<u128>(),
-            workflow_id in ".{0,64}",
-            run_id in any::<u128>(),
-        ) {
-            let derived = RunKey::derive(
-                NamespaceId(Uuid::from_u128(namespace)),
-                &WorkflowId(workflow_id),
-                RunId(Uuid::from_u128(run_id)),
-            );
-            prop_assert!(!derived.is_on_fast_path());
-
-            let marked = derived.on_fast_path();
-            prop_assert!(marked.is_on_fast_path());
-            prop_assert_eq!(marked.on_fast_path(), marked);
-            prop_assert_eq!(marked.0.get_version_num(), 15);
-            let version_digit = 0xf_u128 << 76;
-            prop_assert_eq!(derived.0.as_u128() | version_digit, marked.0.as_u128());
-        }
-    }
-}
-
 /// Routing and placement key used by the runtime/controller
 /// layer.
 ///
@@ -403,5 +290,118 @@ impl LogicalTaskSeq {
     /// This is a pure function — it does not mutate `self`.
     pub fn next(self) -> Self {
         Self(self.0 + 1)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use proptest::prelude::*;
+    use uuid::Uuid;
+
+    use super::{
+        GenerationCounter, IncarnationId, NamespaceId, NodeReachability, PlacementConfig,
+        QueuePartition, RunId, RunKey, ShardEpoch, ShardId,
+    };
+    use crate::WorkflowId;
+
+    #[test]
+    fn run_key_derive_is_deterministic() {
+        let namespace_id = NamespaceId::new();
+        let workflow_id = WorkflowId("workflow".to_owned());
+        let run_id = RunId::new();
+
+        assert_eq!(
+            RunKey::derive(namespace_id, &workflow_id, run_id),
+            RunKey::derive(namespace_id, &workflow_id, run_id)
+        );
+    }
+
+    #[test]
+    fn run_key_derive_changes_with_identity() {
+        let namespace_id = NamespaceId::new();
+        let workflow_id = WorkflowId("workflow".to_owned());
+        let run_id = RunId::new();
+
+        assert_ne!(
+            RunKey::derive(namespace_id, &workflow_id, run_id),
+            RunKey::derive(namespace_id, &WorkflowId("other".to_owned()), run_id)
+        );
+    }
+
+    #[test]
+    fn incarnation_id_new_generates_unique_ids() {
+        assert_ne!(IncarnationId::new(), IncarnationId::new());
+    }
+
+    #[test]
+    fn incarnation_id_display_round_trips() {
+        let node_id = IncarnationId::new();
+        let parsed = node_id.to_string().parse::<IncarnationId>().unwrap();
+        assert_eq!(parsed, node_id);
+    }
+
+    #[test]
+    fn placement_counter_and_partition_types_behave_as_values() {
+        assert_eq!(GenerationCounter::ZERO.next(), GenerationCounter(1));
+        assert_eq!(QueuePartition(7), QueuePartition(7));
+        assert_eq!(ShardId(3), ShardId(3));
+    }
+
+    #[test]
+    fn placement_config_and_reachability_are_plain_value_types() {
+        let config = PlacementConfig {
+            shard_count: 4,
+            bundle_count: 4,
+            partition_count: 16,
+            hash_version: 1,
+        };
+        assert_eq!(config, config);
+        assert_eq!(NodeReachability::Healthy, NodeReachability::Healthy);
+        assert_ne!(NodeReachability::Suspect, NodeReachability::Unavailable);
+    }
+
+    #[test]
+    fn shard_epoch_advances_monotonically() {
+        assert_eq!(ShardEpoch::ZERO.next(), ShardEpoch(1));
+    }
+
+    proptest! {
+        #[test]
+        fn run_key_derive_round_trip(
+            namespace in any::<u128>(),
+            workflow_id in "[a-z0-9-]{1,64}",
+            run_id in any::<u128>(),
+        ) {
+            let namespace_id = NamespaceId(Uuid::from_u128(namespace));
+            let workflow_id = WorkflowId(workflow_id);
+            let run_id = RunId(Uuid::from_u128(run_id));
+
+            prop_assert_eq!(
+                RunKey::derive(namespace_id, &workflow_id, run_id),
+                RunKey::derive(namespace_id, &workflow_id, run_id)
+            );
+        }
+
+        // Feature: fast-path, Property 1: no derived key carries the mark, and marking a key changes nothing else
+        #[test]
+        fn only_a_marked_run_key_is_on_the_fast_path(
+            namespace in any::<u128>(),
+            workflow_id in ".{0,64}",
+            run_id in any::<u128>(),
+        ) {
+            let derived = RunKey::derive(
+                NamespaceId(Uuid::from_u128(namespace)),
+                &WorkflowId(workflow_id),
+                RunId(Uuid::from_u128(run_id)),
+            );
+            prop_assert!(!derived.is_on_fast_path());
+
+            let marked = derived.on_fast_path();
+            prop_assert!(marked.is_on_fast_path());
+            prop_assert_eq!(marked.on_fast_path(), marked);
+            prop_assert_eq!(marked.0.get_version_num(), 15);
+            let version_digit = 0xf_u128 << 76;
+            prop_assert_eq!(derived.0.as_u128() | version_digit, marked.0.as_u128());
+        }
     }
 }

@@ -6612,10 +6612,9 @@ impl WorkflowService {
                                 .command_sizes
                                 .get(index)
                                 .and_then(|sizes| sizes.search_attributes.as_ref())
-                                .map_or_else(
-                                    || !search_attributes.0.is_empty(),
-                                    |sizes| !sizes.value_sizes.is_empty(),
-                                ),
+                                .map_or(!search_attributes.0.is_empty(), |sizes| {
+                                    !sizes.value_sizes.is_empty()
+                                }),
                             _ => false,
                         }
                     });
